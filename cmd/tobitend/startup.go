@@ -174,13 +174,19 @@ var newDaemonScanner = func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scan
 	return scanner.NewScanner(postgres.NewTransactor(pool), scanner.Options{})
 }
 
-var newDaemonRelocator = func(pool *pgxpool.Pool, cfg *config.Config) (*roots.Relocator, error) {
-	reserved, err := resolveDaemonReservedPaths(cfg)
-	if err != nil {
-		return nil, err
+// newDaemonRelocator overrides root relocator construction in tests when non-nil.
+var newDaemonRelocator func(pool *pgxpool.Pool, cfg *config.Config) (*roots.Relocator, error)
+
+func defaultDaemonRelocator(pool *pgxpool.Pool, cfg *config.Config, reservedPaths [][]byte, hasReserved bool) (*roots.Relocator, error) {
+	if !hasReserved {
+		reserved, err := resolveDaemonReservedPaths(cfg)
+		if err != nil {
+			return nil, err
+		}
+		reservedPaths = reserved.asSlice()
 	}
 	return roots.NewRelocator(postgres.NewTransactor(pool), roots.RelocatorOptions{
-		ReservedPaths: reserved.asSlice(),
+		ReservedPaths: reservedPaths,
 	})
 }
 
@@ -597,13 +603,22 @@ func runDaemonJobs(
 	if err != nil {
 		return nil, fmt.Errorf("initializing library scanner: %w", err)
 	}
-	relocator, err := newDaemonRelocator(pool, cfg)
-	if err != nil {
-		return nil, fmt.Errorf("initializing root relocator: %w", err)
-	}
-	if reservedPaths, ok := daemonReservedPathsFromContext(ctx); ok && relocator != nil {
-		if err := relocator.SetReservedPaths(reservedPaths); err != nil {
-			return nil, fmt.Errorf("configuring root relocator reserved paths: %w", err)
+	var relocator *roots.Relocator
+	reservedPaths, hasReserved := daemonReservedPathsFromContext(ctx)
+	if newDaemonRelocator != nil {
+		relocator, err = newDaemonRelocator(pool, cfg)
+		if err != nil {
+			return nil, fmt.Errorf("initializing root relocator: %w", err)
+		}
+		if hasReserved && relocator != nil {
+			if err := relocator.SetReservedPaths(reservedPaths); err != nil {
+				return nil, fmt.Errorf("configuring root relocator reserved paths: %w", err)
+			}
+		}
+	} else {
+		relocator, err = defaultDaemonRelocator(pool, cfg, reservedPaths, hasReserved)
+		if err != nil {
+			return nil, fmt.Errorf("initializing root relocator: %w", err)
 		}
 	}
 

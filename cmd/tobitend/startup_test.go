@@ -549,3 +549,117 @@ func TestDaemonReservedCoversPathAndRelocatorWiring(t *testing.T) {
 		t.Fatalf("runDaemon err = %v", err)
 	}
 }
+
+func TestDaemonStartupRelocatorSurvivesAliasResolutionFailure(t *testing.T) {
+	db := testdb.New(t)
+	migrateStartupDB(t, db)
+	dsPtr, _ := captureDaemonAssembly(t)
+
+	originalLogger := slog.Default()
+	t.Cleanup(func() { slog.SetDefault(originalLogger) })
+
+	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
+	defer cancel()
+
+	base := t.TempDir()
+	canonBase, err := paths.CanonicalPath(base)
+	if err != nil {
+		t.Fatalf("CanonicalPath: %v", err)
+	}
+
+	dataDir := filepath.Join(canonBase, "srv-data", "data")
+	cacheDir := filepath.Join(canonBase, "srv-cache", "cache")
+	coversParent := filepath.Join(canonBase, "srv-covers")
+	disk1Covers := filepath.Join(canonBase, "disk1", "covers ")
+	for _, d := range []string{dataDir, cacheDir, coversParent, disk1Covers} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("MkdirAll(%q): %v", d, err)
+		}
+	}
+	coversAlias := filepath.Join(coversParent, "covers")
+	if err := os.Symlink(disk1Covers, coversAlias); err != nil {
+		t.Fatalf("Symlink(coversAlias): %v", err)
+	}
+
+	oldRoot := filepath.Join(canonBase, "media-old")
+	cbzBytes := buildTestCBZ(t, "LoopDaemon", "One", "1")
+	writeTestFile(t, filepath.Join(oldRoot, "LoopDaemon/v01.cbz"), cbzBytes)
+	writeTestFile(t, filepath.Join(disk1Covers, "LoopDaemon/v01.cbz"), cbzBytes)
+
+	lib, root := seedTestLibrary(ctx, t, db.Pool, "Daemon Loop Lib", oldRoot)
+	sc, err := scanner.NewScanner(postgres.NewTransactor(db.Pool), scanner.Options{})
+	if err != nil {
+		t.Fatalf("NewScanner: %v", err)
+	}
+	if res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{}); err != nil || !res.Complete || res.IndexedCount != 1 {
+		t.Fatalf("seed ScanLibrary = (%+v, %v)", res, err)
+	}
+
+	jobRepo := postgres.NewJobRepository(db.Pool)
+	jobSvc := jobs.NewService(jobRepo, jobs.ServiceOptions{})
+	queuedRelocID, err := roots.TriggerRelocateRoot(ctx, jobSvc, lib.ID, root.ID, []byte(disk1Covers), roots.TriggerRelocateOptions{})
+	if err != nil {
+		t.Fatalf("TriggerRelocateRoot: %v", err)
+	}
+
+	// Replace coversAlias with a symlink loop after service assembly (buildDaemonServices)
+	// and before job assembly (startDaemonJobs) so any second lookup of the configured
+	// alias during worker construction would fail with ELOOP.
+	origStartJobs := startDaemonJobs
+	t.Cleanup(func() { startDaemonJobs = origStartJobs })
+	startDaemonJobs = func(jobsCtx context.Context, cancelCause context.CancelCauseFunc, pool *pgxpool.Pool, c *config.Config, appServices *app.Services) (*daemonWorkers, error) {
+		if err := os.Remove(coversAlias); err != nil {
+			return nil, err
+		}
+		if err := os.Symlink(filepath.Base(coversAlias), coversAlias); err != nil {
+			return nil, err
+		}
+		return origStartJobs(jobsCtx, cancelCause, pool, c, appServices)
+	}
+
+	cfg, err := config.Load(nil, config.WithoutEnvFile(), config.WithEnviron([]string{
+		"TOBITEN_STORAGE_MODE=postgres",
+		"TOBITEN_DATABASE_URL=" + db.URL,
+		"TOBITEN_ADMIN_USER=alice",
+		"TOBITEN_ADMIN_PASS=initial-password",
+		"TOBITEN_DATA_DIR=" + dataDir,
+		"TOBITEN_COVERS_DIR=" + coversAlias,
+		"TOBITEN_CACHE_DIR=" + cacheDir,
+	}))
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+
+	admin := &domain.Principal{
+		User:        domain.User{ID: "", Username: "sys"},
+		Permissions: []domain.Permission{domain.PermissionLibraryAdmin},
+	}
+
+	err = runDaemon(ctx, cfg, func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, appSvcs *app.Services) error {
+		ds := *dsPtr
+		if ds.coverCache == nil || ds.coverCache.RootDir() != disk1Covers {
+			return errors.New("cover cache did not keep startup directory identity")
+		}
+		gotJob := waitDaemonJobState(serveCtx, t, jobRepo, queuedRelocID, domain.JobStateFailed)
+		if gotJob.LastError == nil || !strings.Contains(*gotJob.LastError, roots.ErrPathOverlap.Error()) {
+			return errors.New("queued relocation failed without ErrPathOverlap")
+		}
+		gotRoot, err := postgres.NewLibraryRepository(db.Pool).GetLibraryRootByID(serveCtx, root.ID)
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(gotRoot.Path.Bytes, []byte(oldRoot)) {
+			return errors.New("root path mutated after failed relocation")
+		}
+		if _, err := appSvcs.LibraryConfig.AddRoot(serveCtx, admin, app.AddLibraryRootRequest{
+			LibraryID: lib.ID,
+			Path:      []byte(disk1Covers),
+		}); !errors.Is(err, app.ErrConflict) || !errors.Is(err, roots.ErrPathOverlap) {
+			return errors.New("AddRoot did not reject captured covers directory")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("runDaemon err = %v", err)
+	}
+}
