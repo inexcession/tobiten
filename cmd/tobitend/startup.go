@@ -763,12 +763,17 @@ func newDaemonServices(
 	return ds, nil
 }
 
-func effectiveCoversDir(cfg *config.Config) string {
+func effectiveCoversDir(cfg *config.Config) (string, error) {
 	coversDir := filepath.Join(config.DefaultDataDir, "covers")
 	if cfg != nil && strings.TrimSpace(cfg.CoversDir) != "" {
 		coversDir = cfg.CoversDir
 	}
-	return filepath.Clean(strings.TrimSpace(coversDir))
+	cleaned := filepath.Clean(strings.TrimSpace(coversDir))
+	canon, err := paths.CanonicalPath(cleaned)
+	if err != nil {
+		return "", fmt.Errorf("canonicalizing covers directory %q: %w", cleaned, err)
+	}
+	return canon, nil
 }
 
 func canonicalReservedPaths(cfg *config.Config, coversDirOverride string) ([][]byte, error) {
@@ -778,7 +783,11 @@ func canonicalReservedPaths(cfg *config.Config, coversDirOverride string) ([][]b
 	}
 	coversDir := coversDirOverride
 	if strings.TrimSpace(coversDir) == "" {
-		coversDir = effectiveCoversDir(cfg)
+		var err error
+		coversDir, err = effectiveCoversDir(cfg)
+		if err != nil {
+			return nil, err
+		}
 	}
 	cacheDir := filepath.Join(dataDir, "cache")
 	if cfg != nil && strings.TrimSpace(cfg.CacheDir) != "" {
@@ -805,7 +814,10 @@ func canonicalReservedPaths(cfg *config.Config, coversDirOverride string) ([][]b
 }
 
 func newDaemonCoverService(tx storage.ReadTransactor, cfg *config.Config) (*curation.CoverService, *tobitenimage.CoverCache, error) {
-	coversDir := effectiveCoversDir(cfg)
+	coversDir, err := effectiveCoversDir(cfg)
+	if err != nil {
+		return nil, nil, err
+	}
 	waitTimeout := config.DefaultThumbnailWaitTimeout
 	if cfg != nil && cfg.ThumbnailWaitTimeout > 0 {
 		waitTimeout = cfg.ThumbnailWaitTimeout

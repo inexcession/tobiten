@@ -15,6 +15,7 @@ import (
 	"github.com/inexcession/tobiten/internal/auth"
 	"github.com/inexcession/tobiten/internal/config"
 	"github.com/inexcession/tobiten/internal/domain"
+	tobitenimage "github.com/inexcession/tobiten/internal/image"
 	"github.com/inexcession/tobiten/internal/jobs"
 	"github.com/inexcession/tobiten/internal/library/paths"
 	"github.com/inexcession/tobiten/internal/library/roots"
@@ -376,27 +377,33 @@ func TestDaemonReservedCoversPathAndRelocatorWiring(t *testing.T) {
 	dataDir := filepath.Join(canonBase, "srv-data", "data")
 	cacheDir := filepath.Join(canonBase, "srv-cache", "cache")
 	coversParent := filepath.Join(canonBase, "srv-covers")
+	disk1 := filepath.Join(canonBase, "disk1")
+	disk1Covers := filepath.Join(disk1, "covers")
+	disk2Covers := filepath.Join(canonBase, "disk2", "covers")
 	// Set up link -> other/nested so rawCovers with surrounding whitespace and "link/../covers"
-	// cleans to coversParent/covers (where CoverCache writes), not coversParent/other/covers.
+	// cleans to coversParent/covers, which is a symlink initially pointing to disk1Covers.
 	if err := os.MkdirAll(filepath.Join(coversParent, "other", "nested"), 0o755); err != nil {
 		t.Fatalf("MkdirAll(nested): %v", err)
 	}
 	if err := os.Symlink("other/nested", filepath.Join(coversParent, "link")); err != nil {
 		t.Fatalf("Symlink(link): %v", err)
 	}
-	actualCoversDir := filepath.Join(coversParent, "covers")
 	uncleanedSymlinkCovers := filepath.Join(coversParent, "other", "covers")
-	for _, d := range []string{dataDir, cacheDir, actualCoversDir, uncleanedSymlinkCovers} {
+	for _, d := range []string{dataDir, cacheDir, disk1Covers, disk2Covers, uncleanedSymlinkCovers} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			t.Fatalf("MkdirAll(%q): %v", d, err)
 		}
+	}
+	coversAlias := filepath.Join(coversParent, "covers")
+	if err := os.Symlink(disk1Covers, coversAlias); err != nil {
+		t.Fatalf("Symlink(coversAlias): %v", err)
 	}
 	rawCovers := "  " + coversParent + "/link/../covers  "
 
 	oldRoot := filepath.Join(canonBase, "media-old")
 	cbzBytes := buildTestCBZ(t, "ReservedDaemon", "One", "1")
 	writeTestFile(t, filepath.Join(oldRoot, "ReservedDaemon/v01.cbz"), cbzBytes)
-	writeTestFile(t, filepath.Join(actualCoversDir, "ReservedDaemon/v01.cbz"), cbzBytes)
+	writeTestFile(t, filepath.Join(disk1Covers, "ReservedDaemon/v01.cbz"), cbzBytes)
 
 	lib, root := seedTestLibrary(ctx, t, db.Pool, "Daemon Reserved Lib", oldRoot)
 	sc, err := scanner.NewScanner(postgres.NewTransactor(db.Pool), scanner.Options{})
@@ -407,11 +414,11 @@ func TestDaemonReservedCoversPathAndRelocatorWiring(t *testing.T) {
 		t.Fatalf("seed ScanLibrary = (%+v, %v)", res, err)
 	}
 
-	// Enqueue a RELOCATE_ROOT job directly targeting actualCoversDir before daemon startup,
+	// Enqueue a RELOCATE_ROOT job directly targeting disk1Covers before daemon startup,
 	// simulating a queued job carried across a storage configuration change or upgrade.
 	jobRepo := postgres.NewJobRepository(db.Pool)
 	jobSvc := jobs.NewService(jobRepo, jobs.ServiceOptions{})
-	queuedRelocID, err := roots.TriggerRelocateRoot(ctx, jobSvc, lib.ID, root.ID, []byte(actualCoversDir), roots.TriggerRelocateOptions{})
+	queuedRelocID, err := roots.TriggerRelocateRoot(ctx, jobSvc, lib.ID, root.ID, []byte(disk1Covers), roots.TriggerRelocateOptions{})
 	if err != nil {
 		t.Fatalf("TriggerRelocateRoot: %v", err)
 	}
@@ -436,15 +443,41 @@ func TestDaemonReservedCoversPathAndRelocatorWiring(t *testing.T) {
 
 	err = runDaemon(ctx, cfg, func(serveCtx context.Context, liveCfg *config.Config, _ *slog.Logger, appSvcs *app.Services) error {
 		ds := *dsPtr
-		if ds.coverCache == nil || ds.coverCache.RootDir() != actualCoversDir {
-			return errors.New("cover cache did not resolve to cleaned effective directory")
+		if ds.coverCache == nil || ds.coverCache.RootDir() != disk1Covers {
+			return errors.New("cover cache did not bind to canonicalized effective directory")
 		}
 		if liveCfg.CoversDir != rawCovers {
 			return errors.New("daemon mutated configured CoversDir")
 		}
 
-		// The queued relocation into the effective cover cache directory must fail permanently
-		// in the production-wired relocator worker and leave the original root unchanged.
+		// Redirect the storage alias while the daemon is running. Because CoverCache,
+		// LibraryConfigService, and Relocator are all bound to disk1Covers, subsequent
+		// cover writes continue targeting disk1Covers (not disk2Covers) and validators
+		// keep protecting disk1Covers.
+		if err := os.Remove(coversAlias); err != nil {
+			return err
+		}
+		if err := os.Symlink(disk2Covers, coversAlias); err != nil {
+			return err
+		}
+
+		written, err := ds.coverCache.Put(
+			serveCtx,
+			tobitenimage.ArchiveCoverKey("0123456789abcdef", 0, tobitenimage.DefaultCoverOptions()),
+			[]byte("cover-bytes"),
+		)
+		if err != nil {
+			return err
+		}
+		if !strings.HasPrefix(written.Path, disk1Covers+string(filepath.Separator)) {
+			return errors.New("cover write escaped startup directory identity after symlink redirect")
+		}
+		if entries, err := os.ReadDir(disk2Covers); err != nil || len(entries) != 0 {
+			return errors.New("redirected symlink target unexpectedly received cover cache writes")
+		}
+
+		// The queued relocation into disk1Covers must fail permanently in the production-wired
+		// relocator worker and leave the original root unchanged.
 		gotJob := waitDaemonJobState(serveCtx, t, jobRepo, queuedRelocID, domain.JobStateFailed)
 		if gotJob.LastError == nil || !strings.Contains(*gotJob.LastError, roots.ErrPathOverlap.Error()) {
 			return errors.New("queued relocation failed without ErrPathOverlap")
@@ -457,9 +490,10 @@ func TestDaemonReservedCoversPathAndRelocatorWiring(t *testing.T) {
 			return errors.New("root path mutated after failed relocation")
 		}
 
-		// LibraryConfigService must also reject the effective cover cache directory (and its ancestor/descendant),
-		// while allowing the sibling path that uncleaned symlink resolution would have targeted instead.
-		for _, reserved := range []string{coversParent, actualCoversDir, filepath.Join(actualCoversDir, "ab")} {
+		// LibraryConfigService must also reject disk1Covers (and its ancestor/descendant)
+		// even after the coversAlias symlink was redirected to disk2Covers, while allowing
+		// both uncleanedSymlinkCovers and disk2Covers.
+		for _, reserved := range []string{disk1, disk1Covers, filepath.Join(disk1Covers, "ab")} {
 			if _, err := appSvcs.LibraryConfig.CreateLibrary(serveCtx, admin, app.CreateLibraryRequest{
 				Name:  "Conflict-" + filepath.Base(reserved),
 				Roots: [][]byte{[]byte(reserved)},
@@ -483,6 +517,12 @@ func TestDaemonReservedCoversPathAndRelocatorWiring(t *testing.T) {
 		if _, err := appSvcs.LibraryConfig.CreateLibrary(serveCtx, admin, app.CreateLibraryRequest{
 			Name:  "Uncleaned Symlink Sibling OK",
 			Roots: [][]byte{[]byte(uncleanedSymlinkCovers)},
+		}); err != nil {
+			return err
+		}
+		if _, err := appSvcs.LibraryConfig.CreateLibrary(serveCtx, admin, app.CreateLibraryRequest{
+			Name:  "Redirected Alias Target OK",
+			Roots: [][]byte{[]byte(disk2Covers)},
 		}); err != nil {
 			return err
 		}
