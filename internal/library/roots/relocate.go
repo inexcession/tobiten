@@ -214,7 +214,7 @@ type Relocator struct {
 	onAfterVerify   func(ctx context.Context, job domain.Job) error
 	onAfterActivate func(ctx context.Context, job domain.Job) error
 	onRootsChanged  atomic.Pointer[func()]
-	reservedPaths   []ExistingPath
+	reservedPaths   atomic.Pointer[[]ExistingPath]
 }
 
 // NewRelocator constructs a Relocator backed by tx.
@@ -269,12 +269,38 @@ func NewRelocator(tx storage.Transactor, opts RelocatorOptions) (*Relocator, err
 		onBeforeVerify:  opts.OnBeforeVerify,
 		onAfterVerify:   opts.OnAfterVerify,
 		onAfterActivate: opts.OnAfterActivate,
-		reservedPaths:   reservedPaths,
+	}
+	if len(reservedPaths) > 0 {
+		rel.reservedPaths.Store(&reservedPaths)
 	}
 	if opts.OnRootsChanged != nil {
 		rel.SetOnRootsChanged(opts.OnRootsChanged)
 	}
 	return rel, nil
+}
+
+// SetReservedPaths sets the canonical reserved directory paths checked during
+// relocation verification and activation.
+func (r *Relocator) SetReservedPaths(rawPaths [][]byte) error {
+	if r == nil {
+		return nil
+	}
+	reservedPaths, err := normalizeReservedPaths(rawPaths)
+	if err != nil {
+		return err
+	}
+	r.reservedPaths.Store(&reservedPaths)
+	return nil
+}
+
+func (r *Relocator) currentReservedPaths() []ExistingPath {
+	if r == nil {
+		return nil
+	}
+	if ptr := r.reservedPaths.Load(); ptr != nil {
+		return *ptr
+	}
+	return nil
 }
 
 // SetOnRootsChanged registers a callback invoked after a root path relocation commits.
@@ -508,7 +534,7 @@ func (r *Relocator) prepareVerificationSnapshot(ctx context.Context, payload Rel
 		}
 		existing, err := collectOverlapTargets(ctx, libRepo, CollectOptions{
 			ExcludeRootID: root.ID,
-		}, r.reservedPaths)
+		}, r.currentReservedPaths())
 		if err != nil {
 			return err
 		}
@@ -772,7 +798,7 @@ func (r *Relocator) recheckActivationTarget(
 ) ([]byte, error) {
 	existing, err := collectOverlapTargets(ctx, libRepo, CollectOptions{
 		ExcludeRootID: rootID,
-	}, r.reservedPaths)
+	}, r.currentReservedPaths())
 	if err != nil {
 		return nil, err
 	}

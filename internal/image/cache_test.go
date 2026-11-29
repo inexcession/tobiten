@@ -767,6 +767,24 @@ func TestCoverCache_ValidationAndErrors(t *testing.T) {
 	if _, err := tobitenimage.NewCoverCache("   "); !errors.Is(err, tobitenimage.ErrInvalidCacheDir) {
 		t.Errorf("empty rootDir err = %v, want ErrInvalidCacheDir", err)
 	}
+	trailingSpaceDir := filepath.Join(t.TempDir(), "covers ")
+	if err := os.MkdirAll(trailingSpaceDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll(trailingSpaceDir): %v", err)
+	}
+	trailingCache, err := tobitenimage.NewCoverCache(trailingSpaceDir)
+	if err != nil {
+		t.Fatalf("NewCoverCache(trailingSpaceDir): %v", err)
+	}
+	if trailingCache.RootDir() != trailingSpaceDir {
+		t.Fatalf("RootDir() = %q, want %q", trailingCache.RootDir(), trailingSpaceDir)
+	}
+	written, err := trailingCache.Put(ctx, tobitenimage.ArchiveCoverKey("0123456789abcdef", 0, tobitenimage.DefaultCoverOptions()), []byte("cover-bytes"))
+	if err != nil {
+		t.Fatalf("Put(trailingSpaceDir): %v", err)
+	}
+	if !strings.HasPrefix(written.Path, trailingSpaceDir+string(filepath.Separator)) {
+		t.Fatalf("written path %q escaped %q", written.Path, trailingSpaceDir)
+	}
 	fileAsDir := filepath.Join(t.TempDir(), "not-a-dir")
 	if err := os.WriteFile(fileAsDir, []byte("x"), 0o600); err != nil {
 		t.Fatalf("WriteFile: %v", err)

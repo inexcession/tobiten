@@ -175,12 +175,12 @@ var newDaemonScanner = func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scan
 }
 
 var newDaemonRelocator = func(pool *pgxpool.Pool, cfg *config.Config) (*roots.Relocator, error) {
-	reservedPaths, err := canonicalReservedPaths(cfg, "")
+	reserved, err := resolveDaemonReservedPaths(cfg)
 	if err != nil {
 		return nil, err
 	}
 	return roots.NewRelocator(postgres.NewTransactor(pool), roots.RelocatorOptions{
-		ReservedPaths: reservedPaths,
+		ReservedPaths: reserved.asSlice(),
 	})
 }
 
@@ -281,13 +281,14 @@ var stopDaemonWatchers = func(w *daemonWatchers) {
 var buildDaemonServices = newDaemonServices
 
 type daemonServices struct {
-	app          *app.Services
-	jobs         *jobs.Service
-	events       *events.StreamService
-	cover        *curation.CoverService
-	coverCache   *tobitenimage.CoverCache
-	triggerScan  func(ctx context.Context, libraryID string, opts scanner.TriggerScanOptions) (string, error)
-	rootsChanged atomic.Pointer[func()]
+	app           *app.Services
+	jobs          *jobs.Service
+	events        *events.StreamService
+	cover         *curation.CoverService
+	coverCache    *tobitenimage.CoverCache
+	reservedPaths [][]byte
+	triggerScan   func(ctx context.Context, libraryID string, opts scanner.TriggerScanOptions) (string, error)
+	rootsChanged  atomic.Pointer[func()]
 }
 
 func (ds *daemonServices) startBackground(ctx context.Context) error {
@@ -600,6 +601,11 @@ func runDaemonJobs(
 	if err != nil {
 		return nil, fmt.Errorf("initializing root relocator: %w", err)
 	}
+	if reservedPaths, ok := daemonReservedPathsFromContext(ctx); ok && relocator != nil {
+		if err := relocator.SetReservedPaths(reservedPaths); err != nil {
+			return nil, fmt.Errorf("configuring root relocator reserved paths: %w", err)
+		}
+	}
 
 	reg := buildDaemonRegistry(cfg, services, RegistryDeps{
 		Scanner:        sc,
@@ -724,25 +730,22 @@ func newDaemonServices(
 			return scanner.TriggerScan(ctx, jobService, libraryID, opts)
 		},
 	}
-	coverService, coverCache, err := newDaemonCoverService(transactor, cfg)
+	reserved, err := resolveDaemonReservedPaths(cfg)
+	if err != nil {
+		return nil, err
+	}
+	coverService, coverCache, err := newDaemonCoverService(transactor, cfg, reserved.covers)
 	if err != nil {
 		return nil, err
 	}
 	ds.cover = coverService
 	ds.coverCache = coverCache
-	var effectiveCovers string
-	if coverCache != nil {
-		effectiveCovers = coverCache.RootDir()
-	}
-	reservedPaths, err := canonicalReservedPaths(cfg, effectiveCovers)
-	if err != nil {
-		return nil, err
-	}
+	ds.reservedPaths = reserved.asSlice()
 	libraryConfigService, err := roots.NewConfigService(transactor, roots.ConfigServiceOptions{
 		DefaultMode:    defaultLibraryMode,
 		Notifier:       jobService,
 		OnRootsChanged: ds.notifyRootsChanged,
-		ReservedPaths:  reservedPaths,
+		ReservedPaths:  ds.reservedPaths,
 	})
 	if err != nil {
 		return nil, err
@@ -763,6 +766,33 @@ func newDaemonServices(
 	return ds, nil
 }
 
+type daemonReservedPathsContextKey struct{}
+
+func withDaemonReservedPaths(ctx context.Context, reserved [][]byte) context.Context {
+	if len(reserved) == 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, daemonReservedPathsContextKey{}, reserved)
+}
+
+func daemonReservedPathsFromContext(ctx context.Context) ([][]byte, bool) {
+	if ctx == nil {
+		return nil, false
+	}
+	reserved, ok := ctx.Value(daemonReservedPathsContextKey{}).([][]byte)
+	return reserved, ok
+}
+
+type daemonReservedPaths struct {
+	data   string
+	covers string
+	cache  string
+}
+
+func (p daemonReservedPaths) asSlice() [][]byte {
+	return [][]byte{[]byte(p.data), []byte(p.covers), []byte(p.cache)}
+}
+
 func effectiveCoversDir(cfg *config.Config) (string, error) {
 	coversDir := filepath.Join(config.DefaultDataDir, "covers")
 	if cfg != nil && strings.TrimSpace(cfg.CoversDir) != "" {
@@ -776,48 +806,36 @@ func effectiveCoversDir(cfg *config.Config) (string, error) {
 	return canon, nil
 }
 
-func canonicalReservedPaths(cfg *config.Config, coversDirOverride string) ([][]byte, error) {
+func resolveDaemonReservedPaths(cfg *config.Config) (daemonReservedPaths, error) {
 	dataDir := config.DefaultDataDir
 	if cfg != nil && strings.TrimSpace(cfg.DataDir) != "" {
 		dataDir = cfg.DataDir
 	}
-	coversDir := coversDirOverride
-	if strings.TrimSpace(coversDir) == "" {
-		var err error
-		coversDir, err = effectiveCoversDir(cfg)
-		if err != nil {
-			return nil, err
-		}
+	coversDir, err := effectiveCoversDir(cfg)
+	if err != nil {
+		return daemonReservedPaths{}, err
 	}
 	cacheDir := filepath.Join(dataDir, "cache")
 	if cfg != nil && strings.TrimSpace(cfg.CacheDir) != "" {
 		cacheDir = cfg.CacheDir
 	}
 
-	rawDirs := []struct {
-		name string
-		path string
-	}{
-		{name: "data", path: dataDir},
-		{name: "covers", path: coversDir},
-		{name: "cache", path: cacheDir},
+	canonData, err := paths.CanonicalPath(dataDir)
+	if err != nil {
+		return daemonReservedPaths{}, fmt.Errorf("canonicalizing data directory %q: %w", dataDir, err)
 	}
-	reserved := make([][]byte, 0, len(rawDirs))
-	for _, dir := range rawDirs {
-		canon, err := paths.CanonicalPath(dir.path)
-		if err != nil {
-			return nil, fmt.Errorf("canonicalizing %s directory %q: %w", dir.name, dir.path, err)
-		}
-		reserved = append(reserved, []byte(canon))
+	canonCache, err := paths.CanonicalPath(cacheDir)
+	if err != nil {
+		return daemonReservedPaths{}, fmt.Errorf("canonicalizing cache directory %q: %w", cacheDir, err)
 	}
-	return reserved, nil
+	return daemonReservedPaths{
+		data:   canonData,
+		covers: coversDir,
+		cache:  canonCache,
+	}, nil
 }
 
-func newDaemonCoverService(tx storage.ReadTransactor, cfg *config.Config) (*curation.CoverService, *tobitenimage.CoverCache, error) {
-	coversDir, err := effectiveCoversDir(cfg)
-	if err != nil {
-		return nil, nil, err
-	}
+func newDaemonCoverService(tx storage.ReadTransactor, cfg *config.Config, coversDir string) (*curation.CoverService, *tobitenimage.CoverCache, error) {
 	waitTimeout := config.DefaultThumbnailWaitTimeout
 	if cfg != nil && cfg.ThumbnailWaitTimeout > 0 {
 		waitTimeout = cfg.ThumbnailWaitTimeout
@@ -896,7 +914,7 @@ func runDaemon(ctx context.Context, cfg *config.Config, serve func(context.Conte
 		return err
 	}
 	defer ds.stopBackground()
-	workers, err := startDaemonJobs(ctx, cancel, d.pool, cfg, ds.app)
+	workers, err := startDaemonJobs(withDaemonReservedPaths(ctx, ds.reservedPaths), cancel, d.pool, cfg, ds.app)
 	if err != nil {
 		return err
 	}

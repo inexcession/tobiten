@@ -310,11 +310,10 @@ type CoverCache struct {
 
 // NewCoverCache constructs a CoverCache rooted at rootDir (TOBITEN_COVERS_DIR).
 func NewCoverCache(rootDir string) (*CoverCache, error) {
-	cleaned := strings.TrimSpace(rootDir)
-	if cleaned == "" {
+	if strings.TrimSpace(rootDir) == "" {
 		return nil, fmt.Errorf("%w: covers directory cannot be empty", ErrInvalidCacheDir)
 	}
-	cleaned = filepath.Clean(cleaned)
+	cleaned := filepath.Clean(rootDir)
 	info, err := os.Stat(cleaned)
 	if err == nil && !info.IsDir() {
 		return nil, fmt.Errorf("%w: %q is not a directory", ErrInvalidCacheDir, cleaned)
