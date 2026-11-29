@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/inexcession/tobiten/internal/app"
 	"github.com/inexcession/tobiten/internal/domain"
 	"github.com/inexcession/tobiten/internal/jobs"
+	"github.com/inexcession/tobiten/internal/library/paths"
 	"github.com/inexcession/tobiten/internal/storage"
 )
 
@@ -19,6 +21,7 @@ type ConfigServiceOptions struct {
 	Now            func() time.Time
 	Notifier       jobs.JobNotifier
 	OnRootsChanged func()
+	ReservedPaths  [][]byte
 }
 
 // ConfigService implements app.LibraryConfigService with PostgreSQL advisory-lock
@@ -29,6 +32,7 @@ type ConfigService struct {
 	now            func() time.Time
 	notifier       jobs.JobNotifier
 	onRootsChanged func()
+	reservedPaths  []ExistingPath
 }
 
 var _ app.LibraryConfigService = (*ConfigService)(nil)
@@ -49,13 +53,47 @@ func NewConfigService(tx storage.Transactor, opts ConfigServiceOptions) (*Config
 	if nowFn == nil {
 		nowFn = time.Now
 	}
+	reservedPaths := make([]ExistingPath, 0, len(opts.ReservedPaths))
+	for _, raw := range opts.ReservedPaths {
+		if err := domain.ValidateRootPathBytes(raw); err != nil {
+			return nil, fmt.Errorf("invalid reserved path: %w", err)
+		}
+		canon, err := paths.CanonicalPathBytes(raw)
+		if err != nil {
+			return nil, fmt.Errorf("canonicalizing reserved path: %w", err)
+		}
+		reservedPaths = append(reservedPaths, ExistingPath{
+			Kind: PathKindReserved,
+			Path: canon,
+		})
+	}
 	return &ConfigService{
 		tx:             tx,
 		defaultMode:    defaultMode,
 		now:            nowFn,
 		notifier:       opts.Notifier,
 		onRootsChanged: opts.OnRootsChanged,
+		reservedPaths:  reservedPaths,
 	}, nil
+}
+
+func (s *ConfigService) collectOverlapTargets(ctx context.Context, repo storage.LibraryRepository, opts CollectOptions) ([]ExistingPath, error) {
+	existing, err := CollectExistingPaths(ctx, repo, opts)
+	if err != nil {
+		return nil, err
+	}
+	if len(s.reservedPaths) == 0 {
+		return existing, nil
+	}
+	out := make([]ExistingPath, 0, len(existing)+len(s.reservedPaths))
+	out = append(out, existing...)
+	for _, rp := range s.reservedPaths {
+		out = append(out, ExistingPath{
+			Kind: rp.Kind,
+			Path: slices.Clone(rp.Path),
+		})
+	}
+	return out, nil
 }
 
 func (s *ConfigService) notifyRootsChanged() {
@@ -89,6 +127,16 @@ func (s *ConfigService) CreateLibrary(
 	if err := validateCreateLibraryOptions(req); err != nil {
 		return nil, err
 	}
+	if mode == domain.LibraryModeManaged {
+		if err := domain.ValidateRootPathBytes(req.IntakePath); err != nil {
+			return nil, fmt.Errorf("%w: %w", app.ErrInvalidInput, err)
+		}
+	}
+	for _, rawRoot := range req.Roots {
+		if err := domain.ValidateRootPathBytes(rawRoot); err != nil {
+			return nil, fmt.Errorf("%w: %w", app.ErrInvalidInput, err)
+		}
+	}
 
 	var result *app.CreateLibraryResult
 	err = s.tx.WithReadCommittedTx(ctx, func(tx storage.Tx) error {
@@ -97,7 +145,7 @@ func (s *ConfigService) CreateLibrary(
 			return err
 		}
 
-		intakeIdentity, canonRoots, err := resolveNewLibraryPaths(ctx, repo, mode, req.IntakePath, req.Roots)
+		intakeIdentity, canonRoots, err := s.resolveNewLibraryPaths(ctx, repo, mode, req.IntakePath, req.Roots)
 		if err != nil {
 			return err
 		}
@@ -112,14 +160,14 @@ func (s *ConfigService) CreateLibrary(
 	return result, nil
 }
 
-func resolveNewLibraryPaths(
+func (s *ConfigService) resolveNewLibraryPaths(
 	ctx context.Context,
 	repo storage.LibraryRepository,
 	mode domain.LibraryMode,
 	rawIntake []byte,
 	rawRoots [][]byte,
 ) (*domain.PathIdentity, [][]byte, error) {
-	existing, err := CollectExistingPaths(ctx, repo, CollectOptions{})
+	existing, err := s.collectOverlapTargets(ctx, repo, CollectOptions{})
 	if err != nil {
 		return nil, nil, err
 	}
@@ -219,6 +267,9 @@ func (s *ConfigService) AddRoot(
 	if strings.TrimSpace(req.LibraryID) == "" {
 		return nil, fmt.Errorf("%w: %w", app.ErrInvalidInput, domain.ErrEmptyLibraryID)
 	}
+	if err := domain.ValidateRootPathBytes(req.Path); err != nil {
+		return nil, fmt.Errorf("%w: %w", app.ErrInvalidInput, err)
+	}
 
 	var created *domain.LibraryRoot
 	err := s.tx.WithReadCommittedTx(ctx, func(tx storage.Tx) error {
@@ -231,7 +282,7 @@ func (s *ConfigService) AddRoot(
 			return mapLibraryStorageError(err)
 		}
 
-		existing, err := CollectExistingPaths(ctx, repo, CollectOptions{})
+		existing, err := s.collectOverlapTargets(ctx, repo, CollectOptions{})
 		if err != nil {
 			return err
 		}
@@ -339,6 +390,9 @@ func (s *ConfigService) SetManagedIntakePath(
 	if strings.TrimSpace(req.LibraryID) == "" {
 		return nil, fmt.Errorf("%w: %w", app.ErrInvalidInput, domain.ErrEmptyLibraryID)
 	}
+	if err := domain.ValidateRootPathBytes(req.IntakePath); err != nil {
+		return nil, fmt.Errorf("%w: %w", app.ErrInvalidInput, err)
+	}
 
 	var updated *domain.Library
 	err := s.tx.WithReadCommittedTx(ctx, func(tx storage.Tx) error {
@@ -355,7 +409,7 @@ func (s *ConfigService) SetManagedIntakePath(
 			return fmt.Errorf("%w: %w", app.ErrInvalidInput, domain.ErrVirtualLibraryWithIntake)
 		}
 
-		existing, err := CollectExistingPaths(ctx, repo, CollectOptions{
+		existing, err := s.collectOverlapTargets(ctx, repo, CollectOptions{
 			ExcludeIntakeLibraryID: req.LibraryID,
 		})
 		if err != nil {
@@ -431,7 +485,7 @@ func (s *ConfigService) RelocateRoot(
 			return mapLibraryStorageError(err)
 		}
 
-		existing, err := CollectExistingPaths(ctx, libRepo, CollectOptions{
+		existing, err := s.collectOverlapTargets(ctx, libRepo, CollectOptions{
 			ExcludeRootID: root.ID,
 		})
 		if err != nil {

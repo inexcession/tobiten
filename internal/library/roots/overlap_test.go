@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/inexcession/tobiten/internal/app"
+	"github.com/inexcession/tobiten/internal/domain"
 	"github.com/inexcession/tobiten/internal/library/paths"
 	"github.com/inexcession/tobiten/internal/mount"
 )
@@ -181,9 +182,13 @@ func TestCheckPathOverlap_SymlinksRelativeDotDotAndTreeUntouched(t *testing.T) {
 	before := snapshotTree(t, canonBase)
 	t.Chdir(canonBase)
 
+	reservedDir := filepath.Join(canonBase, "tobiten-data")
+	reservedSub := filepath.Join(reservedDir, "covers")
+
 	existing := []ExistingPath{
 		{LibraryID: "lib-1", RootID: "root-1", Kind: PathKindRoot, Path: []byte(dirA)},
 		{LibraryID: "lib-1", Kind: PathKindIntake, Path: []byte(dirIntake)},
+		{Kind: PathKindReserved, Path: []byte(reservedDir)},
 	}
 
 	rejectCases := []struct {
@@ -197,11 +202,13 @@ func TestCheckPathOverlap_SymlinksRelativeDotDotAndTreeUntouched(t *testing.T) {
 		{name: "symlink child of root", raw: []byte(filepath.Join(aliasA, "sub"))},
 		{name: "symlink ancestor child of root", raw: []byte(filepath.Join(aliasMnt, "a", "new-child"))},
 		{name: "symlink parent containing root", raw: []byte(aliasMnt)},
-		{name: "relative equal root", raw: []byte("./mnt/a")},
-		{name: "relative dotdot into root", raw: []byte("mnt/ab/../a/sub")},
-		{name: "relative symlink with dotdot", raw: []byte("./alias-a/../a")},
+		{name: "absolute dotdot into root", raw: []byte(mntDir + "/ab/../a/sub")},
+		{name: "absolute symlink with dotdot", raw: []byte(aliasA + "/../a")},
 		{name: "equal intake", raw: []byte(dirIntake)},
 		{name: "inside intake via symlink", raw: []byte(filepath.Join(aliasMnt, "intake", "drop"))},
+		{name: "equal reserved directory", raw: []byte(reservedDir)},
+		{name: "descendant of reserved directory", raw: []byte(reservedSub)},
+		{name: "ancestor of reserved directory", raw: []byte(canonBase)},
 	}
 
 	for _, tc := range rejectCases {
@@ -213,6 +220,22 @@ func TestCheckPathOverlap_SymlinksRelativeDotDotAndTreeUntouched(t *testing.T) {
 		})
 	}
 
+	// Relative paths are rejected as invalid input (R6-D4).
+	for _, relPath := range [][]byte{
+		[]byte("./mnt/a"),
+		[]byte("mnt/ab/../a/sub"),
+		[]byte("./alias-a/../a"),
+		[]byte("./mnt/ab"),
+		[]byte("mnt/a/../ab"),
+	} {
+		if _, err := ResolveDirectoryPath(relPath); !errors.Is(err, app.ErrInvalidInput) || !errors.Is(err, domain.ErrInvalidRootPath) {
+			t.Fatalf("ResolveDirectoryPath(%q) err = %v, want ErrInvalidInput + ErrInvalidRootPath", relPath, err)
+		}
+		if _, err := CheckPathOverlap(relPath, existing); !errors.Is(err, app.ErrInvalidInput) || !errors.Is(err, domain.ErrInvalidRootPath) {
+			t.Fatalf("CheckPathOverlap(%q) err = %v, want ErrInvalidInput + ErrInvalidRootPath", relPath, err)
+		}
+	}
+
 	// Non-directory files (direct or via symlink) fail with ErrInvalidInput.
 	for _, badFile := range [][]byte{[]byte(regFileRoot), []byte(aliasFile)} {
 		if _, err := CheckPathOverlap(badFile, existing); !errors.Is(err, app.ErrInvalidInput) {
@@ -220,13 +243,13 @@ func TestCheckPathOverlap_SymlinksRelativeDotDotAndTreeUntouched(t *testing.T) {
 		}
 	}
 
-	// Siblings sharing a name prefix (/mnt/a vs /mnt/ab) and relative/symlink spellings of /mnt/ab succeed.
+	// Siblings sharing a name prefix (/mnt/a vs /mnt/ab) and absolute dotdot/symlink spellings of /mnt/ab succeed.
 	for _, okPath := range [][]byte{
 		[]byte(dirAB),
-		[]byte("./mnt/ab"),
-		[]byte("mnt/a/../ab"),
+		[]byte(mntDir + "/a/../ab"),
 		[]byte(filepath.Join(aliasMnt, "ab")),
 		[]byte(filepath.Join(canonBase, "nonexistent-sibling")),
+		[]byte(filepath.Join(canonBase, "tobiten-data-media")),
 	} {
 		canon, err := CheckPathOverlap(okPath, existing)
 		if err != nil {

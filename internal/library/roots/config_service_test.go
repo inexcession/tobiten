@@ -212,8 +212,8 @@ func TestConfigService_CreateLibrary_OverlapModeAndRollback(t *testing.T) {
 			req:  app.CreateLibraryRequest{Name: "Conflict 3", Roots: [][]byte{[]byte(aliasMnt)}},
 		},
 		{
-			name: "root relative dotdot into existing root",
-			req:  app.CreateLibraryRequest{Name: "Conflict 4", Roots: [][]byte{[]byte("./mnt/ab/../a")}},
+			name: "root absolute dotdot into existing root",
+			req:  app.CreateLibraryRequest{Name: "Conflict 4", Roots: [][]byte{[]byte(mntDir + "/ab/../a")}},
 		},
 		{
 			name: "root overlaps existing intake",
@@ -229,11 +229,11 @@ func TestConfigService_CreateLibrary_OverlapModeAndRollback(t *testing.T) {
 			},
 		},
 		{
-			name: "managed intake overlaps existing intake via relative dotdot",
+			name: "managed intake overlaps existing intake via absolute dotdot",
 			req: app.CreateLibraryRequest{
 				Name:       "Conflict 7",
 				Mode:       domain.LibraryModeManaged,
-				IntakePath: []byte("mnt/a/../intake"),
+				IntakePath: []byte(mntDir + "/a/../intake"),
 				Roots:      [][]byte{[]byte(dirAB)},
 			},
 		},
@@ -271,7 +271,7 @@ func TestConfigService_CreateLibrary_OverlapModeAndRollback(t *testing.T) {
 	// 3. Name-prefix sibling (/mnt/a vs /mnt/ab) succeeds and uses DefaultMode when Mode is empty.
 	sibling, err := svc.CreateLibrary(ctx, admin, app.CreateLibraryRequest{
 		Name:  "Lib Sibling",
-		Roots: [][]byte{[]byte("./mnt/ab")},
+		Roots: [][]byte{[]byte(mntDir + "/a/../ab")},
 	})
 	if err != nil {
 		t.Fatalf("CreateLibrary(Lib Sibling): %v", err)
@@ -342,8 +342,8 @@ func TestConfigService_AddRootAndSetManagedIntakePath(t *testing.T) {
 		[]byte(mntDir),
 		[]byte(aliasA),
 		[]byte(filepath.Join(aliasMnt, "a", "sub")),
-		[]byte("./mnt/intake"),
-		[]byte("mnt/a/../intake/sub"),
+		[]byte(intakeDir),
+		[]byte(mntDir + "/a/../intake/sub"),
 		[]byte(dirAB),
 		[]byte(filepath.Join(otherIntake, "nested")),
 	}
@@ -367,7 +367,7 @@ func TestConfigService_AddRootAndSetManagedIntakePath(t *testing.T) {
 	// AddRoot accepted for non-overlapping sibling.
 	addedRoot, err := svc.AddRoot(ctx, admin, app.AddLibraryRootRequest{
 		LibraryID: lib1.Library.ID,
-		Path:      []byte("./sibling-root"),
+		Path:      []byte(siblingRoot),
 	})
 	if err != nil {
 		t.Fatalf("AddRoot(sibling-root): %v", err)
@@ -390,8 +390,8 @@ func TestConfigService_AddRootAndSetManagedIntakePath(t *testing.T) {
 		[]byte(dirASub),
 		[]byte(mntDir),
 		[]byte(aliasA),
-		[]byte("./sibling-root"),
-		[]byte("mnt/a/../ab"),
+		[]byte(siblingRoot),
+		[]byte(mntDir + "/a/../ab"),
 		[]byte(otherIntake),
 		[]byte(filepath.Join(otherIntake, "drop")),
 		[]byte(canonBase),
@@ -408,7 +408,7 @@ func TestConfigService_AddRootAndSetManagedIntakePath(t *testing.T) {
 	// SetManagedIntakePath accepted when updating to a non-overlapping path (and allows replacing own old intake).
 	updated, err := svc.SetManagedIntakePath(ctx, admin, app.SetManagedIntakePathRequest{
 		LibraryID:  lib1.Library.ID,
-		IntakePath: []byte("./new-intake"),
+		IntakePath: []byte(newIntake),
 	})
 	if err != nil {
 		t.Fatalf("SetManagedIntakePath(new-intake): %v", err)
@@ -1712,5 +1712,221 @@ func TestConfigService_RemoveRoot_GuardsAssetsAndDeletesEmpty(t *testing.T) {
 				t.Fatalf("asset must be preserved after 409 (%s): count=%d err=%v", tc.name, count, err)
 			}
 		})
+	}
+}
+
+func TestConfigService_ReservedPathsAndRelativePaths(t *testing.T) {
+	t.Parallel()
+
+	base := t.TempDir()
+	canonBase, err := paths.CanonicalPath(base)
+	if err != nil {
+		t.Fatalf("CanonicalPath: %v", err)
+	}
+
+	// Put each reserved directory (data, covers, cache) under its own parent so ancestor,
+	// exact, descendant, and symlink-alias checks exercise all three directories independently.
+	dataParent := filepath.Join(canonBase, "srv-data")
+	dataDir := filepath.Join(dataParent, "data")
+	dataSub := filepath.Join(dataDir, "postgres")
+	coversParent := filepath.Join(canonBase, "srv-covers")
+	coversDir := filepath.Join(coversParent, "covers")
+	coversSub := filepath.Join(coversDir, "ab")
+	cacheParent := filepath.Join(canonBase, "srv-cache")
+	cacheDir := filepath.Join(cacheParent, "cache")
+	cacheSub := filepath.Join(cacheDir, "thumbs")
+
+	for _, d := range []string{dataSub, coversSub, cacheParent} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("MkdirAll(%q): %v", d, err)
+		}
+	}
+	// Leave cacheDir uncreated on disk initially to verify non-existent reserved directories are also protected.
+
+	aliasData := filepath.Join(canonBase, "alias-data")
+	if err := os.Symlink(dataDir, aliasData); err != nil {
+		t.Fatalf("Symlink(aliasData): %v", err)
+	}
+	aliasCoversParent := filepath.Join(canonBase, "alias-covers-parent")
+	if err := os.Symlink(coversParent, aliasCoversParent); err != nil {
+		t.Fatalf("Symlink(aliasCoversParent): %v", err)
+	}
+
+	db, transactor, svc, admin := setupConfigServiceTestDB(t, roots.ConfigServiceOptions{
+		ReservedPaths: [][]byte{
+			[]byte(dataDir),
+			[]byte(coversDir),
+			[]byte(cacheDir),
+		},
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	if err := postgres.NewUserRepository(db.Pool).CreateUser(ctx, &domain.User{
+		ID:       admin.User.ID,
+		Username: admin.User.Username,
+	}); err != nil {
+		t.Fatalf("CreateUser(admin): %v", err)
+	}
+
+	// NewConfigService itself rejects relative or empty reserved paths.
+	for _, badReserved := range [][]byte{nil, []byte(""), []byte("relative/data"), []byte("./covers")} {
+		if _, err := roots.NewConfigService(transactor, roots.ConfigServiceOptions{
+			ReservedPaths: [][]byte{badReserved},
+		}); !errors.Is(err, domain.ErrInvalidRootPath) {
+			t.Fatalf("NewConfigService(ReservedPaths=%q) err = %v, want ErrInvalidRootPath", badReserved, err)
+		}
+	}
+
+	// Seed a library in a disjoint directory to test AddRoot, SetManagedIntakePath, and RelocateRoot.
+	libRoot := filepath.Join(canonBase, "media-root")
+	libIntake := filepath.Join(canonBase, "media-intake")
+	for _, d := range []string{libRoot, libIntake} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("MkdirAll(%q): %v", d, err)
+		}
+	}
+	seeded, err := svc.CreateLibrary(ctx, admin, app.CreateLibraryRequest{
+		Name:       "Reserved Check Lib",
+		Mode:       domain.LibraryModeManaged,
+		IntakePath: []byte(libIntake),
+		Roots:      [][]byte{[]byte(libRoot)},
+	})
+	if err != nil {
+		t.Fatalf("CreateLibrary(seed): %v", err)
+	}
+	rootID := seeded.Roots[0].ID
+
+	reservedCases := []struct {
+		name string
+		path []byte
+	}{
+		{name: "data exact", path: []byte(dataDir)},
+		{name: "data ancestor", path: []byte(dataParent)},
+		{name: "data descendant", path: []byte(dataSub)},
+		{name: "data symlink alias", path: []byte(aliasData)},
+		{name: "covers exact", path: []byte(coversDir)},
+		{name: "covers ancestor", path: []byte(coversParent)},
+		{name: "covers descendant", path: []byte(coversSub)},
+		{name: "covers ancestor symlink", path: []byte(aliasCoversParent)},
+		{name: "covers descendant via symlink", path: []byte(filepath.Join(aliasCoversParent, "covers", "nested"))},
+		{name: "cache exact", path: []byte(cacheDir)},
+		{name: "cache ancestor", path: []byte(cacheParent)},
+		{name: "cache descendant", path: []byte(cacheSub)},
+	}
+
+	for _, tc := range reservedCases {
+		t.Run("reserved_conflict_"+tc.name, func(t *testing.T) {
+			libName := "Conflict-" + tc.name
+			if _, err := svc.CreateLibrary(ctx, admin, app.CreateLibraryRequest{
+				Name:  libName,
+				Roots: [][]byte{tc.path},
+			}); !errors.Is(err, app.ErrConflict) || !errors.Is(err, roots.ErrPathOverlap) {
+				t.Fatalf("CreateLibrary(root=%q) = %v, want ErrConflict + ErrPathOverlap", tc.path, err)
+			}
+			if _, lookupErr := postgres.NewLibraryRepository(db.Pool).GetLibraryByName(ctx, libName); !errors.Is(lookupErr, storage.ErrNotFound) {
+				t.Fatalf("rejected library %q persisted: %v", libName, lookupErr)
+			}
+
+			if _, err := svc.CreateLibrary(ctx, admin, app.CreateLibraryRequest{
+				Name:       libName + "-intake",
+				Mode:       domain.LibraryModeManaged,
+				IntakePath: tc.path,
+			}); !errors.Is(err, app.ErrConflict) || !errors.Is(err, roots.ErrPathOverlap) {
+				t.Fatalf("CreateLibrary(intake=%q) = %v, want ErrConflict + ErrPathOverlap", tc.path, err)
+			}
+
+			if _, err := svc.AddRoot(ctx, admin, app.AddLibraryRootRequest{
+				LibraryID: seeded.Library.ID,
+				Path:      tc.path,
+			}); !errors.Is(err, app.ErrConflict) || !errors.Is(err, roots.ErrPathOverlap) {
+				t.Fatalf("AddRoot(%q) = %v, want ErrConflict + ErrPathOverlap", tc.path, err)
+			}
+
+			if _, err := svc.SetManagedIntakePath(ctx, admin, app.SetManagedIntakePathRequest{
+				LibraryID:  seeded.Library.ID,
+				IntakePath: tc.path,
+			}); !errors.Is(err, app.ErrConflict) || !errors.Is(err, roots.ErrPathOverlap) {
+				t.Fatalf("SetManagedIntakePath(%q) = %v, want ErrConflict + ErrPathOverlap", tc.path, err)
+			}
+
+			if _, err := svc.RelocateRoot(ctx, admin, app.RelocateRootRequest{
+				RootID: rootID,
+				Path:   tc.path,
+			}); !errors.Is(err, app.ErrConflict) || !errors.Is(err, roots.ErrPathOverlap) {
+				t.Fatalf("RelocateRoot(%q) = %v, want ErrConflict + ErrPathOverlap", tc.path, err)
+			}
+		})
+	}
+
+	relativeCases := [][]byte{
+		[]byte("relative/root"),
+		[]byte("./relative/root"),
+		[]byte("../relative/root"),
+		[]byte("single"),
+	}
+	for _, rel := range relativeCases {
+		t.Run("relative_invalid_"+string(rel), func(t *testing.T) {
+			if _, err := svc.CreateLibrary(ctx, admin, app.CreateLibraryRequest{
+				Name:  "RelRoot",
+				Roots: [][]byte{rel},
+			}); !errors.Is(err, app.ErrInvalidInput) || !errors.Is(err, domain.ErrInvalidRootPath) {
+				t.Fatalf("CreateLibrary(root=%q) = %v, want ErrInvalidInput + ErrInvalidRootPath", rel, err)
+			}
+			if _, err := svc.CreateLibrary(ctx, admin, app.CreateLibraryRequest{
+				Name:       "RelIntake",
+				Mode:       domain.LibraryModeManaged,
+				IntakePath: rel,
+			}); !errors.Is(err, app.ErrInvalidInput) || !errors.Is(err, domain.ErrInvalidRootPath) {
+				t.Fatalf("CreateLibrary(intake=%q) = %v, want ErrInvalidInput + ErrInvalidRootPath", rel, err)
+			}
+			if _, err := svc.AddRoot(ctx, admin, app.AddLibraryRootRequest{
+				LibraryID: seeded.Library.ID,
+				Path:      rel,
+			}); !errors.Is(err, app.ErrInvalidInput) || !errors.Is(err, domain.ErrInvalidRootPath) {
+				t.Fatalf("AddRoot(%q) = %v, want ErrInvalidInput + ErrInvalidRootPath", rel, err)
+			}
+			if _, err := svc.SetManagedIntakePath(ctx, admin, app.SetManagedIntakePathRequest{
+				LibraryID:  seeded.Library.ID,
+				IntakePath: rel,
+			}); !errors.Is(err, app.ErrInvalidInput) || !errors.Is(err, domain.ErrInvalidRootPath) {
+				t.Fatalf("SetManagedIntakePath(%q) = %v, want ErrInvalidInput + ErrInvalidRootPath", rel, err)
+			}
+			if _, err := svc.RelocateRoot(ctx, admin, app.RelocateRootRequest{
+				RootID: rootID,
+				Path:   rel,
+			}); !errors.Is(err, app.ErrInvalidInput) || !errors.Is(err, domain.ErrInvalidRootPath) {
+				t.Fatalf("RelocateRoot(%q) = %v, want ErrInvalidInput + ErrInvalidRootPath", rel, err)
+			}
+		})
+	}
+
+	// Name-prefix siblings of reserved directories are allowed.
+	for _, okSibling := range []string{
+		filepath.Join(dataParent, "data-media"),
+		filepath.Join(coversParent, "covers-archive"),
+		filepath.Join(cacheParent, "cache2"),
+	} {
+		if err := os.MkdirAll(okSibling, 0o755); err != nil {
+			t.Fatalf("MkdirAll(%q): %v", okSibling, err)
+		}
+	}
+	if _, err := svc.CreateLibrary(ctx, admin, app.CreateLibraryRequest{
+		Name:  "Sibling Prefix Reserved Lib",
+		Roots: [][]byte{[]byte(filepath.Join(dataParent, "data-media"))},
+	}); err != nil {
+		t.Fatalf("CreateLibrary(data-media sibling) = %v", err)
+	}
+	if _, err := svc.AddRoot(ctx, admin, app.AddLibraryRootRequest{
+		LibraryID: seeded.Library.ID,
+		Path:      []byte(filepath.Join(coversParent, "covers-archive")),
+	}); err != nil {
+		t.Fatalf("AddRoot(covers-archive sibling) = %v", err)
+	}
+	if _, err := svc.RelocateRoot(ctx, admin, app.RelocateRootRequest{
+		RootID: rootID,
+		Path:   []byte(filepath.Join(cacheParent, "cache2")),
+	}); err != nil {
+		t.Fatalf("RelocateRoot(cache2 sibling) = %v", err)
 	}
 }

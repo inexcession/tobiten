@@ -26,6 +26,7 @@ import (
 	"github.com/inexcession/tobiten/internal/jobs"
 	"github.com/inexcession/tobiten/internal/library"
 	"github.com/inexcession/tobiten/internal/library/curation"
+	"github.com/inexcession/tobiten/internal/library/paths"
 	"github.com/inexcession/tobiten/internal/library/roots"
 	"github.com/inexcession/tobiten/internal/library/scanner"
 	"github.com/inexcession/tobiten/internal/logging"
@@ -723,10 +724,15 @@ func newDaemonServices(
 	}
 	ds.cover = coverService
 	ds.coverCache = coverCache
+	reservedPaths, err := canonicalReservedPaths(cfg)
+	if err != nil {
+		return nil, err
+	}
 	libraryConfigService, err := roots.NewConfigService(transactor, roots.ConfigServiceOptions{
 		DefaultMode:    defaultLibraryMode,
 		Notifier:       jobService,
 		OnRootsChanged: ds.notifyRootsChanged,
+		ReservedPaths:  reservedPaths,
 	})
 	if err != nil {
 		return nil, err
@@ -745,6 +751,41 @@ func newDaemonServices(
 	})
 	ds.app = services
 	return ds, nil
+}
+
+func canonicalReservedPaths(cfg *config.Config) ([][]byte, error) {
+	dataDir := config.DefaultDataDir
+	if cfg != nil && strings.TrimSpace(cfg.DataDir) != "" {
+		dataDir = cfg.DataDir
+	}
+	coversDir := filepath.Join(dataDir, "covers")
+	cacheDir := filepath.Join(dataDir, "cache")
+	if cfg != nil {
+		if strings.TrimSpace(cfg.CoversDir) != "" {
+			coversDir = cfg.CoversDir
+		}
+		if strings.TrimSpace(cfg.CacheDir) != "" {
+			cacheDir = cfg.CacheDir
+		}
+	}
+
+	rawDirs := []struct {
+		name string
+		path string
+	}{
+		{name: "data", path: dataDir},
+		{name: "covers", path: coversDir},
+		{name: "cache", path: cacheDir},
+	}
+	reserved := make([][]byte, 0, len(rawDirs))
+	for _, dir := range rawDirs {
+		canon, err := paths.CanonicalPath(dir.path)
+		if err != nil {
+			return nil, fmt.Errorf("canonicalizing %s directory %q: %w", dir.name, dir.path, err)
+		}
+		reserved = append(reserved, []byte(canon))
+	}
+	return reserved, nil
 }
 
 func newDaemonCoverService(tx storage.ReadTransactor, cfg *config.Config) (*curation.CoverService, *tobitenimage.CoverCache, error) {

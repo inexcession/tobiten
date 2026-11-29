@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/inexcession/tobiten/internal/app"
+	"github.com/inexcession/tobiten/internal/domain"
 	"github.com/inexcession/tobiten/internal/library/paths"
 	"github.com/inexcession/tobiten/internal/mount"
 	"github.com/inexcession/tobiten/internal/storage"
@@ -22,10 +23,11 @@ import (
 )
 
 // ErrPathOverlap is returned when a candidate root or intake path is equal to,
-// inside, or contains an existing configured library root or intake path.
-var ErrPathOverlap = errors.New("path overlaps an existing library root or intake")
+// inside, or contains an existing configured library root, intake path, or reserved Tobiten directory.
+var ErrPathOverlap = errors.New("path overlaps an existing library root, intake, or reserved directory")
 
-// PathKind identifies whether an ExistingPath came from a library root or managed intake.
+// PathKind identifies whether an ExistingPath came from a library root, managed intake,
+// or Tobiten-owned runtime directory.
 type PathKind string
 
 const (
@@ -33,6 +35,8 @@ const (
 	PathKindRoot PathKind = "root"
 	// PathKindIntake identifies a managed library's configured intake directory.
 	PathKindIntake PathKind = "intake"
+	// PathKindReserved identifies a Tobiten-owned runtime directory (data, covers, cache).
+	PathKindReserved PathKind = "reserved"
 )
 
 // ExistingPath describes a configured library root or intake path for overlap checking.
@@ -94,17 +98,17 @@ func CollectExistingPaths(ctx context.Context, repo storage.LibraryRepository, o
 	return out, nil
 }
 
-// ResolveDirectoryPath validates raw as a non-empty, NUL-free path, canonicalizes it
-// through paths.CanonicalPathBytes without modifying the filesystem, and rejects any
-// existing non-directory path. Missing directories are permitted.
+// ResolveDirectoryPath validates raw as a non-empty, absolute, NUL-free path,
+// canonicalizes it through paths.CanonicalPathBytes without modifying the filesystem,
+// and rejects any existing non-directory path. Missing directories are permitted.
 func ResolveDirectoryPath(raw []byte) ([]byte, error) {
 	canon, _, err := resolveAndInspectDirectory(raw)
 	return canon, err
 }
 
 func resolveAndInspectDirectory(raw []byte) ([]byte, *pathIdentityInfo, error) {
-	if len(raw) == 0 || bytes.IndexByte(raw, 0) >= 0 {
-		return nil, nil, fmt.Errorf("%w: %w", app.ErrInvalidInput, paths.ErrInvalidRawPath)
+	if err := domain.ValidateRootPathBytes(raw); err != nil {
+		return nil, nil, fmt.Errorf("%w: %w", app.ErrInvalidInput, err)
 	}
 	canon, err := paths.CanonicalPathBytes(raw)
 	if err != nil {
@@ -378,7 +382,10 @@ func CheckPathOverlap(candidateRaw []byte, existing []ExistingPath) ([]byte, err
 	for _, item := range existing {
 		canonExisting, err := paths.CanonicalPathBytes(item.Path)
 		if err != nil {
-			return nil, fmt.Errorf("canonicalizing existing %s path for library %s: %w", item.Kind, item.LibraryID, err)
+			if item.LibraryID != "" {
+				return nil, fmt.Errorf("canonicalizing existing %s path for library %s: %w", item.Kind, item.LibraryID, err)
+			}
+			return nil, fmt.Errorf("canonicalizing existing %s path: %w", item.Kind, err)
 		}
 		itemInfo, err := inspectPathIdentity(canonExisting, false)
 		if err != nil {
