@@ -174,8 +174,14 @@ var newDaemonScanner = func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scan
 	return scanner.NewScanner(postgres.NewTransactor(pool), scanner.Options{})
 }
 
-var newDaemonRelocator = func(pool *pgxpool.Pool, _ *config.Config) (*roots.Relocator, error) {
-	return roots.NewRelocator(postgres.NewTransactor(pool), roots.RelocatorOptions{})
+var newDaemonRelocator = func(pool *pgxpool.Pool, cfg *config.Config) (*roots.Relocator, error) {
+	reservedPaths, err := canonicalReservedPaths(cfg, "")
+	if err != nil {
+		return nil, err
+	}
+	return roots.NewRelocator(postgres.NewTransactor(pool), roots.RelocatorOptions{
+		ReservedPaths: reservedPaths,
+	})
 }
 
 var newDaemonWatcher = func(pool *pgxpool.Pool, cfg *config.Config, ds *daemonServices) (*scanner.Watcher, error) {
@@ -724,7 +730,11 @@ func newDaemonServices(
 	}
 	ds.cover = coverService
 	ds.coverCache = coverCache
-	reservedPaths, err := canonicalReservedPaths(cfg)
+	var effectiveCovers string
+	if coverCache != nil {
+		effectiveCovers = coverCache.RootDir()
+	}
+	reservedPaths, err := canonicalReservedPaths(cfg, effectiveCovers)
 	if err != nil {
 		return nil, err
 	}
@@ -753,20 +763,26 @@ func newDaemonServices(
 	return ds, nil
 }
 
-func canonicalReservedPaths(cfg *config.Config) ([][]byte, error) {
+func effectiveCoversDir(cfg *config.Config) string {
+	coversDir := filepath.Join(config.DefaultDataDir, "covers")
+	if cfg != nil && strings.TrimSpace(cfg.CoversDir) != "" {
+		coversDir = cfg.CoversDir
+	}
+	return filepath.Clean(strings.TrimSpace(coversDir))
+}
+
+func canonicalReservedPaths(cfg *config.Config, coversDirOverride string) ([][]byte, error) {
 	dataDir := config.DefaultDataDir
 	if cfg != nil && strings.TrimSpace(cfg.DataDir) != "" {
 		dataDir = cfg.DataDir
 	}
-	coversDir := filepath.Join(dataDir, "covers")
+	coversDir := coversDirOverride
+	if strings.TrimSpace(coversDir) == "" {
+		coversDir = effectiveCoversDir(cfg)
+	}
 	cacheDir := filepath.Join(dataDir, "cache")
-	if cfg != nil {
-		if strings.TrimSpace(cfg.CoversDir) != "" {
-			coversDir = cfg.CoversDir
-		}
-		if strings.TrimSpace(cfg.CacheDir) != "" {
-			cacheDir = cfg.CacheDir
-		}
+	if cfg != nil && strings.TrimSpace(cfg.CacheDir) != "" {
+		cacheDir = cfg.CacheDir
 	}
 
 	rawDirs := []struct {
@@ -789,15 +805,10 @@ func canonicalReservedPaths(cfg *config.Config) ([][]byte, error) {
 }
 
 func newDaemonCoverService(tx storage.ReadTransactor, cfg *config.Config) (*curation.CoverService, *tobitenimage.CoverCache, error) {
-	coversDir := filepath.Join(config.DefaultDataDir, "covers")
+	coversDir := effectiveCoversDir(cfg)
 	waitTimeout := config.DefaultThumbnailWaitTimeout
-	if cfg != nil {
-		if strings.TrimSpace(cfg.CoversDir) != "" {
-			coversDir = cfg.CoversDir
-		}
-		if cfg.ThumbnailWaitTimeout > 0 {
-			waitTimeout = cfg.ThumbnailWaitTimeout
-		}
+	if cfg != nil && cfg.ThumbnailWaitTimeout > 0 {
+		waitTimeout = cfg.ThumbnailWaitTimeout
 	}
 
 	coverCache, err := tobitenimage.NewCoverCache(coversDir)

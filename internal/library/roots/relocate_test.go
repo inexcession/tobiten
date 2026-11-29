@@ -1530,3 +1530,161 @@ func TestRelocateRoot_VerificationAndRecheckDoNotBlockOtherLibraryConfig(t *test
 	}
 	assertRelocateFixturePreserved(ctx, t, db, fixA, []byte(newA))
 }
+
+func TestRelocateRoot_ReservedPathsRejectedDuringVerificationAndActivation(t *testing.T) {
+	t.Parallel()
+	db, transactor, svc, admin := setupConfigServiceTestDB(t, roots.ConfigServiceOptions{})
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	base := t.TempDir()
+	canonBase, err := paths.CanonicalPath(base)
+	if err != nil {
+		t.Fatalf("CanonicalPath: %v", err)
+	}
+
+	dataParent := filepath.Join(canonBase, "srv-data")
+	dataDir := filepath.Join(dataParent, "data")
+	coversParent := filepath.Join(canonBase, "srv-covers")
+	coversDir := filepath.Join(coversParent, "covers")
+	cacheParent := filepath.Join(canonBase, "srv-cache")
+	cacheDir := filepath.Join(cacheParent, "cache")
+	for _, d := range []string{dataDir, coversDir, cacheDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("MkdirAll(%q): %v", d, err)
+		}
+	}
+
+	reserved := [][]byte{[]byte(dataDir), []byte(coversDir), []byte(cacheDir)}
+
+	// NewRelocator rejects relative reserved paths.
+	if _, err := roots.NewRelocator(transactor, roots.RelocatorOptions{
+		ReservedPaths: [][]byte{[]byte("relative/covers")},
+	}); !errors.Is(err, domain.ErrInvalidRootPath) {
+		t.Fatalf("NewRelocator(relative reserved path) = %v, want ErrInvalidRootPath", err)
+	}
+
+	jobRepo := postgres.NewJobRepository(db.Pool)
+	jobSvc := jobs.NewService(jobRepo, jobs.ServiceOptions{})
+
+	// 1. Pre-queued RELOCATE_ROOT jobs targeting an ancestor, exact match, or descendant
+	//    of any reserved directory fail permanently during verification and preserve the original root.
+	for _, tc := range []struct {
+		name   string
+		target string
+	}{
+		{name: "data exact", target: dataDir},
+		{name: "data ancestor", target: dataParent},
+		{name: "covers descendant", target: filepath.Join(coversDir, "sub")},
+		{name: "cache exact", target: cacheDir},
+		{name: "cache ancestor", target: cacheParent},
+	} {
+		t.Run("verification_"+tc.name, func(t *testing.T) {
+			oldRoot := filepath.Join(canonBase, "old-"+domain.MustNewID())
+			fix := seedRelocateFixture(ctx, t, db, transactor, svc, admin, domain.LibraryModeVirtual, oldRoot, "")
+			writeRelocateTestFile(t, filepath.Join(tc.target, "Reloc/v01.cbz"), fix.availData)
+
+			jobID, err := roots.TriggerRelocateRoot(ctx, jobSvc, fix.lib.ID, fix.root.ID, []byte(tc.target), roots.TriggerRelocateOptions{})
+			if err != nil {
+				t.Fatalf("TriggerRelocateRoot: %v", err)
+			}
+			rel, err := roots.NewRelocator(transactor, roots.RelocatorOptions{
+				ReservedPaths: reserved,
+			})
+			if err != nil {
+				t.Fatalf("NewRelocator: %v", err)
+			}
+			runner := newRootsRunner(t, jobRepo, rel)
+			if claimed, err := runner.ClaimAndRunNext(ctx, domain.JobKindRelocateRoot); err != nil || !claimed {
+				t.Fatalf("ClaimAndRunNext = (%v, %v)", claimed, err)
+			}
+			got, err := jobRepo.GetJobByID(ctx, jobID)
+			if err != nil || got.State != domain.JobStateFailed {
+				t.Fatalf("job = (%+v, %v), want FAILED", got, err)
+			}
+			if got.LastError == nil || !bytes.Contains([]byte(*got.LastError), []byte(roots.ErrPathOverlap.Error())) {
+				t.Fatalf("job LastError = %v, want substring %q", got.LastError, roots.ErrPathOverlap.Error())
+			}
+			assertRelocateFixturePreserved(ctx, t, db, fix, fix.root.Path.Bytes)
+		})
+	}
+
+	// 2. If the target symlink resolves to a reserved directory after verification (before activation),
+	//    activation recheck under the configuration lock rejects it and preserves the original root.
+	t.Run("activation_recheck_rejects_reserved_target", func(t *testing.T) {
+		oldRoot := filepath.Join(canonBase, "old-act-"+domain.MustNewID())
+		fix := seedRelocateFixture(ctx, t, db, transactor, svc, admin, domain.LibraryModeVirtual, oldRoot, "")
+		okTarget := filepath.Join(canonBase, "ok-target-"+domain.MustNewID())
+		writeRelocateTestFile(t, filepath.Join(okTarget, "Reloc/v01.cbz"), fix.availData)
+		reservedSub := filepath.Join(coversDir, "swapped")
+		writeRelocateTestFile(t, filepath.Join(reservedSub, "Reloc/v01.cbz"), fix.availData)
+
+		targetLink := filepath.Join(canonBase, "target-link-"+domain.MustNewID())
+		if err := os.Symlink(okTarget, targetLink); err != nil {
+			t.Fatalf("Symlink(okTarget): %v", err)
+		}
+
+		jobID, err := roots.TriggerRelocateRoot(ctx, jobSvc, fix.lib.ID, fix.root.ID, []byte(targetLink), roots.TriggerRelocateOptions{})
+		if err != nil {
+			t.Fatalf("TriggerRelocateRoot: %v", err)
+		}
+		rel, err := roots.NewRelocator(transactor, roots.RelocatorOptions{
+			ReservedPaths: reserved,
+			OnAfterVerify: func(_ context.Context, _ domain.Job) error {
+				if err := os.Remove(targetLink); err != nil {
+					return err
+				}
+				return os.Symlink(reservedSub, targetLink)
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewRelocator: %v", err)
+		}
+		runner := newRootsRunner(t, jobRepo, rel)
+		if claimed, err := runner.ClaimAndRunNext(ctx, domain.JobKindRelocateRoot); err != nil || !claimed {
+			t.Fatalf("ClaimAndRunNext = (%v, %v)", claimed, err)
+		}
+		got, err := jobRepo.GetJobByID(ctx, jobID)
+		if err != nil || got.State != domain.JobStateFailed {
+			t.Fatalf("job = (%+v, %v), want FAILED", got, err)
+		}
+		if got.LastError == nil || !bytes.Contains([]byte(*got.LastError), []byte(roots.ErrPathOverlap.Error())) {
+			t.Fatalf("job LastError = %v, want substring %q", got.LastError, roots.ErrPathOverlap.Error())
+		}
+		assertRelocateFixturePreserved(ctx, t, db, fix, fix.root.Path.Bytes)
+	})
+
+	// 3. A disjoint prefix-sibling directory succeeds with reserved paths configured.
+	t.Run("disjoint_sibling_succeeds", func(t *testing.T) {
+		oldRoot := filepath.Join(canonBase, "old-sib-"+domain.MustNewID())
+		newSibling := filepath.Join(cacheParent, "cache-media")
+		fix := seedRelocateFixture(ctx, t, db, transactor, svc, admin, domain.LibraryModeVirtual, oldRoot, "")
+		availDst := filepath.Join(newSibling, "Reloc/v01.cbz")
+		writeRelocateTestFile(t, availDst, fix.availData)
+		if fix.avail.FileMtime != nil {
+			if err := os.Chtimes(availDst, *fix.avail.FileMtime, *fix.avail.FileMtime); err != nil {
+				t.Fatalf("Chtimes: %v", err)
+			}
+		}
+
+		jobID, err := roots.TriggerRelocateRoot(ctx, jobSvc, fix.lib.ID, fix.root.ID, []byte(newSibling), roots.TriggerRelocateOptions{})
+		if err != nil {
+			t.Fatalf("TriggerRelocateRoot: %v", err)
+		}
+		rel, err := roots.NewRelocator(transactor, roots.RelocatorOptions{
+			ReservedPaths: reserved,
+		})
+		if err != nil {
+			t.Fatalf("NewRelocator: %v", err)
+		}
+		runner := newRootsRunner(t, jobRepo, rel)
+		if claimed, err := runner.ClaimAndRunNext(ctx, domain.JobKindRelocateRoot); err != nil || !claimed {
+			t.Fatalf("ClaimAndRunNext = (%v, %v)", claimed, err)
+		}
+		got, err := jobRepo.GetJobByID(ctx, jobID)
+		if err != nil || got.State != domain.JobStateSucceeded {
+			t.Fatalf("job = (%+v, %v), want SUCCEEDED", got, err)
+		}
+		assertRelocateFixturePreserved(ctx, t, db, fix, []byte(newSibling))
+	})
+}

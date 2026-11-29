@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"log/slog"
@@ -14,6 +15,10 @@ import (
 	"github.com/inexcession/tobiten/internal/auth"
 	"github.com/inexcession/tobiten/internal/config"
 	"github.com/inexcession/tobiten/internal/domain"
+	"github.com/inexcession/tobiten/internal/jobs"
+	"github.com/inexcession/tobiten/internal/library/paths"
+	"github.com/inexcession/tobiten/internal/library/roots"
+	"github.com/inexcession/tobiten/internal/library/scanner"
 	"github.com/inexcession/tobiten/internal/storage/embedded"
 	"github.com/inexcession/tobiten/internal/storage/postgres"
 	"github.com/inexcession/tobiten/internal/storage/postgres/migrations"
@@ -348,5 +353,142 @@ func TestLocalStartupConflictCleansUp(t *testing.T) {
 	count, err := postgres.NewUserRepository(d.pool).CountUsers(t.Context())
 	if err != nil || count != 0 {
 		t.Fatalf("conflicting startup wrote users: count=%d err=%v", count, err)
+	}
+}
+
+func TestDaemonReservedCoversPathAndRelocatorWiring(t *testing.T) {
+	db := testdb.New(t)
+	migrateStartupDB(t, db)
+	dsPtr, _ := captureDaemonAssembly(t)
+
+	originalLogger := slog.Default()
+	t.Cleanup(func() { slog.SetDefault(originalLogger) })
+
+	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
+	defer cancel()
+
+	base := t.TempDir()
+	canonBase, err := paths.CanonicalPath(base)
+	if err != nil {
+		t.Fatalf("CanonicalPath: %v", err)
+	}
+
+	dataDir := filepath.Join(canonBase, "srv-data", "data")
+	cacheDir := filepath.Join(canonBase, "srv-cache", "cache")
+	coversParent := filepath.Join(canonBase, "srv-covers")
+	// Set up link -> other/nested so rawCovers with surrounding whitespace and "link/../covers"
+	// cleans to coversParent/covers (where CoverCache writes), not coversParent/other/covers.
+	if err := os.MkdirAll(filepath.Join(coversParent, "other", "nested"), 0o755); err != nil {
+		t.Fatalf("MkdirAll(nested): %v", err)
+	}
+	if err := os.Symlink("other/nested", filepath.Join(coversParent, "link")); err != nil {
+		t.Fatalf("Symlink(link): %v", err)
+	}
+	actualCoversDir := filepath.Join(coversParent, "covers")
+	uncleanedSymlinkCovers := filepath.Join(coversParent, "other", "covers")
+	for _, d := range []string{dataDir, cacheDir, actualCoversDir, uncleanedSymlinkCovers} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("MkdirAll(%q): %v", d, err)
+		}
+	}
+	rawCovers := "  " + coversParent + "/link/../covers  "
+
+	oldRoot := filepath.Join(canonBase, "media-old")
+	cbzBytes := buildTestCBZ(t, "ReservedDaemon", "One", "1")
+	writeTestFile(t, filepath.Join(oldRoot, "ReservedDaemon/v01.cbz"), cbzBytes)
+	writeTestFile(t, filepath.Join(actualCoversDir, "ReservedDaemon/v01.cbz"), cbzBytes)
+
+	lib, root := seedTestLibrary(ctx, t, db.Pool, "Daemon Reserved Lib", oldRoot)
+	sc, err := scanner.NewScanner(postgres.NewTransactor(db.Pool), scanner.Options{})
+	if err != nil {
+		t.Fatalf("NewScanner: %v", err)
+	}
+	if res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{}); err != nil || !res.Complete || res.IndexedCount != 1 {
+		t.Fatalf("seed ScanLibrary = (%+v, %v)", res, err)
+	}
+
+	// Enqueue a RELOCATE_ROOT job directly targeting actualCoversDir before daemon startup,
+	// simulating a queued job carried across a storage configuration change or upgrade.
+	jobRepo := postgres.NewJobRepository(db.Pool)
+	jobSvc := jobs.NewService(jobRepo, jobs.ServiceOptions{})
+	queuedRelocID, err := roots.TriggerRelocateRoot(ctx, jobSvc, lib.ID, root.ID, []byte(actualCoversDir), roots.TriggerRelocateOptions{})
+	if err != nil {
+		t.Fatalf("TriggerRelocateRoot: %v", err)
+	}
+
+	cfg, err := config.Load(nil, config.WithoutEnvFile(), config.WithEnviron([]string{
+		"TOBITEN_STORAGE_MODE=postgres",
+		"TOBITEN_DATABASE_URL=" + db.URL,
+		"TOBITEN_ADMIN_USER=alice",
+		"TOBITEN_ADMIN_PASS=initial-password",
+		"TOBITEN_DATA_DIR=" + dataDir,
+		"TOBITEN_COVERS_DIR=" + rawCovers,
+		"TOBITEN_CACHE_DIR=" + cacheDir,
+	}))
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+
+	admin := &domain.Principal{
+		User:        domain.User{ID: "", Username: "sys"},
+		Permissions: []domain.Permission{domain.PermissionLibraryAdmin},
+	}
+
+	err = runDaemon(ctx, cfg, func(serveCtx context.Context, liveCfg *config.Config, _ *slog.Logger, appSvcs *app.Services) error {
+		ds := *dsPtr
+		if ds.coverCache == nil || ds.coverCache.RootDir() != actualCoversDir {
+			return errors.New("cover cache did not resolve to cleaned effective directory")
+		}
+		if liveCfg.CoversDir != rawCovers {
+			return errors.New("daemon mutated configured CoversDir")
+		}
+
+		// The queued relocation into the effective cover cache directory must fail permanently
+		// in the production-wired relocator worker and leave the original root unchanged.
+		gotJob := waitDaemonJobState(serveCtx, t, jobRepo, queuedRelocID, domain.JobStateFailed)
+		if gotJob.LastError == nil || !strings.Contains(*gotJob.LastError, roots.ErrPathOverlap.Error()) {
+			return errors.New("queued relocation failed without ErrPathOverlap")
+		}
+		gotRoot, err := postgres.NewLibraryRepository(db.Pool).GetLibraryRootByID(serveCtx, root.ID)
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(gotRoot.Path.Bytes, []byte(oldRoot)) {
+			return errors.New("root path mutated after failed relocation")
+		}
+
+		// LibraryConfigService must also reject the effective cover cache directory (and its ancestor/descendant),
+		// while allowing the sibling path that uncleaned symlink resolution would have targeted instead.
+		for _, reserved := range []string{coversParent, actualCoversDir, filepath.Join(actualCoversDir, "ab")} {
+			if _, err := appSvcs.LibraryConfig.CreateLibrary(serveCtx, admin, app.CreateLibraryRequest{
+				Name:  "Conflict-" + filepath.Base(reserved),
+				Roots: [][]byte{[]byte(reserved)},
+			}); !errors.Is(err, app.ErrConflict) || !errors.Is(err, roots.ErrPathOverlap) {
+				return errors.New("CreateLibrary did not reject effective covers directory")
+			}
+			if _, err := appSvcs.LibraryConfig.AddRoot(serveCtx, admin, app.AddLibraryRootRequest{
+				LibraryID: lib.ID,
+				Path:      []byte(reserved),
+			}); !errors.Is(err, app.ErrConflict) || !errors.Is(err, roots.ErrPathOverlap) {
+				return errors.New("AddRoot did not reject effective covers directory")
+			}
+			if _, err := appSvcs.LibraryConfig.RelocateRoot(serveCtx, admin, app.RelocateRootRequest{
+				RootID: root.ID,
+				Path:   []byte(reserved),
+			}); !errors.Is(err, app.ErrConflict) || !errors.Is(err, roots.ErrPathOverlap) {
+				return errors.New("RelocateRoot did not reject effective covers directory")
+			}
+		}
+
+		if _, err := appSvcs.LibraryConfig.CreateLibrary(serveCtx, admin, app.CreateLibraryRequest{
+			Name:  "Uncleaned Symlink Sibling OK",
+			Roots: [][]byte{[]byte(uncleanedSymlinkCovers)},
+		}); err != nil {
+			return err
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("runDaemon err = %v", err)
 	}
 }

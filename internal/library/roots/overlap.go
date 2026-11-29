@@ -98,6 +98,51 @@ func CollectExistingPaths(ctx context.Context, repo storage.LibraryRepository, o
 	return out, nil
 }
 
+func normalizeReservedPaths(rawPaths [][]byte) ([]ExistingPath, error) {
+	if len(rawPaths) == 0 {
+		return nil, nil
+	}
+	reserved := make([]ExistingPath, 0, len(rawPaths))
+	for _, raw := range rawPaths {
+		if err := domain.ValidateRootPathBytes(raw); err != nil {
+			return nil, fmt.Errorf("invalid reserved path: %w", err)
+		}
+		canon, err := paths.CanonicalPathBytes(raw)
+		if err != nil {
+			return nil, fmt.Errorf("canonicalizing reserved path: %w", err)
+		}
+		reserved = append(reserved, ExistingPath{
+			Kind: PathKindReserved,
+			Path: canon,
+		})
+	}
+	return reserved, nil
+}
+
+func collectOverlapTargets(
+	ctx context.Context,
+	repo storage.LibraryRepository,
+	opts CollectOptions,
+	reserved []ExistingPath,
+) ([]ExistingPath, error) {
+	existing, err := CollectExistingPaths(ctx, repo, opts)
+	if err != nil {
+		return nil, err
+	}
+	if len(reserved) == 0 {
+		return existing, nil
+	}
+	out := make([]ExistingPath, 0, len(existing)+len(reserved))
+	out = append(out, existing...)
+	for _, rp := range reserved {
+		out = append(out, ExistingPath{
+			Kind: rp.Kind,
+			Path: slices.Clone(rp.Path),
+		})
+	}
+	return out, nil
+}
+
 // ResolveDirectoryPath validates raw as a non-empty, absolute, NUL-free path,
 // canonicalizes it through paths.CanonicalPathBytes without modifying the filesystem,
 // and rejects any existing non-directory path. Missing directories are permitted.

@@ -4,14 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 	"time"
 
 	"github.com/inexcession/tobiten/internal/app"
 	"github.com/inexcession/tobiten/internal/domain"
 	"github.com/inexcession/tobiten/internal/jobs"
-	"github.com/inexcession/tobiten/internal/library/paths"
 	"github.com/inexcession/tobiten/internal/storage"
 )
 
@@ -53,19 +51,9 @@ func NewConfigService(tx storage.Transactor, opts ConfigServiceOptions) (*Config
 	if nowFn == nil {
 		nowFn = time.Now
 	}
-	reservedPaths := make([]ExistingPath, 0, len(opts.ReservedPaths))
-	for _, raw := range opts.ReservedPaths {
-		if err := domain.ValidateRootPathBytes(raw); err != nil {
-			return nil, fmt.Errorf("invalid reserved path: %w", err)
-		}
-		canon, err := paths.CanonicalPathBytes(raw)
-		if err != nil {
-			return nil, fmt.Errorf("canonicalizing reserved path: %w", err)
-		}
-		reservedPaths = append(reservedPaths, ExistingPath{
-			Kind: PathKindReserved,
-			Path: canon,
-		})
+	reservedPaths, err := normalizeReservedPaths(opts.ReservedPaths)
+	if err != nil {
+		return nil, err
 	}
 	return &ConfigService{
 		tx:             tx,
@@ -78,22 +66,7 @@ func NewConfigService(tx storage.Transactor, opts ConfigServiceOptions) (*Config
 }
 
 func (s *ConfigService) collectOverlapTargets(ctx context.Context, repo storage.LibraryRepository, opts CollectOptions) ([]ExistingPath, error) {
-	existing, err := CollectExistingPaths(ctx, repo, opts)
-	if err != nil {
-		return nil, err
-	}
-	if len(s.reservedPaths) == 0 {
-		return existing, nil
-	}
-	out := make([]ExistingPath, 0, len(existing)+len(s.reservedPaths))
-	out = append(out, existing...)
-	for _, rp := range s.reservedPaths {
-		out = append(out, ExistingPath{
-			Kind: rp.Kind,
-			Path: slices.Clone(rp.Path),
-		})
-	}
-	return out, nil
+	return collectOverlapTargets(ctx, repo, opts, s.reservedPaths)
 }
 
 func (s *ConfigService) notifyRootsChanged() {

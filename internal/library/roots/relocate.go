@@ -192,6 +192,7 @@ type RelocatorOptions struct {
 	OnAfterVerify   func(ctx context.Context, job domain.Job) error
 	OnAfterActivate func(ctx context.Context, job domain.Job) error
 	OnRootsChanged  func()
+	ReservedPaths   [][]byte
 }
 
 type statReadAtCloser interface {
@@ -213,6 +214,7 @@ type Relocator struct {
 	onAfterVerify   func(ctx context.Context, job domain.Job) error
 	onAfterActivate func(ctx context.Context, job domain.Job) error
 	onRootsChanged  atomic.Pointer[func()]
+	reservedPaths   []ExistingPath
 }
 
 // NewRelocator constructs a Relocator backed by tx.
@@ -251,6 +253,11 @@ func NewRelocator(tx storage.Transactor, opts RelocatorOptions) (*Relocator, err
 		openDirFn = checkRawDirReadable
 	}
 
+	reservedPaths, err := normalizeReservedPaths(opts.ReservedPaths)
+	if err != nil {
+		return nil, err
+	}
+
 	rel := &Relocator{
 		tx:              tx,
 		now:             nowFn,
@@ -262,6 +269,7 @@ func NewRelocator(tx storage.Transactor, opts RelocatorOptions) (*Relocator, err
 		onBeforeVerify:  opts.OnBeforeVerify,
 		onAfterVerify:   opts.OnAfterVerify,
 		onAfterActivate: opts.OnAfterActivate,
+		reservedPaths:   reservedPaths,
 	}
 	if opts.OnRootsChanged != nil {
 		rel.SetOnRootsChanged(opts.OnRootsChanged)
@@ -498,9 +506,9 @@ func (r *Relocator) prepareVerificationSnapshot(ctx context.Context, payload Rel
 			return fmt.Errorf("%w: %w (expected %q, got %q)",
 				jobs.ErrPermanentFailure, ErrRootLibraryMismatch, payload.LibraryID, root.LibraryID)
 		}
-		existing, err := CollectExistingPaths(ctx, libRepo, CollectOptions{
+		existing, err := collectOverlapTargets(ctx, libRepo, CollectOptions{
 			ExcludeRootID: root.ID,
-		})
+		}, r.reservedPaths)
 		if err != nil {
 			return err
 		}
@@ -762,9 +770,9 @@ func (r *Relocator) recheckActivationTarget(
 	rawTarget []byte,
 	snap relocateSnapshot,
 ) ([]byte, error) {
-	existing, err := CollectExistingPaths(ctx, libRepo, CollectOptions{
+	existing, err := collectOverlapTargets(ctx, libRepo, CollectOptions{
 		ExcludeRootID: rootID,
-	})
+	}, r.reservedPaths)
 	if err != nil {
 		return nil, err
 	}
