@@ -506,6 +506,14 @@ func newOrChangedOverlapTargets(verified, current []ExistingPath) []ExistingPath
 	return changed
 }
 
+func asCleanOverlapTargetChange(err error, callbackChanged *configTargetsChangedError) *configTargetsChangedError {
+	// Require exact pointer identity so joined/wrapped rollback failures are never retried.
+	if callbackChanged == nil || err != callbackChanged {
+		return nil
+	}
+	return callbackChanged
+}
+
 func checkStoredAndDetectChangedTargets(candidates []candidatePath, verified, current []ExistingPath) error {
 	if err := checkStoredCandidatesOverlap(candidates, current); err != nil {
 		return err

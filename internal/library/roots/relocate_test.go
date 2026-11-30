@@ -2100,3 +2100,125 @@ func TestRelocator_ConcurrentReadableAliasBeforeActivationLock(t *testing.T) {
 		assertRelocateFixturePreserved(ctx, t, db, fix, []byte(newRoot))
 	})
 }
+
+type rollbackFailCatalogueWriteRepo struct {
+	storage.CatalogueWriteRepository
+}
+
+func (r *rollbackFailCatalogueWriteRepo) ListAssetsByRoot(context.Context, string) ([]domain.MediaAsset, error) {
+	return nil, nil
+}
+
+func TestRelocator_RollbackFailureStopsActivationRetryWithoutFilesystemProbes(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	base := t.TempDir()
+	canonBase, err := paths.CanonicalPath(base)
+	if err != nil {
+		t.Fatalf("CanonicalPath: %v", err)
+	}
+	oldDir := filepath.Join(canonBase, "old-dir")
+	newDir := filepath.Join(canonBase, "new-dir")
+	otherDir := filepath.Join(canonBase, "other-dir")
+	for _, d := range []string{oldDir, newDir, otherDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("MkdirAll(%q): %v", d, err)
+		}
+	}
+	oldPathID, err := domain.NewRootPathIdentity([]byte(oldDir))
+	if err != nil {
+		t.Fatalf("NewRootPathIdentity(oldDir): %v", err)
+	}
+	otherPathID, err := domain.NewRootPathIdentity([]byte(otherDir))
+	if err != nil {
+		t.Fatalf("NewRootPathIdentity(otherDir): %v", err)
+	}
+
+	errRollback := errors.New("simulated activation rollback failure")
+	var enteredActivationTx atomic.Bool
+	var probesAfterActivationTx atomic.Int32
+	var ft *rollbackFailTransactor
+	ft = &rollbackFailTransactor{
+		rollbackErr: errRollback,
+		cwRepo:      &rollbackFailCatalogueWriteRepo{},
+		onEnterTx: func() {
+			if ft.txCalls.Load() >= 2 {
+				enteredActivationTx.Store(true)
+			}
+		},
+		newLibRepo: func(inWriteTx bool) *rollbackFailLibRepo {
+			return &rollbackFailLibRepo{
+				libID:       "lib-1",
+				rootID:      "root-1",
+				mode:        domain.LibraryModeVirtual,
+				oldRootPath: oldPathID,
+				existing: func() []domain.LibraryRoot {
+					// First WithReadCommittedTx is prepareVerificationSnapshot; second is activateRelocation.
+					if !inWriteTx || ft.txCalls.Load() < 2 {
+						return nil
+					}
+					return []domain.LibraryRoot{{
+						ID:        "other-root",
+						LibraryID: "lib-other",
+						Path:      otherPathID,
+					}}
+				},
+			}
+		},
+	}
+
+	rel, err := roots.NewRelocator(ft, roots.RelocatorOptions{
+		Lstat: func(rawPath []byte) (os.FileInfo, error) {
+			if enteredActivationTx.Load() {
+				probesAfterActivationTx.Add(1)
+			}
+			return os.Lstat(string(rawPath))
+		},
+		Stat: func(rawPath []byte) (os.FileInfo, error) {
+			if enteredActivationTx.Load() {
+				probesAfterActivationTx.Add(1)
+			}
+			return os.Stat(string(rawPath))
+		},
+		OpenDir: func(rawDir []byte) error {
+			if enteredActivationTx.Load() {
+				probesAfterActivationTx.Add(1)
+			}
+			f, openErr := paths.OpenRaw(rawDir)
+			if openErr != nil {
+				return openErr
+			}
+			return f.Close()
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewRelocator: %v", err)
+	}
+
+	payload, err := json.Marshal(roots.RelocateRootPayload{
+		LibraryID:       "lib-1",
+		RootID:          "root-1",
+		TargetPathBytes: []byte(newDir),
+	})
+	if err != nil {
+		t.Fatalf("Marshal payload: %v", err)
+	}
+
+	execErr := rel.Execute(ctx, domain.Job{
+		ID:       "job-1",
+		Kind:     domain.JobKindRelocateRoot,
+		State:    domain.JobStateRunning,
+		Attempts: 1,
+		Payload:  payload,
+	}, nil)
+	if !errors.Is(execErr, errRollback) {
+		t.Fatalf("Execute err = %v, want errors.Is(errRollback)", execErr)
+	}
+	if got := ft.txCalls.Load(); got != 2 {
+		t.Fatalf("txCalls = %d, want 2 (1 snapshot tx + 1 activation tx, no retry after failed rollback)", got)
+	}
+	if got := probesAfterActivationTx.Load(); got != 0 {
+		t.Fatalf("filesystem probes after failed activation rollback = %d, want 0", got)
+	}
+}

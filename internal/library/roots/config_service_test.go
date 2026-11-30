@@ -2536,3 +2536,217 @@ func TestConfigService_NoFilesystemHookInsideConfigTransaction(t *testing.T) {
 			inTxViolations.Load(), inLockViolations.Load())
 	}
 }
+
+type rollbackFailLibRepo struct {
+	storage.LibraryRepository
+	libID       string
+	rootID      string
+	mode        domain.LibraryMode
+	oldRootPath domain.PathIdentity
+	existing    func() []domain.LibraryRoot
+}
+
+func (r *rollbackFailLibRepo) LockConfiguration(context.Context) error { return nil }
+func (r *rollbackFailLibRepo) TryLockConfiguration(context.Context) (bool, error) {
+	return true, nil
+}
+func (r *rollbackFailLibRepo) LockLibrary(context.Context, string) error { return nil }
+func (r *rollbackFailLibRepo) GetLibraryByID(context.Context, string) (*domain.Library, error) {
+	return &domain.Library{ID: r.libID, Mode: r.mode}, nil
+}
+func (r *rollbackFailLibRepo) GetLibraryRootByID(context.Context, string) (*domain.LibraryRoot, error) {
+	return &domain.LibraryRoot{ID: r.rootID, LibraryID: r.libID, Path: r.oldRootPath}, nil
+}
+func (r *rollbackFailLibRepo) ListAllLibraryRoots(context.Context) ([]domain.LibraryRoot, error) {
+	if r.existing != nil {
+		return r.existing(), nil
+	}
+	return nil, nil
+}
+func (r *rollbackFailLibRepo) ListLibraries(context.Context) ([]domain.Library, error) {
+	return nil, nil
+}
+
+type rollbackFailTx struct {
+	storage.Tx
+	libRepo *rollbackFailLibRepo
+	cwRepo  storage.CatalogueWriteRepository
+}
+
+func (t *rollbackFailTx) Libraries() storage.LibraryRepository { return t.libRepo }
+func (t *rollbackFailTx) Jobs() storage.JobRepository          { return nil }
+func (t *rollbackFailTx) CatalogueWrites() storage.CatalogueWriteRepository {
+	return t.cwRepo
+}
+
+type rollbackFailReadTx struct {
+	storage.ReadTx
+	libRepo *rollbackFailLibRepo
+}
+
+func (t *rollbackFailReadTx) Libraries() storage.LibraryRepository { return t.libRepo }
+
+type rollbackFailTransactor struct {
+	rollbackErr error
+	txCalls     atomic.Int32
+	inTx        atomic.Bool
+	onEnterTx   func()
+	newLibRepo  func(inWriteTx bool) *rollbackFailLibRepo
+	cwRepo      storage.CatalogueWriteRepository
+}
+
+func (t *rollbackFailTransactor) WithTx(ctx context.Context, fn func(tx storage.Tx) error) error {
+	return t.WithReadCommittedTx(ctx, fn)
+}
+
+func (t *rollbackFailTransactor) WithReadCommittedTx(_ context.Context, fn func(tx storage.Tx) error) error {
+	t.txCalls.Add(1)
+	if t.onEnterTx != nil {
+		t.onEnterTx()
+	}
+	t.inTx.Store(true)
+	err := fn(&rollbackFailTx{libRepo: t.newLibRepo(true), cwRepo: t.cwRepo})
+	t.inTx.Store(false)
+	if err != nil {
+		return errors.Join(err, t.rollbackErr)
+	}
+	return nil
+}
+
+func (t *rollbackFailTransactor) WithRepeatableReadTx(_ context.Context, fn func(tx storage.ReadTx) error) error {
+	return fn(&rollbackFailReadTx{libRepo: t.newLibRepo(false)})
+}
+
+func TestConfigService_RollbackFailureStopsRetryWithoutFilesystemProbes(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	base := t.TempDir()
+	canonBase, err := paths.CanonicalPath(base)
+	if err != nil {
+		t.Fatalf("CanonicalPath: %v", err)
+	}
+	candDir := filepath.Join(canonBase, "cand-dir")
+	otherDir := filepath.Join(canonBase, "other-dir")
+	for _, d := range []string{candDir, otherDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("MkdirAll(%q): %v", d, err)
+		}
+	}
+	otherPathID, err := domain.NewRootPathIdentity([]byte(otherDir))
+	if err != nil {
+		t.Fatalf("NewRootPathIdentity(otherDir): %v", err)
+	}
+
+	var adminRole domain.Role
+	for _, r := range domain.BuiltInRoles() {
+		if r.ID == domain.RoleAdminID {
+			adminRole = r
+			break
+		}
+	}
+	admin := domain.NewPrincipal(
+		domain.User{ID: "user-admin", Username: "admin"},
+		[]domain.Role{adminRole},
+		domain.CredentialKindPassword,
+		"cred-admin",
+		nil,
+	)
+
+	errRollback := errors.New("simulated rollback failure")
+	for _, tc := range []struct {
+		name string
+		call func(svc *roots.ConfigService) error
+	}{
+		{
+			name: "CreateLibrary",
+			call: func(svc *roots.ConfigService) error {
+				_, callErr := svc.CreateLibrary(ctx, admin, app.CreateLibraryRequest{
+					Name:  "Rollback Fail Create",
+					Roots: [][]byte{[]byte(candDir)},
+				})
+				return callErr
+			},
+		},
+		{
+			name: "AddRoot",
+			call: func(svc *roots.ConfigService) error {
+				_, callErr := svc.AddRoot(ctx, admin, app.AddLibraryRootRequest{
+					LibraryID: "lib-1",
+					Path:      []byte(candDir),
+				})
+				return callErr
+			},
+		},
+		{
+			name: "SetManagedIntakePath",
+			call: func(svc *roots.ConfigService) error {
+				_, callErr := svc.SetManagedIntakePath(ctx, admin, app.SetManagedIntakePathRequest{
+					LibraryID:  "lib-1",
+					IntakePath: []byte(candDir),
+				})
+				return callErr
+			},
+		},
+		{
+			name: "RelocateRoot",
+			call: func(svc *roots.ConfigService) error {
+				_, callErr := svc.RelocateRoot(ctx, admin, app.RelocateRootRequest{
+					RootID: "root-1",
+					Path:   []byte(candDir),
+				})
+				return callErr
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var enteredTx atomic.Bool
+			var probesAfterTx atomic.Int32
+			ft := &rollbackFailTransactor{
+				rollbackErr: errRollback,
+				onEnterTx: func() {
+					enteredTx.Store(true)
+				},
+				newLibRepo: func(inWriteTx bool) *rollbackFailLibRepo {
+					return &rollbackFailLibRepo{
+						libID:  "lib-1",
+						rootID: "root-1",
+						mode:   domain.LibraryModeManaged,
+						existing: func() []domain.LibraryRoot {
+							if !inWriteTx {
+								return nil
+							}
+							return []domain.LibraryRoot{{
+								ID:        "other-root",
+								LibraryID: "lib-other",
+								Path:      otherPathID,
+							}}
+						},
+					}
+				},
+			}
+			svc, err := roots.NewConfigService(ft, roots.ConfigServiceOptions{
+				Lstat: func(rawPath []byte) (os.FileInfo, error) {
+					if enteredTx.Load() {
+						probesAfterTx.Add(1)
+					}
+					return os.Lstat(string(rawPath))
+				},
+			})
+			if err != nil {
+				t.Fatalf("NewConfigService: %v", err)
+			}
+
+			callErr := tc.call(svc)
+			if !errors.Is(callErr, errRollback) {
+				t.Fatalf("%s err = %v, want errors.Is(errRollback)", tc.name, callErr)
+			}
+			if got := ft.txCalls.Load(); got != 1 {
+				t.Fatalf("%s txCalls = %d, want 1 (no retry after failed rollback)", tc.name, got)
+			}
+			if got := probesAfterTx.Load(); got != 0 {
+				t.Fatalf("%s filesystem probes after failed rollback = %d, want 0", tc.name, got)
+			}
+		})
+	}
+}

@@ -120,11 +120,16 @@ func (s *ConfigService) runConfigTxWithOverlapCheck(
 	fn func(tx storage.Tx, curVerified []ExistingPath) error,
 ) error {
 	for range maxConfigOverlapRetries {
+		var callbackChanged *configTargetsChangedError
 		err := s.tx.WithReadCommittedTx(ctx, func(tx storage.Tx) error {
-			return fn(tx, verified)
+			cbErr := fn(tx, verified)
+			if ce, ok := cbErr.(*configTargetsChangedError); ok {
+				callbackChanged = ce
+			}
+			return cbErr
 		})
-		var changedErr *configTargetsChangedError
-		if !errors.As(err, &changedErr) {
+		changedErr := asCleanOverlapTargetChange(err, callbackChanged)
+		if changedErr == nil {
 			return err
 		}
 		if ctxErr := ctx.Err(); ctxErr != nil {
