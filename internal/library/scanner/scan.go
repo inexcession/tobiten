@@ -161,6 +161,7 @@ type RootScanResult struct {
 	UnchangedCount     int
 	Changed            []ChangedFile
 	Skipped            []SkippedEntry
+	SkippedByReason    map[SkipReason]int
 	SkippedCount       int
 	IncompletePrefixes []IncompletePrefix
 }
@@ -182,6 +183,7 @@ type ScanResult struct {
 	RetiredCount       int
 	UnchangedCount     int
 	ChangedCount       int
+	SkippedByReason    map[SkipReason]int
 	SkippedCount       int
 }
 
@@ -423,6 +425,12 @@ func (r *ScanResult) recordRoot(rootRes RootScanResult) {
 	r.UnchangedCount += rootRes.UnchangedCount
 	r.ChangedCount += len(rootRes.Changed)
 	r.SkippedCount += rootRes.SkippedCount
+	for reason, count := range rootRes.SkippedByReason {
+		if r.SkippedByReason == nil {
+			r.SkippedByReason = make(map[SkipReason]int, len(rootRes.SkippedByReason))
+		}
+		r.SkippedByReason[reason] += count
+	}
 	if !rootRes.Complete {
 		r.Complete = false
 	}
@@ -481,9 +489,18 @@ func (r *ScanResult) recordReconcileIndexed(rootID string) {
 
 func (r *ScanResult) recordReconcileSkipped(rootID string, skip SkippedEntry) {
 	r.SkippedCount++
+	if r.SkippedByReason == nil {
+		r.SkippedByReason = make(map[SkipReason]int)
+	}
+	r.SkippedByReason[skip.Reason]++
 	if i := r.findRootIndex(rootID); i >= 0 {
-		r.Roots[i].Skipped = append(r.Roots[i].Skipped, skip)
-		r.Roots[i].SkippedCount++
+		r.Roots[i].Skipped, r.Roots[i].SkippedByReason = appendSkippedSample(
+			r.Roots[i].Skipped,
+			r.Roots[i].SkippedByReason,
+			&r.Roots[i].SkippedCount,
+			skip,
+			true,
+		)
 	}
 }
 
@@ -718,14 +735,22 @@ func (st *rootScanState) handleEntry(entry WalkEntry) error {
 		return nil
 	case EntrySkipped:
 		if entry.Skipped != nil {
-			st.result.Skipped = append(st.result.Skipped, *entry.Skipped)
-			st.result.SkippedCount++
+			st.result.Skipped, st.result.SkippedByReason = appendSkippedSample(
+				st.result.Skipped,
+				st.result.SkippedByReason,
+				&st.result.SkippedCount,
+				*entry.Skipped,
+				true,
+			)
 			if !entry.Skipped.IsDir {
-				loc := assetLocation{
-					rootID:       st.rootID,
-					relPathBytes: string(entry.Skipped.RelPath.Bytes),
+				relKey := string(entry.Skipped.RelPath.Bytes)
+				if _, known := st.knownByPath[relKey]; known {
+					loc := assetLocation{
+						rootID:       st.rootID,
+						relPathBytes: relKey,
+					}
+					st.obs.seenSkipped[loc] = struct{}{}
 				}
-				st.obs.seenSkipped[loc] = struct{}{}
 			}
 		}
 		return nil

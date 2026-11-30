@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -434,6 +435,9 @@ func TestWalkRoot_CBZAndComicInfoInspectionFields(t *testing.T) {
 	if rich.ComicInfo == nil || rich.ComicInfo.Series != "Dorohedoro" || rich.ComicInfo.Number != "01" ||
 		rich.ComicInfo.Volume == nil || *rich.ComicInfo.Volume != 1 || !slices.Equal(rich.ComicInfo.Characters, []string{"Caiman", "Nikaido"}) {
 		t.Fatalf("unexpected ComicInfo: %+v", rich.ComicInfo)
+	}
+	if len(rich.ComicInfo.Pages) != 0 {
+		t.Fatalf("expected retained ComicInfo.Pages cleared after deriving cover/suppressed pages, got %+v", rich.ComicInfo.Pages)
 	}
 	if rich.ComicInfoErr != nil {
 		t.Fatalf("unexpected ComicInfoErr: %v", rich.ComicInfoErr)
@@ -1736,4 +1740,93 @@ func TestWalkRoot_BrokenDirectorySymlinkWithAndWithoutKnownAssets(t *testing.T) 
 			t.Fatalf("IncompletePrefixes = %+v, want [ancestor_link, loop_a] with symlink_cycle", resKnown.IncompletePrefixes)
 		}
 	})
+}
+
+type syntheticSkipFileInfo struct {
+	name string
+}
+
+func (f syntheticSkipFileInfo) Name() string       { return f.name }
+func (f syntheticSkipFileInfo) Size() int64        { return 12 }
+func (f syntheticSkipFileInfo) Mode() fs.FileMode  { return 0o644 }
+func (f syntheticSkipFileInfo) ModTime() time.Time { return time.Unix(1700000000, 0).UTC() }
+func (f syntheticSkipFileInfo) IsDir() bool        { return false }
+func (f syntheticSkipFileInfo) Sys() any           { return nil }
+
+type syntheticSkipDirEntry struct {
+	name string
+}
+
+func (d syntheticSkipDirEntry) Name() string      { return d.name }
+func (d syntheticSkipDirEntry) IsDir() bool       { return false }
+func (d syntheticSkipDirEntry) Type() fs.FileMode { return 0 }
+func (d syntheticSkipDirEntry) Info() (fs.FileInfo, error) {
+	return syntheticSkipFileInfo(d), nil
+}
+
+func TestWalkRoot_CapsRetainedSkippedSampleAndPreservesReasonCounts(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	cbzBytes := buildDeterministicZip(t, "", zipEntry{name: "001.jpg", data: []byte("p1"), method: zip.Store})
+	writeDiskFile(t, filepath.Join(root, "book.cbz"), cbzBytes)
+
+	entries := make([]os.DirEntry, 0, 251)
+	entries = append(entries, syntheticSkipDirEntry{name: "book.cbz"})
+	for i := range 200 {
+		entries = append(entries, syntheticSkipDirEntry{name: fmt.Sprintf("note-%04d.txt", i)})
+	}
+	for i := range 50 {
+		entries = append(entries, syntheticSkipDirEntry{name: fmt.Sprintf("dl-%04d.tmp", i)})
+	}
+
+	readDirHook := func(rawDir []byte) ([]os.DirEntry, error) {
+		if string(rawDir) == root {
+			return entries, nil
+		}
+		return os.ReadDir(string(rawDir))
+	}
+	statHook := func(rawPath []byte) (os.FileInfo, error) {
+		if string(rawPath) == root || string(rawPath) == filepath.Join(root, "book.cbz") {
+			return os.Stat(string(rawPath))
+		}
+		return syntheticSkipFileInfo{name: filepath.Base(string(rawPath))}, nil
+	}
+
+	res, err := scanner.WalkRoot(context.Background(), []byte(root), scanner.WalkOptions{
+		ReadDir: readDirHook,
+		Stat:    statHook,
+	})
+	if err != nil || !res.Complete {
+		t.Fatalf("WalkRoot = (%+v, %v)", res, err)
+	}
+	if res.InspectedCount != 1 || res.SkippedCount != 250 {
+		t.Fatalf("counts = (inspected=%d, skipped=%d), want (1, 250)", res.InspectedCount, res.SkippedCount)
+	}
+	if len(res.Skipped) != scanner.MaxRetainedSkippedEntries {
+		t.Fatalf("len(res.Skipped) = %d, want %d", len(res.Skipped), scanner.MaxRetainedSkippedEntries)
+	}
+	if res.SkippedByReason[scanner.SkipReasonNonCBZ] != 200 || res.SkippedByReason[scanner.SkipReasonTemporary] != 50 {
+		t.Fatalf("SkippedByReason = %+v, want {non_cbz: 200, temporary: 50}", res.SkippedByReason)
+	}
+
+	var streamedSkipped int
+	streamRes, err := scanner.WalkRoot(context.Background(), []byte(root), scanner.WalkOptions{
+		ReadDir: readDirHook,
+		Stat:    statHook,
+		OnEntry: func(e scanner.WalkEntry) error {
+			if e.Kind == scanner.EntrySkipped {
+				streamedSkipped++
+			}
+			return nil
+		},
+	})
+	if err != nil || !streamRes.Complete {
+		t.Fatalf("WalkRoot(OnEntry) = (%+v, %v)", streamRes, err)
+	}
+	if streamedSkipped != 250 || streamRes.SkippedCount != 250 || len(streamRes.Skipped) != 0 {
+		t.Fatalf("streamed=%d SkippedCount=%d len(Skipped)=%d, want 250/250/0", streamedSkipped, streamRes.SkippedCount, len(streamRes.Skipped))
+	}
+	if streamRes.SkippedByReason[scanner.SkipReasonNonCBZ] != 200 || streamRes.SkippedByReason[scanner.SkipReasonTemporary] != 50 {
+		t.Fatalf("streamed SkippedByReason = %+v, want {non_cbz: 200, temporary: 50}", streamRes.SkippedByReason)
+	}
 }

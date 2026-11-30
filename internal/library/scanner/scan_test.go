@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"log/slog"
 	"os"
@@ -1063,6 +1064,77 @@ func TestScanner_FailuresSkippedAndWalkCompleteness(t *testing.T) {
 			t.Fatal("expected healthy root assets not to commit until all roots walk completely")
 		}
 	})
+
+	t.Run("unreadable known asset is skipped and not marked missing", func(t *testing.T) {
+		t.Parallel()
+		_, transactor := setupIndexerTestDB(t)
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+
+		root := filepath.Join(t.TempDir(), "root")
+		keepPath := filepath.Join(root, "keep.cbz")
+		otherPath := filepath.Join(root, "other.cbz")
+		writeDiskFile(t, keepPath, goodA)
+		writeDiskFile(t, otherPath, goodB)
+
+		var (
+			lib     domain.Library
+			rootRow domain.LibraryRoot
+		)
+		if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
+			var roots []domain.LibraryRoot
+			lib, roots = seedLibraryAndRoots(ctx, t, tx, "Unreadable Known Asset Lib", nil, []byte(root))
+			rootRow = roots[0]
+			return nil
+		}); err != nil {
+			t.Fatalf("seed failed: %v", err)
+		}
+
+		sc, err := scanner.NewScanner(transactor, scanner.Options{})
+		if err != nil {
+			t.Fatalf("NewScanner: %v", err)
+		}
+		if res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{}); err != nil || !res.Complete || res.IndexedCount != 2 {
+			t.Fatalf("baseline ScanLibrary = (%+v, %v)", res, err)
+		}
+
+		// Advance mtime on keep.cbz so the rescan tries to open and re-inspect it.
+		future := time.Now().Add(2 * time.Second).UTC().Truncate(time.Second)
+		if err := os.Chtimes(keepPath, future, future); err != nil {
+			t.Fatalf("Chtimes(keep.cbz): %v", err)
+		}
+
+		res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{
+			Open: func(_ context.Context, rawPath []byte) (scanner.ReadAtCloser, error) {
+				if string(rawPath) == keepPath {
+					return nil, syscall.EACCES
+				}
+				return os.Open(string(rawPath))
+			},
+		})
+		if err != nil {
+			t.Fatalf("rescan with unreadable known asset: %v", err)
+		}
+		if !res.Complete || !res.ApplyRemovals || res.UnchangedCount != 1 || res.MissingCount != 0 || res.SkippedCount != 1 {
+			t.Fatalf("unexpected rescan result: %+v", res)
+		}
+		if res.SkippedByReason[scanner.SkipReasonUnreadable] != 1 ||
+			len(res.Roots[0].Skipped) != 1 ||
+			res.Roots[0].Skipped[0].Reason != scanner.SkipReasonUnreadable ||
+			res.Roots[0].Skipped[0].RelPath.Display != "keep.cbz" {
+			t.Fatalf("expected unreadable skip for keep.cbz, got count=%+v sample=%+v", res.SkippedByReason, res.Roots[0].Skipped)
+		}
+
+		assets := listAssetsForRoot(ctx, t, transactor, rootRow.ID)
+		if len(assets) != 2 {
+			t.Fatalf("expected 2 assets retained, got %d", len(assets))
+		}
+		for _, a := range assets {
+			if !a.IsAvailable() || a.MissingSince != nil {
+				t.Fatalf("expected asset %s to remain available, got %+v", a.RelPathDisplay, a)
+			}
+		}
+	})
 }
 
 func TestScanner_InterruptedScanCommitsCompletedFilesAndRerunSkipsThem(t *testing.T) {
@@ -1302,5 +1374,184 @@ func TestScanner_UnreadableSubtreeProtectsAssetsFromMissingAndMovesWhileIndexing
 	logHandler.mu.Unlock()
 	if len(records) != 1 || records[0].Level != slog.LevelWarn || records[0].Attrs["prefix"] != "locked_dir" {
 		t.Fatalf("expected 1 Warn diagnostic for locked_dir, got %+v", records)
+	}
+}
+
+func TestScanner_CapsRetainedSkipsAtTenThousandAndCountsByReason(t *testing.T) {
+	t.Parallel()
+	_, transactor := setupIndexerTestDB(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	rootDir := filepath.Join(t.TempDir(), "root")
+	goodCBZ := buildDeterministicZip(t, "",
+		zipEntry{name: "ComicInfo.xml", data: []byte(`<ComicInfo><Series>CapTest</Series><Number>1</Number></ComicInfo>`), method: zip.Deflate},
+		zipEntry{name: "001.jpg", data: []byte("page1"), method: zip.Store},
+	)
+	writeDiskFile(t, filepath.Join(rootDir, "book.cbz"), goodCBZ)
+
+	const totalSkipped = 10_000
+	entries := make([]os.DirEntry, 0, totalSkipped+1)
+	entries = append(entries, syntheticSkipDirEntry{name: "book.cbz"})
+	for i := range totalSkipped {
+		entries = append(entries, syntheticSkipDirEntry{name: fmt.Sprintf("extra-%05d.jpg", i)})
+	}
+
+	var lib domain.Library
+	if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
+		lib, _ = seedLibraryAndRoots(ctx, t, tx, "Ten Thousand Skips Lib", nil, []byte(rootDir))
+		return nil
+	}); err != nil {
+		t.Fatalf("seedLibraryAndRoots: %v", err)
+	}
+
+	sc, err := scanner.NewScanner(transactor, scanner.Options{})
+	if err != nil {
+		t.Fatalf("NewScanner: %v", err)
+	}
+	scanOpts := scanner.ScanOptions{
+		ReadDir: func(rawDir []byte) ([]os.DirEntry, error) {
+			if string(rawDir) == rootDir {
+				return entries, nil
+			}
+			return os.ReadDir(string(rawDir))
+		},
+		Stat: func(rawPath []byte) (os.FileInfo, error) {
+			if string(rawPath) == rootDir || string(rawPath) == filepath.Join(rootDir, "book.cbz") {
+				return os.Stat(string(rawPath))
+			}
+			return syntheticSkipFileInfo{name: filepath.Base(string(rawPath))}, nil
+		},
+	}
+
+	res, err := sc.ScanLibrary(ctx, lib.ID, scanOpts)
+	if err != nil {
+		t.Fatalf("ScanLibrary: %v", err)
+	}
+	if !res.Complete || res.IndexedCount != 1 || res.SkippedCount != totalSkipped {
+		t.Fatalf("unexpected scan summary: %+v", res)
+	}
+	if res.SkippedByReason[scanner.SkipReasonNonCBZ] != totalSkipped {
+		t.Fatalf("SkippedByReason = %+v, want non_cbz=%d", res.SkippedByReason, totalSkipped)
+	}
+	if len(res.Roots) != 1 {
+		t.Fatalf("len(res.Roots) = %d, want 1", len(res.Roots))
+	}
+	if res.Roots[0].SkippedCount != totalSkipped ||
+		res.Roots[0].SkippedByReason[scanner.SkipReasonNonCBZ] != totalSkipped ||
+		len(res.Roots[0].Skipped) != scanner.MaxRetainedSkippedEntries {
+		t.Fatalf("root skip accounting = (count=%d, byReason=%+v, sample=%d), want (%d, %d, %d)",
+			res.Roots[0].SkippedCount, res.Roots[0].SkippedByReason, len(res.Roots[0].Skipped),
+			totalSkipped, totalSkipped, scanner.MaxRetainedSkippedEntries)
+	}
+
+	res2, err := sc.ScanLibrary(ctx, lib.ID, scanOpts)
+	if err != nil {
+		t.Fatalf("rescan ScanLibrary: %v", err)
+	}
+	if !res2.Complete || res2.UnchangedCount != 1 || res2.MissingCount != 0 || res2.SkippedCount != totalSkipped {
+		t.Fatalf("unexpected rescan summary: %+v", res2)
+	}
+	if len(res2.Roots[0].Skipped) > scanner.MaxRetainedSkippedEntries {
+		t.Fatalf("rescan sample length = %d, exceeds cap %d", len(res2.Roots[0].Skipped), scanner.MaxRetainedSkippedEntries)
+	}
+}
+
+func TestScanner_ClearsComicInfoPagesWhilePreservingCoverAndSuppressedPages(t *testing.T) {
+	t.Parallel()
+	_, transactor := setupIndexerTestDB(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	rootDir := filepath.Join(t.TempDir(), "root")
+	bookPath := filepath.Join(rootDir, "book.cbz")
+	initialXML := `<?xml version="1.0" encoding="utf-8"?>
+<ComicInfo>
+  <Series>Dorohedoro</Series>
+  <Number>1</Number>
+  <Pages>
+    <Page Image="0" Type="FrontCover Deleted"/>
+    <Page Image="1" Type="Advertisement"/>
+    <Page Image="2" Type="FrontCover Story"/>
+    <Page Image="3" Type="Story"/>
+  </Pages>
+</ComicInfo>`
+	writeDiskFile(t, bookPath, buildDeterministicZip(t, "",
+		zipEntry{name: "ComicInfo.xml", data: []byte(initialXML), method: zip.Deflate},
+		zipEntry{name: "001.jpg", data: []byte("p0"), method: zip.Store},
+		zipEntry{name: "002.jpg", data: []byte("p1"), method: zip.Store},
+		zipEntry{name: "003.jpg", data: []byte("p2"), method: zip.Store},
+		zipEntry{name: "004.jpg", data: []byte("p3"), method: zip.Store},
+	))
+
+	var (
+		lib  domain.Library
+		root domain.LibraryRoot
+	)
+	if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
+		var roots []domain.LibraryRoot
+		lib, roots = seedLibraryAndRoots(ctx, t, tx, "ComicInfo Pages Clear Lib", nil, []byte(rootDir))
+		root = roots[0]
+		return nil
+	}); err != nil {
+		t.Fatalf("seedLibraryAndRoots: %v", err)
+	}
+
+	sc, err := scanner.NewScanner(transactor, scanner.Options{})
+	if err != nil {
+		t.Fatalf("NewScanner: %v", err)
+	}
+	res1, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{})
+	if err != nil || !res1.Complete || res1.IndexedCount != 1 {
+		t.Fatalf("initial ScanLibrary = (%+v, %v)", res1, err)
+	}
+
+	assets1 := listAssetsForRoot(ctx, t, transactor, root.ID)
+	if len(assets1) != 1 || assets1[0].CoverPageIndex != 2 || !slices.Equal(assets1[0].SuppressedPages, []int{0, 1}) {
+		t.Fatalf("initial indexed asset = %+v, want CoverPageIndex=2 SuppressedPages=[0 1]", assets1)
+	}
+
+	// Modify the archive so ScanLibrary retains the InspectedFile in res2.Roots[0].Changed.
+	updatedXML := `<?xml version="1.0" encoding="utf-8"?>
+<ComicInfo>
+  <Series>Dorohedoro</Series>
+  <Number>1</Number>
+  <Pages>
+    <Page Image="0" Type="Advertisement"/>
+    <Page Image="1" Type="FrontCover"/>
+    <Page Image="2" Type="Story"/>
+    <Page Image="3" Type="Deleted"/>
+  </Pages>
+</ComicInfo>`
+	writeDiskFile(t, bookPath, buildDeterministicZip(t, "",
+		zipEntry{name: "ComicInfo.xml", data: []byte(updatedXML), method: zip.Deflate},
+		zipEntry{name: "001.jpg", data: []byte("p0-v2"), method: zip.Store},
+		zipEntry{name: "002.jpg", data: []byte("p1-v2"), method: zip.Store},
+		zipEntry{name: "003.jpg", data: []byte("p2-v2"), method: zip.Store},
+		zipEntry{name: "004.jpg", data: []byte("p3-v2"), method: zip.Store},
+	))
+	future := time.Now().Add(2 * time.Second).UTC().Truncate(time.Second)
+	if err := os.Chtimes(bookPath, future, future); err != nil {
+		t.Fatalf("Chtimes(book.cbz): %v", err)
+	}
+
+	res2, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{})
+	if err != nil || !res2.Complete || res2.ModifiedCount != 1 || len(res2.Roots[0].Changed) != 1 {
+		t.Fatalf("modified ScanLibrary = (%+v, %v)", res2, err)
+	}
+	retained := res2.Roots[0].Changed[0].Inspected
+	if retained.ComicInfo == nil || retained.ComicInfo.Series != "Dorohedoro" {
+		t.Fatalf("expected ComicInfo metadata retained, got %+v", retained.ComicInfo)
+	}
+	if len(retained.ComicInfo.Pages) != 0 {
+		t.Fatalf("expected retained ComicInfo.Pages cleared, got %+v", retained.ComicInfo.Pages)
+	}
+	if retained.CoverPageIndex != 1 || !slices.Equal(retained.SuppressedPages, []int{0, 3}) {
+		t.Fatalf("retained cover/suppressed = (%d, %v), want (1, [0 3])", retained.CoverPageIndex, retained.SuppressedPages)
+	}
+
+	assets2 := listAssetsForRoot(ctx, t, transactor, root.ID)
+	if len(assets2) != 1 || assets2[0].CoverPageIndex != 1 || !slices.Equal(assets2[0].SuppressedPages, []int{0, 3}) {
+		t.Fatalf("updated asset = %+v, want CoverPageIndex=1 SuppressedPages=[0 3]", assets2)
 	}
 }

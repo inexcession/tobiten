@@ -27,6 +27,10 @@ const DefaultInspectionWorkers = 2
 
 const maxComicInfoBytes = 1 * 1024 * 1024
 
+// MaxRetainedSkippedEntries caps the number of skipped-entry samples retained
+// per root in WalkResult and RootScanResult.
+const MaxRetainedSkippedEntries = 100
+
 var (
 	// ErrInvalidWorkerCount is returned when WalkOptions.Workers is negative.
 	ErrInvalidWorkerCount = errors.New("scanner: inspection worker count cannot be negative")
@@ -136,6 +140,7 @@ type WalkResult struct {
 	Files              []InspectedFile
 	Unchanged          []UnchangedFile
 	Skipped            []SkippedEntry
+	SkippedByReason    map[SkipReason]int
 	IncompletePrefixes []IncompletePrefix
 	InspectedCount     int
 	UnchangedCount     int
@@ -445,9 +450,16 @@ func (rt *walkRuntime) collectResults(
 				res.Unchanged = append(res.Unchanged, *entry.Unchanged)
 			}
 		case EntrySkipped:
-			res.SkippedCount++
-			if collectSlices && entry.Skipped != nil {
-				res.Skipped = append(res.Skipped, *entry.Skipped)
+			if entry.Skipped != nil {
+				res.Skipped, res.SkippedByReason = appendSkippedSample(
+					res.Skipped,
+					res.SkippedByReason,
+					&res.SkippedCount,
+					*entry.Skipped,
+					collectSlices,
+				)
+			} else {
+				res.SkippedCount++
 			}
 		}
 
@@ -789,6 +801,9 @@ func (rt *walkRuntime) inspectFile(ctx context.Context, task inspectTask) (WalkE
 	}
 
 	coverIdx, suppressed := selectPagesAndCover(pages, metaPtr)
+	if metaPtr != nil {
+		metaPtr.Pages = nil
+	}
 
 	return WalkEntry{
 		Kind: EntryInspected,
@@ -1036,6 +1051,24 @@ func classifyOpenArchiveError(err error) SkipReason {
 		return SkipReasonCorruptArchive
 	}
 	return SkipReasonUnreadable
+}
+
+func appendSkippedSample(
+	sample []SkippedEntry,
+	byReason map[SkipReason]int,
+	total *int,
+	item SkippedEntry,
+	retain bool,
+) ([]SkippedEntry, map[SkipReason]int) {
+	*total++
+	if byReason == nil {
+		byReason = make(map[SkipReason]int)
+	}
+	byReason[item.Reason]++
+	if retain && len(sample) < MaxRetainedSkippedEntries {
+		sample = append(sample, item)
+	}
+	return sample, byReason
 }
 
 func skippedEntry(rel domain.PathIdentity, reason SkipReason, err error) WalkEntry {
