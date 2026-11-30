@@ -395,16 +395,7 @@ func decodeRelocateRootPayload(raw json.RawMessage) (RelocateRootPayload, error)
 }
 
 func (m *Module) handleRelocateRootJob(ctx context.Context, exec *jobs.Execution) error {
-	return m.relocator.Execute(ctx, exec.Job(), func(checkCtx context.Context) error {
-		cancelled, err := exec.CheckCancelled(checkCtx)
-		if err != nil {
-			return err
-		}
-		if cancelled {
-			return jobs.ErrJobCancelled
-		}
-		return nil
-	})
+	return m.relocator.Execute(ctx, exec.Job(), scanner.NewThrottledCancelProbe(0, exec.CheckCancelled))
 }
 
 type relocateAssetObservation struct {

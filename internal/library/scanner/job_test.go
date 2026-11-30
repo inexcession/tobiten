@@ -2,9 +2,12 @@ package scanner_test
 
 import (
 	"archive/zip"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -1284,6 +1287,7 @@ func TestScanModuleRunner_CancelAtFileBoundary(t *testing.T) {
 		if cancelInfo.State != string(domain.JobStateRunning) || !cancelInfo.CancelRequested {
 			t.Fatalf("CancelJob snapshot = %+v, want RUNNING with cancel_requested=true", cancelInfo)
 		}
+		time.Sleep(scanner.DefaultCancelCheckInterval + 20*time.Millisecond)
 		close(releaseBlock)
 
 		if runErr := <-runErrCh; runErr != nil {
@@ -1406,6 +1410,8 @@ func TestScanModuleRunner_CancelAtFileBoundary(t *testing.T) {
 					if jid, ok := cancelTargetJobID.Load().(string); ok && jid != "" {
 						if _, cErr := jobService.CancelJob(ctx, adminPrincipal, jid); cErr != nil {
 							t.Errorf("CancelJob after commit %d: %v", createCount, cErr)
+						} else {
+							time.Sleep(scanner.DefaultCancelCheckInterval + 20*time.Millisecond)
 						}
 					}
 				}
@@ -1522,10 +1528,13 @@ func TestScanModuleRunner_CancelAtFileBoundary(t *testing.T) {
 				if createCount == 1 && cancelIssued.CompareAndSwap(false, true) {
 					jid, _ := targetJobID.Load().(string)
 					snap, cErr := jobService.CancelJob(ctx, adminPrincipal, jid)
-					if cErr != nil {
+					switch {
+					case cErr != nil:
 						t.Errorf("CancelJob during final write: %v", cErr)
-					} else if snap.State != string(domain.JobStateRunning) || !snap.CancelRequested {
+					case snap.State != string(domain.JobStateRunning) || !snap.CancelRequested:
 						t.Errorf("CancelJob snapshot = %+v, want RUNNING with cancel_requested=true", snap)
+					default:
+						time.Sleep(scanner.DefaultCancelCheckInterval + 20*time.Millisecond)
 					}
 				}
 			},
@@ -1918,6 +1927,387 @@ func TestScanModuleRunner_RestartRecoveryAndMaxAttemptsExhaustion(t *testing.T) 
 		}
 		if assets := listAssetsForRoot(ctx, t, transactor, root.ID); len(assets) != 2 {
 			t.Fatalf("final assets = %d, want 2", len(assets))
+		}
+	})
+}
+
+type countingCancelJobRepo struct {
+	storage.JobRepository
+	cancelChecks atomic.Int64
+}
+
+func (r *countingCancelJobRepo) IsCancelRequested(ctx context.Context, id string) (bool, error) {
+	r.cancelChecks.Add(1)
+	return r.JobRepository.IsCancelRequested(ctx, id)
+}
+
+type syntheticWalkFileInfo struct {
+	name    string
+	size    int64
+	modTime time.Time
+}
+
+func (f syntheticWalkFileInfo) Name() string       { return f.name }
+func (f syntheticWalkFileInfo) Size() int64        { return f.size }
+func (f syntheticWalkFileInfo) Mode() fs.FileMode  { return 0o644 }
+func (f syntheticWalkFileInfo) ModTime() time.Time { return f.modTime }
+func (f syntheticWalkFileInfo) IsDir() bool        { return false }
+func (f syntheticWalkFileInfo) Sys() any           { return nil }
+
+type syntheticWalkDirEntry struct {
+	info os.FileInfo
+}
+
+func (d syntheticWalkDirEntry) Name() string               { return d.info.Name() }
+func (d syntheticWalkDirEntry) IsDir() bool                { return d.info.IsDir() }
+func (d syntheticWalkDirEntry) Type() fs.FileMode          { return d.info.Mode().Type() }
+func (d syntheticWalkDirEntry) Info() (fs.FileInfo, error) { return d.info, nil }
+
+type statBytesReadAtCloser struct {
+	*bytes.Reader
+	info os.FileInfo
+}
+
+func (b statBytesReadAtCloser) Close() error               { return nil }
+func (b statBytesReadAtCloser) Stat() (os.FileInfo, error) { return b.info, nil }
+
+func TestNewThrottledCancelProbe(t *testing.T) {
+	t.Parallel()
+
+	sc, err := scanner.NewScanner(&hookAfterAssetCommitTransactor{}, scanner.Options{})
+	if err != nil {
+		t.Fatalf("NewScanner: %v", err)
+	}
+	if _, err := scanner.NewModule(sc, scanner.ModuleOptions{CancelCheckInterval: -time.Millisecond}); !errors.Is(err, scanner.ErrInvalidCancelCheckInterval) {
+		t.Fatalf("NewModule(negative CancelCheckInterval) err = %v, want ErrInvalidCancelCheckInterval", err)
+	}
+
+	var queries atomic.Int64
+	var returnCancelled atomic.Bool
+	probe := scanner.NewThrottledCancelProbe(60*time.Millisecond, func(checkCtx context.Context) (bool, error) {
+		if err := checkCtx.Err(); err != nil {
+			return false, err
+		}
+		queries.Add(1)
+		return returnCancelled.Load(), nil
+	})
+
+	ctx := t.Context()
+	for range 500 {
+		if err := probe(ctx); err != nil {
+			t.Fatalf("probe within initial interval failed: %v", err)
+		}
+	}
+	if got := queries.Load(); got != 1 {
+		t.Fatalf("queries within one interval = %d, want 1", got)
+	}
+
+	// Context cancellation must still be observed immediately on every call within the interval.
+	cancelledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := probe(cancelledCtx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("probe with cancelled ctx err = %v, want context.Canceled", err)
+	}
+	if got := queries.Load(); got != 1 {
+		t.Fatalf("queries after ctx cancellation = %d, want 1", got)
+	}
+
+	// After one interval elapses, the next probe queries again and latches cancellation.
+	time.Sleep(70 * time.Millisecond)
+	returnCancelled.Store(true)
+	if err := probe(ctx); !errors.Is(err, jobs.ErrJobCancelled) {
+		t.Fatalf("probe after interval err = %v, want ErrJobCancelled", err)
+	}
+	if got := queries.Load(); got != 2 {
+		t.Fatalf("queries after second interval = %d, want 2", got)
+	}
+
+	// Subsequent calls return cached ErrJobCancelled without additional queries,
+	// while still checking ctx.Err() first.
+	if err := probe(ctx); !errors.Is(err, jobs.ErrJobCancelled) {
+		t.Fatalf("cached cancelled probe err = %v, want ErrJobCancelled", err)
+	}
+	if err := probe(cancelledCtx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled ctx after job cancel err = %v, want context.Canceled", err)
+	}
+	if got := queries.Load(); got != 2 {
+		t.Fatalf("queries after cached cancel = %d, want 2", got)
+	}
+
+	// Concurrent calls share the same interval budget under -race.
+	var concurrentQueries atomic.Int64
+	concurrentProbe := scanner.NewThrottledCancelProbe(100*time.Millisecond, func(context.Context) (bool, error) {
+		concurrentQueries.Add(1)
+		return false, nil
+	})
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 50 {
+				if err := concurrentProbe(ctx); err != nil {
+					t.Errorf("concurrentProbe err = %v", err)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if got := concurrentQueries.Load(); got != 1 {
+		t.Fatalf("concurrent queries within one interval = %d, want 1", got)
+	}
+}
+
+func TestScanModuleRunner_ThrottledCancelProbeBoundedQueriesAndStopWithinInterval(t *testing.T) {
+	t.Parallel()
+
+	adminPrincipal := &domain.Principal{
+		User:        domain.User{ID: "admin-1", Username: "admin"},
+		Permissions: []domain.Permission{domain.PermissionJobsReadAll, domain.PermissionJobsCancelAll},
+	}
+
+	t.Run("1,000-entry walk issues bounded cancel queries", func(t *testing.T) {
+		t.Parallel()
+		db, transactor := setupIndexerTestDB(t)
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+
+		rootDir := filepath.Join(t.TempDir(), "root")
+		cbzData := buildDeterministicZip(t, "",
+			zipEntry{name: "ComicInfo.xml", data: []byte(`<ComicInfo><Series>Thousand</Series><Number>1</Number></ComicInfo>`), method: zip.Deflate},
+			zipEntry{name: "001.jpg", data: []byte("page-1"), method: zip.Store},
+		)
+		bookPath := filepath.Join(rootDir, "book.cbz")
+		writeDiskFile(t, bookPath, cbzData)
+		bookStat, err := os.Stat(bookPath)
+		if err != nil {
+			t.Fatalf("Stat book.cbz: %v", err)
+		}
+
+		const totalEntries = 1000
+		skipModTime := time.Unix(1700000000, 0).UTC()
+		entries := make([]os.DirEntry, 0, totalEntries)
+		entries = append(entries, syntheticWalkDirEntry{info: bookStat})
+		for i := range totalEntries - 1 {
+			entries = append(entries, syntheticWalkDirEntry{
+				info: syntheticWalkFileInfo{
+					name:    fmt.Sprintf("extra-%04d.txt", i),
+					size:    12,
+					modTime: skipModTime,
+				},
+			})
+		}
+
+		var lib domain.Library
+		if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
+			lib, _ = seedLibraryAndRoots(ctx, t, tx, "Thousand Walk Lib", nil, []byte(rootDir))
+			return nil
+		}); err != nil {
+			t.Fatalf("seedLibraryAndRoots: %v", err)
+		}
+
+		sc, err := scanner.NewScanner(transactor, scanner.Options{
+			ReadDir: func(rawDir []byte) ([]os.DirEntry, error) {
+				if string(rawDir) == rootDir {
+					return entries, nil
+				}
+				return os.ReadDir(string(rawDir))
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewScanner: %v", err)
+		}
+		mod, err := scanner.NewModule(sc, scanner.ModuleOptions{Workers: 2})
+		if err != nil {
+			t.Fatalf("NewModule: %v", err)
+		}
+		reg := module.NewRegistry()
+		if err := reg.Register(mod); err != nil {
+			t.Fatalf("reg.Register: %v", err)
+		}
+
+		rawRepo := postgres.NewJobRepository(db.Pool)
+		countingRepo := &countingCancelJobRepo{JobRepository: rawRepo}
+		runner := jobs.NewRunner(countingRepo, jobs.RunnerOptions{})
+		if err := runner.RegisterModuleKinds(reg); err != nil {
+			t.Fatalf("RegisterModuleKinds: %v", err)
+		}
+		if err := runner.RegisterModuleHandlers(reg); err != nil {
+			t.Fatalf("RegisterModuleHandlers: %v", err)
+		}
+		if _, err := runner.Recover(ctx); err != nil {
+			t.Fatalf("Recover: %v", err)
+		}
+		jobService := jobs.NewService(rawRepo, jobs.ServiceOptions{})
+
+		jobID, err := scanner.TriggerScan(ctx, jobService, lib.ID, scanner.TriggerScanOptions{})
+		if err != nil {
+			t.Fatalf("TriggerScan: %v", err)
+		}
+
+		start := time.Now()
+		if claimed, err := runner.ClaimAndRunNext(ctx, domain.JobKindScan); err != nil || !claimed {
+			t.Fatalf("ClaimAndRunNext = (%v, %v)", claimed, err)
+		}
+		elapsed := time.Since(start)
+
+		gotJob, err := rawRepo.GetJobByID(ctx, jobID)
+		if err != nil || gotJob.State != domain.JobStateSucceeded {
+			t.Fatalf("job = (%+v, %v), want SUCCEEDED", gotJob, err)
+		}
+		queries := countingRepo.cancelChecks.Load()
+		maxAllowed := int64(1+int(elapsed/scanner.DefaultCancelCheckInterval)) + 1
+		if queries == 0 || queries > maxAllowed || queries >= 50 {
+			t.Fatalf("cancel queries for 1,000-entry walk = %d (elapsed=%s, maxAllowed=%d), want bounded << 1,000",
+				queries, elapsed, maxAllowed)
+		}
+	})
+
+	t.Run("1,000-entry walk stops within one interval of cancel request", func(t *testing.T) {
+		t.Parallel()
+		db, transactor := setupIndexerTestDB(t)
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+
+		rootDir := filepath.Join(t.TempDir(), "root")
+		if err := os.MkdirAll(rootDir, 0o755); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+		cbzData := buildDeterministicZip(t, "",
+			zipEntry{name: "ComicInfo.xml", data: []byte(`<ComicInfo><Series>CancelThousand</Series><Number>1</Number></ComicInfo>`), method: zip.Deflate},
+			zipEntry{name: "001.jpg", data: []byte("page-1"), method: zip.Store},
+		)
+		const totalEntries = 1000
+		book0 := filepath.Join(rootDir, "book-0000.cbz")
+		writeDiskFile(t, book0, cbzData)
+		bookStat, err := os.Stat(book0)
+		if err != nil {
+			t.Fatalf("Stat book-0000.cbz: %v", err)
+		}
+		for i := 1; i < totalEntries; i++ {
+			dst := filepath.Join(rootDir, fmt.Sprintf("book-%04d.cbz", i))
+			if err := os.Link(book0, dst); err != nil {
+				writeDiskFile(t, dst, cbzData)
+			}
+		}
+
+		var lib domain.Library
+		if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
+			lib, _ = seedLibraryAndRoots(ctx, t, tx, "Thousand Cancel Lib", nil, []byte(rootDir))
+			return nil
+		}); err != nil {
+			t.Fatalf("seedLibraryAndRoots: %v", err)
+		}
+
+		var openCalls atomic.Int32
+		enteredMidWalk := make(chan struct{})
+		releaseMidWalk := make(chan struct{})
+		var midOnce, releaseOnce sync.Once
+		releaseFn := func() {
+			releaseOnce.Do(func() { close(releaseMidWalk) })
+		}
+		t.Cleanup(releaseFn)
+
+		sc, err := scanner.NewScanner(transactor, scanner.Options{
+			Open: func(openCtx context.Context, _ []byte) (scanner.ReadAtCloser, error) {
+				n := openCalls.Add(1)
+				if n == 25 {
+					midOnce.Do(func() { close(enteredMidWalk) })
+					select {
+					case <-releaseMidWalk:
+					case <-openCtx.Done():
+						return nil, openCtx.Err()
+					}
+				} else if n > 25 {
+					select {
+					case <-time.After(2 * time.Millisecond):
+					case <-openCtx.Done():
+						return nil, openCtx.Err()
+					}
+				}
+				return statBytesReadAtCloser{
+					Reader: bytes.NewReader(cbzData),
+					info:   bookStat,
+				}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewScanner: %v", err)
+		}
+		mod, err := scanner.NewModule(sc, scanner.ModuleOptions{Workers: 1})
+		if err != nil {
+			t.Fatalf("NewModule: %v", err)
+		}
+		reg := module.NewRegistry()
+		if err := reg.Register(mod); err != nil {
+			t.Fatalf("reg.Register: %v", err)
+		}
+
+		rawRepo := postgres.NewJobRepository(db.Pool)
+		countingRepo := &countingCancelJobRepo{JobRepository: rawRepo}
+		runner := jobs.NewRunner(countingRepo, jobs.RunnerOptions{})
+		if err := runner.RegisterModuleKinds(reg); err != nil {
+			t.Fatalf("RegisterModuleKinds: %v", err)
+		}
+		if err := runner.RegisterModuleHandlers(reg); err != nil {
+			t.Fatalf("RegisterModuleHandlers: %v", err)
+		}
+		if _, err := runner.Recover(ctx); err != nil {
+			t.Fatalf("Recover: %v", err)
+		}
+		jobService := jobs.NewService(rawRepo, jobs.ServiceOptions{})
+
+		jobID, err := scanner.TriggerScan(ctx, jobService, lib.ID, scanner.TriggerScanOptions{})
+		if err != nil {
+			t.Fatalf("TriggerScan: %v", err)
+		}
+
+		runDone := make(chan error, 1)
+		runStart := time.Now()
+		go func() {
+			claimed, rErr := runner.ClaimAndRunNext(ctx, domain.JobKindScan)
+			if rErr == nil && !claimed {
+				rErr = errors.New("expected SCAN job to be claimed")
+			}
+			runDone <- rErr
+		}()
+
+		select {
+		case <-enteredMidWalk:
+		case rErr := <-runDone:
+			t.Fatalf("ClaimAndRunNext exited before mid-walk entry 25: err=%v openCalls=%d", rErr, openCalls.Load())
+		case <-time.After(10 * time.Second):
+			t.Fatalf("timed out waiting for mid-walk entry 25 (openCalls=%d)", openCalls.Load())
+		}
+
+		cancelAt := time.Now()
+		if _, err := jobService.CancelJob(ctx, adminPrincipal, jobID); err != nil {
+			t.Fatalf("CancelJob: %v", err)
+		}
+		releaseFn()
+
+		if err := <-runDone; err != nil {
+			t.Fatalf("ClaimAndRunNext err = %v", err)
+		}
+		stopLatency := time.Since(cancelAt)
+		runElapsed := time.Since(runStart)
+
+		gotJob, err := rawRepo.GetJobByID(ctx, jobID)
+		if err != nil || gotJob.State != domain.JobStateCancelled {
+			t.Fatalf("job = (%+v, %v), want CANCELLED", gotJob, err)
+		}
+		opened := openCalls.Load()
+		if opened >= totalEntries {
+			t.Fatalf("opened %d of %d entries after mid-walk cancel; expected early stop", opened, totalEntries)
+		}
+		if stopLatency > scanner.DefaultCancelCheckInterval+300*time.Millisecond {
+			t.Fatalf("stop latency after cancel = %s, want within one interval (%s)", stopLatency, scanner.DefaultCancelCheckInterval)
+		}
+		queries := countingRepo.cancelChecks.Load()
+		maxAllowed := int64(1+int(runElapsed/scanner.DefaultCancelCheckInterval)) + 1
+		if queries == 0 || queries > maxAllowed || queries >= 50 {
+			t.Fatalf("cancel queries during cancelled 1,000-entry walk = %d (elapsed=%s, maxAllowed=%d)",
+				queries, runElapsed, maxAllowed)
 		}
 	})
 }

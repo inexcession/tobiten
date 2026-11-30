@@ -1038,6 +1038,7 @@ func TestRunDaemonScanJob_CancelAtFileBoundary(t *testing.T) {
 			if cancelSnap.State != string(domain.JobStateRunning) || !cancelSnap.CancelRequested {
 				return fmt.Errorf("CancelJob snapshot = %+v, want RUNNING with cancel_requested=true", cancelSnap)
 			}
+			time.Sleep(scanner.DefaultCancelCheckInterval + 20*time.Millisecond)
 			close(releaseBlock)
 
 			got := waitDaemonJobState(serveCtx, t, jobRepo, cancelJobID, domain.JobStateCancelled)
@@ -1144,6 +1145,8 @@ func TestRunDaemonScanJob_CancelAtFileBoundary(t *testing.T) {
 						if svc != nil && jid != "" {
 							if _, cErr := svc.Jobs.CancelJob(txCtx, adminPrincipal, jid); cErr != nil {
 								t.Errorf("CancelJob after commit %d: %v", createCount, cErr)
+							} else {
+								time.Sleep(scanner.DefaultCancelCheckInterval + 20*time.Millisecond)
 							}
 						}
 					}
@@ -1236,10 +1239,13 @@ func TestRunDaemonScanJob_CancelAtFileBoundary(t *testing.T) {
 						}
 						if svc != nil && jid != "" {
 							snap, cErr := svc.Jobs.CancelJob(txCtx, adminPrincipal, jid)
-							if cErr != nil {
+							switch {
+							case cErr != nil:
 								t.Errorf("CancelJob during final write: %v", cErr)
-							} else if snap.State != string(domain.JobStateRunning) || !snap.CancelRequested {
+							case snap.State != string(domain.JobStateRunning) || !snap.CancelRequested:
 								t.Errorf("CancelJob snapshot = %+v, want RUNNING with cancel_requested=true", snap)
+							default:
+								time.Sleep(scanner.DefaultCancelCheckInterval + 20*time.Millisecond)
 							}
 						}
 					}
@@ -2393,6 +2399,7 @@ func TestDaemonScanTriggerJobsAndSSEEndToEnd(t *testing.T) {
 			return fmt.Errorf("cancel snapshot = %+v, want cancel_requested=true", cancelSnap)
 		}
 
+		time.Sleep(scanner.DefaultCancelCheckInterval + 20*time.Millisecond)
 		close(releaseLib2)
 
 		if err := creatorTracker.waitTerminal(jobID2, string(domain.EventJobCancelled)); err != nil {

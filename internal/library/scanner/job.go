@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/inexcession/tobiten/internal/app"
@@ -46,6 +47,77 @@ type DetailedJobTrigger interface {
 // Interrupted attempts count toward max_attempts on startup recovery, so 3 attempts allows
 // two restarts or crashes to recover cleanly before failing a third interrupted attempt.
 const DefaultScanMaxAttempts = domain.DefaultJobMaxAttempts
+
+// DefaultCancelCheckInterval is the default minimum interval between database
+// cancellation probes inside a running job handler.
+const DefaultCancelCheckInterval = 250 * time.Millisecond
+
+// ErrInvalidCancelCheckInterval reports a negative cancellation probe interval.
+var ErrInvalidCancelCheckInterval = errors.New("scanner: cancel check interval must be non-negative")
+
+// NewThrottledCancelProbe wraps checkCancelled so database-backed cancellation
+// probes run at most once per interval while still checking checkCtx on every call.
+// A non-positive interval selects DefaultCancelCheckInterval.
+func NewThrottledCancelProbe(
+	interval time.Duration,
+	checkCancelled func(context.Context) (bool, error),
+) func(context.Context) error {
+	return newThrottledCancelProbe(interval, time.Now, checkCancelled)
+}
+
+func newThrottledCancelProbe(
+	interval time.Duration,
+	nowFn func() time.Time,
+	checkCancelled func(context.Context) (bool, error),
+) func(context.Context) error {
+	if interval <= 0 {
+		interval = DefaultCancelCheckInterval
+	}
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	var (
+		mu        sync.Mutex
+		hasLast   bool
+		lastProbe time.Time
+		cancelled bool
+	)
+	return func(checkCtx context.Context) error {
+		if checkCtx != nil {
+			if err := checkCtx.Err(); err != nil {
+				return err
+			}
+		}
+		if checkCancelled == nil {
+			return nil
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if checkCtx != nil {
+			if err := checkCtx.Err(); err != nil {
+				return err
+			}
+		}
+		if cancelled {
+			return jobs.ErrJobCancelled
+		}
+		now := nowFn()
+		if hasLast && !now.Before(lastProbe) && now.Sub(lastProbe) < interval {
+			return nil
+		}
+		isCancelled, err := checkCancelled(checkCtx)
+		hasLast = true
+		lastProbe = nowFn()
+		if err != nil {
+			return err
+		}
+		if isCancelled {
+			cancelled = true
+			return jobs.ErrJobCancelled
+		}
+		return nil
+	}
+}
 
 // TriggerScanOptions configures an individual library scan job trigger.
 type TriggerScanOptions struct {
@@ -109,14 +181,19 @@ type ModuleOptions struct {
 	// Formats selects the container format registry used during scans.
 	// When nil, a default registry with cbz.Format() is created.
 	Formats *container.FormatRegistry
+
+	// CancelCheckInterval sets the minimum interval between database cancellation
+	// probes during a scan. Zero selects DefaultCancelCheckInterval.
+	CancelCheckInterval time.Duration
 }
 
 // Module wires the library Scanner as a compiled-in module declaring the durable SCAN
 // job kind, its CBZ container format, and its worker execution handler (ADR-0017, ADR-0018).
 type Module struct {
-	scanner *Scanner
-	workers int
-	formats *container.FormatRegistry
+	scanner             *Scanner
+	workers             int
+	formats             *container.FormatRegistry
+	cancelCheckInterval time.Duration
 }
 
 var (
@@ -134,6 +211,9 @@ func NewModule(sc *Scanner, opts ModuleOptions) (*Module, error) {
 	if opts.Workers < 0 {
 		return nil, ErrInvalidWorkerCount
 	}
+	if opts.CancelCheckInterval < 0 {
+		return nil, ErrInvalidCancelCheckInterval
+	}
 	formats := opts.Formats
 	if formats == nil {
 		formats = container.NewFormatRegistry()
@@ -142,9 +222,10 @@ func NewModule(sc *Scanner, opts ModuleOptions) (*Module, error) {
 		}
 	}
 	return &Module{
-		scanner: sc,
-		workers: opts.Workers,
-		formats: formats,
+		scanner:             sc,
+		workers:             opts.Workers,
+		formats:             formats,
+		cancelCheckInterval: opts.CancelCheckInterval,
 	}, nil
 }
 
@@ -211,16 +292,7 @@ func (m *Module) handleScanJob(ctx context.Context, exec *jobs.Execution) error 
 		OnProgress: func(scannedCount int64, currentPath string) {
 			exec.ReportProgress(ctx, scannedCount, currentPath)
 		},
-		CheckCancel: func(checkCtx context.Context) error {
-			cancelled, cancelErr := exec.CheckCancelled(checkCtx)
-			if cancelErr != nil {
-				return cancelErr
-			}
-			if cancelled {
-				return jobs.ErrJobCancelled
-			}
-			return nil
-		},
+		CheckCancel: NewThrottledCancelProbe(m.cancelCheckInterval, exec.CheckCancelled),
 	})
 	if err != nil {
 		if errors.Is(err, jobs.ErrJobCancelled) {

@@ -316,9 +316,38 @@ func (ds *daemonServices) startBackground(ctx context.Context) error {
 	return nil
 }
 
+const defaultDaemonShutdownGrace = 10 * time.Second
+
+var daemonShutdownGrace = defaultDaemonShutdownGrace
+
+func stopWithGrace(component string, grace time.Duration, stop func()) {
+	if stop == nil {
+		return
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		stop()
+	}()
+	if grace <= 0 {
+		<-done
+		return
+	}
+	timer := time.NewTimer(grace)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+		slog.Warn("daemon component did not stop within shutdown grace period; continuing cleanup",
+			slog.String("component", component),
+			slog.Duration("grace", grace),
+		)
+	}
+}
+
 func (ds *daemonServices) stopBackground() {
 	if ds != nil && ds.cover != nil {
-		ds.cover.Stop()
+		stopWithGrace("cover service", daemonShutdownGrace, ds.cover.Stop)
 	}
 }
 
@@ -488,7 +517,7 @@ type daemonWatchers struct {
 
 func (w *daemonWatchers) stopAndWait() {
 	if w != nil && w.mount != nil {
-		w.mount.Stop()
+		stopWithGrace("mount watcher", daemonShutdownGrace, w.mount.Stop)
 	}
 }
 
@@ -519,13 +548,13 @@ func (w *daemonWorkers) stopAndWait() {
 		return
 	}
 	if w.dispatcher != nil {
-		w.dispatcher.Stop()
+		stopWithGrace("event dispatcher", daemonShutdownGrace, w.dispatcher.Stop)
 	}
 	if w.delivery != nil {
-		w.delivery.Stop()
+		stopWithGrace("event delivery", daemonShutdownGrace, w.delivery.Stop)
 	}
 	if w.runner != nil {
-		w.runner.Stop()
+		stopWithGrace("job runner", daemonShutdownGrace, w.runner.Stop)
 	}
 }
 

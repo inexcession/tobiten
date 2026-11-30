@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -2233,4 +2234,316 @@ func TestRelocator_RollbackFailureStopsActivationRetryWithoutFilesystemProbes(t 
 	if got := probesAfterActivationTx.Load(); got != 0 {
 		t.Fatalf("filesystem probes after failed activation rollback = %d, want 0", got)
 	}
+}
+
+type countingCancelRelocateJobRepo struct {
+	storage.JobRepository
+	cancelChecks atomic.Int64
+}
+
+func (r *countingCancelRelocateJobRepo) IsCancelRequested(ctx context.Context, id string) (bool, error) {
+	r.cancelChecks.Add(1)
+	return r.JobRepository.IsCancelRequested(ctx, id)
+}
+
+type syntheticRelocateFileInfo struct {
+	name    string
+	size    int64
+	modTime time.Time
+	isDir   bool
+}
+
+func (f syntheticRelocateFileInfo) Name() string { return f.name }
+func (f syntheticRelocateFileInfo) Size() int64  { return f.size }
+func (f syntheticRelocateFileInfo) Mode() fs.FileMode {
+	if f.isDir {
+		return fs.ModeDir | 0o755
+	}
+	return 0o644
+}
+func (f syntheticRelocateFileInfo) ModTime() time.Time { return f.modTime }
+func (f syntheticRelocateFileInfo) IsDir() bool        { return f.isDir }
+func (f syntheticRelocateFileInfo) Sys() any           { return nil }
+
+type relocateBytesReadAtCloser struct {
+	*bytes.Reader
+	info os.FileInfo
+}
+
+func (b relocateBytesReadAtCloser) Close() error               { return nil }
+func (b relocateBytesReadAtCloser) Stat() (os.FileInfo, error) { return b.info, nil }
+
+func TestRelocateRoot_ThrottledCancelProbeBoundedQueriesAndStopWithinInterval(t *testing.T) {
+	t.Parallel()
+	db, transactor, svc, admin := setupConfigServiceTestDB(t, roots.ConfigServiceOptions{})
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	base := t.TempDir()
+	canonBase, err := paths.CanonicalPath(base)
+	if err != nil {
+		t.Fatalf("CanonicalPath: %v", err)
+	}
+	cbzData := buildTestCBZBytes(t, "ThrottleReloc", "Volume", "1", "page-reloc-throttle")
+	fp, err := scanner.PartialFingerprint(bytes.NewReader(cbzData), int64(len(cbzData)))
+	if err != nil {
+		t.Fatalf("PartialFingerprint: %v", err)
+	}
+	modTime := time.Unix(1700000200, 0).UTC()
+
+	seedManyAssets := func(t *testing.T, name string, count int) (domain.Library, domain.LibraryRoot, string) {
+		t.Helper()
+		caseDir := filepath.Join(canonBase, name)
+		oldRoot := filepath.Join(caseDir, "old")
+		newRoot := filepath.Join(caseDir, "new")
+		if err := os.MkdirAll(oldRoot, 0o755); err != nil {
+			t.Fatalf("MkdirAll oldRoot: %v", err)
+		}
+		if err := os.MkdirAll(newRoot, 0o755); err != nil {
+			t.Fatalf("MkdirAll newRoot: %v", err)
+		}
+		created, err := svc.CreateLibrary(ctx, admin, app.CreateLibraryRequest{
+			Name:  "Throttle Reloc " + name + "-" + domain.MustNewID(),
+			Mode:  domain.LibraryModeVirtual,
+			Roots: [][]byte{[]byte(oldRoot)},
+		})
+		if err != nil {
+			t.Fatalf("CreateLibrary: %v", err)
+		}
+		lib := created.Library
+		root := created.Roots[0]
+
+		if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
+			cw := tx.CatalogueWrites()
+			volTitle := "Throttle Volume"
+			vol := domain.Volume{
+				LibraryID: lib.ID,
+				Kind:      domain.VolumeKindVolume,
+				Title:     &volTitle,
+				PageCount: 1,
+				CreatedAt: modTime,
+				UpdatedAt: modTime,
+			}
+			if err := cw.CreateVolume(ctx, &vol); err != nil {
+				return err
+			}
+			for i := range count {
+				relBytes := []byte(fmt.Sprintf("Reloc/book-%04d.cbz", i))
+				relID := domain.NewPathIdentity(relBytes)
+				asset := domain.MediaAsset{
+					VolumeID:       vol.ID,
+					LibraryRootID:  root.ID,
+					RelPathBytes:   relBytes,
+					RelPathDisplay: relID.Display,
+					RelPathMatch:   relID.Match,
+					FileSize:       int64(len(cbzData)),
+					FileMtime:      &modTime,
+					Format:         domain.MediaFormatCBZ,
+					PageCount:      1,
+					Digests: []domain.AssetDigest{
+						{
+							Kind:       domain.DigestKindXXH364Partial,
+							Value:      fp,
+							IsCurrent:  true,
+							Reason:     domain.DigestReasonScan,
+							RecordedAt: modTime,
+						},
+					},
+					CreatedAt: modTime,
+					UpdatedAt: modTime,
+				}
+				if err := cw.CreateAsset(ctx, &asset); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("seed %d assets: %v", count, err)
+		}
+		return lib, root, newRoot
+	}
+
+	if admin != nil && admin.User.ID != "" {
+		if _, err := db.Exec(ctx, `
+			INSERT INTO users (id, username, created_at, updated_at)
+			VALUES ($1, $2, NOW(), NOW())
+			ON CONFLICT (id) DO NOTHING
+		`, admin.User.ID, admin.User.Username); err != nil {
+			t.Fatalf("ensure admin user: %v", err)
+		}
+	}
+
+	const totalAssets = 300
+	t.Run("bounded cancel queries across 300-asset relocation", func(t *testing.T) {
+		_, root, newRoot := seedManyAssets(t, "bounded", totalAssets)
+		jobID, err := svc.RelocateRoot(ctx, admin, app.RelocateRootRequest{
+			RootID: root.ID,
+			Path:   []byte(newRoot),
+		})
+		if err != nil {
+			t.Fatalf("RelocateRoot: %v", err)
+		}
+
+		targetInfo := syntheticRelocateFileInfo{name: filepath.Base(newRoot), modTime: modTime, isDir: true}
+		rel, err := roots.NewRelocator(transactor, roots.RelocatorOptions{
+			Stat: func(rawPath []byte) (os.FileInfo, error) {
+				if string(rawPath) == newRoot {
+					return targetInfo, nil
+				}
+				return syntheticRelocateFileInfo{
+					name:    filepath.Base(string(rawPath)),
+					size:    int64(len(cbzData)),
+					modTime: modTime,
+				}, nil
+			},
+			OpenDir: func([]byte) error { return nil },
+			Open: func(_ context.Context, rawPath []byte) (scanner.ReadAtCloser, error) {
+				return relocateBytesReadAtCloser{
+					Reader: bytes.NewReader(cbzData),
+					info: syntheticRelocateFileInfo{
+						name:    filepath.Base(string(rawPath)),
+						size:    int64(len(cbzData)),
+						modTime: modTime,
+					},
+				}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewRelocator: %v", err)
+		}
+
+		rawRepo := postgres.NewJobRepository(db.Pool)
+		countingRepo := &countingCancelRelocateJobRepo{JobRepository: rawRepo}
+		runner := newRootsRunner(t, countingRepo, rel)
+
+		start := time.Now()
+		if claimed, err := runner.ClaimAndRunNext(ctx, domain.JobKindRelocateRoot); err != nil || !claimed {
+			t.Fatalf("ClaimAndRunNext = (%v, %v)", claimed, err)
+		}
+		elapsed := time.Since(start)
+
+		got, err := rawRepo.GetJobByID(ctx, jobID)
+		if err != nil || got.State != domain.JobStateSucceeded {
+			t.Fatalf("job = (%+v, %v), want SUCCEEDED", got, err)
+		}
+		queries := countingRepo.cancelChecks.Load()
+		maxAllowed := int64(1+int(elapsed/scanner.DefaultCancelCheckInterval)) + 1
+		if queries == 0 || queries > maxAllowed || queries >= 50 {
+			t.Fatalf("cancel queries for %d-asset relocation = %d (elapsed=%s, maxAllowed=%d)",
+				totalAssets, queries, elapsed, maxAllowed)
+		}
+	})
+
+	t.Run("mid-verification cancel stops within one interval", func(t *testing.T) {
+		_, root, newRoot := seedManyAssets(t, "cancel", totalAssets)
+		jobID, err := svc.RelocateRoot(ctx, admin, app.RelocateRootRequest{
+			RootID: root.ID,
+			Path:   []byte(newRoot),
+		})
+		if err != nil {
+			t.Fatalf("RelocateRoot: %v", err)
+		}
+
+		var openCalls atomic.Int32
+		enteredMid := make(chan struct{})
+		releaseMid := make(chan struct{})
+		var midOnce, releaseOnce sync.Once
+		releaseFn := func() {
+			releaseOnce.Do(func() { close(releaseMid) })
+		}
+		t.Cleanup(releaseFn)
+
+		targetInfo := syntheticRelocateFileInfo{name: filepath.Base(newRoot), modTime: modTime, isDir: true}
+		rel, err := roots.NewRelocator(transactor, roots.RelocatorOptions{
+			Stat: func(rawPath []byte) (os.FileInfo, error) {
+				if string(rawPath) == newRoot {
+					return targetInfo, nil
+				}
+				return syntheticRelocateFileInfo{
+					name:    filepath.Base(string(rawPath)),
+					size:    int64(len(cbzData)),
+					modTime: modTime,
+				}, nil
+			},
+			OpenDir: func([]byte) error { return nil },
+			Open: func(openCtx context.Context, rawPath []byte) (scanner.ReadAtCloser, error) {
+				n := openCalls.Add(1)
+				if n == 20 {
+					midOnce.Do(func() { close(enteredMid) })
+					select {
+					case <-releaseMid:
+					case <-openCtx.Done():
+						return nil, openCtx.Err()
+					}
+				} else if n > 20 {
+					select {
+					case <-time.After(3 * time.Millisecond):
+					case <-openCtx.Done():
+						return nil, openCtx.Err()
+					}
+				}
+				return relocateBytesReadAtCloser{
+					Reader: bytes.NewReader(cbzData),
+					info: syntheticRelocateFileInfo{
+						name:    filepath.Base(string(rawPath)),
+						size:    int64(len(cbzData)),
+						modTime: modTime,
+					},
+				}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewRelocator: %v", err)
+		}
+
+		rawRepo := postgres.NewJobRepository(db.Pool)
+		countingRepo := &countingCancelRelocateJobRepo{JobRepository: rawRepo}
+		runner := newRootsRunner(t, countingRepo, rel)
+		jobSvc := jobs.NewService(rawRepo, jobs.ServiceOptions{})
+
+		runDone := make(chan error, 1)
+		runStart := time.Now()
+		go func() {
+			claimed, rErr := runner.ClaimAndRunNext(ctx, domain.JobKindRelocateRoot)
+			if rErr == nil && !claimed {
+				rErr = errors.New("expected RELOCATE_ROOT job to be claimed")
+			}
+			runDone <- rErr
+		}()
+
+		select {
+		case <-enteredMid:
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for relocation verify asset 20")
+		}
+
+		cancelAt := time.Now()
+		if _, err := jobSvc.CancelJob(ctx, admin, jobID); err != nil {
+			t.Fatalf("CancelJob: %v", err)
+		}
+		releaseFn()
+
+		if err := <-runDone; err != nil {
+			t.Fatalf("ClaimAndRunNext err = %v", err)
+		}
+		stopLatency := time.Since(cancelAt)
+		runElapsed := time.Since(runStart)
+
+		got, err := rawRepo.GetJobByID(ctx, jobID)
+		if err != nil || got.State != domain.JobStateCancelled {
+			t.Fatalf("job = (%+v, %v), want CANCELLED", got, err)
+		}
+		if opened := openCalls.Load(); opened >= totalAssets {
+			t.Fatalf("opened %d of %d assets after mid-verify cancel; expected early stop", opened, totalAssets)
+		}
+		if stopLatency > scanner.DefaultCancelCheckInterval+300*time.Millisecond {
+			t.Fatalf("stop latency after cancel = %s, want within one interval (%s)", stopLatency, scanner.DefaultCancelCheckInterval)
+		}
+		queries := countingRepo.cancelChecks.Load()
+		maxAllowed := int64(1+int(runElapsed/scanner.DefaultCancelCheckInterval)) + 1
+		if queries == 0 || queries > maxAllowed || queries >= 50 {
+			t.Fatalf("cancel queries during cancelled relocation = %d (elapsed=%s, maxAllowed=%d)",
+				queries, runElapsed, maxAllowed)
+		}
+	})
 }
