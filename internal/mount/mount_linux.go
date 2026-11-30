@@ -19,7 +19,7 @@ func statfsInfo(path string) (FilesystemInfo, error) {
 	}
 
 	info := FilesystemInfo{
-		DeviceID: strconv.FormatUint(uint64(st.Dev), 10),
+		DeviceID: strconv.FormatUint(st.Dev, 10),
 	}
 
 	magic := uint32(stat.Type)
