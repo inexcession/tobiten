@@ -2537,13 +2537,18 @@ func TestConfigService_NoFilesystemHookInsideConfigTransaction(t *testing.T) {
 	}
 }
 
+type rollbackFailJobRepo struct {
+	storage.JobRepository
+}
+
 type rollbackFailLibRepo struct {
 	storage.LibraryRepository
-	libID       string
-	rootID      string
-	mode        domain.LibraryMode
-	oldRootPath domain.PathIdentity
-	existing    func() []domain.LibraryRoot
+	libID          string
+	rootID         string
+	mode           domain.LibraryMode
+	oldRootPath    domain.PathIdentity
+	existing       func() []domain.LibraryRoot
+	listRootsCalls *atomic.Int32
 }
 
 func (r *rollbackFailLibRepo) LockConfiguration(context.Context) error { return nil }
@@ -2558,6 +2563,9 @@ func (r *rollbackFailLibRepo) GetLibraryRootByID(context.Context, string) (*doma
 	return &domain.LibraryRoot{ID: r.rootID, LibraryID: r.libID, Path: r.oldRootPath}, nil
 }
 func (r *rollbackFailLibRepo) ListAllLibraryRoots(context.Context) ([]domain.LibraryRoot, error) {
+	if r.listRootsCalls != nil {
+		r.listRootsCalls.Add(1)
+	}
 	if r.existing != nil {
 		return r.existing(), nil
 	}
@@ -2570,11 +2578,12 @@ func (r *rollbackFailLibRepo) ListLibraries(context.Context) ([]domain.Library, 
 type rollbackFailTx struct {
 	storage.Tx
 	libRepo *rollbackFailLibRepo
+	jobRepo storage.JobRepository
 	cwRepo  storage.CatalogueWriteRepository
 }
 
 func (t *rollbackFailTx) Libraries() storage.LibraryRepository { return t.libRepo }
-func (t *rollbackFailTx) Jobs() storage.JobRepository          { return nil }
+func (t *rollbackFailTx) Jobs() storage.JobRepository          { return t.jobRepo }
 func (t *rollbackFailTx) CatalogueWrites() storage.CatalogueWriteRepository {
 	return t.cwRepo
 }
@@ -2587,12 +2596,13 @@ type rollbackFailReadTx struct {
 func (t *rollbackFailReadTx) Libraries() storage.LibraryRepository { return t.libRepo }
 
 type rollbackFailTransactor struct {
-	rollbackErr error
-	txCalls     atomic.Int32
-	inTx        atomic.Bool
-	onEnterTx   func()
-	newLibRepo  func(inWriteTx bool) *rollbackFailLibRepo
-	cwRepo      storage.CatalogueWriteRepository
+	rollbackErr     error
+	txCalls         atomic.Int32
+	inTx            atomic.Bool
+	lastCallbackErr error
+	onEnterTx       func()
+	newLibRepo      func(inWriteTx bool) *rollbackFailLibRepo
+	cwRepo          storage.CatalogueWriteRepository
 }
 
 func (t *rollbackFailTransactor) WithTx(ctx context.Context, fn func(tx storage.Tx) error) error {
@@ -2605,8 +2615,13 @@ func (t *rollbackFailTransactor) WithReadCommittedTx(_ context.Context, fn func(
 		t.onEnterTx()
 	}
 	t.inTx.Store(true)
-	err := fn(&rollbackFailTx{libRepo: t.newLibRepo(true), cwRepo: t.cwRepo})
+	err := fn(&rollbackFailTx{
+		libRepo: t.newLibRepo(true),
+		jobRepo: &rollbackFailJobRepo{},
+		cwRepo:  t.cwRepo,
+	})
 	t.inTx.Store(false)
+	t.lastCallbackErr = err
 	if err != nil {
 		return errors.Join(err, t.rollbackErr)
 	}
@@ -2702,16 +2717,22 @@ func TestConfigService_RollbackFailureStopsRetryWithoutFilesystemProbes(t *testi
 		t.Run(tc.name, func(t *testing.T) {
 			var enteredTx atomic.Bool
 			var probesAfterTx atomic.Int32
+			var writeListRootsCalls atomic.Int32
 			ft := &rollbackFailTransactor{
 				rollbackErr: errRollback,
 				onEnterTx: func() {
 					enteredTx.Store(true)
 				},
 				newLibRepo: func(inWriteTx bool) *rollbackFailLibRepo {
+					var calls *atomic.Int32
+					if inWriteTx {
+						calls = &writeListRootsCalls
+					}
 					return &rollbackFailLibRepo{
-						libID:  "lib-1",
-						rootID: "root-1",
-						mode:   domain.LibraryModeManaged,
+						libID:          "lib-1",
+						rootID:         "root-1",
+						mode:           domain.LibraryModeManaged,
+						listRootsCalls: calls,
 						existing: func() []domain.LibraryRoot {
 							if !inWriteTx {
 								return nil
@@ -2740,6 +2761,12 @@ func TestConfigService_RollbackFailureStopsRetryWithoutFilesystemProbes(t *testi
 			callErr := tc.call(svc)
 			if !errors.Is(callErr, errRollback) {
 				t.Fatalf("%s err = %v, want errors.Is(errRollback)", tc.name, callErr)
+			}
+			if writeListRootsCalls.Load() != 1 {
+				t.Fatalf("%s writeListRootsCalls = %d, want 1", tc.name, writeListRootsCalls.Load())
+			}
+			if ft.lastCallbackErr == nil || ft.lastCallbackErr.Error() != "roots: overlap targets changed before configuration lock" {
+				t.Fatalf("%s callback err = %v, want changed-target sentinel error", tc.name, ft.lastCallbackErr)
 			}
 			if got := ft.txCalls.Load(); got != 1 {
 				t.Fatalf("%s txCalls = %d, want 1 (no retry after failed rollback)", tc.name, got)

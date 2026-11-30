@@ -2138,6 +2138,7 @@ func TestRelocator_RollbackFailureStopsActivationRetryWithoutFilesystemProbes(t 
 	errRollback := errors.New("simulated activation rollback failure")
 	var enteredActivationTx atomic.Bool
 	var probesAfterActivationTx atomic.Int32
+	var activationListRootsCalls atomic.Int32
 	var ft *rollbackFailTransactor
 	ft = &rollbackFailTransactor{
 		rollbackErr: errRollback,
@@ -2148,11 +2149,16 @@ func TestRelocator_RollbackFailureStopsActivationRetryWithoutFilesystemProbes(t 
 			}
 		},
 		newLibRepo: func(inWriteTx bool) *rollbackFailLibRepo {
+			var calls *atomic.Int32
+			if inWriteTx && ft.txCalls.Load() >= 2 {
+				calls = &activationListRootsCalls
+			}
 			return &rollbackFailLibRepo{
-				libID:       "lib-1",
-				rootID:      "root-1",
-				mode:        domain.LibraryModeVirtual,
-				oldRootPath: oldPathID,
+				libID:          "lib-1",
+				rootID:         "root-1",
+				mode:           domain.LibraryModeVirtual,
+				oldRootPath:    oldPathID,
+				listRootsCalls: calls,
 				existing: func() []domain.LibraryRoot {
 					// First WithReadCommittedTx is prepareVerificationSnapshot; second is activateRelocation.
 					if !inWriteTx || ft.txCalls.Load() < 2 {
@@ -2214,6 +2220,12 @@ func TestRelocator_RollbackFailureStopsActivationRetryWithoutFilesystemProbes(t 
 	}, nil)
 	if !errors.Is(execErr, errRollback) {
 		t.Fatalf("Execute err = %v, want errors.Is(errRollback)", execErr)
+	}
+	if activationListRootsCalls.Load() != 1 {
+		t.Fatalf("activationListRootsCalls = %d, want 1", activationListRootsCalls.Load())
+	}
+	if ft.lastCallbackErr == nil || ft.lastCallbackErr.Error() != "roots: overlap targets changed before configuration lock" {
+		t.Fatalf("callback err = %v, want changed-target sentinel error", ft.lastCallbackErr)
 	}
 	if got := ft.txCalls.Load(); got != 2 {
 		t.Fatalf("txCalls = %d, want 2 (1 snapshot tx + 1 activation tx, no retry after failed rollback)", got)
