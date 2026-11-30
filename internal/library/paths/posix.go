@@ -4,14 +4,35 @@ package paths
 import (
 	"bytes"
 	"errors"
-	"io"
 	"os"
+	"syscall"
 
 	"github.com/inexcession/tobiten/internal/domain"
 )
 
 // ErrInvalidRawPath is returned when a raw byte path is empty or contains a NUL byte.
 var ErrInvalidRawPath = errors.New("raw path must be non-empty and NUL-free")
+
+// JoinDirEntry joins an absolute directory byte path and a raw directory entry
+// name using the POSIX separator without validating name as a root-relative
+// path. It is intended for directory-walk and watch traversal over OS entries.
+func JoinDirEntry(absDir, name []byte) []byte {
+	dir := absDir
+	for len(dir) > 1 && dir[len(dir)-1] == '/' {
+		dir = dir[:len(dir)-1]
+	}
+	if len(dir) == 0 || (len(dir) == 1 && dir[0] == '/') {
+		joined := make([]byte, 0, 1+len(name))
+		joined = append(joined, '/')
+		joined = append(joined, name...)
+		return joined
+	}
+	joined := make([]byte, 0, len(dir)+1+len(name))
+	joined = append(joined, dir...)
+	joined = append(joined, '/')
+	joined = append(joined, name...)
+	return joined
+}
 
 // JoinRootRelative joins an absolute root byte path and a validated root-relative
 // byte path using the POSIX separator without UTF-8 conversion, Unicode normalization,
@@ -23,75 +44,15 @@ func JoinRootRelative(rootBytes, relBytes []byte) ([]byte, error) {
 	if err := domain.ValidateRelativePathBytes(relBytes); err != nil {
 		return nil, err
 	}
-
-	root := rootBytes
-	for len(root) > 1 && root[len(root)-1] == '/' {
-		root = root[:len(root)-1]
-	}
-
-	needSlash := root[len(root)-1] != '/'
-	extra := 0
-	if needSlash {
-		extra = 1
-	}
-
-	joined := make([]byte, 0, len(root)+extra+len(relBytes))
-	joined = append(joined, root...)
-	if needSlash {
-		joined = append(joined, '/')
-	}
-	joined = append(joined, relBytes...)
-	return joined, nil
+	return JoinDirEntry(rootBytes, relBytes), nil
 }
 
 // OpenRaw opens a file by its exact raw POSIX path bytes without UTF-8 validation
-// or Unicode normalization.
+// or Unicode normalization, using O_NONBLOCK so FIFOs and other special files never
+// block the opener.
 func OpenRaw(rawPath []byte) (*os.File, error) {
 	if len(rawPath) == 0 || bytes.IndexByte(rawPath, 0) >= 0 {
 		return nil, ErrInvalidRawPath
 	}
-	return os.Open(string(rawPath))
-}
-
-// OpenRootRelative joins rootBytes and relBytes and opens the target file using the
-// resulting raw POSIX bytes.
-func OpenRootRelative(rootBytes, relBytes []byte) (*os.File, error) {
-	joined, err := JoinRootRelative(rootBytes, relBytes)
-	if err != nil {
-		return nil, err
-	}
-	return os.Open(string(joined))
-}
-
-// ReadRootRelative joins rootBytes and relBytes and reads the target file's contents
-// using the resulting raw POSIX bytes.
-func ReadRootRelative(rootBytes, relBytes []byte) ([]byte, error) {
-	f, err := OpenRootRelative(rootBytes, relBytes)
-	if err != nil {
-		return nil, err
-	}
-	defer func() {
-		_ = f.Close()
-	}()
-	return io.ReadAll(f)
-}
-
-// StatRootRelative joins rootBytes and relBytes and returns os.Stat info using the
-// resulting raw POSIX bytes.
-func StatRootRelative(rootBytes, relBytes []byte) (os.FileInfo, error) {
-	joined, err := JoinRootRelative(rootBytes, relBytes)
-	if err != nil {
-		return nil, err
-	}
-	return os.Stat(string(joined))
-}
-
-// LstatRootRelative joins rootBytes and relBytes and returns os.Lstat info using the
-// resulting raw POSIX bytes.
-func LstatRootRelative(rootBytes, relBytes []byte) (os.FileInfo, error) {
-	joined, err := JoinRootRelative(rootBytes, relBytes)
-	if err != nil {
-		return nil, err
-	}
-	return os.Lstat(string(joined))
+	return os.OpenFile(string(rawPath), os.O_RDONLY|syscall.O_NONBLOCK, 0)
 }

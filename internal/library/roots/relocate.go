@@ -232,7 +232,7 @@ func NewRelocator(tx storage.Transactor, opts RelocatorOptions) (*Relocator, err
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			return openRawReadOnlyNonBlock(rawPath)
+			return paths.OpenRaw(rawPath)
 		}
 	}
 	customStat := opts.Stat != nil
@@ -578,7 +578,10 @@ func (r *Relocator) verifyAllAssets(
 		if err := observeRelocateCancel(ctx, checkCancel); err != nil {
 			return nil, err
 		}
-		absPath := joinAbsoluteBytes(snap.canonTarget, asset.RelPathBytes)
+		absPath, err := paths.JoinRootRelative(snap.canonTarget, asset.RelPathBytes)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %w", jobs.ErrPermanentFailure, err)
+		}
 		obs, err := r.verifyOneAsset(ctx, asset, absPath)
 		if err != nil {
 			return nil, err
@@ -889,15 +892,8 @@ func observeRelocateCancel(ctx context.Context, checkCancel func(context.Context
 	return nil
 }
 
-func openRawReadOnlyNonBlock(rawPath []byte) (*os.File, error) {
-	if len(rawPath) == 0 || bytes.IndexByte(rawPath, 0) >= 0 {
-		return nil, paths.ErrInvalidRawPath
-	}
-	return os.OpenFile(string(rawPath), os.O_RDONLY|syscall.O_NONBLOCK, 0)
-}
-
 func checkRawDirReadable(rawDir []byte) error {
-	f, err := openRawReadOnlyNonBlock(rawDir)
+	f, err := paths.OpenRaw(rawDir)
 	if err != nil {
 		return err
 	}
@@ -920,19 +916,4 @@ func checkRawDirReadable(rawDir []byte) error {
 
 func isAbsentPathError(err error) bool {
 	return errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)
-}
-
-func joinAbsoluteBytes(dir, rel []byte) []byte {
-	trimmed := bytes.TrimRight(dir, "/")
-	if len(trimmed) == 0 {
-		out := make([]byte, 1+len(rel))
-		out[0] = '/'
-		copy(out[1:], rel)
-		return out
-	}
-	out := make([]byte, len(trimmed)+1+len(rel))
-	copy(out, trimmed)
-	out[len(trimmed)] = '/'
-	copy(out[len(trimmed)+1:], rel)
-	return out
 }

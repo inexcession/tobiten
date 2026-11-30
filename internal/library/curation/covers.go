@@ -5,7 +5,6 @@ package curation
 
 import (
 	"archive/zip"
-	"bytes"
 	"compress/flate"
 	"container/list"
 	"context"
@@ -22,7 +21,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/inexcession/tobiten/internal/app"
@@ -414,10 +412,7 @@ func defaultOpenRawArchive(ctx context.Context, rawPath []byte) (ReadAtCloser, e
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if len(rawPath) == 0 || bytes.IndexByte(rawPath, 0) >= 0 {
-		return nil, paths.ErrInvalidRawPath
-	}
-	return os.OpenFile(string(rawPath), os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	return paths.OpenRaw(rawPath)
 }
 
 // WaitTimeout returns the configured default caller wait timeout.

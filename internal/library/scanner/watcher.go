@@ -13,6 +13,7 @@ import (
 
 	"github.com/inexcession/tobiten/internal/app"
 	"github.com/inexcession/tobiten/internal/domain"
+	"github.com/inexcession/tobiten/internal/library/paths"
 	"github.com/inexcession/tobiten/internal/logging"
 	"github.com/inexcession/tobiten/internal/mount"
 )
@@ -1245,7 +1246,7 @@ func (w *Watcher) visitSnapshotEntry(
 	nextUnreadable map[string]struct{},
 ) error {
 	nameBytes := []byte(de.Name())
-	absBytes := joinAbsoluteBytes(absDir, nameBytes)
+	absBytes := paths.JoinDirEntry(absDir, nameBytes)
 	entryType := de.Type()
 
 	if isRoot && bytes.Equal(nameBytes, []byte(RootMarkerFilename)) {

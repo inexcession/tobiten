@@ -1688,3 +1688,115 @@ func TestRelocateRoot_ReservedPathsRejectedDuringVerificationAndActivation(t *te
 		assertRelocateFixturePreserved(ctx, t, db, fix, []byte(newSibling))
 	})
 }
+
+func TestRelocateRoot_RejectsEscapingRelativeAssetPathWithoutCallingOpen(t *testing.T) {
+	t.Parallel()
+	db, transactor, svc, admin := setupConfigServiceTestDB(t, roots.ConfigServiceOptions{})
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	if admin != nil && admin.User.ID != "" {
+		if _, err := db.Exec(ctx, `
+			INSERT INTO users (id, username, created_at, updated_at)
+			VALUES ($1, $2, NOW(), NOW())
+			ON CONFLICT (id) DO NOTHING
+		`, admin.User.ID, admin.User.Username); err != nil {
+			t.Fatalf("ensure admin user: %v", err)
+		}
+	}
+
+	base := t.TempDir()
+	canonBase, err := paths.CanonicalPath(base)
+	if err != nil {
+		t.Fatalf("CanonicalPath: %v", err)
+	}
+
+	jobRepo := postgres.NewJobRepository(db.Pool)
+	jobSvc := jobs.NewService(jobRepo, jobs.ServiceOptions{})
+	sc, err := scanner.NewScanner(transactor, scanner.Options{})
+	if err != nil {
+		t.Fatalf("NewScanner: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name       string
+		badRelPath []byte
+	}{
+		{name: "leading_parent_segment", badRelPath: []byte("../escape.cbz")},
+		{name: "nested_parent_segment", badRelPath: []byte("sub/../escape.cbz")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			caseBase := filepath.Join(canonBase, tc.name+"-"+domain.MustNewID())
+			oldRoot := filepath.Join(caseBase, "old-root")
+			newRoot := filepath.Join(caseBase, "new-root")
+			cbzData := buildTestCBZBytes(t, "Reloc", "Escape", "1", "page-escape-001")
+			writeRelocateTestFile(t, filepath.Join(oldRoot, "Reloc/v01.cbz"), cbzData)
+			// Place a matching file at the escaped target outside newRoot and create sub/
+			// so unvalidated joining would resolve and read an external file.
+			writeRelocateTestFile(t, filepath.Join(caseBase, "escape.cbz"), cbzData)
+			if err := os.MkdirAll(filepath.Join(newRoot, "sub"), 0o755); err != nil {
+				t.Fatalf("MkdirAll(newRoot/sub): %v", err)
+			}
+
+			created, err := svc.CreateLibrary(ctx, admin, app.CreateLibraryRequest{
+				Name:  "Reloc Escape " + domain.MustNewID(),
+				Mode:  domain.LibraryModeVirtual,
+				Roots: [][]byte{[]byte(oldRoot)},
+			})
+			if err != nil {
+				t.Fatalf("CreateLibrary: %v", err)
+			}
+			lib := created.Library
+			root := created.Roots[0]
+
+			if res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{}); err != nil || !res.Complete || res.IndexedCount != 1 {
+				t.Fatalf("ScanLibrary = (%+v, %v), want Complete IndexedCount=1", res, err)
+			}
+
+			assets, err := postgres.NewCatalogueWriteRepository(db.Pool).ListAssetsByRoot(ctx, root.ID)
+			if err != nil || len(assets) != 1 {
+				t.Fatalf("ListAssetsByRoot = (%d, %v), want 1 asset", len(assets), err)
+			}
+			if _, err := db.Exec(ctx, `UPDATE media_assets SET rel_path_bytes = $1 WHERE id = $2`, tc.badRelPath, assets[0].ID); err != nil {
+				t.Fatalf("corrupt media_assets.rel_path_bytes: %v", err)
+			}
+
+			jobID, err := roots.TriggerRelocateRoot(ctx, jobSvc, lib.ID, root.ID, []byte(newRoot), roots.TriggerRelocateOptions{})
+			if err != nil {
+				t.Fatalf("TriggerRelocateRoot: %v", err)
+			}
+
+			var openCalls atomic.Int32
+			rel, err := roots.NewRelocator(transactor, roots.RelocatorOptions{
+				Open: func(_ context.Context, _ []byte) (scanner.ReadAtCloser, error) {
+					openCalls.Add(1)
+					return nil, errors.New("unexpected Open call")
+				},
+			})
+			if err != nil {
+				t.Fatalf("NewRelocator: %v", err)
+			}
+
+			runner := newRootsRunner(t, jobRepo, rel)
+			if claimed, err := runner.ClaimAndRunNext(ctx, domain.JobKindRelocateRoot); err != nil || !claimed {
+				t.Fatalf("ClaimAndRunNext = (%v, %v)", claimed, err)
+			}
+
+			if gotCalls := openCalls.Load(); gotCalls != 0 {
+				t.Fatalf("Open called %d times, want 0", gotCalls)
+			}
+			got, err := jobRepo.GetJobByID(ctx, jobID)
+			if err != nil || got.State != domain.JobStateFailed {
+				t.Fatalf("job = (%+v, %v), want FAILED", got, err)
+			}
+			if got.LastError == nil || !bytes.Contains([]byte(*got.LastError), []byte(domain.ErrInvalidAssetPath.Error())) {
+				t.Fatalf("job LastError = %v, want substring %q", got.LastError, domain.ErrInvalidAssetPath.Error())
+			}
+
+			rootsList, err := postgres.NewLibraryRepository(db.Pool).ListLibraryRoots(ctx, lib.ID)
+			if err != nil || len(rootsList) != 1 || !bytes.Equal(rootsList[0].Path.Bytes, []byte(oldRoot)) {
+				t.Fatalf("roots = (%+v, %v), want preserved oldRoot %q", rootsList, err, oldRoot)
+			}
+		})
+	}
+}

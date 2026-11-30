@@ -15,6 +15,7 @@ import (
 
 	"github.com/fsnotify/fsnotify"
 	"github.com/inexcession/tobiten/internal/domain"
+	"github.com/inexcession/tobiten/internal/library/paths"
 	"github.com/inexcession/tobiten/internal/logging"
 )
 
@@ -441,7 +442,7 @@ func (f *fsnotifyOSWatcher) visitInitialEntry(
 		return nil
 	}
 
-	absChild := joinAbsoluteBytes(absDir, nameBytes)
+	absChild := paths.JoinDirEntry(absDir, nameBytes)
 	info, err := f.resolveDirEntryInfo(absChild, de, needsFollow)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -836,7 +837,7 @@ func (f *fsnotifyOSWatcher) visitRuntimeDirEntry(
 		}
 	}
 
-	absChild := joinAbsoluteBytes(absDir, nameBytes)
+	absChild := paths.JoinDirEntry(absDir, nameBytes)
 	info, err := f.resolveDirEntryInfo(absChild, de, needsFollow)
 	if err != nil {
 		if isTransientDisappearance(err) || (needsFollow && classifyStatError(err) != SkipReasonUnreadable) {

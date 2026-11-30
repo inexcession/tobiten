@@ -3,11 +3,13 @@ package paths
 import (
 	"bytes"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/inexcession/tobiten/internal/domain"
 )
@@ -83,12 +85,6 @@ func TestJoinRootRelative_ValidationAndPreservation(t *testing.T) {
 		if _, err := JoinRootRelative(root, rel); !errors.Is(err, domain.ErrInvalidAssetPath) {
 			t.Errorf("JoinRootRelative(%q, %q) expected ErrInvalidAssetPath, got %v", root, rel, err)
 		}
-		if _, err := OpenRootRelative(root, rel); !errors.Is(err, domain.ErrInvalidAssetPath) {
-			t.Errorf("OpenRootRelative(%q, %q) expected ErrInvalidAssetPath, got %v", root, rel, err)
-		}
-		if _, err := ReadRootRelative(root, rel); !errors.Is(err, domain.ErrInvalidAssetPath) {
-			t.Errorf("ReadRootRelative(%q, %q) expected ErrInvalidAssetPath, got %v", root, rel, err)
-		}
 	}
 
 	badRoots := [][]byte{
@@ -108,6 +104,85 @@ func TestJoinRootRelative_ValidationAndPreservation(t *testing.T) {
 	}
 	if _, err := OpenRaw([]byte("/tmp/\x00bad")); !errors.Is(err, ErrInvalidRawPath) {
 		t.Errorf("OpenRaw(nul) expected ErrInvalidRawPath, got %v", err)
+	}
+}
+
+func TestJoinDirEntry_RawJoining(t *testing.T) {
+	cases := []struct {
+		name string
+		dir  []byte
+		ent  []byte
+		want []byte
+	}{
+		{
+			name: "root slash",
+			dir:  []byte("/"),
+			ent:  []byte("v01.cbz"),
+			want: []byte("/v01.cbz"),
+		},
+		{
+			name: "nested dir",
+			dir:  []byte("/library/root"),
+			ent:  []byte("Series"),
+			want: []byte("/library/root/Series"),
+		},
+		{
+			name: "trailing slashes trimmed",
+			dir:  []byte("/library/root///"),
+			ent:  []byte("Series"),
+			want: []byte("/library/root/Series"),
+		},
+		{
+			name: "unvalidated raw bytes preserved",
+			dir:  []byte("/library/root"),
+			ent:  []byte{0xff, 0xfe, '.', 'c', 'b', 'z'},
+			want: append([]byte("/library/root/"), []byte{0xff, 0xfe, '.', 'c', 'b', 'z'}...),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := JoinDirEntry(tc.dir, tc.ent)
+			if !bytes.Equal(got, tc.want) {
+				t.Fatalf("JoinDirEntry(%q, %q) = %x (%q), want %x (%q)", tc.dir, tc.ent, got, got, tc.want, tc.want)
+			}
+		})
+	}
+}
+
+func TestOpenRaw_FIFODoesNotBlock(t *testing.T) {
+	fifoPath := filepath.Join(t.TempDir(), "pipe.cbz")
+	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatalf("Mkfifo: %v", err)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		f, err := OpenRaw([]byte(fifoPath))
+		if err != nil {
+			done <- err
+			return
+		}
+		info, statErr := f.Stat()
+		_ = f.Close()
+		if statErr != nil {
+			done <- statErr
+			return
+		}
+		if info.Mode()&os.ModeNamedPipe == 0 {
+			done <- errors.New("expected named pipe file mode")
+			return
+		}
+		done <- nil
+	}()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("OpenRaw(fifo) failed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("OpenRaw(fifo) blocked without O_NONBLOCK")
 	}
 }
 
@@ -218,42 +293,31 @@ func writeFixtureFile(t *testing.T, root, rel, content []byte) {
 func assertReadAndOpen(t *testing.T, root, rel, want []byte) {
 	t.Helper()
 
-	info, err := StatRootRelative(root, rel)
+	joined, err := JoinRootRelative(root, rel)
 	if err != nil {
-		t.Fatalf("StatRootRelative(%x) failed: %v", rel, err)
-	}
-	if info.Size() != int64(len(want)) {
-		t.Fatalf("StatRootRelative size = %d, want %d", info.Size(), len(want))
+		t.Fatalf("JoinRootRelative failed: %v", err)
 	}
 
-	linfo, err := LstatRootRelative(root, rel)
+	rawFile, err := OpenRaw(joined)
 	if err != nil {
-		t.Fatalf("LstatRootRelative(%x) failed: %v", rel, err)
-	}
-	if linfo.Size() != int64(len(want)) {
-		t.Fatalf("LstatRootRelative size = %d, want %d", linfo.Size(), len(want))
-	}
-
-	gotRead, err := ReadRootRelative(root, rel)
-	if err != nil {
-		t.Fatalf("ReadRootRelative(%x) failed: %v", rel, err)
-	}
-	if !bytes.Equal(gotRead, want) {
-		t.Fatalf("ReadRootRelative got %q, want %q", gotRead, want)
-	}
-
-	f, err := OpenRootRelative(root, rel)
-	if err != nil {
-		t.Fatalf("OpenRootRelative(%x) failed: %v", rel, err)
+		t.Fatalf("OpenRaw(%x) failed: %v", joined, err)
 	}
 	defer func() {
-		if closeErr := f.Close(); closeErr != nil {
+		if closeErr := rawFile.Close(); closeErr != nil {
 			t.Errorf("Close failed: %v", closeErr)
 		}
 	}()
 
+	info, err := rawFile.Stat()
+	if err != nil {
+		t.Fatalf("Stat(%x) failed: %v", joined, err)
+	}
+	if info.Size() != int64(len(want)) {
+		t.Fatalf("Stat size = %d, want %d", info.Size(), len(want))
+	}
+
 	buf := make([]byte, len(want))
-	n, err := f.ReadAt(buf, 0)
+	n, err := rawFile.ReadAt(buf, 0)
 	if err != nil {
 		t.Fatalf("ReadAt failed: %v", err)
 	}
@@ -261,15 +325,13 @@ func assertReadAndOpen(t *testing.T, root, rel, want []byte) {
 		t.Fatalf("ReadAt got (%d, %q), want (%d, %q)", n, buf, len(want), want)
 	}
 
-	joined, err := JoinRootRelative(root, rel)
+	gotRead, err := io.ReadAll(rawFile)
 	if err != nil {
-		t.Fatalf("JoinRootRelative failed: %v", err)
+		t.Fatalf("ReadAll(%x) failed: %v", joined, err)
 	}
-	rawFile, err := OpenRaw(joined)
-	if err != nil {
-		t.Fatalf("OpenRaw(%x) failed: %v", joined, err)
+	if !bytes.Equal(gotRead, want) {
+		t.Fatalf("ReadAll got %q, want %q", gotRead, want)
 	}
-	_ = rawFile.Close()
 }
 
 func assertDirHasExactEntry(t *testing.T, dirBytes, wantName []byte) {

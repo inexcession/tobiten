@@ -352,7 +352,7 @@ func newWalkRuntime(rootBytes []byte, opts WalkOptions) (*walkRuntime, error) {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			return openRawReadOnlyNonBlock(rawPath)
+			return paths.OpenRaw(rawPath)
 		}
 	}
 
@@ -366,13 +366,6 @@ func newWalkRuntime(rootBytes []byte, opts WalkOptions) (*walkRuntime, error) {
 		open:          openFn,
 		knownPrefixes: buildKnownPrefixes(opts.Known, opts.KnownPaths),
 	}, nil
-}
-
-func openRawReadOnlyNonBlock(rawPath []byte) (*os.File, error) {
-	if len(rawPath) == 0 || bytes.IndexByte(rawPath, 0) >= 0 {
-		return nil, paths.ErrInvalidRawPath
-	}
-	return os.OpenFile(string(rawPath), os.O_RDONLY|syscall.O_NONBLOCK, 0)
 }
 
 func trimTrailingSlashes(raw []byte) []byte {
@@ -532,7 +525,7 @@ func (rt *walkRuntime) visitEntry(
 	if err != nil {
 		return err
 	}
-	absBytes := joinAbsoluteBytes(absDir, nameBytes)
+	absBytes := paths.JoinDirEntry(absDir, nameBytes)
 
 	entryType := de.Type()
 	isDirHint := entryType.IsDir()
@@ -959,20 +952,6 @@ func joinRelativeBytes(relDir, name []byte) []byte {
 	}
 	out := make([]byte, 0, len(relDir)+1+len(name))
 	out = append(out, relDir...)
-	out = append(out, '/')
-	out = append(out, name...)
-	return out
-}
-
-func joinAbsoluteBytes(absDir, name []byte) []byte {
-	if len(absDir) == 1 && absDir[0] == '/' {
-		out := make([]byte, 0, 1+len(name))
-		out = append(out, '/')
-		out = append(out, name...)
-		return out
-	}
-	out := make([]byte, 0, len(absDir)+1+len(name))
-	out = append(out, absDir...)
 	out = append(out, '/')
 	out = append(out, name...)
 	return out

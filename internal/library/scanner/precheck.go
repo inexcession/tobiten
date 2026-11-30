@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/inexcession/tobiten/internal/domain"
+	"github.com/inexcession/tobiten/internal/library/paths"
 	"github.com/inexcession/tobiten/internal/storage"
 )
 
@@ -391,7 +392,7 @@ func newRootProbeHooks(opts PreCheckOptions) rootProbeHooks {
 }
 
 func openRawDirStream(rawDir []byte) (DirStream, error) {
-	f, err := openRawReadOnlyNonBlock(rawDir)
+	f, err := paths.OpenRaw(rawDir)
 	if err != nil {
 		return nil, err
 	}
@@ -577,7 +578,7 @@ func checkDirEntryForFile(
 	if len(nameBytes) == 0 || bytes.Equal(nameBytes, []byte(".")) || bytes.Equal(nameBytes, []byte("..")) {
 		return false, nil
 	}
-	absChild := joinAbsoluteBytes(absDir, nameBytes)
+	absChild := paths.JoinDirEntry(absDir, nameBytes)
 	entryType := de.Type()
 
 	if isRoot && bytes.Equal(nameBytes, []byte(RootMarkerFilename)) {
