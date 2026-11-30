@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1928,5 +1930,284 @@ func TestConfigService_ReservedPathsAndRelativePaths(t *testing.T) {
 		Path:   []byte(filepath.Join(cacheParent, "cache2")),
 	}); err != nil {
 		t.Fatalf("RelocateRoot(cache2 sibling) = %v", err)
+	}
+}
+
+type observedTransactor struct {
+	inner        *postgres.Transactor
+	inAnyTx      atomic.Int32
+	inConfigLock atomic.Int32
+}
+
+func (o *observedTransactor) WithTx(ctx context.Context, fn func(tx storage.Tx) error) error {
+	o.inAnyTx.Add(1)
+	defer o.inAnyTx.Add(-1)
+	return o.inner.WithTx(ctx, func(tx storage.Tx) error {
+		return o.wrapTx(tx, fn)
+	})
+}
+
+func (o *observedTransactor) WithReadCommittedTx(ctx context.Context, fn func(tx storage.Tx) error) error {
+	o.inAnyTx.Add(1)
+	defer o.inAnyTx.Add(-1)
+	return o.inner.WithReadCommittedTx(ctx, func(tx storage.Tx) error {
+		return o.wrapTx(tx, fn)
+	})
+}
+
+func (o *observedTransactor) WithRepeatableReadTx(ctx context.Context, fn func(tx storage.ReadTx) error) error {
+	o.inAnyTx.Add(1)
+	defer o.inAnyTx.Add(-1)
+	return o.inner.WithRepeatableReadTx(ctx, fn)
+}
+
+func (o *observedTransactor) wrapTx(tx storage.Tx, fn func(tx storage.Tx) error) error {
+	locked := false
+	defer func() {
+		if locked {
+			o.inConfigLock.Add(-1)
+		}
+	}()
+	return fn(&observedTx{
+		Tx: tx,
+		onLockConfig: func() {
+			if !locked {
+				locked = true
+				o.inConfigLock.Add(1)
+			}
+		},
+	})
+}
+
+type observedTx struct {
+	storage.Tx
+	onLockConfig func()
+}
+
+func (t *observedTx) Libraries() storage.LibraryRepository {
+	return &observedLibRepo{
+		LibraryRepository: t.Tx.Libraries(),
+		onLockConfig:      t.onLockConfig,
+	}
+}
+
+type observedLibRepo struct {
+	storage.LibraryRepository
+	onLockConfig func()
+}
+
+func (r *observedLibRepo) LockConfiguration(ctx context.Context) error {
+	if err := r.LibraryRepository.LockConfiguration(ctx); err != nil {
+		return err
+	}
+	r.onLockConfig()
+	return nil
+}
+
+func (r *observedLibRepo) TryLockConfiguration(ctx context.Context) (bool, error) {
+	acquired, err := r.LibraryRepository.TryLockConfiguration(ctx)
+	if err != nil || !acquired {
+		return acquired, err
+	}
+	r.onLockConfig()
+	return true, nil
+}
+
+func TestConfigService_FailingLstatOnOtherLibraryRoot(t *testing.T) {
+	t.Parallel()
+	db, transactor, setupSvc, admin := setupConfigServiceTestDB(t, roots.ConfigServiceOptions{})
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	if err := postgres.NewUserRepository(db.Pool).CreateUser(ctx, &domain.User{
+		ID:       admin.User.ID,
+		Username: admin.User.Username,
+	}); err != nil {
+		t.Fatalf("CreateUser(admin): %v", err)
+	}
+
+	base := t.TempDir()
+	canonBase, err := paths.CanonicalPath(base)
+	if err != nil {
+		t.Fatalf("CanonicalPath: %v", err)
+	}
+	otherRoot := filepath.Join(canonBase, "other-root")
+	otherIntake := filepath.Join(canonBase, "other-intake")
+	targetOld := filepath.Join(canonBase, "target-old")
+	addGood := filepath.Join(canonBase, "target-add-good")
+	relocGood := filepath.Join(canonBase, "target-reloc-good")
+	for _, d := range []string{otherRoot, otherIntake, targetOld, addGood, relocGood} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("MkdirAll(%q): %v", d, err)
+		}
+	}
+
+	if _, err := setupSvc.CreateLibrary(ctx, admin, app.CreateLibraryRequest{
+		Name:       "Unreadable Other Lib",
+		Mode:       domain.LibraryModeManaged,
+		IntakePath: []byte(otherIntake),
+		Roots:      [][]byte{[]byte(otherRoot)},
+	}); err != nil {
+		t.Fatalf("CreateLibrary(other): %v", err)
+	}
+	targetLib, err := setupSvc.CreateLibrary(ctx, admin, app.CreateLibraryRequest{
+		Name:  "Target Lib",
+		Roots: [][]byte{[]byte(targetOld)},
+	})
+	if err != nil {
+		t.Fatalf("CreateLibrary(target): %v", err)
+	}
+
+	var failedOtherLstat atomic.Int32
+	svc, err := roots.NewConfigService(transactor, roots.ConfigServiceOptions{
+		Lstat: func(rawPath []byte) (os.FileInfo, error) {
+			if string(rawPath) == otherRoot || string(rawPath) == otherIntake {
+				failedOtherLstat.Add(1)
+				return nil, syscall.EIO
+			}
+			return os.Lstat(string(rawPath))
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewConfigService(Lstat): %v", err)
+	}
+
+	// Non-overlapping AddRoot succeeds despite failing Lstat on another library's root.
+	added, err := svc.AddRoot(ctx, admin, app.AddLibraryRootRequest{
+		LibraryID: targetLib.Library.ID,
+		Path:      []byte(addGood),
+	})
+	if err != nil {
+		t.Fatalf("AddRoot(non-overlapping) = %v, want nil", err)
+	}
+	if string(added.Path.Bytes) != addGood {
+		t.Fatalf("added root path = %q, want %q", added.Path.Bytes, addGood)
+	}
+	if failedOtherLstat.Load() == 0 {
+		t.Fatal("expected Lstat hook to be exercised on other library paths")
+	}
+
+	// Lexically overlapping paths still conflict in AddRoot and RelocateRoot.
+	for _, conflictPath := range [][]byte{
+		[]byte(otherRoot),
+		[]byte(filepath.Join(otherRoot, "sub")),
+		[]byte(canonBase),
+		[]byte(filepath.Join(otherIntake, "drop")),
+	} {
+		if _, err := svc.AddRoot(ctx, admin, app.AddLibraryRootRequest{
+			LibraryID: targetLib.Library.ID,
+			Path:      conflictPath,
+		}); !errors.Is(err, app.ErrConflict) || !errors.Is(err, roots.ErrPathOverlap) {
+			t.Fatalf("AddRoot(%q) = %v, want ErrConflict + ErrPathOverlap", conflictPath, err)
+		}
+		if _, err := svc.RelocateRoot(ctx, admin, app.RelocateRootRequest{
+			RootID: targetLib.Roots[0].ID,
+			Path:   conflictPath,
+		}); !errors.Is(err, app.ErrConflict) || !errors.Is(err, roots.ErrPathOverlap) {
+			t.Fatalf("RelocateRoot(%q) = %v, want ErrConflict + ErrPathOverlap", conflictPath, err)
+		}
+	}
+
+	// Non-overlapping RelocateRoot enqueue succeeds despite failing Lstat on another library's root.
+	jobID, err := svc.RelocateRoot(ctx, admin, app.RelocateRootRequest{
+		RootID: targetLib.Roots[0].ID,
+		Path:   []byte(relocGood),
+	})
+	if err != nil || jobID == "" {
+		t.Fatalf("RelocateRoot(non-overlapping) = (%q, %v), want valid jobID and nil error", jobID, err)
+	}
+}
+
+func TestConfigService_NoFilesystemHookInsideConfigTransaction(t *testing.T) {
+	t.Parallel()
+	db, transactor, _, admin := setupConfigServiceTestDB(t, roots.ConfigServiceOptions{})
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	if err := postgres.NewUserRepository(db.Pool).CreateUser(ctx, &domain.User{
+		ID:       admin.User.ID,
+		Username: admin.User.Username,
+	}); err != nil {
+		t.Fatalf("CreateUser(admin): %v", err)
+	}
+
+	base := t.TempDir()
+	canonBase, err := paths.CanonicalPath(base)
+	if err != nil {
+		t.Fatalf("CanonicalPath: %v", err)
+	}
+	dirA := filepath.Join(canonBase, "dir-a")
+	dirB := filepath.Join(canonBase, "dir-b")
+	dirIntake1 := filepath.Join(canonBase, "intake-1")
+	dirIntake2 := filepath.Join(canonBase, "intake-2")
+	dirReloc := filepath.Join(canonBase, "dir-reloc")
+	for _, d := range []string{dirA, dirB, dirIntake1, dirIntake2, dirReloc} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("MkdirAll(%q): %v", d, err)
+		}
+	}
+	aliasA := filepath.Join(canonBase, "alias-a")
+	if err := os.Symlink(dirA, aliasA); err != nil {
+		t.Fatalf("Symlink(aliasA): %v", err)
+	}
+
+	obsTx := &observedTransactor{inner: transactor}
+	var lstatCalls, inTxViolations, inLockViolations atomic.Int32
+	svc, err := roots.NewConfigService(obsTx, roots.ConfigServiceOptions{
+		Lstat: func(rawPath []byte) (os.FileInfo, error) {
+			lstatCalls.Add(1)
+			if obsTx.inAnyTx.Load() > 0 {
+				inTxViolations.Add(1)
+			}
+			if obsTx.inConfigLock.Load() > 0 {
+				inLockViolations.Add(1)
+			}
+			return os.Lstat(string(rawPath))
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewConfigService: %v", err)
+	}
+
+	created, err := svc.CreateLibrary(ctx, admin, app.CreateLibraryRequest{
+		Name:       "Observed Managed Lib",
+		Mode:       domain.LibraryModeManaged,
+		IntakePath: []byte(dirIntake1),
+		Roots:      [][]byte{[]byte(dirA)},
+	})
+	if err != nil {
+		t.Fatalf("CreateLibrary: %v", err)
+	}
+	if _, err := svc.AddRoot(ctx, admin, app.AddLibraryRootRequest{
+		LibraryID: created.Library.ID,
+		Path:      []byte(dirB),
+	}); err != nil {
+		t.Fatalf("AddRoot: %v", err)
+	}
+	if _, err := svc.AddRoot(ctx, admin, app.AddLibraryRootRequest{
+		LibraryID: created.Library.ID,
+		Path:      []byte(filepath.Join(aliasA, "nested")),
+	}); !errors.Is(err, app.ErrConflict) || !errors.Is(err, roots.ErrPathOverlap) {
+		t.Fatalf("AddRoot(alias overlap) = %v, want ErrConflict + ErrPathOverlap", err)
+	}
+	if _, err := svc.SetManagedIntakePath(ctx, admin, app.SetManagedIntakePathRequest{
+		LibraryID:  created.Library.ID,
+		IntakePath: []byte(dirIntake2),
+	}); err != nil {
+		t.Fatalf("SetManagedIntakePath: %v", err)
+	}
+	if _, err := svc.RelocateRoot(ctx, admin, app.RelocateRootRequest{
+		RootID: created.Roots[0].ID,
+		Path:   []byte(dirReloc),
+	}); err != nil {
+		t.Fatalf("RelocateRoot: %v", err)
+	}
+
+	if lstatCalls.Load() == 0 {
+		t.Fatal("expected Lstat hook to be called outside transactions")
+	}
+	if inTxViolations.Load() != 0 || inLockViolations.Load() != 0 {
+		t.Fatalf("filesystem hook called inside transaction/lock: inTx=%d inLock=%d",
+			inTxViolations.Load(), inLockViolations.Load())
 	}
 }

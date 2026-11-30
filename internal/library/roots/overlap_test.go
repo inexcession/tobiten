@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -583,4 +585,70 @@ func TestCheckPathOverlap_MissingDirectoryAliases(t *testing.T) {
 	}
 
 	assertTreeUnchanged(t, canonBase, before)
+}
+
+func TestCheckCanonicalCandidatesOverlap_UninspectableExistingFallsBackToStoredBytes(t *testing.T) {
+	t.Parallel()
+	base := t.TempDir()
+	canonBase, err := paths.CanonicalPath(base)
+	if err != nil {
+		t.Fatalf("CanonicalPath(base): %v", err)
+	}
+
+	otherRoot := filepath.Join(canonBase, "other-root")
+	otherIntake := filepath.Join(canonBase, "other-intake")
+	goodRoot := filepath.Join(canonBase, "good-root")
+	unreadableCand := filepath.Join(canonBase, "unreadable-cand")
+	for _, d := range []string{otherRoot, otherIntake, goodRoot, unreadableCand} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("MkdirAll(%q): %v", d, err)
+		}
+	}
+
+	existing := []ExistingPath{
+		{LibraryID: "lib-other", RootID: "root-other", Kind: PathKindRoot, Path: []byte(otherRoot)},
+		{LibraryID: "lib-other", Kind: PathKindIntake, Path: []byte(otherIntake)},
+	}
+
+	var failedOther atomic.Int32
+	lstatHook := func(rawPath []byte) (os.FileInfo, error) {
+		switch string(rawPath) {
+		case otherRoot, otherIntake:
+			failedOther.Add(1)
+			return nil, syscall.EIO
+		case unreadableCand:
+			return nil, syscall.EIO
+		default:
+			return os.Lstat(string(rawPath))
+		}
+	}
+
+	if err := checkCanonicalCandidatesOverlap([]candidatePath{{kind: PathKindRoot, canon: []byte(goodRoot)}}, existing, lstatHook); err != nil {
+		t.Fatalf("expected non-overlapping candidate %q to succeed despite EIO on other root, got %v", goodRoot, err)
+	}
+	if failedOther.Load() < 2 {
+		t.Fatalf("expected Lstat hook to fail on existing paths, got count=%d", failedOther.Load())
+	}
+
+	for _, overlapping := range [][]byte{
+		[]byte(otherRoot),
+		[]byte(filepath.Join(otherRoot, "sub")),
+		[]byte(canonBase),
+		[]byte(filepath.Join(otherIntake, "drop")),
+	} {
+		if err := checkCanonicalCandidatesOverlap([]candidatePath{{kind: PathKindRoot, canon: overlapping}}, existing, lstatHook); !errors.Is(err, app.ErrConflict) || !errors.Is(err, ErrPathOverlap) {
+			t.Fatalf("overlapping candidate %q: err = %v, want ErrConflict + ErrPathOverlap", overlapping, err)
+		}
+	}
+
+	if err := checkCanonicalCandidatesOverlap([]candidatePath{{kind: PathKindRoot, canon: []byte(unreadableCand)}}, existing, lstatHook); !errors.Is(err, app.ErrInvalidInput) {
+		t.Fatalf("unreadable candidate %q: err = %v, want ErrInvalidInput", unreadableCand, err)
+	}
+
+	if err := checkStoredCandidatesOverlap([]candidatePath{{kind: PathKindRoot, canon: []byte(filepath.Join(otherRoot, "sub"))}}, existing); !errors.Is(err, app.ErrConflict) || !errors.Is(err, ErrPathOverlap) {
+		t.Fatalf("checkStoredCandidatesOverlap child err = %v, want ErrConflict + ErrPathOverlap", err)
+	}
+	if err := checkStoredCandidatesOverlap([]candidatePath{{kind: PathKindRoot, canon: []byte(goodRoot)}}, existing); err != nil {
+		t.Fatalf("checkStoredCandidatesOverlap non-overlapping err = %v, want nil", err)
+	}
 }

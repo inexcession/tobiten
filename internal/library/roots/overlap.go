@@ -143,23 +143,42 @@ func collectOverlapTargets(
 	return out, nil
 }
 
+type lstatFunc func(rawPath []byte) (os.FileInfo, error)
+
+func normalizeLstat(fn lstatFunc) lstatFunc {
+	if fn != nil {
+		return fn
+	}
+	return func(rawPath []byte) (os.FileInfo, error) {
+		return os.Lstat(string(rawPath))
+	}
+}
+
+func canonicalizeCandidate(raw []byte) ([]byte, error) {
+	if err := domain.ValidateRootPathBytes(raw); err != nil {
+		return nil, fmt.Errorf("%w: %w", app.ErrInvalidInput, err)
+	}
+	canon, err := paths.CanonicalPathBytes(raw)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", app.ErrInvalidInput, err)
+	}
+	return canon, nil
+}
+
 // ResolveDirectoryPath validates raw as a non-empty, absolute, NUL-free path,
 // canonicalizes it through paths.CanonicalPathBytes without modifying the filesystem,
 // and rejects any existing non-directory path. Missing directories are permitted.
 func ResolveDirectoryPath(raw []byte) ([]byte, error) {
-	canon, _, err := resolveAndInspectDirectory(raw)
+	canon, _, err := resolveAndInspectDirectory(raw, nil)
 	return canon, err
 }
 
-func resolveAndInspectDirectory(raw []byte) ([]byte, *pathIdentityInfo, error) {
-	if err := domain.ValidateRootPathBytes(raw); err != nil {
-		return nil, nil, fmt.Errorf("%w: %w", app.ErrInvalidInput, err)
-	}
-	canon, err := paths.CanonicalPathBytes(raw)
+func resolveAndInspectDirectory(raw []byte, lstat lstatFunc) ([]byte, *pathIdentityInfo, error) {
+	canon, err := canonicalizeCandidate(raw)
 	if err != nil {
-		return nil, nil, fmt.Errorf("%w: %w", app.ErrInvalidInput, err)
+		return nil, nil, err
 	}
-	info, err := inspectPathIdentity(canon, true)
+	info, err := inspectPathIdentity(canon, true, lstat)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -235,13 +254,14 @@ func (p *pathIdentityInfo) leaf() os.FileInfo {
 	return p.ancestors[len(p.ancestors)-1]
 }
 
-func inspectPathIdentity(canonicalPath []byte, requireDir bool) (*pathIdentityInfo, error) {
+func inspectPathIdentity(canonicalPath []byte, requireDir bool, lstat lstatFunc) (*pathIdentityInfo, error) {
+	lstat = normalizeLstat(lstat)
 	comps, err := SplitCanonicalComponents(canonicalPath)
 	if err != nil {
 		return nil, err
 	}
 
-	rootInfo, err := os.Lstat("/")
+	rootInfo, err := lstat([]byte("/"))
 	if err != nil {
 		return nil, fmt.Errorf("%w: inspecting root path %q: %w", app.ErrInvalidInput, "/", err)
 	}
@@ -259,7 +279,7 @@ func inspectPathIdentity(canonicalPath []byte, requireDir bool) (*pathIdentityIn
 			cur = cur + "/" + string(comp)
 		}
 
-		fi, err := os.Lstat(cur)
+		fi, err := lstat([]byte(cur))
 		if err != nil {
 			if os.IsNotExist(err) {
 				tail = comps[i:]
@@ -340,11 +360,11 @@ func SplitCanonicalComponents(canonicalPath []byte) ([][]byte, error) {
 // same directory or one contains the other, using filesystem identity for existing
 // directories/ancestors and component-prefix comparison for non-existent suffixes.
 func CanonicalPathsOverlap(a, b []byte) (bool, error) {
-	infoA, err := inspectPathIdentity(a, false)
+	infoA, err := inspectPathIdentity(a, false, nil)
 	if err != nil {
 		return false, err
 	}
-	infoB, err := inspectPathIdentity(b, false)
+	infoB, err := inspectPathIdentity(b, false, nil)
 	if err != nil {
 		return false, err
 	}
@@ -415,34 +435,164 @@ func stripDefaultIgnorable(s string) string {
 	return b.String()
 }
 
+type candidatePath struct {
+	kind  PathKind
+	canon []byte
+}
+
+type resolvedExistingTarget struct {
+	target    ExistingPath
+	info      *pathIdentityInfo
+	inspected bool
+}
+
+func pathOverlapError(item ExistingPath) error {
+	if item.LibraryID != "" {
+		return fmt.Errorf("%w: %w (%s in library %s)", app.ErrConflict, ErrPathOverlap, item.Kind, item.LibraryID)
+	}
+	return fmt.Errorf("%w: %w (%s)", app.ErrConflict, ErrPathOverlap, item.Kind)
+}
+
+func componentsOverlapExact(a, b [][]byte) bool {
+	return hasComponentPrefix(a, b, lookupSemantics{}) || hasComponentPrefix(b, a, lookupSemantics{})
+}
+
+func checkStoredPathsOverlap(canonCandidate []byte, existing []ExistingPath) error {
+	candComps, err := SplitCanonicalComponents(canonCandidate)
+	if err != nil {
+		return err
+	}
+	for _, item := range existing {
+		itemComps, err := SplitCanonicalComponents(item.Path)
+		if err != nil {
+			return fmt.Errorf("invalid stored %s path: %w", item.Kind, err)
+		}
+		if componentsOverlapExact(candComps, itemComps) {
+			return pathOverlapError(item)
+		}
+	}
+	return nil
+}
+
+func checkStoredCandidatesOverlap(candidates []candidatePath, existing []ExistingPath) error {
+	if len(candidates) == 0 {
+		return nil
+	}
+	cur := slices.Clone(existing)
+	for _, cand := range candidates {
+		if err := checkStoredPathsOverlap(cand.canon, cur); err != nil {
+			return err
+		}
+		cur = append(cur, ExistingPath{
+			Kind: cand.kind,
+			Path: cand.canon,
+		})
+	}
+	return nil
+}
+
+func checkLexicalTargetsOverlap(candComps [][]byte, targets []resolvedExistingTarget) error {
+	for _, entry := range targets {
+		itemComps, err := SplitCanonicalComponents(entry.target.Path)
+		if err != nil {
+			continue
+		}
+		if componentsOverlapExact(candComps, itemComps) {
+			return pathOverlapError(entry.target)
+		}
+	}
+	return nil
+}
+
+func inspectExistingTarget(entry *resolvedExistingTarget, lstat lstatFunc) error {
+	if entry.inspected {
+		return nil
+	}
+	entry.inspected = true
+
+	canonExisting, err := paths.CanonicalPathBytes(entry.target.Path)
+	if err != nil {
+		if errors.Is(err, paths.ErrInvalidRawPath) || domain.ValidateRootPathBytes(entry.target.Path) != nil {
+			if entry.target.LibraryID != "" {
+				return fmt.Errorf("canonicalizing existing %s path for library %s: %w", entry.target.Kind, entry.target.LibraryID, err)
+			}
+			return fmt.Errorf("canonicalizing existing %s path: %w", entry.target.Kind, err)
+		}
+		return nil
+	}
+	entry.target.Path = canonExisting
+
+	info, err := inspectPathIdentity(canonExisting, false, lstat)
+	if err == nil {
+		entry.info = info
+	}
+	return nil
+}
+
+func targetOverlapsCandidate(candComps [][]byte, candInfo *pathIdentityInfo, entry *resolvedExistingTarget) (bool, error) {
+	if entry.info != nil {
+		return identitiesOverlap(candInfo, entry.info), nil
+	}
+	itemComps, err := SplitCanonicalComponents(entry.target.Path)
+	if err != nil {
+		return false, fmt.Errorf("invalid stored %s path: %w", entry.target.Kind, err)
+	}
+	return componentsOverlapExact(candComps, itemComps), nil
+}
+
+func checkCanonicalCandidatesOverlap(candidates []candidatePath, existing []ExistingPath, lstat lstatFunc) error {
+	if len(candidates) == 0 {
+		return nil
+	}
+	targets := make([]resolvedExistingTarget, len(existing))
+	for i, item := range existing {
+		targets[i] = resolvedExistingTarget{target: item}
+	}
+
+	for _, cand := range candidates {
+		candComps, err := SplitCanonicalComponents(cand.canon)
+		if err != nil {
+			return err
+		}
+		if err := checkLexicalTargetsOverlap(candComps, targets); err != nil {
+			return err
+		}
+		candInfo, err := inspectPathIdentity(cand.canon, true, lstat)
+		if err != nil {
+			return err
+		}
+		for i := range targets {
+			if err := inspectExistingTarget(&targets[i], lstat); err != nil {
+				return err
+			}
+			overlap, err := targetOverlapsCandidate(candComps, candInfo, &targets[i])
+			if err != nil {
+				return err
+			}
+			if overlap {
+				return pathOverlapError(targets[i].target)
+			}
+		}
+		targets = append(targets, resolvedExistingTarget{
+			target:    ExistingPath{Kind: cand.kind, Path: cand.canon},
+			info:      candInfo,
+			inspected: true,
+		})
+	}
+	return nil
+}
+
 // CheckPathOverlap resolves candidateRaw to its canonical POSIX path and rejects it
 // with app.ErrConflict / ErrPathOverlap if it equals, lies inside, or contains any
 // canonicalized path in existing (including filesystem case/normalization aliases).
+// Existing paths that cannot be inspected on the filesystem fall back to stored-path comparison.
 func CheckPathOverlap(candidateRaw []byte, existing []ExistingPath) ([]byte, error) {
-	canonCandidate, candInfo, err := resolveAndInspectDirectory(candidateRaw)
+	canonCandidate, err := canonicalizeCandidate(candidateRaw)
 	if err != nil {
 		return nil, err
 	}
-
-	for _, item := range existing {
-		canonExisting, err := paths.CanonicalPathBytes(item.Path)
-		if err != nil {
-			if item.LibraryID != "" {
-				return nil, fmt.Errorf("canonicalizing existing %s path for library %s: %w", item.Kind, item.LibraryID, err)
-			}
-			return nil, fmt.Errorf("canonicalizing existing %s path: %w", item.Kind, err)
-		}
-		itemInfo, err := inspectPathIdentity(canonExisting, false)
-		if err != nil {
-			return nil, err
-		}
-		if identitiesOverlap(candInfo, itemInfo) {
-			if item.LibraryID != "" {
-				return nil, fmt.Errorf("%w: %w (%s in library %s)", app.ErrConflict, ErrPathOverlap, item.Kind, item.LibraryID)
-			}
-			return nil, fmt.Errorf("%w: %w (%s)", app.ErrConflict, ErrPathOverlap, item.Kind)
-		}
+	if err := checkCanonicalCandidatesOverlap([]candidatePath{{canon: canonCandidate}}, existing, nil); err != nil {
+		return nil, err
 	}
-
 	return canonCandidate, nil
 }
