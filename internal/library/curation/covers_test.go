@@ -2773,6 +2773,8 @@ func TestCoverService_OversizedPageStreamUnavailableAndFallsBack(t *testing.T) {
 	assertDominantColor(t, got.Data, 30, 210, 30)
 }
 
+var countingPageStreamFillChunk = bytes.Repeat([]byte{'a'}, 64*1024)
+
 type countingPageStream struct {
 	prefix               []byte
 	totalBytes           int64
@@ -2799,17 +2801,17 @@ func (s *countingPageStream) Read(p []byte) (int, error) {
 	if int64(len(p)) > avail {
 		p = p[:avail]
 	}
-	for i := range p {
-		off := s.pos + int64(i)
-		if off < int64(len(s.prefix)) {
-			p[i] = s.prefix[off]
-		} else {
-			p[i] = 'a'
-		}
+
+	written := 0
+	if s.pos < int64(len(s.prefix)) {
+		written += copy(p, s.prefix[s.pos:])
 	}
-	s.pos += int64(len(p))
-	s.bytesRead.Add(int64(len(p)))
-	return len(p), nil
+	for written < len(p) {
+		written += copy(p[written:], countingPageStreamFillChunk)
+	}
+	s.pos += int64(written)
+	s.bytesRead.Add(int64(written))
+	return written, nil
 }
 
 func (s *countingPageStream) Close() error { return nil }
