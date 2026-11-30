@@ -1960,3 +1960,143 @@ func TestRelocator_FailingLstatOnOtherLibraryAndNoFSHooksInsideConfigTx(t *testi
 		assertRelocateFixturePreserved(ctx, t, db, fix, []byte(newRoot))
 	})
 }
+
+func TestRelocator_ConcurrentReadableAliasBeforeActivationLock(t *testing.T) {
+	t.Parallel()
+	db, transactor, svc, admin := setupConfigServiceTestDB(t, roots.ConfigServiceOptions{})
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	base := t.TempDir()
+	canonBase, err := paths.CanonicalPath(base)
+	if err != nil {
+		t.Fatalf("CanonicalPath: %v", err)
+	}
+	jobRepo := postgres.NewJobRepository(db.Pool)
+	jobSvc := jobs.NewService(jobRepo, jobs.ServiceOptions{})
+
+	t.Run("readable alias inserted after pre-lock recheck fails activation permanently", func(t *testing.T) {
+		caseDir := filepath.Join(canonBase, "act-alias-"+domain.MustNewID())
+		oldRoot := filepath.Join(caseDir, "old")
+		newRoot := filepath.Join(caseDir, "new")
+		aliasSlot := filepath.Join(caseDir, "alias-slot")
+		fix := seedRelocateFixture(ctx, t, db, transactor, svc, admin, domain.LibraryModeVirtual, oldRoot, "")
+		writeRelocateTestFile(t, filepath.Join(newRoot, "Reloc/v01.cbz"), fix.availData)
+		if err := os.Symlink(newRoot, aliasSlot); err != nil {
+			t.Fatalf("Symlink(aliasSlot): %v", err)
+		}
+
+		jobID, err := roots.TriggerRelocateRoot(ctx, jobSvc, fix.lib.ID, fix.root.ID, []byte(newRoot), roots.TriggerRelocateOptions{})
+		if err != nil {
+			t.Fatalf("TriggerRelocateRoot: %v", err)
+		}
+
+		raceTx := &afterPreReadTransactor{
+			observedTransactor: observedTransactor{inner: transactor},
+			afterPreRead: func() error {
+				return seedStoredLibraryRoot(ctx, transactor, "Concurrent Reloc Alias "+domain.MustNewID(), []byte(aliasSlot))
+			},
+		}
+		var inTxViolations, inLockViolations atomic.Int32
+		checkNoTx := func() {
+			if raceTx.inAnyTx.Load() > 0 {
+				inTxViolations.Add(1)
+			}
+			if raceTx.inConfigLock.Load() > 0 {
+				inLockViolations.Add(1)
+			}
+		}
+
+		rel, err := roots.NewRelocator(raceTx, roots.RelocatorOptions{
+			Lstat: func(rawPath []byte) (os.FileInfo, error) {
+				checkNoTx()
+				return os.Lstat(string(rawPath))
+			},
+			Stat: func(rawPath []byte) (os.FileInfo, error) {
+				checkNoTx()
+				return os.Stat(string(rawPath))
+			},
+			OpenDir: func(rawDir []byte) error {
+				checkNoTx()
+				f, openErr := paths.OpenRaw(rawDir)
+				if openErr != nil {
+					return openErr
+				}
+				return f.Close()
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewRelocator: %v", err)
+		}
+		runner := newRootsRunner(t, jobRepo, rel)
+		if claimed, err := runner.ClaimAndRunNext(ctx, domain.JobKindRelocateRoot); err != nil || !claimed {
+			t.Fatalf("ClaimAndRunNext = (%v, %v)", claimed, err)
+		}
+
+		got, err := jobRepo.GetJobByID(ctx, jobID)
+		if err != nil || got.State != domain.JobStateFailed {
+			t.Fatalf("job = (%+v, %v), want FAILED", got, err)
+		}
+		if got.LastError == nil || !bytes.Contains([]byte(*got.LastError), []byte(roots.ErrPathOverlap.Error())) {
+			t.Fatalf("job LastError = %v, want substring %q", got.LastError, roots.ErrPathOverlap.Error())
+		}
+		if inTxViolations.Load() != 0 || inLockViolations.Load() != 0 {
+			t.Fatalf("filesystem hooks called inside transaction/lock: inTx=%d inLock=%d",
+				inTxViolations.Load(), inLockViolations.Load())
+		}
+		assertRelocateFixturePreserved(ctx, t, db, fix, []byte(oldRoot))
+	})
+
+	t.Run("non-overlapping root inserted after pre-lock recheck retries outside lock and succeeds", func(t *testing.T) {
+		caseDir := filepath.Join(canonBase, "act-safe-"+domain.MustNewID())
+		oldRoot := filepath.Join(caseDir, "old")
+		newRoot := filepath.Join(caseDir, "new")
+		otherRoot := filepath.Join(caseDir, "other")
+		if err := os.MkdirAll(otherRoot, 0o755); err != nil {
+			t.Fatalf("MkdirAll(otherRoot): %v", err)
+		}
+		fix := seedRelocateFixture(ctx, t, db, transactor, svc, admin, domain.LibraryModeVirtual, oldRoot, "")
+		writeRelocateTestFile(t, filepath.Join(newRoot, "Reloc/v01.cbz"), fix.availData)
+
+		jobID, err := roots.TriggerRelocateRoot(ctx, jobSvc, fix.lib.ID, fix.root.ID, []byte(newRoot), roots.TriggerRelocateOptions{})
+		if err != nil {
+			t.Fatalf("TriggerRelocateRoot: %v", err)
+		}
+
+		raceTx := &afterPreReadTransactor{
+			observedTransactor: observedTransactor{inner: transactor},
+			afterPreRead: func() error {
+				return seedStoredLibraryRoot(ctx, transactor, "Concurrent Reloc Safe "+domain.MustNewID(), []byte(otherRoot))
+			},
+		}
+		var inTxViolations, inLockViolations atomic.Int32
+		rel, err := roots.NewRelocator(raceTx, roots.RelocatorOptions{
+			Lstat: func(rawPath []byte) (os.FileInfo, error) {
+				if raceTx.inAnyTx.Load() > 0 {
+					inTxViolations.Add(1)
+				}
+				if raceTx.inConfigLock.Load() > 0 {
+					inLockViolations.Add(1)
+				}
+				return os.Lstat(string(rawPath))
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewRelocator: %v", err)
+		}
+		runner := newRootsRunner(t, jobRepo, rel)
+		if claimed, err := runner.ClaimAndRunNext(ctx, domain.JobKindRelocateRoot); err != nil || !claimed {
+			t.Fatalf("ClaimAndRunNext = (%v, %v)", claimed, err)
+		}
+
+		got, err := jobRepo.GetJobByID(ctx, jobID)
+		if err != nil || got.State != domain.JobStateSucceeded {
+			t.Fatalf("job = (%+v, %v), want SUCCEEDED", got, err)
+		}
+		if inTxViolations.Load() != 0 || inLockViolations.Load() != 0 {
+			t.Fatalf("filesystem hooks called inside transaction/lock: inTx=%d inLock=%d",
+				inTxViolations.Load(), inLockViolations.Load())
+		}
+		assertRelocateFixturePreserved(ctx, t, db, fix, []byte(newRoot))
+	})
+}

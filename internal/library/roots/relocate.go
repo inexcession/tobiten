@@ -510,7 +510,7 @@ func (r *Relocator) executeVerifyAndActivatePass(
 	if err := observeRelocateCancel(ctx, checkCancel); err != nil {
 		return err
 	}
-	return r.activateRelocation(ctx, job, payload, snap)
+	return r.activateRelocation(ctx, job, payload, snap, checkCancel)
 }
 
 func (r *Relocator) prepareVerificationSnapshot(ctx context.Context, payload RelocateRootPayload) (relocateSnapshot, error) {
@@ -695,30 +695,61 @@ func (r *Relocator) activateRelocation(
 	job domain.Job,
 	payload RelocateRootPayload,
 	snap relocateSnapshot,
+	checkCancel func(context.Context) error,
 ) error {
-	if err := r.recheckTargetBeforeActivationLock(ctx, payload, snap); err != nil {
+	verifiedExisting, err := r.recheckTargetBeforeActivationLock(ctx, payload, snap)
+	if err != nil {
 		return err
 	}
-	err := r.tx.WithReadCommittedTx(ctx, func(tx storage.Tx) error {
-		libRepo := tx.Libraries()
-		jobRepo := tx.Jobs()
-		if libRepo == nil || jobRepo == nil {
-			return errors.New("roots: library and job repositories are required")
+
+	for range maxConfigOverlapRetries {
+		err = r.tx.WithReadCommittedTx(ctx, func(tx storage.Tx) error {
+			libRepo := tx.Libraries()
+			jobRepo := tx.Jobs()
+			if libRepo == nil || jobRepo == nil {
+				return errors.New("roots: library and job repositories are required")
+			}
+			if err := lockAndVerifyRelocateLibrary(ctx, libRepo, payload, snap.root.Path.Bytes); err != nil {
+				return err
+			}
+			if err := r.recheckActivationTarget(ctx, libRepo, payload.RootID, snap.canonTarget, verifiedExisting); err != nil {
+				return err
+			}
+			return r.commitRelocateActivation(ctx, libRepo, jobRepo, job, payload.RootID, snap.canonTarget)
+		})
+		var changedErr *configTargetsChangedError
+		if !errors.As(err, &changedErr) {
+			break
 		}
-		if err := lockAndVerifyRelocateLibrary(ctx, libRepo, payload, snap.root.Path.Bytes); err != nil {
-			return err
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
 		}
-		if err := r.recheckActivationTarget(ctx, libRepo, payload.RootID, snap.canonTarget); err != nil {
-			return err
+		reCanonTarget, overlapErr := r.checkTargetOverlapOutsideLock(payload.TargetPathBytes, changedErr.changed)
+		if overlapErr != nil {
+			return overlapErr
 		}
-		return r.commitRelocateActivation(ctx, libRepo, jobRepo, job, payload.RootID, snap.canonTarget)
-	})
-	if err == nil {
-		if fnPtr := r.onRootsChanged.Load(); fnPtr != nil && *fnPtr != nil {
-			(*fnPtr)()
+		if verifyErr := r.verifyReCanonAndDirMatchesSnapshot(reCanonTarget, snap); verifyErr != nil {
+			return verifyErr
 		}
+		if obsErr := r.verifyObservationsBeforeActivation(ctx, snap.observations, checkCancel); obsErr != nil {
+			return obsErr
+		}
+		if cancelErr := observeRelocateCancel(ctx, checkCancel); cancelErr != nil {
+			return cancelErr
+		}
+		verifiedExisting = changedErr.existing
 	}
-	return err
+	if err != nil {
+		var changedErr *configTargetsChangedError
+		if errors.As(err, &changedErr) {
+			return fmt.Errorf("%w: concurrent root configuration changes during activation", app.ErrServiceBusy)
+		}
+		return err
+	}
+	if fnPtr := r.onRootsChanged.Load(); fnPtr != nil && *fnPtr != nil {
+		(*fnPtr)()
+	}
+	return nil
 }
 
 func (r *Relocator) readOverlapTargetsBeforeLock(ctx context.Context, rootID string) ([]ExistingPath, error) {
@@ -756,15 +787,22 @@ func (r *Relocator) recheckTargetBeforeActivationLock(
 	ctx context.Context,
 	payload RelocateRootPayload,
 	snap relocateSnapshot,
-) error {
+) ([]ExistingPath, error) {
 	existing, err := r.readOverlapTargetsBeforeLock(ctx, payload.RootID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	reCanonTarget, err := r.checkTargetOverlapOutsideLock(payload.TargetPathBytes, existing)
 	if err != nil {
-		return err
+		return nil, err
 	}
+	if err := r.verifyReCanonAndDirMatchesSnapshot(reCanonTarget, snap); err != nil {
+		return nil, err
+	}
+	return existing, nil
+}
+
+func (r *Relocator) verifyReCanonAndDirMatchesSnapshot(reCanonTarget []byte, snap relocateSnapshot) error {
 	if !bytes.Equal(reCanonTarget, snap.canonTarget) {
 		return fmt.Errorf("%w: %w", jobs.ErrPermanentFailure, ErrTargetIdentityChanged)
 	}
@@ -870,6 +908,7 @@ func (r *Relocator) recheckActivationTarget(
 	libRepo storage.LibraryRepository,
 	rootID string,
 	canonTarget []byte,
+	verifiedExisting []ExistingPath,
 ) error {
 	existing, err := collectOverlapTargets(ctx, libRepo, CollectOptions{
 		ExcludeRootID: rootID,
@@ -877,7 +916,8 @@ func (r *Relocator) recheckActivationTarget(
 	if err != nil {
 		return err
 	}
-	if err := checkStoredPathsOverlap(canonTarget, existing); err != nil {
+	err = checkStoredAndDetectChangedTargets([]candidatePath{{kind: PathKindRoot, canon: canonTarget}}, verifiedExisting, existing)
+	if err != nil {
 		if errors.Is(err, app.ErrInvalidInput) || errors.Is(err, ErrPathOverlap) {
 			return fmt.Errorf("%w: %w", jobs.ErrPermanentFailure, err)
 		}

@@ -113,6 +113,33 @@ func (s *ConfigService) preLockOverlapTargets(
 	return existing, nil
 }
 
+func (s *ConfigService) runConfigTxWithOverlapCheck(
+	ctx context.Context,
+	candidates []candidatePath,
+	verified []ExistingPath,
+	fn func(tx storage.Tx, curVerified []ExistingPath) error,
+) error {
+	for range maxConfigOverlapRetries {
+		err := s.tx.WithReadCommittedTx(ctx, func(tx storage.Tx) error {
+			return fn(tx, verified)
+		})
+		var changedErr *configTargetsChangedError
+		if !errors.As(err, &changedErr) {
+			return err
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		if len(candidates) > 0 {
+			if err := checkCanonicalCandidatesOverlap(candidates, changedErr.changed, s.lstat); err != nil {
+				return err
+			}
+		}
+		verified = changedErr.existing
+	}
+	return fmt.Errorf("%w: concurrent root configuration changes", app.ErrServiceBusy)
+}
+
 func (s *ConfigService) notifyRootsChanged() {
 	if s != nil && s.onRootsChanged != nil {
 		s.onRootsChanged()
@@ -155,13 +182,13 @@ func (s *ConfigService) CreateLibrary(
 		}
 	}
 
-	candidates, intakeIdentity, canonRoots, err := s.prepareCreateLibraryPaths(ctx, mode, req.IntakePath, req.Roots)
+	candidates, intakeIdentity, canonRoots, verified, err := s.prepareCreateLibraryPaths(ctx, mode, req.IntakePath, req.Roots)
 	if err != nil {
 		return nil, err
 	}
 
 	var result *app.CreateLibraryResult
-	err = s.tx.WithReadCommittedTx(ctx, func(tx storage.Tx) error {
+	err = s.runConfigTxWithOverlapCheck(ctx, candidates, verified, func(tx storage.Tx, curVerified []ExistingPath) error {
 		repo := tx.Libraries()
 		if err := repo.LockConfiguration(ctx); err != nil {
 			return err
@@ -172,7 +199,7 @@ func (s *ConfigService) CreateLibrary(
 			if err != nil {
 				return err
 			}
-			if err := checkStoredCandidatesOverlap(candidates, existing); err != nil {
+			if err := checkStoredAndDetectChangedTargets(candidates, curVerified, existing); err != nil {
 				return err
 			}
 		}
@@ -192,17 +219,17 @@ func (s *ConfigService) prepareCreateLibraryPaths(
 	mode domain.LibraryMode,
 	rawIntake []byte,
 	rawRoots [][]byte,
-) ([]candidatePath, *domain.PathIdentity, [][]byte, error) {
+) ([]candidatePath, *domain.PathIdentity, [][]byte, []ExistingPath, error) {
 	candidates := make([]candidatePath, 0, len(rawRoots)+1)
 	var intakeIdentity *domain.PathIdentity
 	if mode == domain.LibraryModeManaged {
 		canonIntake, err := canonicalizeCandidate(rawIntake)
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, nil, nil, err
 		}
 		id, err := domain.NewRootPathIdentity(canonIntake)
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("%w: %w", app.ErrInvalidInput, err)
+			return nil, nil, nil, nil, fmt.Errorf("%w: %w", app.ErrInvalidInput, err)
 		}
 		intakeIdentity = &id
 		candidates = append(candidates, candidatePath{kind: PathKindIntake, canon: canonIntake})
@@ -212,26 +239,28 @@ func (s *ConfigService) prepareCreateLibraryPaths(
 	for _, rawRoot := range rawRoots {
 		canonRoot, err := canonicalizeCandidate(rawRoot)
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, nil, nil, err
 		}
 		if _, err := domain.NewRootPathIdentity(canonRoot); err != nil {
-			return nil, nil, nil, fmt.Errorf("%w: %w", app.ErrInvalidInput, err)
+			return nil, nil, nil, nil, fmt.Errorf("%w: %w", app.ErrInvalidInput, err)
 		}
 		canonRoots = append(canonRoots, canonRoot)
 		candidates = append(candidates, candidatePath{kind: PathKindRoot, canon: canonRoot})
 	}
 
+	var existing []ExistingPath
 	if len(candidates) > 0 {
-		existing, err := s.preLockOverlapTargets(ctx, CollectOptions{}, nil)
+		var err error
+		existing, err = s.preLockOverlapTargets(ctx, CollectOptions{}, nil)
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, nil, nil, err
 		}
 		if err := checkCanonicalCandidatesOverlap(candidates, existing, s.lstat); err != nil {
-			return nil, nil, nil, err
+			return nil, nil, nil, nil, err
 		}
 	}
 
-	return candidates, intakeIdentity, canonRoots, nil
+	return candidates, intakeIdentity, canonRoots, existing, nil
 }
 
 func persistNewLibraryAndRoots(
@@ -286,23 +315,23 @@ func (s *ConfigService) prepareSingleCandidatePath(
 	rawPath []byte,
 	opts CollectOptions,
 	checkRepo func(repo storage.LibraryRepository) error,
-) ([]byte, domain.PathIdentity, error) {
+) ([]byte, domain.PathIdentity, []ExistingPath, error) {
 	canonPath, err := canonicalizeCandidate(rawPath)
 	if err != nil {
-		return nil, domain.PathIdentity{}, err
+		return nil, domain.PathIdentity{}, nil, err
 	}
 	pathID, err := domain.NewRootPathIdentity(canonPath)
 	if err != nil {
-		return nil, domain.PathIdentity{}, fmt.Errorf("%w: %w", app.ErrInvalidInput, err)
+		return nil, domain.PathIdentity{}, nil, fmt.Errorf("%w: %w", app.ErrInvalidInput, err)
 	}
 	existing, err := s.preLockOverlapTargets(ctx, opts, checkRepo)
 	if err != nil {
-		return nil, domain.PathIdentity{}, err
+		return nil, domain.PathIdentity{}, nil, err
 	}
 	if err := checkCanonicalCandidatesOverlap([]candidatePath{{kind: kind, canon: canonPath}}, existing, s.lstat); err != nil {
-		return nil, domain.PathIdentity{}, err
+		return nil, domain.PathIdentity{}, nil, err
 	}
-	return canonPath, pathID, nil
+	return canonPath, pathID, existing, nil
 }
 
 // AddRoot adds a root directory to an existing library after verifying it does not
@@ -325,7 +354,7 @@ func (s *ConfigService) AddRoot(
 		return nil, fmt.Errorf("%w: %w", app.ErrInvalidInput, err)
 	}
 
-	canonRoot, pathID, err := s.prepareSingleCandidatePath(ctx, PathKindRoot, req.Path, CollectOptions{}, func(repo storage.LibraryRepository) error {
+	canonRoot, pathID, verified, err := s.prepareSingleCandidatePath(ctx, PathKindRoot, req.Path, CollectOptions{}, func(repo storage.LibraryRepository) error {
 		if _, err := repo.GetLibraryByID(ctx, req.LibraryID); err != nil {
 			return mapLibraryStorageError(err)
 		}
@@ -335,8 +364,9 @@ func (s *ConfigService) AddRoot(
 		return nil, err
 	}
 
+	candidates := []candidatePath{{kind: PathKindRoot, canon: canonRoot}}
 	var created *domain.LibraryRoot
-	err = s.tx.WithReadCommittedTx(ctx, func(tx storage.Tx) error {
+	err = s.runConfigTxWithOverlapCheck(ctx, candidates, verified, func(tx storage.Tx, curVerified []ExistingPath) error {
 		repo := tx.Libraries()
 		if err := repo.LockConfiguration(ctx); err != nil {
 			return err
@@ -351,7 +381,7 @@ func (s *ConfigService) AddRoot(
 			return err
 		}
 
-		if err := checkStoredPathsOverlap(canonRoot, existing); err != nil {
+		if err := checkStoredAndDetectChangedTargets(candidates, curVerified, existing); err != nil {
 			return err
 		}
 
@@ -453,7 +483,7 @@ func (s *ConfigService) SetManagedIntakePath(
 		return nil, fmt.Errorf("%w: %w", app.ErrInvalidInput, err)
 	}
 
-	canonIntake, pathID, err := s.prepareSingleCandidatePath(ctx, PathKindIntake, req.IntakePath, CollectOptions{
+	canonIntake, pathID, verified, err := s.prepareSingleCandidatePath(ctx, PathKindIntake, req.IntakePath, CollectOptions{
 		ExcludeIntakeLibraryID: req.LibraryID,
 	}, func(repo storage.LibraryRepository) error {
 		lib, err := repo.GetLibraryByID(ctx, req.LibraryID)
@@ -469,8 +499,9 @@ func (s *ConfigService) SetManagedIntakePath(
 		return nil, err
 	}
 
+	candidates := []candidatePath{{kind: PathKindIntake, canon: canonIntake}}
 	var updated *domain.Library
-	err = s.tx.WithReadCommittedTx(ctx, func(tx storage.Tx) error {
+	err = s.runConfigTxWithOverlapCheck(ctx, candidates, verified, func(tx storage.Tx, curVerified []ExistingPath) error {
 		repo := tx.Libraries()
 		if err := repo.LockConfiguration(ctx); err != nil {
 			return err
@@ -491,7 +522,7 @@ func (s *ConfigService) SetManagedIntakePath(
 			return err
 		}
 
-		if err := checkStoredPathsOverlap(canonIntake, existing); err != nil {
+		if err := checkStoredAndDetectChangedTargets(candidates, curVerified, existing); err != nil {
 			return err
 		}
 
@@ -527,7 +558,7 @@ func (s *ConfigService) RelocateRoot(
 		return "", fmt.Errorf("%w: %w", app.ErrInvalidInput, domain.ErrEmptyLibraryRootID)
 	}
 
-	canonTarget, _, err := s.prepareSingleCandidatePath(ctx, PathKindRoot, req.Path, CollectOptions{
+	canonTarget, _, verified, err := s.prepareSingleCandidatePath(ctx, PathKindRoot, req.Path, CollectOptions{
 		ExcludeRootID: req.RootID,
 	}, func(repo storage.LibraryRepository) error {
 		if _, err := repo.GetLibraryRootByID(ctx, req.RootID); err != nil {
@@ -545,8 +576,9 @@ func (s *ConfigService) RelocateRoot(
 		createdBy = &uid
 	}
 
+	candidates := []candidatePath{{kind: PathKindRoot, canon: canonTarget}}
 	var jobID string
-	err = s.tx.WithReadCommittedTx(ctx, func(tx storage.Tx) error {
+	err = s.runConfigTxWithOverlapCheck(ctx, candidates, verified, func(tx storage.Tx, curVerified []ExistingPath) error {
 		libRepo := tx.Libraries()
 		jobRepo := tx.Jobs()
 		if libRepo == nil || jobRepo == nil {
@@ -570,7 +602,7 @@ func (s *ConfigService) RelocateRoot(
 		if err != nil {
 			return err
 		}
-		if err := checkStoredPathsOverlap(canonTarget, existing); err != nil {
+		if err := checkStoredAndDetectChangedTargets(candidates, curVerified, existing); err != nil {
 			return err
 		}
 

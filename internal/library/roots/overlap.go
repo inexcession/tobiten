@@ -474,6 +474,51 @@ func checkStoredPathsOverlap(canonCandidate []byte, existing []ExistingPath) err
 	return nil
 }
 
+const maxConfigOverlapRetries = 16
+
+type configTargetsChangedError struct {
+	existing []ExistingPath
+	changed  []ExistingPath
+}
+
+func (e *configTargetsChangedError) Error() string {
+	return "roots: overlap targets changed before configuration lock"
+}
+
+func newOrChangedOverlapTargets(verified, current []ExistingPath) []ExistingPath {
+	if len(current) == 0 {
+		return nil
+	}
+	type targetKey struct {
+		kind PathKind
+		path string
+	}
+	seen := make(map[targetKey]struct{}, len(verified))
+	for _, item := range verified {
+		seen[targetKey{kind: item.Kind, path: string(item.Path)}] = struct{}{}
+	}
+	var changed []ExistingPath
+	for _, item := range current {
+		if _, ok := seen[targetKey{kind: item.Kind, path: string(item.Path)}]; !ok {
+			changed = append(changed, item)
+		}
+	}
+	return changed
+}
+
+func checkStoredAndDetectChangedTargets(candidates []candidatePath, verified, current []ExistingPath) error {
+	if err := checkStoredCandidatesOverlap(candidates, current); err != nil {
+		return err
+	}
+	if changed := newOrChangedOverlapTargets(verified, current); len(changed) > 0 {
+		return &configTargetsChangedError{
+			existing: current,
+			changed:  changed,
+		}
+	}
+	return nil
+}
+
 func checkStoredCandidatesOverlap(candidates []candidatePath, existing []ExistingPath) error {
 	if len(candidates) == 0 {
 		return nil

@@ -838,6 +838,177 @@ func TestConfigService_ConcurrentConflictingRequests(t *testing.T) {
 			t.Fatalf("expected both sibling prefix creates to commit, got errA=%v errB=%v", errA, errB)
 		}
 	})
+
+	t.Run("concurrent readable alias introduced between pre-lock check and locked recheck", func(t *testing.T) {
+		base := t.TempDir()
+		canonBase, err := paths.CanonicalPath(base)
+		if err != nil {
+			t.Fatalf("CanonicalPath(base): %v", err)
+		}
+		realDir := filepath.Join(canonBase, "real-dir")
+		otherDir := filepath.Join(canonBase, "other-dir")
+		concurrentSafe := filepath.Join(canonBase, "concurrent-safe")
+		for _, d := range []string{realDir, otherDir, concurrentSafe} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatalf("MkdirAll(%q): %v", d, err)
+			}
+		}
+		aliasSlot := filepath.Join(canonBase, "alias-slot")
+		if err := os.Symlink(realDir, aliasSlot); err != nil {
+			t.Fatalf("Symlink(aliasSlot): %v", err)
+		}
+
+		// 1. Concurrent insertion of a symlink alias path with different stored bytes between
+		//    pre-lock check and locked recheck must be rejected on retry outside the lock.
+		targetLib, err := svc.CreateLibrary(ctx, admin, app.CreateLibraryRequest{
+			Name:  "Alias Race Target",
+			Roots: [][]byte{[]byte(otherDir)},
+		})
+		if err != nil {
+			t.Fatalf("CreateLibrary(target): %v", err)
+		}
+
+		raceTx := &afterPreReadTransactor{
+			observedTransactor: observedTransactor{inner: transactor},
+			afterPreRead: func() error {
+				return seedStoredLibraryRoot(ctx, transactor, "Concurrent Stored Alias", []byte(aliasSlot))
+			},
+		}
+		var lstatViolations atomic.Int32
+		raceSvc, err := roots.NewConfigService(raceTx, roots.ConfigServiceOptions{
+			Lstat: func(rawPath []byte) (os.FileInfo, error) {
+				if raceTx.inAnyTx.Load() > 0 || raceTx.inConfigLock.Load() > 0 {
+					lstatViolations.Add(1)
+				}
+				return os.Lstat(string(rawPath))
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewConfigService(raceSvc): %v", err)
+		}
+
+		if _, err := raceSvc.AddRoot(ctx, admin, app.AddLibraryRootRequest{
+			LibraryID: targetLib.Library.ID,
+			Path:      []byte(realDir),
+		}); !errors.Is(err, app.ErrConflict) || !errors.Is(err, roots.ErrPathOverlap) {
+			t.Fatalf("AddRoot(realDir after concurrent alias) = %v, want ErrConflict + ErrPathOverlap", err)
+		}
+		if lstatViolations.Load() != 0 {
+			t.Fatalf("Lstat called inside transaction/lock %d times", lstatViolations.Load())
+		}
+
+		// 2. If a concurrent non-overlapping root is added between pre-read and lock, the retry
+		//    validates it outside the lock and succeeds.
+		distinctDir := filepath.Join(canonBase, "distinct-dir")
+		if err := os.MkdirAll(distinctDir, 0o755); err != nil {
+			t.Fatalf("MkdirAll(distinctDir): %v", err)
+		}
+		safeRaceTx := &afterPreReadTransactor{
+			observedTransactor: observedTransactor{inner: transactor},
+			afterPreRead: func() error {
+				return seedStoredLibraryRoot(ctx, transactor, "Concurrent Safe Sibling", []byte(concurrentSafe))
+			},
+		}
+		safeSvc, err := roots.NewConfigService(safeRaceTx, roots.ConfigServiceOptions{
+			Lstat: func(rawPath []byte) (os.FileInfo, error) {
+				if safeRaceTx.inAnyTx.Load() > 0 || safeRaceTx.inConfigLock.Load() > 0 {
+					lstatViolations.Add(1)
+				}
+				return os.Lstat(string(rawPath))
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewConfigService(safeSvc): %v", err)
+		}
+		added, err := safeSvc.AddRoot(ctx, admin, app.AddLibraryRootRequest{
+			LibraryID: targetLib.Library.ID,
+			Path:      []byte(distinctDir),
+		})
+		if err != nil {
+			t.Fatalf("AddRoot(distinctDir after concurrent unrelated root) = %v, want nil", err)
+		}
+		if string(added.Path.Bytes) != distinctDir {
+			t.Fatalf("added.Path.Bytes = %q, want %q", added.Path.Bytes, distinctDir)
+		}
+
+		// 3. On case-insensitive filesystems (e.g. APFS), also verify a concurrent different-case
+		//    directory root added via ConfigService between pre-read and lock is caught.
+		caseUpper := filepath.Join(canonBase, "CaseAlias")
+		caseLower := filepath.Join(canonBase, "casealias")
+		if err := os.MkdirAll(caseUpper, 0o755); err != nil {
+			t.Fatalf("MkdirAll(caseUpper): %v", err)
+		}
+		uInfo, err := os.Lstat(caseUpper)
+		if err != nil {
+			t.Fatalf("Lstat(caseUpper): %v", err)
+		}
+		lInfo, lErr := os.Lstat(caseLower)
+		if lErr == nil && os.SameFile(uInfo, lInfo) {
+			caseRaceTx := &afterPreReadTransactor{
+				observedTransactor: observedTransactor{inner: transactor},
+				afterPreRead: func() error {
+					_, createErr := svc.CreateLibrary(ctx, admin, app.CreateLibraryRequest{
+						Name:  "Concurrent Case Upper",
+						Roots: [][]byte{[]byte(caseUpper)},
+					})
+					return createErr
+				},
+			}
+			caseSvc, err := roots.NewConfigService(caseRaceTx, roots.ConfigServiceOptions{})
+			if err != nil {
+				t.Fatalf("NewConfigService(caseSvc): %v", err)
+			}
+			if _, err := caseSvc.AddRoot(ctx, admin, app.AddLibraryRootRequest{
+				LibraryID: targetLib.Library.ID,
+				Path:      []byte(caseLower),
+			}); !errors.Is(err, app.ErrConflict) || !errors.Is(err, roots.ErrPathOverlap) {
+				t.Fatalf("AddRoot(caseLower after concurrent caseUpper) = %v, want ErrConflict + ErrPathOverlap", err)
+			}
+		}
+
+		if lstatViolations.Load() != 0 {
+			t.Fatalf("Lstat called inside transaction/lock %d times", lstatViolations.Load())
+		}
+	})
+}
+
+func seedStoredLibraryRoot(ctx context.Context, transactor *postgres.Transactor, libName string, rootPath []byte) error {
+	return transactor.WithTx(ctx, func(tx storage.Tx) error {
+		repo := tx.Libraries()
+		pathID, err := domain.NewRootPathIdentity(rootPath)
+		if err != nil {
+			return err
+		}
+		lib := &domain.Library{Name: libName, Mode: domain.LibraryModeVirtual}
+		if err := repo.CreateLibrary(ctx, lib); err != nil {
+			return err
+		}
+		return repo.CreateLibraryRoot(ctx, &domain.LibraryRoot{
+			LibraryID: lib.ID,
+			Path:      pathID,
+			State:     domain.LibraryRootStateOnline,
+		})
+	})
+}
+
+type afterPreReadTransactor struct {
+	observedTransactor
+	once         sync.Once
+	afterPreRead func() error
+}
+
+func (a *afterPreReadTransactor) WithRepeatableReadTx(ctx context.Context, fn func(tx storage.ReadTx) error) error {
+	err := a.observedTransactor.WithRepeatableReadTx(ctx, fn)
+	if err != nil {
+		return err
+	}
+	var hookErr error
+	a.once.Do(func() {
+		if a.afterPreRead != nil {
+			hookErr = a.afterPreRead()
+		}
+	})
+	return hookErr
 }
 
 func pollAdvisoryLockWaiter(ctx context.Context, db *testdb.TestDB, exited <-chan struct{}) error {
@@ -1221,6 +1392,160 @@ func TestConfigService_IsolationContract(t *testing.T) {
 			t.Fatalf("winnerRoots = %+v, want only %q", winnerRoots, parentDir)
 		}
 	})
+
+	t.Run("caller-owned read-committed transaction rejects existing readable alias and allows distinct root", func(t *testing.T) {
+		base := t.TempDir()
+		canonBase, err := paths.CanonicalPath(base)
+		if err != nil {
+			t.Fatalf("CanonicalPath: %v", err)
+		}
+		realDir := filepath.Join(canonBase, "existing-real")
+		distinctDir := filepath.Join(canonBase, "caller-distinct")
+		caseUpper := filepath.Join(canonBase, "CallerCase")
+		caseLower := filepath.Join(canonBase, "callercase")
+		for _, d := range []string{realDir, distinctDir, caseUpper} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatalf("MkdirAll(%q): %v", d, err)
+			}
+		}
+		aliasSlot := filepath.Join(canonBase, "existing-alias")
+		if err := os.Symlink(realDir, aliasSlot); err != nil {
+			t.Fatalf("Symlink(aliasSlot): %v", err)
+		}
+
+		if err := seedStoredLibraryRoot(ctx, transactor, "Preexisting Alias Lib", []byte(aliasSlot)); err != nil {
+			t.Fatalf("seedStoredLibraryRoot(aliasSlot): %v", err)
+		}
+		baseSvc, err := roots.NewConfigService(transactor, roots.ConfigServiceOptions{})
+		if err != nil {
+			t.Fatalf("NewConfigService(baseSvc): %v", err)
+		}
+		if _, err := baseSvc.CreateLibrary(ctx, admin, app.CreateLibraryRequest{
+			Name:  "Preexisting Case Lib",
+			Roots: [][]byte{[]byte(caseUpper)},
+		}); err != nil {
+			t.Fatalf("CreateLibrary(caseUpper): %v", err)
+		}
+
+		callerTx, err := db.Pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+		if err != nil {
+			t.Fatalf("BeginTx(ReadCommitted): %v", err)
+		}
+		defer func() { _ = callerTx.Rollback(context.Background()) }()
+
+		callerSvc, err := roots.NewConfigService(postgres.NewTransactor(callerTx), roots.ConfigServiceOptions{})
+		if err != nil {
+			t.Fatalf("NewConfigService(callerTx): %v", err)
+		}
+
+		if _, err := callerSvc.CreateLibrary(ctx, admin, app.CreateLibraryRequest{
+			Name:  "Caller Symlink Alias Conflict",
+			Roots: [][]byte{[]byte(realDir)},
+		}); !errors.Is(err, app.ErrConflict) || !errors.Is(err, roots.ErrPathOverlap) {
+			t.Fatalf("callerSvc.CreateLibrary(realDir) = %v, want ErrConflict + ErrPathOverlap", err)
+		}
+
+		uInfo, err := os.Lstat(caseUpper)
+		if err != nil {
+			t.Fatalf("Lstat(caseUpper): %v", err)
+		}
+		lInfo, lErr := os.Lstat(caseLower)
+		if lErr == nil && os.SameFile(uInfo, lInfo) {
+			if _, err := callerSvc.CreateLibrary(ctx, admin, app.CreateLibraryRequest{
+				Name:  "Caller Case Alias Conflict",
+				Roots: [][]byte{[]byte(caseLower)},
+			}); !errors.Is(err, app.ErrConflict) || !errors.Is(err, roots.ErrPathOverlap) {
+				t.Fatalf("callerSvc.CreateLibrary(caseLower) = %v, want ErrConflict + ErrPathOverlap", err)
+			}
+		}
+
+		created, err := callerSvc.CreateLibrary(ctx, admin, app.CreateLibraryRequest{
+			Name:  "Caller Distinct Committed",
+			Roots: [][]byte{[]byte(distinctDir)},
+		})
+		if err != nil {
+			t.Fatalf("callerSvc.CreateLibrary(distinctDir) = %v, want nil", err)
+		}
+		if err := callerTx.Commit(ctx); err != nil {
+			t.Fatalf("callerTx.Commit: %v", err)
+		}
+		if string(created.Roots[0].Path.Bytes) != distinctDir {
+			t.Fatalf("committed root path = %q, want %q", created.Roots[0].Path.Bytes, distinctDir)
+		}
+	})
+
+	t.Run("transactor without ReadTransactor validates existing readable aliases outside lock", func(t *testing.T) {
+		base := t.TempDir()
+		canonBase, err := paths.CanonicalPath(base)
+		if err != nil {
+			t.Fatalf("CanonicalPath: %v", err)
+		}
+		realDir := filepath.Join(canonBase, "plain-tx-real")
+		distinctDir := filepath.Join(canonBase, "plain-tx-distinct")
+		for _, d := range []string{realDir, distinctDir} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatalf("MkdirAll(%q): %v", d, err)
+			}
+		}
+		aliasSlot := filepath.Join(canonBase, "plain-tx-alias")
+		if err := os.Symlink(realDir, aliasSlot); err != nil {
+			t.Fatalf("Symlink(aliasSlot): %v", err)
+		}
+		if err := seedStoredLibraryRoot(ctx, transactor, "Plain Tx Alias Seed", []byte(aliasSlot)); err != nil {
+			t.Fatalf("seedStoredLibraryRoot: %v", err)
+		}
+
+		obs := &observedTransactor{inner: transactor}
+		plainTx := &transactorOnly{observedTransactor: obs}
+		var lstatCalls, inTxViolations, inLockViolations atomic.Int32
+		plainSvc, err := roots.NewConfigService(plainTx, roots.ConfigServiceOptions{
+			Lstat: func(rawPath []byte) (os.FileInfo, error) {
+				lstatCalls.Add(1)
+				if obs.inAnyTx.Load() > 0 {
+					inTxViolations.Add(1)
+				}
+				if obs.inConfigLock.Load() > 0 {
+					inLockViolations.Add(1)
+				}
+				return os.Lstat(string(rawPath))
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewConfigService(plainSvc): %v", err)
+		}
+
+		if _, err := plainSvc.CreateLibrary(ctx, admin, app.CreateLibraryRequest{
+			Name:  "Plain Tx Alias Conflict",
+			Roots: [][]byte{[]byte(realDir)},
+		}); !errors.Is(err, app.ErrConflict) || !errors.Is(err, roots.ErrPathOverlap) {
+			t.Fatalf("plainSvc.CreateLibrary(realDir) = %v, want ErrConflict + ErrPathOverlap", err)
+		}
+		if _, err := plainSvc.CreateLibrary(ctx, admin, app.CreateLibraryRequest{
+			Name:  "Plain Tx Distinct",
+			Roots: [][]byte{[]byte(distinctDir)},
+		}); err != nil {
+			t.Fatalf("plainSvc.CreateLibrary(distinctDir) = %v, want nil", err)
+		}
+		if lstatCalls.Load() == 0 {
+			t.Fatal("expected Lstat hook to be called")
+		}
+		if inTxViolations.Load() != 0 || inLockViolations.Load() != 0 {
+			t.Fatalf("filesystem hook called inside transaction/lock: inTx=%d inLock=%d",
+				inTxViolations.Load(), inLockViolations.Load())
+		}
+	})
+}
+
+type transactorOnly struct {
+	observedTransactor *observedTransactor
+}
+
+func (t *transactorOnly) WithTx(ctx context.Context, fn func(tx storage.Tx) error) error {
+	return t.observedTransactor.WithTx(ctx, fn)
+}
+
+func (t *transactorOnly) WithReadCommittedTx(ctx context.Context, fn func(tx storage.Tx) error) error {
+	return t.observedTransactor.WithReadCommittedTx(ctx, fn)
 }
 
 func TestConfigService_CaseAndNormalizationAliases(t *testing.T) {
