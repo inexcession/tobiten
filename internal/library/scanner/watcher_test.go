@@ -230,6 +230,12 @@ func (s *spyOSWatcher) addedCount() int {
 	return len(s.added)
 }
 
+func (s *spyOSWatcher) removedCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.removed)
+}
+
 func (s *spyOSWatcher) closed() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -2696,4 +2702,280 @@ func TestWatcher_RuntimeDanglingSymlinkPollsWhenTargetAppears(t *testing.T) {
 		t.Fatalf("appearing target for runtime-created dangling symlink triggered %d total scans, want 2", got)
 	}
 	assertAutomaticScanRequest(t, reqs[1], "lib-dangling")
+}
+
+func TestWatcher_OSWatchedRootReprobesMountAndRebuildsOnChange(t *testing.T) {
+	t.Run("rebuilds once and triggers one debounced scan when device identity changes", func(t *testing.T) {
+		dir := t.TempDir()
+		root := makeWatcherTestRoot(t, "lib-reprobe", "root-reprobe", dir)
+
+		var mu sync.Mutex
+		mountInfo := mount.FilesystemInfo{Type: "ext4", IsNetwork: false, DeviceID: "dev-1"}
+		var detectErr error
+		var detectCalls atomic.Int32
+
+		osSpy := &spyOSWatcher{}
+		trig := &recordedTrigger{}
+		t0 := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+		clk := newFakeWatcherClock(t0)
+
+		w, err := NewWatcher(WatcherOptions{
+			StaticRoots: []domain.LibraryRoot{root},
+			Trigger:     trig,
+			OSWatcher:   osSpy,
+			Clock:       clk,
+			MountDetector: MountDetectorFunc(func([]byte) (mount.FilesystemInfo, error) {
+				detectCalls.Add(1)
+				mu.Lock()
+				defer mu.Unlock()
+				if detectErr != nil {
+					return mount.FilesystemInfo{}, detectErr
+				}
+				return mountInfo, nil
+			}),
+			PollInterval:   10 * time.Millisecond,
+			DebounceWindow: 25 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("NewWatcher: %v", err)
+		}
+		if err := w.Start(t.Context()); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer w.Stop()
+		clk.waitForParked(t, 1)
+
+		if osSpy.addedCount() != 1 || osSpy.removedCount() != 0 {
+			t.Fatalf("initial OSWatcher counts added=%d removed=%d, want 1/0", osSpy.addedCount(), osSpy.removedCount())
+		}
+		if len(trig.snapshot()) != 0 {
+			t.Fatalf("startup triggered %d scans, want 0 (no startup scan)", len(trig.snapshot()))
+		}
+		st, ok := w.RootStatus(root.ID)
+		if !ok || st.Mode != WatchModeOS || st.FSType != "ext4" || st.DeviceID != "dev-1" {
+			t.Fatalf("initial RootStatus = %+v (ok=%v), want Mode=os FSType=ext4 DeviceID=dev-1", st, ok)
+		}
+
+		// Stable mount across multiple poll ticks produces no rebuild and no scan.
+		for range 3 {
+			clk.advanceAndWait(t, 10*time.Millisecond)
+		}
+		if osSpy.addedCount() != 1 || osSpy.removedCount() != 0 {
+			t.Fatalf("stable mount rebuilt watch: added=%d removed=%d, want 1/0", osSpy.addedCount(), osSpy.removedCount())
+		}
+		if len(trig.snapshot()) != 0 {
+			t.Fatalf("stable mount triggered %d scans, want 0", len(trig.snapshot()))
+		}
+		if got := detectCalls.Load(); got < 4 {
+			t.Fatalf("detectCalls = %d, want >= 4 (startup + 3 poll ticks)", got)
+		}
+
+		// Transient Detect error keeps the active OS watch intact and triggers no scan.
+		mu.Lock()
+		detectErr = errors.New("transient statfs error")
+		mu.Unlock()
+		clk.advanceAndWait(t, 10*time.Millisecond)
+		if osSpy.addedCount() != 1 || osSpy.removedCount() != 0 {
+			t.Fatalf("transient detect error modified watch: added=%d removed=%d, want 1/0", osSpy.addedCount(), osSpy.removedCount())
+		}
+		if len(trig.snapshot()) != 0 {
+			t.Fatalf("transient detect error triggered %d scans, want 0", len(trig.snapshot()))
+		}
+
+		// Changing device identity on the next poll tick rebuilds once and schedules one debounced scan.
+		mu.Lock()
+		detectErr = nil
+		mountInfo = mount.FilesystemInfo{Type: "ext4", IsNetwork: false, DeviceID: "dev-2"}
+		mu.Unlock()
+
+		clk.advanceAndWait(t, 10*time.Millisecond) // t=50ms: mount change detected, debounce -> 75ms
+		if osSpy.addedCount() != 2 || osSpy.removedCount() != 1 {
+			t.Fatalf("after device change added=%d removed=%d, want 2/1", osSpy.addedCount(), osSpy.removedCount())
+		}
+		st, ok = w.RootStatus(root.ID)
+		if !ok || st.Mode != WatchModeOS || st.DeviceID != "dev-2" {
+			t.Fatalf("RootStatus after device change = %+v (ok=%v), want Mode=os DeviceID=dev-2", st, ok)
+		}
+		if len(trig.snapshot()) != 0 {
+			t.Fatalf("scan fired before debounce elapsed: got %d, want 0", len(trig.snapshot()))
+		}
+
+		// Advance past debounce while new device identity stays stable: 1 scan fires, no extra rebuild.
+		clk.advanceAndWait(t, 10*time.Millisecond) // t=60ms
+		clk.advanceAndWait(t, 10*time.Millisecond) // t=70ms
+		clk.advanceAndWait(t, 10*time.Millisecond) // t=80ms (past 75ms)
+		reqs := trig.snapshot()
+		if len(reqs) != 1 {
+			t.Fatalf("after debounce got %d scans, want 1", len(reqs))
+		}
+		assertAutomaticScanRequest(t, reqs[0], "lib-reprobe")
+
+		for range 3 {
+			clk.advanceAndWait(t, 10*time.Millisecond)
+		}
+		if osSpy.addedCount() != 2 || osSpy.removedCount() != 1 {
+			t.Fatalf("subsequent stable ticks rebuilt watch: added=%d removed=%d, want 2/1", osSpy.addedCount(), osSpy.removedCount())
+		}
+		if len(trig.snapshot()) != 1 {
+			t.Fatalf("subsequent stable ticks triggered %d total scans, want 1", len(trig.snapshot()))
+		}
+
+		// Changing filesystem type with the same device identity also rebuilds and triggers one scan.
+		mu.Lock()
+		mountInfo = mount.FilesystemInfo{Type: "btrfs", IsNetwork: false, DeviceID: "dev-2"}
+		mu.Unlock()
+		for range 4 {
+			clk.advanceAndWait(t, 10*time.Millisecond)
+		}
+		if osSpy.addedCount() != 3 || osSpy.removedCount() != 2 {
+			t.Fatalf("after fsType change added=%d removed=%d, want 3/2", osSpy.addedCount(), osSpy.removedCount())
+		}
+		st, ok = w.RootStatus(root.ID)
+		if !ok || st.FSType != "btrfs" {
+			t.Fatalf("RootStatus after fsType change = %+v (ok=%v), want FSType=btrfs", st, ok)
+		}
+		reqs = trig.snapshot()
+		if len(reqs) != 2 {
+			t.Fatalf("after fsType change got %d total scans, want 2", len(reqs))
+		}
+		assertAutomaticScanRequest(t, reqs[1], "lib-reprobe")
+	})
+
+	t.Run("switches to polling when OS-watched root changes to network mount", func(t *testing.T) {
+		dir := t.TempDir()
+		t0 := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+		writeWatcherFile(t, filepath.Join(dir, "vol01.cbz"), []byte("v1"), t0)
+		root := makeWatcherTestRoot(t, "lib-to-net", "root-to-net", dir)
+
+		var mu sync.Mutex
+		mountInfo := mount.FilesystemInfo{Type: "ext4", IsNetwork: false, DeviceID: "local-1"}
+
+		osSpy := &spyOSWatcher{}
+		trig := &recordedTrigger{}
+		clk := newFakeWatcherClock(t0)
+
+		w, err := NewWatcher(WatcherOptions{
+			StaticRoots: []domain.LibraryRoot{root},
+			Trigger:     trig,
+			OSWatcher:   osSpy,
+			Clock:       clk,
+			MountDetector: MountDetectorFunc(func([]byte) (mount.FilesystemInfo, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				return mountInfo, nil
+			}),
+			PollInterval:   10 * time.Millisecond,
+			DebounceWindow: 20 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("NewWatcher: %v", err)
+		}
+		if err := w.Start(t.Context()); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer w.Stop()
+		clk.waitForParked(t, 1)
+
+		mu.Lock()
+		mountInfo = mount.FilesystemInfo{Type: "nfs", IsNetwork: true, DeviceID: "nfs-1"}
+		mu.Unlock()
+
+		for range 3 {
+			clk.advanceAndWait(t, 10*time.Millisecond)
+		}
+		if osSpy.addedCount() != 1 || osSpy.removedCount() != 1 {
+			t.Fatalf("transition to network mount added=%d removed=%d, want 1/1", osSpy.addedCount(), osSpy.removedCount())
+		}
+		st, ok := w.RootStatus(root.ID)
+		if !ok || st.Mode != WatchModePoll || !st.IsNetwork || st.FSType != "nfs" || st.DeviceID != "nfs-1" {
+			t.Fatalf("RootStatus after network switch = %+v (ok=%v), want Mode=poll IsNetwork=true FSType=nfs DeviceID=nfs-1", st, ok)
+		}
+		reqs := trig.snapshot()
+		if len(reqs) != 1 {
+			t.Fatalf("switch to network mount triggered %d scans, want 1", len(reqs))
+		}
+		assertAutomaticScanRequest(t, reqs[0], "lib-to-net")
+
+		// Subsequent file additions are detected by polling.
+		writeWatcherFile(t, filepath.Join(dir, "vol02.cbz"), []byte("v2"), t0)
+		for range 3 {
+			clk.advanceAndWait(t, 10*time.Millisecond)
+		}
+		reqs = trig.snapshot()
+		if len(reqs) != 2 {
+			t.Fatalf("poll after switch to network mount triggered %d total scans, want 2", len(reqs))
+		}
+		assertAutomaticScanRequest(t, reqs[1], "lib-to-net")
+	})
+
+	t.Run("rebuilt real fsnotify watch indexes new directories and receives events", func(t *testing.T) {
+		dir := t.TempDir()
+		sub := filepath.Join(dir, "mounted-series")
+		if err := os.Mkdir(sub, 0o755); err != nil {
+			t.Fatalf("Mkdir(%s): %v", sub, err)
+		}
+		root := makeWatcherTestRoot(t, "lib-real-rebuild", "root-real-rebuild", dir)
+
+		var mu sync.Mutex
+		devID := "mount-1"
+		trig := &recordedTrigger{}
+
+		w, err := NewWatcher(WatcherOptions{
+			StaticRoots: []domain.LibraryRoot{root},
+			Trigger:     trig,
+			ReadDir: func(rawDir []byte) ([]os.DirEntry, error) {
+				entries, err := os.ReadDir(string(rawDir))
+				if err != nil {
+					return nil, err
+				}
+				mu.Lock()
+				curDev := devID
+				mu.Unlock()
+				if curDev == "mount-1" && string(rawDir) == dir {
+					return nil, nil
+				}
+				return entries, nil
+			},
+			MountDetector: MountDetectorFunc(func(rawPath []byte) (mount.FilesystemInfo, error) {
+				info, err := mount.DetectFilesystemBytes(rawPath)
+				if err != nil {
+					return mount.FilesystemInfo{}, err
+				}
+				mu.Lock()
+				info.DeviceID = devID
+				mu.Unlock()
+				return info, nil
+			}),
+			PollInterval:   25 * time.Millisecond,
+			DebounceWindow: 30 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("NewWatcher: %v", err)
+		}
+		if err := w.Start(t.Context()); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer w.Stop()
+
+		waitForOSWatchedRoot(t, w, root.ID)
+		if got := w.WatchedPaths(); !slices.Equal(got, []string{dir}) {
+			t.Fatalf("initial WatchedPaths = %v, want [%s]", got, dir)
+		}
+		if len(trig.snapshot()) != 0 {
+			t.Fatalf("startup triggered %d scans, want 0", len(trig.snapshot()))
+		}
+
+		// Simulate the mount appearing with a new DeviceID and directory contents.
+		mu.Lock()
+		devID = "mount-2"
+		mu.Unlock()
+
+		reqs := waitForTriggerCount(t, trig, 1)
+		assertAutomaticScanRequest(t, reqs[0], "lib-real-rebuild")
+		waitForWatchedPathsContain(t, w, dir, sub)
+
+		writeWatcherFile(t, filepath.Join(sub, "vol01.cbz"), []byte("v1"), time.Time{})
+		reqs = waitForTriggerCount(t, trig, 2)
+		assertAutomaticScanRequest(t, reqs[1], "lib-real-rebuild")
+	})
 }

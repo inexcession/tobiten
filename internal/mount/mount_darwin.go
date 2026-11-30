@@ -3,6 +3,7 @@
 package mount
 
 import (
+	"strconv"
 	"strings"
 	"syscall"
 )
@@ -10,6 +11,10 @@ import (
 func statfsInfo(path string) (FilesystemInfo, error) {
 	var stat syscall.Statfs_t
 	if err := syscall.Statfs(path, &stat); err != nil {
+		return FilesystemInfo{}, err
+	}
+	var st syscall.Stat_t
+	if err := syscall.Stat(path, &st); err != nil {
 		return FilesystemInfo{}, err
 	}
 
@@ -39,5 +44,6 @@ func statfsInfo(path string) (FilesystemInfo, error) {
 	return FilesystemInfo{
 		Type:      typeName,
 		IsNetwork: isNetwork,
+		DeviceID:  strconv.FormatUint(uint64(uint32(st.Dev)), 10),
 	}, nil
 }

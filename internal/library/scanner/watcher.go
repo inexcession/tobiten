@@ -126,6 +126,7 @@ type RootWatchStatus struct {
 	LibraryID string
 	Mode      WatchMode
 	FSType    string
+	DeviceID  string
 	IsNetwork bool
 }
 
@@ -166,6 +167,7 @@ type watchedRoot struct {
 	root               domain.LibraryRoot
 	mode               WatchMode
 	fsType             string
+	deviceID           string
 	isNetwork          bool
 	mountDetected      bool
 	osWatched          bool
@@ -668,6 +670,7 @@ func toRootWatchStatus(wr *watchedRoot) RootWatchStatus {
 		LibraryID: wr.root.LibraryID,
 		Mode:      wr.mode,
 		FSType:    wr.fsType,
+		DeviceID:  wr.deviceID,
 		IsNetwork: wr.isNetwork,
 	}
 }
@@ -855,6 +858,16 @@ func (w *Watcher) pollStep(ctx context.Context, pending map[string]*pendingScan)
 		if baselined[wr.root.ID] {
 			continue
 		}
+		rebuilt, fellBackToPoll := w.reprobeOSRootMount(ctx, wr)
+		if ctx.Err() != nil {
+			return
+		}
+		if rebuilt {
+			markLibraryDirty(pending, wr.root.LibraryID, w.clock.Now().Add(w.debounceWindow))
+			if fellBackToPoll {
+				continue
+			}
+		}
 		w.mu.Lock()
 		mode := wr.mode
 		w.mu.Unlock()
@@ -871,6 +884,58 @@ func (w *Watcher) pollStep(ctx context.Context, pending map[string]*pendingScan)
 	if w.onPoll != nil {
 		w.onPoll()
 	}
+}
+
+func (w *Watcher) reprobeOSRootMount(ctx context.Context, wr *watchedRoot) (rebuilt bool, fellBackToPoll bool) {
+	w.mu.Lock()
+	mode := wr.mode
+	prevFSType := wr.fsType
+	prevDeviceID := wr.deviceID
+	prevIsNetwork := wr.isNetwork
+	w.mu.Unlock()
+
+	if mode != WatchModeOS {
+		return false, false
+	}
+
+	info, err := w.mountDetector.Detect(wr.root.Path.Bytes)
+	if ctx.Err() != nil || err != nil {
+		return false, false
+	}
+	if info.DeviceID == prevDeviceID && info.Type == prevFSType && info.IsNetwork == prevIsNetwork {
+		return false, false
+	}
+
+	w.logger.Info("rebuilding library root watch after mount change",
+		slog.String("library_id", wr.root.LibraryID),
+		slog.String("library_root_id", wr.root.ID),
+		slog.String("path", wr.root.Path.Display),
+		slog.String("old_fs_type", prevFSType),
+		slog.String("new_fs_type", info.Type),
+		slog.String("old_device_id", prevDeviceID),
+		slog.String("new_device_id", info.DeviceID),
+	)
+
+	w.clearRemovedRootDirty(wr.root.ID)
+	if w.osWatcher != nil {
+		_ = w.osWatcher.RemoveRoot(wr.root.ID)
+	}
+
+	resolved, ok := w.resolveWatchModeFromMountInfo(ctx, wr.root, info)
+	if !ok || ctx.Err() != nil {
+		return false, false
+	}
+
+	w.applyWatchMode(wr, resolved)
+	if resolved.mode == WatchModeOS {
+		w.mu.Lock()
+		wr.hasBaseline = false
+		w.mu.Unlock()
+		return true, false
+	}
+
+	w.baselineFallbackRoot(ctx, wr)
+	return true, true
 }
 
 func (w *Watcher) syncAndBaseline(ctx context.Context, pending map[string]*pendingScan) map[string]bool {
@@ -892,9 +957,9 @@ func (w *Watcher) syncAndBaseline(ctx context.Context, pending map[string]*pendi
 		if ctx.Err() != nil {
 			return baselined
 		}
+		baselined[wr.root.ID] = true
 		if (wr.mode == WatchModePoll || w.rootHasFileSymlinks(wr.root.ID)) && !wr.hasBaseline {
 			_ = w.pollWatchedRoot(ctx, wr)
-			baselined[wr.root.ID] = true
 		}
 	}
 	return baselined
@@ -921,6 +986,7 @@ type removedRootWatch struct {
 type resolvedWatchMode struct {
 	mode          WatchMode
 	fsType        string
+	deviceID      string
 	isNetwork     bool
 	mountDetected bool
 	osWatched     bool
@@ -1040,6 +1106,7 @@ func (w *Watcher) initWatchedRoot(ctx context.Context, r domain.LibraryRoot) (*w
 		root:               r,
 		mode:               resolved.mode,
 		fsType:             resolved.fsType,
+		deviceID:           resolved.deviceID,
 		isNetwork:          resolved.isNetwork,
 		mountDetected:      resolved.mountDetected,
 		osWatched:          resolved.osWatched,
@@ -1061,10 +1128,18 @@ func (w *Watcher) resolveRootWatchMode(ctx context.Context, r domain.LibraryRoot
 			mountDetected: false,
 		}, true
 	}
+	return w.resolveWatchModeFromMountInfo(ctx, r, info)
+}
 
+func (w *Watcher) resolveWatchModeFromMountInfo(
+	ctx context.Context,
+	r domain.LibraryRoot,
+	info mount.FilesystemInfo,
+) (resolvedWatchMode, bool) {
 	resolved := resolvedWatchMode{
 		mode:          WatchModePoll,
 		fsType:        info.Type,
+		deviceID:      info.DeviceID,
 		isNetwork:     info.IsNetwork,
 		mountDetected: true,
 	}
@@ -1104,6 +1179,7 @@ func (w *Watcher) applyWatchMode(wr *watchedRoot, resolved resolvedWatchMode) {
 	defer w.mu.Unlock()
 	wr.mode = resolved.mode
 	wr.fsType = resolved.fsType
+	wr.deviceID = resolved.deviceID
 	wr.isNetwork = resolved.isNetwork
 	wr.mountDetected = resolved.mountDetected
 	wr.osWatched = resolved.osWatched

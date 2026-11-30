@@ -31,6 +31,7 @@ var ErrInvalidPath = errors.New("mount: path must be non-empty and free of NUL b
 type FilesystemInfo struct {
 	Type      string
 	IsNetwork bool
+	DeviceID  string
 }
 
 // DetectFilesystem returns filesystem information for path using statfs.
