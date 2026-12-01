@@ -143,6 +143,62 @@ func mustRelIdentity(t *testing.T, raw []byte) domain.PathIdentity {
 
 func int32Ptr(v int32) *int32 { return &v }
 
+type indexFileOption func(*scanner.IndexFileInput)
+
+func withSize(size int64) indexFileOption {
+	return func(in *scanner.IndexFileInput) {
+		in.Inspected.Size = size
+	}
+}
+
+func withPageCount(pages int) indexFileOption {
+	return func(in *scanner.IndexFileInput) {
+		in.Inspected.PageCount = pages
+	}
+}
+
+func indexFileInput(
+	t *testing.T,
+	libID, rootID, rel, digest string,
+	meta *comicinfo.Metadata,
+	opts ...indexFileOption,
+) scanner.IndexFileInput {
+	t.Helper()
+	in := scanner.IndexFileInput{
+		LibraryID:     libID,
+		LibraryRootID: rootID,
+		Inspected: scanner.InspectedFile{
+			RelPath:    mustRelIdentity(t, []byte(rel)),
+			Size:       1000,
+			Format:     domain.MediaFormatCBZ,
+			DigestKind: domain.DigestKindXXH364Partial,
+			Digest:     digest,
+			ComicInfo:  meta,
+		},
+	}
+	for _, opt := range opts {
+		opt(&in)
+	}
+	return in
+}
+
+func indexFile(
+	t *testing.T,
+	idx *scanner.Indexer,
+	libID, rootID, rel, digest string,
+	meta *comicinfo.Metadata,
+	opts ...indexFileOption,
+) *scanner.IndexFileResult {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	res, err := idx.IndexFile(ctx, indexFileInput(t, libID, rootID, rel, digest, meta, opts...))
+	if err != nil {
+		t.Fatalf("IndexFile(%q): %v", rel, err)
+	}
+	return res
+}
+
 func TestIndexer_SingleCallCommitsCatalogueAndOutboxEvent(t *testing.T) {
 	t.Parallel()
 	db, transactor := setupIndexerTestDB(t)
@@ -338,21 +394,7 @@ func TestIndexer_StandaloneAndSeriesReuseAndDistinctRuns(t *testing.T) {
 	}
 
 	// 1. Standalone root-level file with no metadata and no filename marker.
-	standaloneRes, err := idx.IndexFile(ctx, scanner.IndexFileInput{
-		LibraryID:     lib1.ID,
-		LibraryRootID: roots[0].ID,
-		Inspected: scanner.InspectedFile{
-			RelPath:    mustRelIdentity(t, []byte("One-Shot Special.cbz")),
-			Size:       500,
-			Format:     domain.MediaFormatCBZ,
-			DigestKind: domain.DigestKindXXH364Partial,
-			Digest:     "1111111111111111",
-			PageCount:  40,
-		},
-	})
-	if err != nil {
-		t.Fatalf("IndexFile standalone: %v", err)
-	}
+	standaloneRes := indexFile(t, idx, lib1.ID, roots[0].ID, "One-Shot Special.cbz", "1111111111111111", nil, withSize(500), withPageCount(40))
 	standaloneMemberships, err := postgres.NewSeriesMembershipRepository(db.Pool).ListMembershipsByVolume(ctx, standaloneRes.Volume.ID)
 	if err != nil {
 		t.Fatalf("ListMembershipsByVolume(standalone): %v", err)
@@ -369,38 +411,10 @@ func TestIndexer_StandaloneAndSeriesReuseAndDistinctRuns(t *testing.T) {
 	}
 
 	// 2. Two files resolving to the same series (case/whitespace variation) reuse the series row.
-	res1, err := idx.IndexFile(ctx, scanner.IndexFileInput{
-		LibraryID:     lib1.ID,
-		LibraryRootID: roots[0].ID,
-		Inspected: scanner.InspectedFile{
-			RelPath:    mustRelIdentity(t, []byte("RootA/Series v01.cbz")),
-			Size:       1000,
-			Format:     domain.MediaFormatCBZ,
-			DigestKind: domain.DigestKindXXH364Partial,
-			Digest:     "2222222222222222",
-			PageCount:  100,
-			ComicInfo:  &comicinfo.Metadata{Series: "Example Series", Volume: int32Ptr(2018), Number: "1"},
-		},
-	})
-	if err != nil {
-		t.Fatalf("IndexFile series 1: %v", err)
-	}
-	res2, err := idx.IndexFile(ctx, scanner.IndexFileInput{
-		LibraryID:     lib1.ID,
-		LibraryRootID: roots[1].ID,
-		Inspected: scanner.InspectedFile{
-			RelPath:    mustRelIdentity(t, []byte("RootB/Series v02.cbz")),
-			Size:       1000,
-			Format:     domain.MediaFormatCBZ,
-			DigestKind: domain.DigestKindXXH364Partial,
-			Digest:     "3333333333333333",
-			PageCount:  105,
-			ComicInfo:  &comicinfo.Metadata{Series: "  EXAMPLE   SERIES  ", Volume: int32Ptr(2018), Number: "2"},
-		},
-	})
-	if err != nil {
-		t.Fatalf("IndexFile series 2: %v", err)
-	}
+	res1 := indexFile(t, idx, lib1.ID, roots[0].ID, "RootA/Series v01.cbz", "2222222222222222",
+		&comicinfo.Metadata{Series: "Example Series", Volume: int32Ptr(2018), Number: "1"}, withPageCount(100))
+	res2 := indexFile(t, idx, lib1.ID, roots[1].ID, "RootB/Series v02.cbz", "3333333333333333",
+		&comicinfo.Metadata{Series: "  EXAMPLE   SERIES  ", Volume: int32Ptr(2018), Number: "2"}, withPageCount(105))
 	if !res1.SeriesCreated || res2.SeriesCreated || res1.Series.ID != res2.Series.ID {
 		t.Fatalf("expected second file to reuse series %s, got s1=%+v (created=%v) s2=%+v (created=%v)",
 			res1.Series.ID, res1.Series, res1.SeriesCreated, res2.Series, res2.SeriesCreated)
@@ -410,40 +424,14 @@ func TestIndexer_StandaloneAndSeriesReuseAndDistinctRuns(t *testing.T) {
 	}
 
 	// 3. Different run (Volume=2024 vs Volume=2018 vs nil) creates distinct series; same key in lib2 is distinct.
-	resDiffRun, err := idx.IndexFile(ctx, scanner.IndexFileInput{
-		LibraryID:     lib1.ID,
-		LibraryRootID: roots[0].ID,
-		Inspected: scanner.InspectedFile{
-			RelPath:    mustRelIdentity(t, []byte("RootA/Series 2024 v01.cbz")),
-			Size:       1000,
-			Format:     domain.MediaFormatCBZ,
-			DigestKind: domain.DigestKindXXH364Partial,
-			Digest:     "4444444444444444",
-			ComicInfo:  &comicinfo.Metadata{Series: "Example Series", Volume: int32Ptr(2024), Number: "1"},
-		},
-	})
-	if err != nil {
-		t.Fatalf("IndexFile diff run: %v", err)
-	}
+	resDiffRun := indexFile(t, idx, lib1.ID, roots[0].ID, "RootA/Series 2024 v01.cbz", "4444444444444444",
+		&comicinfo.Metadata{Series: "Example Series", Volume: int32Ptr(2024), Number: "1"})
 	if !resDiffRun.SeriesCreated || resDiffRun.Series.ID == res1.Series.ID {
 		t.Fatalf("expected new series for Volume=2024 run, got %+v", resDiffRun.Series)
 	}
 
-	resLib2, err := idx.IndexFile(ctx, scanner.IndexFileInput{
-		LibraryID:     lib2.ID,
-		LibraryRootID: root2.ID,
-		Inspected: scanner.InspectedFile{
-			RelPath:    mustRelIdentity(t, []byte("Series v01.cbz")),
-			Size:       1000,
-			Format:     domain.MediaFormatCBZ,
-			DigestKind: domain.DigestKindXXH364Partial,
-			Digest:     "5555555555555555",
-			ComicInfo:  &comicinfo.Metadata{Series: "Example Series", Volume: int32Ptr(2018), Number: "1"},
-		},
-	})
-	if err != nil {
-		t.Fatalf("IndexFile lib2: %v", err)
-	}
+	resLib2 := indexFile(t, idx, lib2.ID, root2.ID, "Series v01.cbz", "5555555555555555",
+		&comicinfo.Metadata{Series: "Example Series", Volume: int32Ptr(2018), Number: "1"})
 	if !resLib2.SeriesCreated || resLib2.Series.ID == res1.Series.ID {
 		t.Fatalf("expected separate series in lib2, got %+v", resLib2.Series)
 	}
@@ -463,129 +451,36 @@ func TestIndexer_VariantGroupingAndNonGroupingRules(t *testing.T) {
 	}
 
 	// 1. Two files with same primary series, kind (VOLUME), and known number (1) attach to ONE volume.
-	v1a, err := idx.IndexFile(ctx, scanner.IndexFileInput{
-		LibraryID:     lib.ID,
-		LibraryRootID: roots[0].ID,
-		Inspected: scanner.InspectedFile{
-			RelPath:    mustRelIdentity(t, []byte("One Piece v01 [Scan].cbz")),
-			Size:       1000,
-			Format:     domain.MediaFormatCBZ,
-			DigestKind: domain.DigestKindXXH364Partial,
-			Digest:     "aaaaaaaaaaaaaaaa",
-			PageCount:  190,
-			ComicInfo:  &comicinfo.Metadata{Series: "One Piece", Number: "1"},
-		},
-	})
-	if err != nil {
-		t.Fatalf("IndexFile v1a: %v", err)
-	}
-	v1b, err := idx.IndexFile(ctx, scanner.IndexFileInput{
-		LibraryID:     lib.ID,
-		LibraryRootID: roots[1].ID,
-		Inspected: scanner.InspectedFile{
-			RelPath:    mustRelIdentity(t, []byte("One Piece v01 [Digital].cbz")),
-			Size:       2000,
-			Format:     domain.MediaFormatCBZ,
-			DigestKind: domain.DigestKindXXH364Partial,
-			Digest:     "bbbbbbbbbbbbbbbb",
-			PageCount:  192,
-			ComicInfo:  &comicinfo.Metadata{Series: "One Piece", Number: "1"},
-		},
-	})
-	if err != nil {
-		t.Fatalf("IndexFile v1b: %v", err)
-	}
+	v1a := indexFile(t, idx, lib.ID, roots[0].ID, "One Piece v01 [Scan].cbz", "aaaaaaaaaaaaaaaa",
+		&comicinfo.Metadata{Series: "One Piece", Number: "1"}, withPageCount(190))
+	v1b := indexFile(t, idx, lib.ID, roots[1].ID, "One Piece v01 [Digital].cbz", "bbbbbbbbbbbbbbbb",
+		&comicinfo.Metadata{Series: "One Piece", Number: "1"}, withSize(2000), withPageCount(192))
 	if !v1a.VolumeCreated || v1b.VolumeCreated || v1a.Volume.ID != v1b.Volume.ID || v1a.Asset.ID == v1b.Asset.ID {
 		t.Fatalf("expected v1b to attach as second asset on %s, got v1a=(vol:%s created:%v asset:%s) v1b=(vol:%s created:%v asset:%s)",
 			v1a.Volume.ID, v1a.Volume.ID, v1a.VolumeCreated, v1a.Asset.ID, v1b.Volume.ID, v1b.VolumeCreated, v1b.Asset.ID)
 	}
 
 	// Same series and number=1, but kind=CHAPTER (filename fallback) -> must NOT attach to VOLUME 1.
-	ch1, err := idx.IndexFile(ctx, scanner.IndexFileInput{
-		LibraryID:     lib.ID,
-		LibraryRootID: roots[0].ID,
-		Inspected: scanner.InspectedFile{
-			RelPath:    mustRelIdentity(t, []byte("One Piece/One Piece c001.cbz")),
-			Size:       500,
-			Format:     domain.MediaFormatCBZ,
-			DigestKind: domain.DigestKindXXH364Partial,
-			Digest:     "cccccccccccccccc",
-			ComicInfo:  &comicinfo.Metadata{Series: "One Piece"},
-		},
-	})
-	if err != nil {
-		t.Fatalf("IndexFile ch1: %v", err)
-	}
+	ch1 := indexFile(t, idx, lib.ID, roots[0].ID, "One Piece/One Piece c001.cbz", "cccccccccccccccc",
+		&comicinfo.Metadata{Series: "One Piece"}, withSize(500))
 	if !ch1.VolumeCreated || ch1.Volume.ID == v1a.Volume.ID || ch1.Volume.Kind != domain.VolumeKindChapter {
 		t.Fatalf("expected CHAPTER 1 to be its own volume, got %+v", ch1.Volume)
 	}
 
 	// 2. Standalone files with identical number are NOT grouped without independent evidence.
-	sa1, err := idx.IndexFile(ctx, scanner.IndexFileInput{
-		LibraryID:     lib.ID,
-		LibraryRootID: roots[0].ID,
-		Inspected: scanner.InspectedFile{
-			RelPath:    mustRelIdentity(t, []byte("Standalone A.cbz")),
-			Size:       300,
-			Format:     domain.MediaFormatCBZ,
-			DigestKind: domain.DigestKindXXH364Partial,
-			Digest:     "dddddddddddddddd",
-			ComicInfo:  &comicinfo.Metadata{Number: "1", Title: "Book A"},
-		},
-	})
-	if err != nil {
-		t.Fatalf("IndexFile sa1: %v", err)
-	}
-	sa2, err := idx.IndexFile(ctx, scanner.IndexFileInput{
-		LibraryID:     lib.ID,
-		LibraryRootID: roots[0].ID,
-		Inspected: scanner.InspectedFile{
-			RelPath:    mustRelIdentity(t, []byte("Standalone B.cbz")),
-			Size:       300,
-			Format:     domain.MediaFormatCBZ,
-			DigestKind: domain.DigestKindXXH364Partial,
-			Digest:     "eeeeeeeeeeeeeeee",
-			ComicInfo:  &comicinfo.Metadata{Number: "1", Title: "Book B"},
-		},
-	})
-	if err != nil {
-		t.Fatalf("IndexFile sa2: %v", err)
-	}
+	sa1 := indexFile(t, idx, lib.ID, roots[0].ID, "Standalone A.cbz", "dddddddddddddddd",
+		&comicinfo.Metadata{Number: "1", Title: "Book A"}, withSize(300))
+	sa2 := indexFile(t, idx, lib.ID, roots[0].ID, "Standalone B.cbz", "eeeeeeeeeeeeeeee",
+		&comicinfo.Metadata{Number: "1", Title: "Book B"}, withSize(300))
 	if sa1.Volume.ID == sa2.Volume.ID {
 		t.Fatal("standalone files must not group without independent identity evidence")
 	}
 
 	// 3. Unnumbered files in the same series are NOT grouped without independent evidence.
-	un1, err := idx.IndexFile(ctx, scanner.IndexFileInput{
-		LibraryID:     lib.ID,
-		LibraryRootID: roots[0].ID,
-		Inspected: scanner.InspectedFile{
-			RelPath:    mustRelIdentity(t, []byte("Unnumbered/A.cbz")),
-			Size:       300,
-			Format:     domain.MediaFormatCBZ,
-			DigestKind: domain.DigestKindXXH364Partial,
-			Digest:     "ffffffffffffffff",
-			ComicInfo:  &comicinfo.Metadata{Series: "Unnumbered Anthology"},
-		},
-	})
-	if err != nil {
-		t.Fatalf("IndexFile un1: %v", err)
-	}
-	un2, err := idx.IndexFile(ctx, scanner.IndexFileInput{
-		LibraryID:     lib.ID,
-		LibraryRootID: roots[0].ID,
-		Inspected: scanner.InspectedFile{
-			RelPath:    mustRelIdentity(t, []byte("Unnumbered/B.cbz")),
-			Size:       300,
-			Format:     domain.MediaFormatCBZ,
-			DigestKind: domain.DigestKindXXH364Partial,
-			Digest:     "1212121212121212",
-			ComicInfo:  &comicinfo.Metadata{Series: "Unnumbered Anthology"},
-		},
-	})
-	if err != nil {
-		t.Fatalf("IndexFile un2: %v", err)
-	}
+	un1 := indexFile(t, idx, lib.ID, roots[0].ID, "Unnumbered/A.cbz", "ffffffffffffffff",
+		&comicinfo.Metadata{Series: "Unnumbered Anthology"}, withSize(300))
+	un2 := indexFile(t, idx, lib.ID, roots[0].ID, "Unnumbered/B.cbz", "1212121212121212",
+		&comicinfo.Metadata{Series: "Unnumbered Anthology"}, withSize(300))
 	if un1.Volume.ID == un2.Volume.ID {
 		t.Fatal("unnumbered files in same series must not group without independent identity evidence")
 	}
@@ -610,21 +505,8 @@ func TestIndexer_VariantGroupingAndNonGroupingRules(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("seed ambiguous volumes: %v", err)
 	}
-	ambigRes, err := idx.IndexFile(ctx, scanner.IndexFileInput{
-		LibraryID:     lib.ID,
-		LibraryRootID: roots[0].ID,
-		Inspected: scanner.InspectedFile{
-			RelPath:    mustRelIdentity(t, []byte("One Piece v05 [Third].cbz")),
-			Size:       1000,
-			Format:     domain.MediaFormatCBZ,
-			DigestKind: domain.DigestKindXXH364Partial,
-			Digest:     "3434343434343434",
-			ComicInfo:  &comicinfo.Metadata{Series: "One Piece", Number: "5"},
-		},
-	})
-	if err != nil {
-		t.Fatalf("IndexFile ambiguous: %v", err)
-	}
+	ambigRes := indexFile(t, idx, lib.ID, roots[0].ID, "One Piece v05 [Third].cbz", "3434343434343434",
+		&comicinfo.Metadata{Series: "One Piece", Number: "5"})
 	if !ambigRes.VolumeCreated {
 		t.Fatal("expected ambiguous match (>1 volumes) to create a new volume instead of guessing")
 	}
@@ -810,35 +692,21 @@ func TestIndexer_PreservesManualAndLockedMembershipsAndLockedFields(t *testing.T
 	}
 
 	// Index first file to establish series, volume, membership, credits, and entities.
-	first, err := idx.IndexFile(ctx, scanner.IndexFileInput{
-		LibraryID:     lib.ID,
-		LibraryRootID: root.ID,
-		Inspected: scanner.InspectedFile{
-			RelPath:    mustRelIdentity(t, []byte("Locked/Book v01.cbz")),
-			Size:       1000,
-			Format:     domain.MediaFormatCBZ,
-			DigestKind: domain.DigestKindXXH364Partial,
-			Digest:     "7777777777777771",
-			PageCount:  100,
-			ComicInfo: &comicinfo.Metadata{
-				Series:     "Locked Saga",
-				Number:     "1",
-				Title:      "Curated Vol Title",
-				Summary:    "Curated Summary",
-				Publisher:  "Curated Pub",
-				Imprint:    "Old Imprint",
-				AgeRating:  "Teen",
-				GTIN:       "1111111111111",
-				Writer:     []string{"Locked Writer"},
-				Penciller:  []string{"Unlocked Penciller"},
-				Characters: []string{"Locked Hero"},
-				Locations:  []string{"Unlocked City"},
-			},
-		},
-	})
-	if err != nil {
-		t.Fatalf("IndexFile first: %v", err)
-	}
+	first := indexFile(t, idx, lib.ID, root.ID, "Locked/Book v01.cbz", "7777777777777771",
+		&comicinfo.Metadata{
+			Series:     "Locked Saga",
+			Number:     "1",
+			Title:      "Curated Vol Title",
+			Summary:    "Curated Summary",
+			Publisher:  "Curated Pub",
+			Imprint:    "Old Imprint",
+			AgeRating:  "Teen",
+			GTIN:       "1111111111111",
+			Writer:     []string{"Locked Writer"},
+			Penciller:  []string{"Unlocked Penciller"},
+			Characters: []string{"Locked Hero"},
+			Locations:  []string{"Unlocked City"},
+		}, withPageCount(100))
 
 	// Lock selected series/volume fields, convert primary membership to MANUAL with locked position,
 	// add a MANUAL secondary membership, and lock one credit and one entity link.
@@ -920,40 +788,26 @@ func TestIndexer_PreservesManualAndLockedMembershipsAndLockedFields(t *testing.T
 	}
 
 	// Index a second asset matching (series, kind, number=1) with conflicting metadata.
-	second, err := idx.IndexFile(ctx, scanner.IndexFileInput{
-		LibraryID:     lib.ID,
-		LibraryRootID: root.ID,
-		Inspected: scanner.InspectedFile{
-			RelPath:    mustRelIdentity(t, []byte("Locked/Book v01 [Rev].cbz")),
-			Size:       1200,
-			Format:     domain.MediaFormatCBZ,
-			DigestKind: domain.DigestKindXXH364Partial,
-			Digest:     "7777777777777772",
-			PageCount:  104,
-			ComicInfo: &comicinfo.Metadata{
-				Series:     "Locked Saga",
-				Number:     "1",
-				Title:      "Overwritten Vol Title",
-				Summary:    "Overwritten Summary",
-				Publisher:  "Overwritten Pub",
-				Imprint:    "New Imprint",
-				AgeRating:  "Everyone",
-				Genre:      []string{"Comedy"},
-				Tags:       []string{"UpdatedTag"},
-				Year:       int32Ptr(2025),
-				Month:      int32Ptr(6),
-				Day:        int32Ptr(20),
-				GTIN:       "9999999999999",
-				Writer:     []string{"New Writer"},
-				Penciller:  []string{"New Penciller"},
-				Characters: []string{"New Hero"},
-				Locations:  []string{"New City"},
-			},
-		},
-	})
-	if err != nil {
-		t.Fatalf("IndexFile second: %v", err)
-	}
+	second := indexFile(t, idx, lib.ID, root.ID, "Locked/Book v01 [Rev].cbz", "7777777777777772",
+		&comicinfo.Metadata{
+			Series:     "Locked Saga",
+			Number:     "1",
+			Title:      "Overwritten Vol Title",
+			Summary:    "Overwritten Summary",
+			Publisher:  "Overwritten Pub",
+			Imprint:    "New Imprint",
+			AgeRating:  "Everyone",
+			Genre:      []string{"Comedy"},
+			Tags:       []string{"UpdatedTag"},
+			Year:       int32Ptr(2025),
+			Month:      int32Ptr(6),
+			Day:        int32Ptr(20),
+			GTIN:       "9999999999999",
+			Writer:     []string{"New Writer"},
+			Penciller:  []string{"New Penciller"},
+			Characters: []string{"New Hero"},
+			Locations:  []string{"New City"},
+		}, withSize(1200), withPageCount(104))
 	if second.Series.ID != first.Series.ID || second.Volume.ID != first.Volume.ID {
 		t.Fatalf("expected attachment to existing series/volume, got series=%s vol=%s", second.Series.ID, second.Volume.ID)
 	}
@@ -1065,30 +919,17 @@ func TestIndexer_PreservesManualAndLockedMembershipsAndLockedFields(t *testing.T
 		t.Fatalf("apply wildcard lock: %v", err)
 	}
 
-	if _, err := idx.IndexFile(ctx, scanner.IndexFileInput{
-		LibraryID:     lib.ID,
-		LibraryRootID: root.ID,
-		Inspected: scanner.InspectedFile{
-			RelPath:    mustRelIdentity(t, []byte("Locked/Book v01 [Rev2].cbz")),
-			Size:       1300,
-			Format:     domain.MediaFormatCBZ,
-			DigestKind: domain.DigestKindXXH364Partial,
-			Digest:     "7777777777777773",
-			PageCount:  250,
-			ComicInfo: &comicinfo.Metadata{
-				Series:    "Locked Saga",
-				Number:    "1",
-				Imprint:   "Wildcard Should Not Overwrite",
-				AgeRating: "Adults Only 18+",
-				Tags:      []string{"BlockedTag"},
-				Year:      int32Ptr(2026),
-				Month:     int32Ptr(12),
-				Day:       int32Ptr(31),
-			},
-		},
-	}); err != nil {
-		t.Fatalf("IndexFile third (wildcard lock): %v", err)
-	}
+	_ = indexFile(t, idx, lib.ID, root.ID, "Locked/Book v01 [Rev2].cbz", "7777777777777773",
+		&comicinfo.Metadata{
+			Series:    "Locked Saga",
+			Number:    "1",
+			Imprint:   "Wildcard Should Not Overwrite",
+			AgeRating: "Adults Only 18+",
+			Tags:      []string{"BlockedTag"},
+			Year:      int32Ptr(2026),
+			Month:     int32Ptr(12),
+			Day:       int32Ptr(31),
+		}, withSize(1300), withPageCount(250))
 
 	gotSeriesWild, err := cw.GetSeriesByID(ctx, first.Series.ID)
 	if err != nil {
@@ -1224,24 +1065,13 @@ func TestIndexer_FailureInAnyStepRollsBackRowsAndEvents(t *testing.T) {
 	}
 
 	sampleInput := func(path string) scanner.IndexFileInput {
-		return scanner.IndexFileInput{
-			LibraryID:     lib.ID,
-			LibraryRootID: root.ID,
-			Inspected: scanner.InspectedFile{
-				RelPath:    mustRelIdentity(t, []byte(path)),
-				Size:       1000,
-				Format:     domain.MediaFormatCBZ,
-				DigestKind: domain.DigestKindXXH364Partial,
-				Digest:     "9999999999999999",
-				PageCount:  30,
-				ComicInfo: &comicinfo.Metadata{
-					Series:     "Rollback Series",
-					Number:     "1",
-					Writer:     []string{"Rollback Writer"},
-					Characters: []string{"Rollback Hero"},
-				},
-			},
-		}
+		return indexFileInput(t, lib.ID, root.ID, path, "9999999999999999",
+			&comicinfo.Metadata{
+				Series:     "Rollback Series",
+				Number:     "1",
+				Writer:     []string{"Rollback Writer"},
+				Characters: []string{"Rollback Hero"},
+			}, withPageCount(30))
 	}
 
 	injectedErr := errors.New("injected step failure")
@@ -1283,23 +1113,13 @@ func TestIndexer_FailureInAnyStepRollsBackRowsAndEvents(t *testing.T) {
 			t.Fatalf("seed first file: %v", err)
 		}
 
-		dupInput := scanner.IndexFileInput{
-			LibraryID:     lib.ID,
-			LibraryRootID: root.ID,
-			Inspected: scanner.InspectedFile{
-				RelPath:    mustRelIdentity(t, []byte("Existing/First v01.cbz")),
-				Size:       2000,
-				Format:     domain.MediaFormatCBZ,
-				DigestKind: domain.DigestKindXXH364Partial,
-				Digest:     "abababababababab",
-				ComicInfo: &comicinfo.Metadata{
-					Series:     "Should Roll Back Series",
-					Number:     "99",
-					Writer:     []string{"Should Roll Back Writer"},
-					Characters: []string{"Should Roll Back Hero"},
-				},
-			},
-		}
+		dupInput := indexFileInput(t, lib.ID, root.ID, "Existing/First v01.cbz", "abababababababab",
+			&comicinfo.Metadata{
+				Series:     "Should Roll Back Series",
+				Number:     "99",
+				Writer:     []string{"Should Roll Back Writer"},
+				Characters: []string{"Should Roll Back Hero"},
+			}, withSize(2000))
 		if _, err := idx.IndexFile(ctx, dupInput); !errors.Is(err, storage.ErrAlreadyExists) {
 			t.Fatalf("duplicate path IndexFile err = %v, want storage.ErrAlreadyExists", err)
 		}
@@ -1641,19 +1461,8 @@ func TestIndexer_ConcurrentVolumeMoveAwayDoesNotAttachToStaleMatch(t *testing.T)
 	}
 	idxDone := make(chan indexOutcome, 1)
 	go func() {
-		res, err := idx.IndexFile(ctx, scanner.IndexFileInput{
-			LibraryID:     lib.ID,
-			LibraryRootID: root.ID,
-			Inspected: scanner.InspectedFile{
-				RelPath:    mustRelIdentity(t, []byte("Source Series v01.cbz")),
-				Size:       1024,
-				Format:     domain.MediaFormatCBZ,
-				DigestKind: domain.DigestKindXXH364Partial,
-				Digest:     "1010101010101010",
-				PageCount:  50,
-				ComicInfo:  &comicinfo.Metadata{Series: "Source Series", Number: "1"},
-			},
-		})
+		res, err := idx.IndexFile(ctx, indexFileInput(t, lib.ID, root.ID, "Source Series v01.cbz", "1010101010101010",
+			&comicinfo.Metadata{Series: "Source Series", Number: "1"}, withSize(1024), withPageCount(50)))
 		idxDone <- indexOutcome{res: res, err: err}
 	}()
 
@@ -1872,82 +1681,30 @@ func TestIndexer_LongPoorlyCompressibleSeriesKeyAndHashCollisionIsolation(t *tes
 		longTitleA := makeIncompressibleTitle(0xdeadbeef, 5000)
 		longTitleB := longTitleA[:len(longTitleA)-1] + "!"
 
-		r1, err := idx.IndexFile(ctx, scanner.IndexFileInput{
-			LibraryID:     lib.ID,
-			LibraryRootID: root.ID,
-			Inspected: scanner.InspectedFile{
-				RelPath:    mustRelIdentity(t, []byte("a.cbz")),
-				Size:       100,
-				Format:     domain.MediaFormatCBZ,
-				DigestKind: domain.DigestKindXXH364Partial,
-				Digest:     "5050505050505051",
-				ComicInfo:  &comicinfo.Metadata{Series: longTitleA, Number: "1"},
-			},
-		})
-		if err != nil {
-			t.Fatalf("IndexFile longTitleA #1: %v", err)
-		}
+		r1 := indexFile(t, idx, lib.ID, root.ID, "a.cbz", "5050505050505051",
+			&comicinfo.Metadata{Series: longTitleA, Number: "1"}, withSize(100))
 		if r1.Series == nil || !r1.SeriesCreated {
 			t.Fatalf("expected created series for longTitleA, got %+v", r1.Series)
 		}
 
 		// Same long key at another short path must reuse r1.Series.
-		r2, err := idx.IndexFile(ctx, scanner.IndexFileInput{
-			LibraryID:     lib.ID,
-			LibraryRootID: root.ID,
-			Inspected: scanner.InspectedFile{
-				RelPath:    mustRelIdentity(t, []byte("b.cbz")),
-				Size:       100,
-				Format:     domain.MediaFormatCBZ,
-				DigestKind: domain.DigestKindXXH364Partial,
-				Digest:     "5050505050505052",
-				ComicInfo:  &comicinfo.Metadata{Series: strings.ToUpper(longTitleA), Number: "2"},
-			},
-		})
-		if err != nil {
-			t.Fatalf("IndexFile longTitleA #2: %v", err)
-		}
+		r2 := indexFile(t, idx, lib.ID, root.ID, "b.cbz", "5050505050505052",
+			&comicinfo.Metadata{Series: strings.ToUpper(longTitleA), Number: "2"}, withSize(100))
 		if r2.SeriesCreated || r2.Series.ID != r1.Series.ID {
 			t.Fatalf("expected reuse of series %s, got created=%v id=%s", r1.Series.ID, r2.SeriesCreated, r2.Series.ID)
 		}
 
 		// Slightly different 5000-byte title must create a distinct series.
-		r3, err := idx.IndexFile(ctx, scanner.IndexFileInput{
-			LibraryID:     lib.ID,
-			LibraryRootID: root.ID,
-			Inspected: scanner.InspectedFile{
-				RelPath:    mustRelIdentity(t, []byte("c.cbz")),
-				Size:       100,
-				Format:     domain.MediaFormatCBZ,
-				DigestKind: domain.DigestKindXXH364Partial,
-				Digest:     "5050505050505053",
-				ComicInfo:  &comicinfo.Metadata{Series: longTitleB, Number: "1"},
-			},
-		})
-		if err != nil {
-			t.Fatalf("IndexFile longTitleB: %v", err)
-		}
+		r3 := indexFile(t, idx, lib.ID, root.ID, "c.cbz", "5050505050505053",
+			&comicinfo.Metadata{Series: longTitleB, Number: "1"}, withSize(100))
 		if !r3.SeriesCreated || r3.Series.ID == r1.Series.ID {
 			t.Fatalf("expected distinct series for longTitleB, got created=%v id=%s (A=%s)", r3.SeriesCreated, r3.Series.ID, r1.Series.ID)
 		}
 	})
 
 	t.Run("bounded_index_token_collision_never_attaches_wrong_exact_key", func(t *testing.T) {
-		alphaRes, err := idx.IndexFile(ctx, scanner.IndexFileInput{
-			LibraryID:     lib.ID,
-			LibraryRootID: root.ID,
-			Inspected: scanner.InspectedFile{
-				RelPath:    mustRelIdentity(t, []byte("alpha.cbz")),
-				Size:       100,
-				Format:     domain.MediaFormatCBZ,
-				DigestKind: domain.DigestKindXXH364Partial,
-				Digest:     "6060606060606061",
-				ComicInfo:  &comicinfo.Metadata{Series: "Collision Alpha", Number: "1"},
-			},
-		})
-		if err != nil {
-			t.Fatalf("IndexFile alpha: %v", err)
-		}
+		alphaRes := indexFile(t, idx, lib.ID, root.ID, "alpha.cbz", "6060606060606061",
+			&comicinfo.Metadata{Series: "Collision Alpha", Number: "1"}, withSize(100))
 
 		// Force Series Alpha's resolver_key_hash to equal Beta's SHA-256 token,
 		// simulating an exact collision on the bounded unique digest index.
@@ -1962,18 +1719,8 @@ func TestIndexer_LongPoorlyCompressibleSeriesKeyAndHashCollisionIsolation(t *tes
 
 		// Both IndexFile and GetSeriesByResolverKey must surface an explicit
 		// ErrResolverKeyHashCollision rather than silently attaching Beta to Alpha.
-		_, err = idx.IndexFile(ctx, scanner.IndexFileInput{
-			LibraryID:     lib.ID,
-			LibraryRootID: root.ID,
-			Inspected: scanner.InspectedFile{
-				RelPath:    mustRelIdentity(t, []byte("beta-1.cbz")),
-				Size:       100,
-				Format:     domain.MediaFormatCBZ,
-				DigestKind: domain.DigestKindXXH364Partial,
-				Digest:     "6060606060606062",
-				ComicInfo:  &comicinfo.Metadata{Series: "Collision Beta", Number: "1"},
-			},
-		})
+		_, err = idx.IndexFile(ctx, indexFileInput(t, lib.ID, root.ID, "beta-1.cbz", "6060606060606062",
+			&comicinfo.Metadata{Series: "Collision Beta", Number: "1"}, withSize(100)))
 		if !errors.Is(err, storage.ErrResolverKeyHashCollision) {
 			t.Fatalf("IndexFile beta under hash collision = %v, want storage.ErrResolverKeyHashCollision", err)
 		}
@@ -2013,22 +1760,8 @@ func TestIndexer_ConcurrentNewNumberInExistingSeriesAttachesToOneVolume(t *testi
 
 	// Seed the existing series with Volume 1 so the series already exists before
 	// concurrent workers index a previously unseen number (#2).
-	seedRes, err := idx.IndexFile(ctx, scanner.IndexFileInput{
-		LibraryID:     lib.ID,
-		LibraryRootID: root.ID,
-		Inspected: scanner.InspectedFile{
-			RelPath:    mustRelIdentity(t, []byte("Variant Race v01.cbz")),
-			Size:       1000,
-			Format:     domain.MediaFormatCBZ,
-			DigestKind: domain.DigestKindXXH364Partial,
-			Digest:     "7070707070707071",
-			PageCount:  100,
-			ComicInfo:  &comicinfo.Metadata{Series: "Variant Race", Number: "1"},
-		},
-	})
-	if err != nil {
-		t.Fatalf("seed volume 1: %v", err)
-	}
+	seedRes := indexFile(t, idx, lib.ID, root.ID, "Variant Race v01.cbz", "7070707070707071",
+		&comicinfo.Metadata{Series: "Variant Race", Number: "1"}, withPageCount(100))
 
 	// Deterministic serialization witness: hold AcquireSeriesVariantLock(series, VOLUME, 99),
 	// start a concurrent IndexFile for #99, verify it blocks on the advisory lock, create #99
@@ -2079,19 +1812,8 @@ func TestIndexer_ConcurrentNewNumberInExistingSeriesAttachesToOneVolume(t *testi
 	}
 	waiterDone := make(chan waiterOutcome, 1)
 	go func() {
-		r, err := idx.IndexFile(ctx, scanner.IndexFileInput{
-			LibraryID:     lib.ID,
-			LibraryRootID: root.ID,
-			Inspected: scanner.InspectedFile{
-				RelPath:    mustRelIdentity(t, []byte("Variant Race v99-waiter.cbz")),
-				Size:       1500,
-				Format:     domain.MediaFormatCBZ,
-				DigestKind: domain.DigestKindXXH364Partial,
-				Digest:     "7070707070707099",
-				PageCount:  120,
-				ComicInfo:  &comicinfo.Metadata{Series: "Variant Race", Number: "99"},
-			},
-		})
+		r, err := idx.IndexFile(ctx, indexFileInput(t, lib.ID, root.ID, "Variant Race v99-waiter.cbz", "7070707070707099",
+			&comicinfo.Metadata{Series: "Variant Race", Number: "99"}, withSize(1500), withPageCount(120)))
 		waiterDone <- waiterOutcome{res: r, err: err}
 	}()
 
@@ -2158,19 +1880,11 @@ func TestIndexer_ConcurrentNewNumberInExistingSeriesAttachesToOneVolume(t *testi
 		go func(idxNum int) {
 			defer wg.Done()
 			<-start
-			r, err := idx.IndexFile(ctx, scanner.IndexFileInput{
-				LibraryID:     lib.ID,
-				LibraryRootID: root.ID,
-				Inspected: scanner.InspectedFile{
-					RelPath:    mustRelIdentity(t, []byte(fmt.Sprintf("Variant Race v02-%d.cbz", idxNum))),
-					Size:       int64(2000 + idxNum),
-					Format:     domain.MediaFormatCBZ,
-					DigestKind: domain.DigestKindXXH364Partial,
-					Digest:     fmt.Sprintf("707070707070702%d", idxNum),
-					PageCount:  150,
-					ComicInfo:  &comicinfo.Metadata{Series: "Variant Race", Number: "2"},
-				},
-			})
+			r, err := idx.IndexFile(ctx, indexFileInput(t, lib.ID, root.ID,
+				fmt.Sprintf("Variant Race v02-%d.cbz", idxNum),
+				fmt.Sprintf("707070707070702%d", idxNum),
+				&comicinfo.Metadata{Series: "Variant Race", Number: "2"},
+				withSize(int64(2000+idxNum)), withPageCount(150)))
 			outcomes[idxNum] = workerOutcome{res: r, err: err}
 		}(i)
 	}
@@ -2260,38 +1974,10 @@ func TestIndexer_ConcurrentExistingVolumesSeriesMetadataRefreshNoDeadlock(t *tes
 	}
 
 	// Seed one series with two existing distinct volumes (#1 and #2).
-	seedV1, err := baseIdx.IndexFile(ctx, scanner.IndexFileInput{
-		LibraryID:     lib.ID,
-		LibraryRootID: root.ID,
-		Inspected: scanner.InspectedFile{
-			RelPath:    mustRelIdentity(t, []byte("Lock Cycle v01-seed.cbz")),
-			Size:       1000,
-			Format:     domain.MediaFormatCBZ,
-			DigestKind: domain.DigestKindXXH364Partial,
-			Digest:     "8080808080808001",
-			PageCount:  100,
-			ComicInfo:  &comicinfo.Metadata{Series: "Lock Cycle", Number: "1"},
-		},
-	})
-	if err != nil {
-		t.Fatalf("seed v1: %v", err)
-	}
-	seedV2, err := baseIdx.IndexFile(ctx, scanner.IndexFileInput{
-		LibraryID:     lib.ID,
-		LibraryRootID: root.ID,
-		Inspected: scanner.InspectedFile{
-			RelPath:    mustRelIdentity(t, []byte("Lock Cycle v02-seed.cbz")),
-			Size:       1000,
-			Format:     domain.MediaFormatCBZ,
-			DigestKind: domain.DigestKindXXH364Partial,
-			Digest:     "8080808080808002",
-			PageCount:  100,
-			ComicInfo:  &comicinfo.Metadata{Series: "Lock Cycle", Number: "2"},
-		},
-	})
-	if err != nil {
-		t.Fatalf("seed v2: %v", err)
-	}
+	seedV1 := indexFile(t, baseIdx, lib.ID, root.ID, "Lock Cycle v01-seed.cbz", "8080808080808001",
+		&comicinfo.Metadata{Series: "Lock Cycle", Number: "1"}, withPageCount(100))
+	seedV2 := indexFile(t, baseIdx, lib.ID, root.ID, "Lock Cycle v02-seed.cbz", "8080808080808002",
+		&comicinfo.Metadata{Series: "Lock Cycle", Number: "2"}, withPageCount(100))
 
 	// Import A locks existing Volume #1, acquires the series lock, updates series metadata
 	// (Publisher), and pauses just before COMMIT so Import B can lock existing Volume #2
@@ -2320,19 +2006,9 @@ func TestIndexer_ConcurrentExistingVolumesSeriesMetadataRefreshNoDeadlock(t *tes
 	}
 	outACh := make(chan outcome, 1)
 	go func() {
-		r, err := idxA.IndexFile(ctx, scanner.IndexFileInput{
-			LibraryID:     lib.ID,
-			LibraryRootID: root.ID,
-			Inspected: scanner.InspectedFile{
-				RelPath:    mustRelIdentity(t, []byte("Lock Cycle v01-alt.cbz")),
-				Size:       1100,
-				Format:     domain.MediaFormatCBZ,
-				DigestKind: domain.DigestKindXXH364Partial,
-				Digest:     "8080808080808011",
-				PageCount:  104,
-				ComicInfo:  &comicinfo.Metadata{Series: "Lock Cycle", Number: "1", Publisher: "Refreshed Publisher"},
-			},
-		})
+		r, err := idxA.IndexFile(ctx, indexFileInput(t, lib.ID, root.ID, "Lock Cycle v01-alt.cbz", "8080808080808011",
+			&comicinfo.Metadata{Series: "Lock Cycle", Number: "1", Publisher: "Refreshed Publisher"},
+			withSize(1100), withPageCount(104)))
 		outACh <- outcome{res: r, err: err}
 	}()
 
@@ -2346,19 +2022,9 @@ func TestIndexer_ConcurrentExistingVolumesSeriesMetadataRefreshNoDeadlock(t *tes
 
 	outBCh := make(chan outcome, 1)
 	go func() {
-		r, err := baseIdx.IndexFile(ctx, scanner.IndexFileInput{
-			LibraryID:     lib.ID,
-			LibraryRootID: root.ID,
-			Inspected: scanner.InspectedFile{
-				RelPath:    mustRelIdentity(t, []byte("Lock Cycle v02-alt.cbz")),
-				Size:       1200,
-				Format:     domain.MediaFormatCBZ,
-				DigestKind: domain.DigestKindXXH364Partial,
-				Digest:     "8080808080808022",
-				PageCount:  108,
-				ComicInfo:  &comicinfo.Metadata{Series: "Lock Cycle", Number: "2", Imprint: "Refreshed Imprint"},
-			},
-		})
+		r, err := baseIdx.IndexFile(ctx, indexFileInput(t, lib.ID, root.ID, "Lock Cycle v02-alt.cbz", "8080808080808022",
+			&comicinfo.Metadata{Series: "Lock Cycle", Number: "2", Imprint: "Refreshed Imprint"},
+			withSize(1200), withPageCount(108)))
 		outBCh <- outcome{res: r, err: err}
 	}()
 
