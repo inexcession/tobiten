@@ -34,189 +34,254 @@ func TestUpgradeSeeds_MigrateToHead(t *testing.T) {
 			t.Fatalf("parsing seed version from %q: %v", seedName, err)
 		}
 		t.Run(seedName, func(t *testing.T) {
-			db := testdb.New(t)
-			ctx := context.Background()
+			runUpgradeSeedCase(t, seedName, seedVersion, func(ctx context.Context, db *testdb.TestDB) {
+				if err := migrations.RestoreSeedFS(ctx, db, migrations.SeedsFS, seedPath); err != nil {
+					t.Fatalf("failed to restore seed %q: %v", seedPath, err)
+				}
+			})
+		})
+	}
 
-			// 1. Restore the seed fixture into a fresh database.
-			if err := migrations.RestoreSeedFS(ctx, db, migrations.SeedsFS, seedPath); err != nil {
-				t.Fatalf("failed to restore seed %q: %v", seedPath, err)
-			}
-
-			// 2. Verify all seeded tables at the seed's starting version.
-			verifySeededData(ctx, t, db, seedVersion, seedVersion >= 9)
-			switch {
-			case seedVersion >= 9:
-				verifySeededCatalogue0009Data(ctx, t, db, false)
-			case seedVersion >= 7:
-				verifySeededCatalogue0007Data(ctx, t, db, false)
-			}
-
-			// 3. Migrate the seeded database up to HEAD schema.
-			if err := migrations.RunFS(ctx, db, migrations.CoreFS); err != nil {
-				t.Fatalf("migrating seeded database %q to head failed: %v", seedName, err)
-			}
-
-			// 4. Verify all core migrations are marked applied and checksums match.
-			applied, err := migrations.Applied(ctx, db)
-			if err != nil {
-				t.Fatalf("querying applied migrations after upgrade: %v", err)
+	t.Run("0009_derived", func(t *testing.T) {
+		runUpgradeSeedCase(t, "0009_derived", 9, func(ctx context.Context, db *testdb.TestDB) {
+			if err := migrations.RestoreSeedFS(ctx, db, migrations.SeedsFS, "testdata/seeds/0007.sql"); err != nil {
+				t.Fatalf("failed to restore 0007 baseline seed: %v", err)
 			}
 			coreMigrations, err := migrations.Collect(migrations.CoreFS)
 			if err != nil {
 				t.Fatalf("collecting core migrations: %v", err)
 			}
-			if len(applied) != len(coreMigrations) {
-				t.Fatalf("expected %d applied migrations at head, got %d", len(coreMigrations), len(applied))
-			}
-			for i, core := range coreMigrations {
-				app := applied[i]
-				if app.Version != core.Version {
-					t.Errorf("migration %d: expected version %d, got %d", i, core.Version, app.Version)
-				}
-				if app.Checksum != core.Checksum {
-					t.Errorf("migration %d (%s): checksum mismatch: recorded %s, expected %s",
-						core.Version, core.Name, app.Checksum, core.Checksum)
+			var migsUpTo9 []migrations.Migration
+			for _, m := range coreMigrations {
+				if m.Version <= 9 {
+					migsUpTo9 = append(migsUpTo9, m)
 				}
 			}
+			if len(migsUpTo9) != 9 {
+				t.Fatalf("expected 9 migrations up to version 9, got %d", len(migsUpTo9))
+			}
+			if err := migrations.Run(ctx, db, migsUpTo9); err != nil {
+				t.Fatalf("applying migrations 0008..0009: %v", err)
+			}
+			if _, err := db.Exec(ctx, sampleCatalogue0009DataSQL); err != nil {
+				t.Fatalf("inserting sample catalogue 0009 seed rows: %v", err)
+			}
+		})
+	})
+}
 
-			// 5. Verify seeded data survived the migration to head intact.
-			verifySeededData(ctx, t, db, len(coreMigrations), seedVersion >= 9)
-			switch {
-			case seedVersion >= 9:
-				verifySeededCatalogue0009Data(ctx, t, db, true)
-			case seedVersion >= 7:
-				verifySeededCatalogue0007Data(ctx, t, db, true)
-			}
+const sampleCatalogue0009DataSQL = `
+-- 16. 0009-seeded keyed series and its references (volumes, memberships, assets, credits, item_labels)
+INSERT INTO series (id, library_id, title, title_sort, status, created_at, updated_at, resolver_key) VALUES
+    ('019318a0-0000-7000-8000-000000000094', '019318a0-0000-7000-8000-000000000080', 'Dorohedoro', 'Dorohedoro', 'COMPLETED', '2026-11-11 10:00:00+00', '2026-11-11 10:00:00+00', 'title:run=2018:dorohedoro');
 
-			// 6. Verify catalogue tables from 0004_catalogue.sql exist after upgrading from 0001.
-			for _, table := range []string{
-				"libraries",
-				"library_roots",
-				"series",
-				"volumes",
-				"series_memberships",
-				"people",
-				"credits",
-				"entities",
-				"volume_entities",
-				"media_assets",
-				"asset_digests",
-				"reading_progress",
-			} {
-				var exists bool
-				if err := db.QueryRow(ctx,
-					"SELECT EXISTS(SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = $1)",
-					table,
-				).Scan(&exists); err != nil {
-					t.Fatalf("checking table %q after upgrade: %v", table, err)
-				}
-				if !exists {
-					t.Errorf("expected table %q to exist after migrating %s to head", table, seedName)
-				}
-			}
+INSERT INTO volumes (id, library_id, kind, number, title, page_count, created_at, updated_at) VALUES
+    ('019318a0-0000-7000-8000-000000000095', '019318a0-0000-7000-8000-000000000080', 'VOLUME', 1, 'Dorohedoro v01', 192, '2026-11-11 10:00:00+00', '2026-11-11 10:00:00+00');
 
-			// 7. Verify 0005_labels.sql built-in SERVER label seed and personal built-in backfill.
-			var labelScope string
-			var builtIn bool
+INSERT INTO series_memberships (volume_id, series_id, is_primary, kind, position, source, locked_fields) VALUES
+    ('019318a0-0000-7000-8000-000000000095', '019318a0-0000-7000-8000-000000000094', true, 'SERIES', 1, 'RESOLVER', '{}'::jsonb);
+
+INSERT INTO media_assets (id, volume_id, library_root_id, rel_path_bytes, rel_path_display, rel_path_match, file_size, format, page_count, created_at, updated_at) VALUES
+    ('019318a0-0000-7000-8000-000000000099', '019318a0-0000-7000-8000-000000000095', '019318a0-0000-7000-8000-000000000085', '\x446f726f6865646f726f207630312e63627a', 'Dorohedoro v01.cbz', 'Dorohedoro v01.cbz', 2097152, 'CBZ', 192, '2026-11-11 10:00:00+00', '2026-11-11 10:00:00+00');
+
+INSERT INTO asset_digests (asset_id, kind, value, is_current, reason, recorded_at) VALUES
+    ('019318a0-0000-7000-8000-000000000099', 'XXH3_64_PARTIAL', 'fedcba9876543210', true, 'SCAN', '2026-11-11 10:00:00+00');
+
+INSERT INTO credits (id, person_id, series_id, volume_id, role, position, locked_fields) VALUES
+    ('019318a0-0000-7000-8000-000000000205', '019318a0-0000-7000-8000-000000000101', '019318a0-0000-7000-8000-000000000094', NULL, 'ARTIST', 0, '{}'::jsonb);
+
+INSERT INTO item_labels (label_id, item_type, item_id) VALUES
+    ('019318a0-0000-7000-8000-000000000033', 'SERIES', '019318a0-0000-7000-8000-000000000094');
+`
+
+func runUpgradeSeedCase(
+	t *testing.T,
+	seedName string,
+	seedVersion int,
+	prepare func(ctx context.Context, db *testdb.TestDB),
+) {
+	t.Helper()
+	db := testdb.New(t)
+	ctx := context.Background()
+
+	// 1. Restore the seed fixture (or derived baseline) into a fresh database.
+	prepare(ctx, db)
+
+	// 2. Verify all seeded tables at the seed's starting version.
+	verifySeededData(ctx, t, db, seedVersion, seedVersion >= 9)
+	switch {
+	case seedVersion >= 9:
+		verifySeededCatalogue0009Data(ctx, t, db, false)
+	case seedVersion >= 7:
+		verifySeededCatalogue0007Data(ctx, t, db, false)
+	}
+
+	// 3. Migrate the seeded database up to HEAD schema.
+	if err := migrations.RunFS(ctx, db, migrations.CoreFS); err != nil {
+		t.Fatalf("migrating seeded database %q to head failed: %v", seedName, err)
+	}
+
+	// 4. Verify all core migrations are marked applied and checksums match.
+	applied, err := migrations.Applied(ctx, db)
+	if err != nil {
+		t.Fatalf("querying applied migrations after upgrade: %v", err)
+	}
+	coreMigrations, err := migrations.Collect(migrations.CoreFS)
+	if err != nil {
+		t.Fatalf("collecting core migrations: %v", err)
+	}
+	if len(applied) != len(coreMigrations) {
+		t.Fatalf("expected %d applied migrations at head, got %d", len(coreMigrations), len(applied))
+	}
+	for i, core := range coreMigrations {
+		app := applied[i]
+		if app.Version != core.Version {
+			t.Errorf("migration %d: expected version %d, got %d", i, core.Version, app.Version)
+		}
+		if app.Checksum != core.Checksum {
+			t.Errorf("migration %d (%s): checksum mismatch: recorded %s, expected %s",
+				core.Version, core.Name, app.Checksum, core.Checksum)
+		}
+	}
+
+	// 5. Verify seeded data survived the migration to head intact.
+	verifySeededData(ctx, t, db, len(coreMigrations), seedVersion >= 9)
+	switch {
+	case seedVersion >= 9:
+		verifySeededCatalogue0009Data(ctx, t, db, true)
+	case seedVersion >= 7:
+		verifySeededCatalogue0007Data(ctx, t, db, true)
+	}
+
+	// 6. Verify catalogue tables from 0004_catalogue.sql exist after upgrading from 0001.
+	for _, table := range []string{
+		"libraries",
+		"library_roots",
+		"series",
+		"volumes",
+		"series_memberships",
+		"people",
+		"credits",
+		"entities",
+		"volume_entities",
+		"media_assets",
+		"asset_digests",
+		"reading_progress",
+	} {
+		var exists bool
+		if err := db.QueryRow(ctx,
+			"SELECT EXISTS(SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = $1)",
+			table,
+		).Scan(&exists); err != nil {
+			t.Fatalf("checking table %q after upgrade: %v", table, err)
+		}
+		if !exists {
+			t.Errorf("expected table %q to exist after migrating %s to head", table, seedName)
+		}
+	}
+
+	// 7. Verify 0005_labels.sql built-in SERVER label seed and personal built-in backfill.
+	var labelScope string
+	var builtIn bool
+	if err := db.QueryRow(ctx,
+		`SELECT scope, built_in FROM labels WHERE id = $1 AND name = $2`,
+		domain.LabelMarkedForDeletionID, domain.LabelMarkedForDeletion,
+	).Scan(&labelScope, &builtIn); err != nil {
+		t.Fatalf("verify marked_for_deletion seed after upgrade: %v", err)
+	}
+	if labelScope != string(domain.LabelScopeServer) || !builtIn {
+		t.Fatalf("unexpected marked_for_deletion state after upgrade: scope=%q built_in=%v", labelScope, builtIn)
+	}
+
+	// Verify all seeded users (empty admin/bob and partial alice) have all 3 personal built-ins.
+	seededUsers := []string{
+		"019318a0-0000-7000-8000-000000000010", // admin
+		"019318a0-0000-7000-8000-000000000011", // alice
+		"019318a0-0000-7000-8000-000000000012", // bob
+	}
+	for _, uid := range seededUsers {
+		for _, name := range domain.BuiltInUserLabelNames() {
+			var (
+				id         string
+				lblBuiltIn bool
+			)
 			if err := db.QueryRow(ctx,
-				`SELECT scope, built_in FROM labels WHERE id = $1 AND name = $2`,
-				domain.LabelMarkedForDeletionID, domain.LabelMarkedForDeletion,
-			).Scan(&labelScope, &builtIn); err != nil {
-				t.Fatalf("verify marked_for_deletion seed after upgrade: %v", err)
+				`SELECT id, built_in FROM labels WHERE scope = 'USER' AND owner_id = $1 AND name = $2`,
+				uid, name,
+			).Scan(&id, &lblBuiltIn); err != nil {
+				t.Fatalf("missing backfilled personal label %q for user %s: %v", name, uid, err)
 			}
-			if labelScope != string(domain.LabelScopeServer) || !builtIn {
-				t.Fatalf("unexpected marked_for_deletion state after upgrade: scope=%q built_in=%v", labelScope, builtIn)
+			if id == "" || !lblBuiltIn {
+				t.Fatalf("unexpected backfilled personal label %q for user %s: id=%q built_in=%v", name, uid, id, lblBuiltIn)
 			}
+		}
+	}
 
-			// Verify all seeded users (empty admin/bob and partial alice) have all 3 personal built-ins.
-			seededUsers := []string{
-				"019318a0-0000-7000-8000-000000000010", // admin
-				"019318a0-0000-7000-8000-000000000011", // alice
-				"019318a0-0000-7000-8000-000000000012", // bob
-			}
-			for _, uid := range seededUsers {
-				for _, name := range domain.BuiltInUserLabelNames() {
-					var (
-						id         string
-						lblBuiltIn bool
-					)
-					if err := db.QueryRow(ctx,
-						`SELECT id, built_in FROM labels WHERE scope = 'USER' AND owner_id = $1 AND name = $2`,
-						uid, name,
-					).Scan(&id, &lblBuiltIn); err != nil {
-						t.Fatalf("missing backfilled personal label %q for user %s: %v", name, uid, err)
-					}
-					if id == "" || !lblBuiltIn {
-						t.Fatalf("unexpected backfilled personal label %q for user %s: id=%q built_in=%v", name, uid, id, lblBuiltIn)
-					}
-				}
-			}
+	// Verify alice's existing personal label IDs and item_labels assignment survived upgrade.
+	aliceExisting := []struct {
+		id   string
+		name string
+	}{
+		{id: "019318a0-0000-7000-8000-000000000033", name: domain.LabelFavorite},
+		{id: "019318a0-0000-7000-8000-000000000034", name: domain.LabelWantToRead},
+	}
+	for _, want := range aliceExisting {
+		var gotName string
+		if err := db.QueryRow(ctx,
+			`SELECT name FROM labels WHERE id = $1 AND scope = 'USER' AND owner_id = '019318a0-0000-7000-8000-000000000011'`,
+			want.id,
+		).Scan(&gotName); err != nil || gotName != want.name {
+			t.Fatalf("alice pre-existing label %s (%s) was not preserved: name=%q err=%v", want.id, want.name, gotName, err)
+		}
+	}
+	var assignedCount int
+	if err := db.QueryRow(ctx,
+		`SELECT COUNT(*) FROM item_labels WHERE label_id = '019318a0-0000-7000-8000-000000000033' AND item_type = 'VOLUME' AND item_id = '019318a0-0000-7000-8000-000000000092'`,
+	).Scan(&assignedCount); err != nil || assignedCount != 1 {
+		t.Fatalf("alice pre-existing item_labels assignment did not survive upgrade: count=%d err=%v", assignedCount, err)
+	}
 
-			// Verify alice's existing personal label IDs and item_labels assignment survived upgrade.
-			aliceExisting := []struct {
-				id   string
-				name string
-			}{
-				{id: "019318a0-0000-7000-8000-000000000033", name: domain.LabelFavorite},
-				{id: "019318a0-0000-7000-8000-000000000034", name: domain.LabelWantToRead},
-			}
-			for _, want := range aliceExisting {
-				var gotName string
-				if err := db.QueryRow(ctx,
-					`SELECT name FROM labels WHERE id = $1 AND scope = 'USER' AND owner_id = '019318a0-0000-7000-8000-000000000011'`,
-					want.id,
-				).Scan(&gotName); err != nil || gotName != want.name {
-					t.Fatalf("alice pre-existing label %s (%s) was not preserved: name=%q err=%v", want.id, want.name, gotName, err)
-				}
-			}
-			var assignedCount int
-			if err := db.QueryRow(ctx,
-				`SELECT COUNT(*) FROM item_labels WHERE label_id = '019318a0-0000-7000-8000-000000000033' AND item_type = 'VOLUME' AND item_id = '019318a0-0000-7000-8000-000000000092'`,
-			).Scan(&assignedCount); err != nil || assignedCount != 1 {
-				t.Fatalf("alice pre-existing item_labels assignment did not survive upgrade: count=%d err=%v", assignedCount, err)
-			}
+	// Verify 0006_domain_event_sequence.sql initialized last_sequence from seeded domain_events.
+	var lastEventSeq int64
+	if err := db.QueryRow(ctx,
+		`SELECT last_sequence FROM domain_event_sequence WHERE id = TRUE`,
+	).Scan(&lastEventSeq); err != nil {
+		t.Fatalf("verify domain_event_sequence after upgrade: %v", err)
+	}
+	if lastEventSeq != 1 {
+		t.Fatalf("expected domain_event_sequence.last_sequence = 1 after upgrade, got %d", lastEventSeq)
+	}
 
-			// Verify 0006_domain_event_sequence.sql initialized last_sequence from seeded domain_events.
-			var lastEventSeq int64
-			if err := db.QueryRow(ctx,
-				`SELECT last_sequence FROM domain_event_sequence WHERE id = TRUE`,
-			).Scan(&lastEventSeq); err != nil {
-				t.Fatalf("verify domain_event_sequence after upgrade: %v", err)
-			}
-			if lastEventSeq != 1 {
-				t.Fatalf("expected domain_event_sequence.last_sequence = 1 after upgrade, got %d", lastEventSeq)
-			}
-
-			// Verify 0007_job_cancel_permissions.sql granted jobs:cancel_own to all built-in roles
-			// and jobs:cancel_all to Admin only (decision I-10).
-			for _, roleID := range []string{
-				domain.RoleAdminID,
-				domain.RoleCuratorID,
-				domain.RoleReaderID,
-				domain.RoleRestrictedReaderID,
-			} {
-				var hasCancelOwn, hasCancelAll bool
-				if err := db.QueryRow(ctx,
-					`SELECT
+	// Verify 0007_job_cancel_permissions.sql granted jobs:cancel_own to all built-in roles
+	// and jobs:cancel_all to Admin only (decision I-10).
+	for _, roleID := range []string{
+		domain.RoleAdminID,
+		domain.RoleCuratorID,
+		domain.RoleReaderID,
+		domain.RoleRestrictedReaderID,
+	} {
+		var hasCancelOwn, hasCancelAll bool
+		if err := db.QueryRow(ctx,
+			`SELECT
 						EXISTS(SELECT 1 FROM role_permissions WHERE role_id = $1 AND permission = 'jobs:cancel_own'),
 						EXISTS(SELECT 1 FROM role_permissions WHERE role_id = $1 AND permission = 'jobs:cancel_all')`,
-					roleID,
-				).Scan(&hasCancelOwn, &hasCancelAll); err != nil {
-					t.Fatalf("verify job cancel permissions for role %s after upgrade: %v", roleID, err)
-				}
-				if !hasCancelOwn {
-					t.Errorf("role %s missing jobs:cancel_own after upgrade", roleID)
-				}
-				wantCancelAll := roleID == domain.RoleAdminID
-				if hasCancelAll != wantCancelAll {
-					t.Errorf("role %s jobs:cancel_all = %v, want %v after upgrade", roleID, hasCancelAll, wantCancelAll)
-				}
-			}
+			roleID,
+		).Scan(&hasCancelOwn, &hasCancelAll); err != nil {
+			t.Fatalf("verify job cancel permissions for role %s after upgrade: %v", roleID, err)
+		}
+		if !hasCancelOwn {
+			t.Errorf("role %s missing jobs:cancel_own after upgrade", roleID)
+		}
+		wantCancelAll := roleID == domain.RoleAdminID
+		if hasCancelAll != wantCancelAll {
+			t.Errorf("role %s jobs:cancel_all = %v, want %v after upgrade", roleID, hasCancelAll, wantCancelAll)
+		}
+	}
 
-			// Verify 0011_deferrable_media_asset_path_unique.sql made the path unique
-			// constraint DEFERRABLE INITIALLY IMMEDIATE.
-			var conDeferrable, conDeferred bool
-			if err := db.QueryRow(ctx, `
+	// Verify 0011_deferrable_media_asset_path_unique.sql made the path unique
+	// constraint DEFERRABLE INITIALLY IMMEDIATE.
+	var conDeferrable, conDeferred bool
+	if err := db.QueryRow(ctx, `
 				SELECT c.condeferrable, c.condeferred
 				FROM pg_constraint c
 				JOIN pg_class t ON t.oid = c.conrelid
@@ -224,13 +289,11 @@ func TestUpgradeSeeds_MigrateToHead(t *testing.T) {
 				WHERE n.nspname = 'public'
 				  AND t.relname = 'media_assets'
 				  AND c.conname = 'media_assets_library_root_id_rel_path_bytes_key'`,
-			).Scan(&conDeferrable, &conDeferred); err != nil {
-				t.Fatalf("verify media_assets path unique constraint after upgrade: %v", err)
-			}
-			if !conDeferrable || conDeferred {
-				t.Fatalf("media_assets_library_root_id_rel_path_bytes_key = (deferrable=%v, deferred=%v), want (true, false)", conDeferrable, conDeferred)
-			}
-		})
+	).Scan(&conDeferrable, &conDeferred); err != nil {
+		t.Fatalf("verify media_assets path unique constraint after upgrade: %v", err)
+	}
+	if !conDeferrable || conDeferred {
+		t.Fatalf("media_assets_library_root_id_rel_path_bytes_key = (deferrable=%v, deferred=%v), want (true, false)", conDeferrable, conDeferred)
 	}
 }
 
@@ -426,6 +489,35 @@ func TestUpgradeSeeds_ChecksumMatchesHead(t *testing.T) {
 				t.Errorf("seed fixture %s missing matching migration %d (%s) checksum %s",
 					seedName, mig.Version, mig.Name, mig.Checksum)
 			}
+		}
+	}
+
+	pinnedChecksums := map[int64]struct {
+		name     string
+		checksum string
+	}{
+		8: {
+			name:     "0008_people_entities_import_keys.sql",
+			checksum: "sha256:0643af58448a3bf03b568519bf5ad8a4c7b9a8a1258016a8b94c19b391954148",
+		},
+		9: {
+			name:     "0009_series_resolver_key.sql",
+			checksum: "sha256:21f0d8aa3f45ff34fc4519856efb9d6405d439f9cac1294733f34ac9795aad6f",
+		},
+	}
+	byVersion := make(map[int64]migrations.Migration, len(coreMigrations))
+	for _, mig := range coreMigrations {
+		byVersion[mig.Version] = mig
+	}
+	for version, want := range pinnedChecksums {
+		mig, ok := byVersion[version]
+		if !ok {
+			t.Errorf("missing core migration %d (%s)", version, want.name)
+			continue
+		}
+		if mig.Name != want.name || mig.Checksum != want.checksum {
+			t.Errorf("migration %d = (%s, %s), want (%s, %s)",
+				version, mig.Name, mig.Checksum, want.name, want.checksum)
 		}
 	}
 }
