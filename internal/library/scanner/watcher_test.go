@@ -328,6 +328,25 @@ func writeWatcherFile(t *testing.T, path string, data []byte, mtime time.Time) {
 	}
 }
 
+func networkMountDetector(fsType string) MountDetector {
+	return MountDetectorFunc(func([]byte) (mount.FilesystemInfo, error) {
+		return mount.FilesystemInfo{Type: fsType, IsNetwork: true}, nil
+	})
+}
+
+func startWatcher(t *testing.T, opts WatcherOptions) *Watcher {
+	t.Helper()
+	w, err := NewWatcher(opts)
+	if err != nil {
+		t.Fatalf("NewWatcher: %v", err)
+	}
+	if err := w.Start(t.Context()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(w.Stop)
+	return w
+}
+
 func TestWatcher_NetworkMountPollsWithNoOSWatch(t *testing.T) {
 	dir1 := t.TempDir()
 	dir2 := t.TempDir()
@@ -338,7 +357,7 @@ func TestWatcher_NetworkMountPollsWithNoOSWatch(t *testing.T) {
 	trig := &recordedTrigger{}
 	clk := newFakeWatcherClock(time.Date(2026, 11, 23, 12, 0, 0, 0, time.UTC))
 
-	w, err := NewWatcher(WatcherOptions{
+	w := startWatcher(t, WatcherOptions{
 		StaticRoots: []domain.LibraryRoot{r1, r2},
 		Trigger:     trig,
 		OSWatcher:   osSpy,
@@ -352,13 +371,6 @@ func TestWatcher_NetworkMountPollsWithNoOSWatch(t *testing.T) {
 		PollInterval:   20 * time.Millisecond,
 		DebounceWindow: 50 * time.Millisecond,
 	})
-	if err != nil {
-		t.Fatalf("NewWatcher: %v", err)
-	}
-	if err := w.Start(t.Context()); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	defer w.Stop()
 	clk.waitForParked(t, 1)
 
 	if osSpy.addedCount() != 0 {
@@ -386,23 +398,14 @@ func TestWatcher_UnchangedTreeEnqueuesNoJobAcrossTicks(t *testing.T) {
 	trig := &recordedTrigger{}
 	clk := newFakeWatcherClock(t0)
 
-	w, err := NewWatcher(WatcherOptions{
-		StaticRoots: []domain.LibraryRoot{root},
-		Trigger:     trig,
-		Clock:       clk,
-		MountDetector: MountDetectorFunc(func([]byte) (mount.FilesystemInfo, error) {
-			return mount.FilesystemInfo{Type: "nfs", IsNetwork: true}, nil
-		}),
+	startWatcher(t, WatcherOptions{
+		StaticRoots:    []domain.LibraryRoot{root},
+		Trigger:        trig,
+		Clock:          clk,
+		MountDetector:  networkMountDetector("nfs"),
 		PollInterval:   20 * time.Millisecond,
 		DebounceWindow: 50 * time.Millisecond,
 	})
-	if err != nil {
-		t.Fatalf("NewWatcher: %v", err)
-	}
-	if err := w.Start(t.Context()); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	defer w.Stop()
 
 	for range 6 {
 		clk.advanceAndWait(t, 20*time.Millisecond)
@@ -464,23 +467,14 @@ func TestWatcher_DetectsCreateModifyRenameDeleteAndDebounces(t *testing.T) {
 
 				trig := &recordedTrigger{}
 				clk := newFakeWatcherClock(t0)
-				w, err := NewWatcher(WatcherOptions{
-					StaticRoots: []domain.LibraryRoot{root},
-					Trigger:     trig,
-					Clock:       clk,
-					MountDetector: MountDetectorFunc(func([]byte) (mount.FilesystemInfo, error) {
-						return mount.FilesystemInfo{Type: "nfs", IsNetwork: true}, nil
-					}),
+				startWatcher(t, WatcherOptions{
+					StaticRoots:    []domain.LibraryRoot{root},
+					Trigger:        trig,
+					Clock:          clk,
+					MountDetector:  networkMountDetector("nfs"),
 					PollInterval:   10 * time.Millisecond,
 					DebounceWindow: 30 * time.Millisecond,
 				})
-				if err != nil {
-					t.Fatalf("NewWatcher: %v", err)
-				}
-				if err := w.Start(t.Context()); err != nil {
-					t.Fatalf("Start: %v", err)
-				}
-				defer w.Stop()
 				clk.waitForParked(t, 1)
 
 				tc.mutate(t, dir)
@@ -528,23 +522,14 @@ func TestWatcher_DetectsCreateModifyRenameDeleteAndDebounces(t *testing.T) {
 		trig := &recordedTrigger{}
 		clk := newFakeWatcherClock(t0)
 
-		w, err := NewWatcher(WatcherOptions{
-			StaticRoots: []domain.LibraryRoot{rootA, rootB},
-			Trigger:     trig,
-			Clock:       clk,
-			MountDetector: MountDetectorFunc(func([]byte) (mount.FilesystemInfo, error) {
-				return mount.FilesystemInfo{Type: "cifs", IsNetwork: true}, nil
-			}),
+		startWatcher(t, WatcherOptions{
+			StaticRoots:    []domain.LibraryRoot{rootA, rootB},
+			Trigger:        trig,
+			Clock:          clk,
+			MountDetector:  networkMountDetector("cifs"),
 			PollInterval:   10 * time.Millisecond,
 			DebounceWindow: 50 * time.Millisecond,
 		})
-		if err != nil {
-			t.Fatalf("NewWatcher: %v", err)
-		}
-		if err := w.Start(t.Context()); err != nil {
-			t.Fatalf("Start: %v", err)
-		}
-		defer w.Stop()
 		clk.waitForParked(t, 1)
 
 		// Burst part 1 across both roots.
@@ -599,22 +584,13 @@ func TestWatcher_RealClockShortPollIntervalAndBurst(t *testing.T) {
 	root := makeWatcherTestRoot(t, "lib-real", "root-real", dir)
 
 	trig := &recordedTrigger{}
-	w, err := NewWatcher(WatcherOptions{
-		StaticRoots: []domain.LibraryRoot{root},
-		Trigger:     trig,
-		MountDetector: MountDetectorFunc(func([]byte) (mount.FilesystemInfo, error) {
-			return mount.FilesystemInfo{Type: "nfs", IsNetwork: true}, nil
-		}),
+	startWatcher(t, WatcherOptions{
+		StaticRoots:    []domain.LibraryRoot{root},
+		Trigger:        trig,
+		MountDetector:  networkMountDetector("nfs"),
 		PollInterval:   15 * time.Millisecond,
 		DebounceWindow: 45 * time.Millisecond,
 	})
-	if err != nil {
-		t.Fatalf("NewWatcher: %v", err)
-	}
-	if err := w.Start(t.Context()); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	defer w.Stop()
 
 	// Unchanged across several ticks.
 	time.Sleep(60 * time.Millisecond)
@@ -655,14 +631,12 @@ func TestWatcher_UnreadableRootDeduplicatesLogsAndTriggersOnReturn(t *testing.T)
 	trig := &recordedTrigger{}
 	clk := newFakeWatcherClock(t0)
 
-	w, err := NewWatcher(WatcherOptions{
-		StaticRoots: []domain.LibraryRoot{root},
-		Trigger:     trig,
-		Clock:       clk,
-		Logger:      logger,
-		MountDetector: MountDetectorFunc(func([]byte) (mount.FilesystemInfo, error) {
-			return mount.FilesystemInfo{Type: "nfs", IsNetwork: true}, nil
-		}),
+	startWatcher(t, WatcherOptions{
+		StaticRoots:    []domain.LibraryRoot{root},
+		Trigger:        trig,
+		Clock:          clk,
+		Logger:         logger,
+		MountDetector:  networkMountDetector("nfs"),
 		PollInterval:   10 * time.Millisecond,
 		DebounceWindow: 20 * time.Millisecond,
 		Stat: func(rawPath []byte) (os.FileInfo, error) {
@@ -680,13 +654,6 @@ func TestWatcher_UnreadableRootDeduplicatesLogsAndTriggersOnReturn(t *testing.T)
 			mu.Unlock()
 		},
 	})
-	if err != nil {
-		t.Fatalf("NewWatcher: %v", err)
-	}
-	if err := w.Start(t.Context()); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	defer w.Stop()
 	clk.waitForParked(t, 1)
 
 	// Make root unreadable across 5 poll ticks.
@@ -780,23 +747,14 @@ func TestWatcher_WritesNothingUnderAnyRoot(t *testing.T) {
 	trig := &recordedTrigger{}
 	clk := newFakeWatcherClock(t0)
 
-	w, err := NewWatcher(WatcherOptions{
-		StaticRoots: []domain.LibraryRoot{root},
-		Trigger:     trig,
-		Clock:       clk,
-		MountDetector: MountDetectorFunc(func([]byte) (mount.FilesystemInfo, error) {
-			return mount.FilesystemInfo{Type: "nfs", IsNetwork: true}, nil
-		}),
+	startWatcher(t, WatcherOptions{
+		StaticRoots:    []domain.LibraryRoot{root},
+		Trigger:        trig,
+		Clock:          clk,
+		MountDetector:  networkMountDetector("nfs"),
 		PollInterval:   10 * time.Millisecond,
 		DebounceWindow: 20 * time.Millisecond,
 	})
-	if err != nil {
-		t.Fatalf("NewWatcher: %v", err)
-	}
-	if err := w.Start(t.Context()); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	defer w.Stop()
 
 	for range 5 {
 		clk.advanceAndWait(t, 10*time.Millisecond)
@@ -849,24 +807,16 @@ func TestWatcher_StopJoinsGoroutinesAndConflictIsNonFatal(t *testing.T) {
 	clk := newFakeWatcherClock(t0)
 	logHandler := &memoryLogHandler{}
 
-	w, err := NewWatcher(WatcherOptions{
-		StaticRoots: []domain.LibraryRoot{root},
-		Trigger:     trig,
-		OSWatcher:   osSpy,
-		Clock:       clk,
-		Logger:      slog.New(logHandler),
-		MountDetector: MountDetectorFunc(func([]byte) (mount.FilesystemInfo, error) {
-			return mount.FilesystemInfo{Type: "nfs", IsNetwork: true}, nil
-		}),
+	w := startWatcher(t, WatcherOptions{
+		StaticRoots:    []domain.LibraryRoot{root},
+		Trigger:        trig,
+		OSWatcher:      osSpy,
+		Clock:          clk,
+		Logger:         slog.New(logHandler),
+		MountDetector:  networkMountDetector("nfs"),
 		PollInterval:   10 * time.Millisecond,
 		DebounceWindow: 20 * time.Millisecond,
 	})
-	if err != nil {
-		t.Fatalf("NewWatcher: %v", err)
-	}
-	if err := w.Start(t.Context()); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
 	if err := w.Start(t.Context()); !errors.Is(err, ErrWatcherAlreadyRunning) {
 		t.Fatalf("second Start err = %v, want ErrWatcherAlreadyRunning", err)
 	}
@@ -918,23 +868,14 @@ func TestWatcher_InvalidOptions(t *testing.T) {
 	trig := &recordedTrigger{}
 	clk := newFakeWatcherClock(t0)
 
-	w, err := NewWatcher(WatcherOptions{
-		Roots:   lister,
-		Trigger: trig,
-		Clock:   clk,
-		MountDetector: MountDetectorFunc(func([]byte) (mount.FilesystemInfo, error) {
-			return mount.FilesystemInfo{Type: "nfs", IsNetwork: true}, nil
-		}),
+	startWatcher(t, WatcherOptions{
+		Roots:          lister,
+		Trigger:        trig,
+		Clock:          clk,
+		MountDetector:  networkMountDetector("nfs"),
 		PollInterval:   10 * time.Millisecond,
 		DebounceWindow: 20 * time.Millisecond,
 	})
-	if err != nil {
-		t.Fatalf("NewWatcher: %v", err)
-	}
-	if err := w.Start(t.Context()); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	defer w.Stop()
 	clk.waitForParked(t, 1)
 
 	// Relocate root path in RootLister -> re-baselines new path without spurious scan.
@@ -1035,25 +976,16 @@ func TestWatcher_RetainsPendingUntilScanCoversObservation(t *testing.T) {
 		logHandler := &memoryLogHandler{}
 		clk := newFakeWatcherClock(t0)
 
-		w, err := NewWatcher(WatcherOptions{
-			StaticRoots: []domain.LibraryRoot{root},
-			Trigger:     trig,
-			Clock:       clk,
-			Logger:      slog.New(logHandler),
-			MountDetector: MountDetectorFunc(func([]byte) (mount.FilesystemInfo, error) {
-				return mount.FilesystemInfo{Type: "nfs", IsNetwork: true}, nil
-			}),
+		startWatcher(t, WatcherOptions{
+			StaticRoots:    []domain.LibraryRoot{root},
+			Trigger:        trig,
+			Clock:          clk,
+			Logger:         slog.New(logHandler),
+			MountDetector:  networkMountDetector("nfs"),
 			PollInterval:   10 * time.Millisecond,
 			DebounceWindow: 20 * time.Millisecond,
 			RetryInterval:  30 * time.Millisecond,
 		})
-		if err != nil {
-			t.Fatalf("NewWatcher: %v", err)
-		}
-		if err := w.Start(t.Context()); err != nil {
-			t.Fatalf("Start: %v", err)
-		}
-		defer w.Stop()
 		clk.waitForParked(t, 1)
 
 		// Single file change; files stay untouched after this point.
@@ -1125,24 +1057,15 @@ func TestWatcher_RetainsPendingUntilScanCoversObservation(t *testing.T) {
 		}
 		clk := newFakeWatcherClock(t0)
 
-		w, err := NewWatcher(WatcherOptions{
-			StaticRoots: []domain.LibraryRoot{root},
-			Trigger:     trig,
-			Clock:       clk,
-			MountDetector: MountDetectorFunc(func([]byte) (mount.FilesystemInfo, error) {
-				return mount.FilesystemInfo{Type: "nfs", IsNetwork: true}, nil
-			}),
+		startWatcher(t, WatcherOptions{
+			StaticRoots:    []domain.LibraryRoot{root},
+			Trigger:        trig,
+			Clock:          clk,
+			MountDetector:  networkMountDetector("nfs"),
 			PollInterval:   10 * time.Millisecond,
 			DebounceWindow: 20 * time.Millisecond,
 			RetryInterval:  20 * time.Millisecond,
 		})
-		if err != nil {
-			t.Fatalf("NewWatcher: %v", err)
-		}
-		if err := w.Start(t.Context()); err != nil {
-			t.Fatalf("Start: %v", err)
-		}
-		defer w.Stop()
 		clk.waitForParked(t, 1)
 
 		writeWatcherFile(t, filepath.Join(dir, "vol02.cbz"), []byte("v2"), t0)
@@ -1184,24 +1107,15 @@ func TestWatcher_RetainsPendingUntilScanCoversObservation(t *testing.T) {
 		}
 		clk := newFakeWatcherClock(t0)
 
-		w, err := NewWatcher(WatcherOptions{
-			Roots:   lister,
-			Trigger: trig,
-			Clock:   clk,
-			MountDetector: MountDetectorFunc(func([]byte) (mount.FilesystemInfo, error) {
-				return mount.FilesystemInfo{Type: "nfs", IsNetwork: true}, nil
-			}),
+		startWatcher(t, WatcherOptions{
+			Roots:          lister,
+			Trigger:        trig,
+			Clock:          clk,
+			MountDetector:  networkMountDetector("nfs"),
 			PollInterval:   10 * time.Millisecond,
 			DebounceWindow: 20 * time.Millisecond,
 			RetryInterval:  30 * time.Millisecond,
 		})
-		if err != nil {
-			t.Fatalf("NewWatcher: %v", err)
-		}
-		if err := w.Start(t.Context()); err != nil {
-			t.Fatalf("Start: %v", err)
-		}
-		defer w.Stop()
 		clk.waitForParked(t, 1)
 
 		writeWatcherFile(t, filepath.Join(dir, "vol02.cbz"), []byte("v2"), t0)
@@ -1234,23 +1148,14 @@ func TestWatcher_RootMarkerAddRemoveAndValidity(t *testing.T) {
 	trig := &recordedTrigger{}
 	clk := newFakeWatcherClock(t0)
 
-	w, err := NewWatcher(WatcherOptions{
-		StaticRoots: []domain.LibraryRoot{root},
-		Trigger:     trig,
-		Clock:       clk,
-		MountDetector: MountDetectorFunc(func([]byte) (mount.FilesystemInfo, error) {
-			return mount.FilesystemInfo{Type: "nfs", IsNetwork: true}, nil
-		}),
+	startWatcher(t, WatcherOptions{
+		StaticRoots:    []domain.LibraryRoot{root},
+		Trigger:        trig,
+		Clock:          clk,
+		MountDetector:  networkMountDetector("nfs"),
 		PollInterval:   10 * time.Millisecond,
 		DebounceWindow: 20 * time.Millisecond,
 	})
-	if err != nil {
-		t.Fatalf("NewWatcher: %v", err)
-	}
-	if err := w.Start(t.Context()); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	defer w.Stop()
 	clk.waitForParked(t, 1)
 
 	// Empty root without marker emits no scans.
@@ -1332,12 +1237,10 @@ func TestWatcher_StartDoesNotBlockOnMountIO(t *testing.T) {
 	clk := newFakeWatcherClock(t0)
 
 	w, err := NewWatcher(WatcherOptions{
-		StaticRoots: []domain.LibraryRoot{root},
-		Trigger:     trig,
-		Clock:       clk,
-		MountDetector: MountDetectorFunc(func([]byte) (mount.FilesystemInfo, error) {
-			return mount.FilesystemInfo{Type: "nfs", IsNetwork: true}, nil
-		}),
+		StaticRoots:    []domain.LibraryRoot{root},
+		Trigger:        trig,
+		Clock:          clk,
+		MountDetector:  networkMountDetector("nfs"),
 		PollInterval:   10 * time.Millisecond,
 		DebounceWindow: 20 * time.Millisecond,
 		Stat: func(rawPath []byte) (os.FileInfo, error) {
@@ -1422,7 +1325,7 @@ func TestWatcher_StopCancelsDuringMountProbeAndSkipsSecondRoot(t *testing.T) {
 		trig := &recordedTrigger{}
 		clk := newFakeWatcherClock(time.Date(2026, 11, 23, 12, 0, 0, 0, time.UTC))
 
-		w, err := NewWatcher(WatcherOptions{
+		w := startWatcher(t, WatcherOptions{
 			StaticRoots: []domain.LibraryRoot{r1, r2},
 			Trigger:     trig,
 			Clock:       clk,
@@ -1442,12 +1345,6 @@ func TestWatcher_StopCancelsDuringMountProbeAndSkipsSecondRoot(t *testing.T) {
 			PollInterval:   10 * time.Millisecond,
 			DebounceWindow: 20 * time.Millisecond,
 		})
-		if err != nil {
-			t.Fatalf("NewWatcher: %v", err)
-		}
-		if err := w.Start(t.Context()); err != nil {
-			t.Fatalf("Start: %v", err)
-		}
 
 		select {
 		case <-probeEntered:
@@ -1718,7 +1615,7 @@ func TestWatcher_LocalFilesystemUsesFSNotifyForExistingAndNewSubdirectories(t *t
 	trig := &recordedTrigger{}
 	var pollTicks atomic.Int32
 
-	w, err := NewWatcher(WatcherOptions{
+	w := startWatcher(t, WatcherOptions{
 		StaticRoots:    []domain.LibraryRoot{root},
 		Trigger:        trig,
 		PollInterval:   time.Hour,
@@ -1727,13 +1624,6 @@ func TestWatcher_LocalFilesystemUsesFSNotifyForExistingAndNewSubdirectories(t *t
 			pollTicks.Add(1)
 		},
 	})
-	if err != nil {
-		t.Fatalf("NewWatcher: %v", err)
-	}
-	if err := w.Start(t.Context()); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	defer w.Stop()
 
 	st := waitForOSWatchedRoot(t, w, root.ID)
 	if st.IsNetwork {
@@ -2031,7 +1921,7 @@ func TestWatcher_FSNotifyWatchErrorAndOverflowTriggerOneFullScan(t *testing.T) {
 	trig := &recordedTrigger{}
 	logHandler := &memoryLogHandler{}
 
-	w, err := NewWatcher(WatcherOptions{
+	w := startWatcher(t, WatcherOptions{
 		StaticRoots:    []domain.LibraryRoot{root},
 		Trigger:        trig,
 		Logger:         slog.New(logHandler),
@@ -2055,13 +1945,6 @@ func TestWatcher_FSNotifyWatchErrorAndOverflowTriggerOneFullScan(t *testing.T) {
 			return h, nil
 		},
 	})
-	if err != nil {
-		t.Fatalf("NewWatcher: %v", err)
-	}
-	if err := w.Start(t.Context()); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	defer w.Stop()
 
 	waitForOSWatchedRoot(t, w, root.ID)
 
@@ -2234,7 +2117,7 @@ func TestWatcher_UnwatchableLocalRootFallsBackToPollingWithDiagnostic(t *testing
 	logHandler := &memoryLogHandler{}
 	clk := newFakeWatcherClock(t0)
 
-	w, err := NewWatcher(WatcherOptions{
+	w := startWatcher(t, WatcherOptions{
 		StaticRoots:    []domain.LibraryRoot{rootFallback, rootHealthy},
 		Trigger:        trig,
 		Clock:          clk,
@@ -2274,13 +2157,6 @@ func TestWatcher_UnwatchableLocalRootFallsBackToPollingWithDiagnostic(t *testing
 			})
 		},
 	})
-	if err != nil {
-		t.Fatalf("NewWatcher: %v", err)
-	}
-	if err := w.Start(t.Context()); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	defer w.Stop()
 
 	// 1. While fallbackDir is mid-registration (after kernel watch on fallbackDir is installed,
 	// before fallbackSub fails with EMFILE and rolls back), create a file in fallbackDir.
@@ -2422,7 +2298,7 @@ func TestWatcher_RemovingLibraryOrRootReleasesWatchesAndShutdownStopsGoroutines(
 	}
 	trig := &recordedTrigger{}
 
-	w, err := NewWatcher(WatcherOptions{
+	w := startWatcher(t, WatcherOptions{
 		Roots:          lister,
 		Trigger:        trig,
 		PollInterval:   time.Hour,
@@ -2503,13 +2379,6 @@ func TestWatcher_RemovingLibraryOrRootReleasesWatchesAndShutdownStopsGoroutines(
 			return h, nil
 		},
 	})
-	if err != nil {
-		t.Fatalf("NewWatcher: %v", err)
-	}
-	if err := w.Start(t.Context()); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	defer w.Stop()
 	defer releaseInflight()
 	defer releaseVanishing()
 	defer releaseRebuild()
@@ -2684,19 +2553,12 @@ func TestWatcher_RuntimeDanglingSymlinkPollsWhenTargetAppears(t *testing.T) {
 	root := makeWatcherTestRoot(t, "lib-dangling", "root-dangling", dir)
 
 	trig := &recordedTrigger{}
-	w, err := NewWatcher(WatcherOptions{
+	w := startWatcher(t, WatcherOptions{
 		StaticRoots:    []domain.LibraryRoot{root},
 		Trigger:        trig,
 		PollInterval:   25 * time.Millisecond,
 		DebounceWindow: 35 * time.Millisecond,
 	})
-	if err != nil {
-		t.Fatalf("NewWatcher: %v", err)
-	}
-	if err := w.Start(t.Context()); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	defer w.Stop()
 
 	waitForOSWatchedRoot(t, w, root.ID)
 	if w.rootHasFileSymlinks(root.ID) {
@@ -2743,7 +2605,7 @@ func TestWatcher_OSWatchedRootReprobesMountAndRebuildsOnChange(t *testing.T) {
 		t0 := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
 		clk := newFakeWatcherClock(t0)
 
-		w, err := NewWatcher(WatcherOptions{
+		w := startWatcher(t, WatcherOptions{
 			StaticRoots: []domain.LibraryRoot{root},
 			Trigger:     trig,
 			OSWatcher:   osSpy,
@@ -2760,13 +2622,6 @@ func TestWatcher_OSWatchedRootReprobesMountAndRebuildsOnChange(t *testing.T) {
 			PollInterval:   10 * time.Millisecond,
 			DebounceWindow: 25 * time.Millisecond,
 		})
-		if err != nil {
-			t.Fatalf("NewWatcher: %v", err)
-		}
-		if err := w.Start(t.Context()); err != nil {
-			t.Fatalf("Start: %v", err)
-		}
-		defer w.Stop()
 		clk.waitForParked(t, 1)
 
 		if osSpy.addedCount() != 1 || osSpy.removedCount() != 0 {
@@ -2878,7 +2733,7 @@ func TestWatcher_OSWatchedRootReprobesMountAndRebuildsOnChange(t *testing.T) {
 		trig := &recordedTrigger{}
 		clk := newFakeWatcherClock(t0)
 
-		w, err := NewWatcher(WatcherOptions{
+		w := startWatcher(t, WatcherOptions{
 			StaticRoots: []domain.LibraryRoot{root},
 			Trigger:     trig,
 			OSWatcher:   osSpy,
@@ -2891,13 +2746,6 @@ func TestWatcher_OSWatchedRootReprobesMountAndRebuildsOnChange(t *testing.T) {
 			PollInterval:   10 * time.Millisecond,
 			DebounceWindow: 20 * time.Millisecond,
 		})
-		if err != nil {
-			t.Fatalf("NewWatcher: %v", err)
-		}
-		if err := w.Start(t.Context()); err != nil {
-			t.Fatalf("Start: %v", err)
-		}
-		defer w.Stop()
 		clk.waitForParked(t, 1)
 
 		mu.Lock()
@@ -2944,7 +2792,7 @@ func TestWatcher_OSWatchedRootReprobesMountAndRebuildsOnChange(t *testing.T) {
 		devID := "mount-1"
 		trig := &recordedTrigger{}
 
-		w, err := NewWatcher(WatcherOptions{
+		w := startWatcher(t, WatcherOptions{
 			StaticRoots: []domain.LibraryRoot{root},
 			Trigger:     trig,
 			ReadDir: func(rawDir []byte) ([]os.DirEntry, error) {
@@ -2973,13 +2821,6 @@ func TestWatcher_OSWatchedRootReprobesMountAndRebuildsOnChange(t *testing.T) {
 			PollInterval:   25 * time.Millisecond,
 			DebounceWindow: 30 * time.Millisecond,
 		})
-		if err != nil {
-			t.Fatalf("NewWatcher: %v", err)
-		}
-		if err := w.Start(t.Context()); err != nil {
-			t.Fatalf("Start: %v", err)
-		}
-		defer w.Stop()
 
 		waitForOSWatchedRoot(t, w, root.ID)
 		if got := w.WatchedPaths(); !slices.Equal(got, []string{dir}) {

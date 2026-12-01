@@ -26,7 +26,53 @@ import (
 	"github.com/inexcession/tobiten/internal/module"
 	"github.com/inexcession/tobiten/internal/storage"
 	"github.com/inexcession/tobiten/internal/storage/postgres"
+	"github.com/inexcession/tobiten/internal/testdb"
 )
+
+func newScanRunnerForRepo(
+	t *testing.T,
+	repo storage.JobRepository,
+	sc *scanner.Scanner,
+	modOpts scanner.ModuleOptions,
+	runnerOpts jobs.RunnerOptions,
+) *jobs.Runner {
+	t.Helper()
+	mod, err := scanner.NewModule(sc, modOpts)
+	if err != nil {
+		t.Fatalf("NewModule: %v", err)
+	}
+	reg := module.NewRegistry()
+	if err := reg.Register(mod); err != nil {
+		t.Fatalf("reg.Register: %v", err)
+	}
+	runner := jobs.NewRunner(repo, runnerOpts)
+	if err := runner.RegisterModuleKinds(reg); err != nil {
+		t.Fatalf("RegisterModuleKinds: %v", err)
+	}
+	if err := runner.RegisterModuleHandlers(reg); err != nil {
+		t.Fatalf("RegisterModuleHandlers: %v", err)
+	}
+	return runner
+}
+
+func newScanRunner(
+	t *testing.T,
+	db *testdb.TestDB,
+	sc *scanner.Scanner,
+	modOpts scanner.ModuleOptions,
+	runnerOpts jobs.RunnerOptions,
+) (*jobs.Runner, *postgres.JobRepository, *jobs.Service) {
+	t.Helper()
+	jobRepo := postgres.NewJobRepository(db.Pool)
+	runner := newScanRunnerForRepo(t, jobRepo, sc, modOpts, runnerOpts)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	if _, err := runner.Recover(ctx); err != nil {
+		t.Fatalf("Recover: %v", err)
+	}
+	jobService := jobs.NewService(jobRepo, jobs.ServiceOptions{})
+	return runner, jobRepo, jobService
+}
 
 func TestScanModuleMetadataAndTriggerDedupe(t *testing.T) {
 	t.Parallel()
@@ -124,16 +170,6 @@ func TestScanModuleRunner_CatalogueProgressMissingAndPermanentFailures(t *testin
 	root := roots[0]
 
 	sc := mustScanner(t, transactor, scanner.Options{})
-	mod, err := scanner.NewModule(sc, scanner.ModuleOptions{Workers: 2})
-	if err != nil {
-		t.Fatalf("NewModule: %v", err)
-	}
-
-	reg := module.NewRegistry()
-	if err := reg.Register(mod); err != nil {
-		t.Fatalf("reg.Register: %v", err)
-	}
-
 	hub, err := events.NewProgressHub(events.ProgressHubOptions{MinInterval: time.Nanosecond})
 	if err != nil {
 		t.Fatalf("NewProgressHub: %v", err)
@@ -151,19 +187,7 @@ func TestScanModuleRunner_CatalogueProgressMissingAndPermanentFailures(t *testin
 	}
 	defer unsubTicks()
 
-	jobRepo := postgres.NewJobRepository(db.Pool)
-	runner := jobs.NewRunner(jobRepo, jobs.RunnerOptions{ProgressHub: hub})
-	if err := runner.RegisterModuleKinds(reg); err != nil {
-		t.Fatalf("RegisterModuleKinds: %v", err)
-	}
-	if err := runner.RegisterModuleHandlers(reg); err != nil {
-		t.Fatalf("RegisterModuleHandlers: %v", err)
-	}
-	if _, err := runner.Recover(ctx); err != nil {
-		t.Fatalf("Recover: %v", err)
-	}
-
-	jobService := jobs.NewService(jobRepo, jobs.ServiceOptions{})
+	runner, jobRepo, jobService := newScanRunner(t, db, sc, scanner.ModuleOptions{Workers: 2}, jobs.RunnerOptions{ProgressHub: hub})
 
 	// 1. Trigger and run scan -> SUCCEEDED, catalogue populated, progress ticks emitted.
 	scanJobID, err := scanner.TriggerScan(ctx, jobService, lib.ID, scanner.TriggerScanOptions{})
@@ -303,26 +327,7 @@ func TestScanModuleRunner_IncompleteWalkRetriesAndOfflineStops(t *testing.T) {
 				return os.ReadDir(string(rawDir))
 			},
 		})
-		mod, err := scanner.NewModule(sc, scanner.ModuleOptions{Workers: 2})
-		if err != nil {
-			t.Fatalf("NewModule: %v", err)
-		}
-		reg := module.NewRegistry()
-		if err := reg.Register(mod); err != nil {
-			t.Fatalf("reg.Register: %v", err)
-		}
-		jobRepo := postgres.NewJobRepository(db.Pool)
-		runner := jobs.NewRunner(jobRepo, jobs.RunnerOptions{})
-		if err := runner.RegisterModuleKinds(reg); err != nil {
-			t.Fatalf("RegisterModuleKinds: %v", err)
-		}
-		if err := runner.RegisterModuleHandlers(reg); err != nil {
-			t.Fatalf("RegisterModuleHandlers: %v", err)
-		}
-		if _, err := runner.Recover(ctx); err != nil {
-			t.Fatalf("Recover: %v", err)
-		}
-		jobService := jobs.NewService(jobRepo, jobs.ServiceOptions{})
+		runner, jobRepo, jobService := newScanRunner(t, db, sc, scanner.ModuleOptions{Workers: 2}, jobs.RunnerOptions{})
 
 		jobID, err := scanner.TriggerScan(ctx, jobService, lib.ID, scanner.TriggerScanOptions{MaxAttempts: 2})
 		if err != nil {
@@ -400,26 +405,7 @@ func TestScanModuleRunner_IncompleteWalkRetriesAndOfflineStops(t *testing.T) {
 				return os.Open(string(rawPath))
 			},
 		})
-		mod, err := scanner.NewModule(sc, scanner.ModuleOptions{Workers: 1})
-		if err != nil {
-			t.Fatalf("NewModule: %v", err)
-		}
-		reg := module.NewRegistry()
-		if err := reg.Register(mod); err != nil {
-			t.Fatalf("reg.Register: %v", err)
-		}
-		jobRepo := postgres.NewJobRepository(db.Pool)
-		runner := jobs.NewRunner(jobRepo, jobs.RunnerOptions{})
-		if err := runner.RegisterModuleKinds(reg); err != nil {
-			t.Fatalf("RegisterModuleKinds: %v", err)
-		}
-		if err := runner.RegisterModuleHandlers(reg); err != nil {
-			t.Fatalf("RegisterModuleHandlers: %v", err)
-		}
-		if _, err := runner.Recover(ctx); err != nil {
-			t.Fatalf("Recover: %v", err)
-		}
-		jobService := jobs.NewService(jobRepo, jobs.ServiceOptions{})
+		runner, jobRepo, jobService := newScanRunner(t, db, sc, scanner.ModuleOptions{Workers: 1}, jobs.RunnerOptions{})
 
 		jobID, err := scanner.TriggerScan(ctx, jobService, lib.ID, scanner.TriggerScanOptions{MaxAttempts: 2})
 		if err != nil {
@@ -471,26 +457,7 @@ func TestScanModuleRunner_IncompleteWalkRetriesAndOfflineStops(t *testing.T) {
 		lib, _ := seedLibrary(t, transactor, "Offline Stop Lib", nil, []byte(missingRoot))
 
 		sc := mustScanner(t, transactor, scanner.Options{})
-		mod, err := scanner.NewModule(sc, scanner.ModuleOptions{Workers: 1})
-		if err != nil {
-			t.Fatalf("NewModule: %v", err)
-		}
-		reg := module.NewRegistry()
-		if err := reg.Register(mod); err != nil {
-			t.Fatalf("reg.Register: %v", err)
-		}
-		jobRepo := postgres.NewJobRepository(db.Pool)
-		runner := jobs.NewRunner(jobRepo, jobs.RunnerOptions{})
-		if err := runner.RegisterModuleKinds(reg); err != nil {
-			t.Fatalf("RegisterModuleKinds: %v", err)
-		}
-		if err := runner.RegisterModuleHandlers(reg); err != nil {
-			t.Fatalf("RegisterModuleHandlers: %v", err)
-		}
-		if _, err := runner.Recover(ctx); err != nil {
-			t.Fatalf("Recover: %v", err)
-		}
-		jobService := jobs.NewService(jobRepo, jobs.ServiceOptions{})
+		runner, jobRepo, jobService := newScanRunner(t, db, sc, scanner.ModuleOptions{Workers: 1}, jobs.RunnerOptions{})
 
 		jobID, err := scanner.TriggerScan(ctx, jobService, lib.ID, scanner.TriggerScanOptions{MaxAttempts: 3})
 		if err != nil {
@@ -546,26 +513,7 @@ func TestScanModuleRunner_UnreadableSubtreeIndexesSiblingsProtectsAssetsAndSucce
 			return os.ReadDir(string(rawDir))
 		},
 	})
-	mod, err := scanner.NewModule(sc, scanner.ModuleOptions{Workers: 2})
-	if err != nil {
-		t.Fatalf("NewModule: %v", err)
-	}
-	reg := module.NewRegistry()
-	if err := reg.Register(mod); err != nil {
-		t.Fatalf("reg.Register: %v", err)
-	}
-	jobRepo := postgres.NewJobRepository(db.Pool)
-	runner := jobs.NewRunner(jobRepo, jobs.RunnerOptions{})
-	if err := runner.RegisterModuleKinds(reg); err != nil {
-		t.Fatalf("RegisterModuleKinds: %v", err)
-	}
-	if err := runner.RegisterModuleHandlers(reg); err != nil {
-		t.Fatalf("RegisterModuleHandlers: %v", err)
-	}
-	if _, err := runner.Recover(ctx); err != nil {
-		t.Fatalf("Recover: %v", err)
-	}
-	jobService := jobs.NewService(jobRepo, jobs.ServiceOptions{})
+	runner, jobRepo, jobService := newScanRunner(t, db, sc, scanner.ModuleOptions{Workers: 2}, jobs.RunnerOptions{})
 
 	// Baseline scan indexes Blocked/v01.cbz and Healthy/v02.cbz.
 	baseJobID, err := scanner.TriggerScan(ctx, jobService, lib.ID, scanner.TriggerScanOptions{})
@@ -687,26 +635,7 @@ func TestScanModuleRunner_UnreadableSubtreeWithZeroConfirmedAssetsInRootIndexesS
 			return os.ReadDir(string(rawDir))
 		},
 	})
-	mod, err := scanner.NewModule(sc, scanner.ModuleOptions{Workers: 2})
-	if err != nil {
-		t.Fatalf("NewModule: %v", err)
-	}
-	reg := module.NewRegistry()
-	if err := reg.Register(mod); err != nil {
-		t.Fatalf("reg.Register: %v", err)
-	}
-	jobRepo := postgres.NewJobRepository(db.Pool)
-	runner := jobs.NewRunner(jobRepo, jobs.RunnerOptions{})
-	if err := runner.RegisterModuleKinds(reg); err != nil {
-		t.Fatalf("RegisterModuleKinds: %v", err)
-	}
-	if err := runner.RegisterModuleHandlers(reg); err != nil {
-		t.Fatalf("RegisterModuleHandlers: %v", err)
-	}
-	if _, err := runner.Recover(ctx); err != nil {
-		t.Fatalf("Recover: %v", err)
-	}
-	jobService := jobs.NewService(jobRepo, jobs.ServiceOptions{})
+	runner, jobRepo, jobService := newScanRunner(t, db, sc, scanner.ModuleOptions{Workers: 2}, jobs.RunnerOptions{})
 
 	// Baseline scan indexes all 4 assets across both roots.
 	if _, err := scanner.TriggerScan(ctx, jobService, lib.ID, scanner.TriggerScanOptions{}); err != nil {
@@ -859,26 +788,7 @@ func TestScanModuleRunner_NonLibraryNotFoundRetries(t *testing.T) {
 			return os.Open(string(rawPath))
 		},
 	})
-	mod, err := scanner.NewModule(sc, scanner.ModuleOptions{Workers: 1})
-	if err != nil {
-		t.Fatalf("NewModule: %v", err)
-	}
-	reg := module.NewRegistry()
-	if err := reg.Register(mod); err != nil {
-		t.Fatalf("reg.Register: %v", err)
-	}
-	jobRepo := postgres.NewJobRepository(db.Pool)
-	runner := jobs.NewRunner(jobRepo, jobs.RunnerOptions{})
-	if err := runner.RegisterModuleKinds(reg); err != nil {
-		t.Fatalf("RegisterModuleKinds: %v", err)
-	}
-	if err := runner.RegisterModuleHandlers(reg); err != nil {
-		t.Fatalf("RegisterModuleHandlers: %v", err)
-	}
-	if _, err := runner.Recover(ctx); err != nil {
-		t.Fatalf("Recover: %v", err)
-	}
-	jobService := jobs.NewService(jobRepo, jobs.ServiceOptions{})
+	runner, jobRepo, jobService := newScanRunner(t, db, sc, scanner.ModuleOptions{Workers: 1}, jobs.RunnerOptions{})
 
 	// Baseline scan populates both assets.
 	job1, err := scanner.TriggerScan(ctx, jobService, lib.ID, scanner.TriggerScanOptions{})
@@ -1098,26 +1008,7 @@ func TestScanModuleRunner_CancelAtFileBoundary(t *testing.T) {
 				return os.Open(p)
 			},
 		})
-		mod, err := scanner.NewModule(sc, scanner.ModuleOptions{Workers: 1})
-		if err != nil {
-			t.Fatalf("NewModule: %v", err)
-		}
-		reg := module.NewRegistry()
-		if err := reg.Register(mod); err != nil {
-			t.Fatalf("reg.Register: %v", err)
-		}
-		jobRepo := postgres.NewJobRepository(db.Pool)
-		runner := jobs.NewRunner(jobRepo, jobs.RunnerOptions{})
-		if err := runner.RegisterModuleKinds(reg); err != nil {
-			t.Fatalf("RegisterModuleKinds: %v", err)
-		}
-		if err := runner.RegisterModuleHandlers(reg); err != nil {
-			t.Fatalf("RegisterModuleHandlers: %v", err)
-		}
-		if _, err := runner.Recover(ctx); err != nil {
-			t.Fatalf("Recover: %v", err)
-		}
-		jobService := jobs.NewService(jobRepo, jobs.ServiceOptions{})
+		runner, jobRepo, jobService := newScanRunner(t, db, sc, scanner.ModuleOptions{Workers: 1}, jobs.RunnerOptions{})
 
 		// Baseline scan commits the 4 initial files.
 		baseJobID, err := scanner.TriggerScan(ctx, jobService, lib.ID, scanner.TriggerScanOptions{})
@@ -1299,9 +1190,7 @@ func TestScanModuleRunner_CancelAtFileBoundary(t *testing.T) {
 		lib, roots := seedLibrary(t, transactor, "Cancel Write Lib", nil, []byte(rootDir))
 		root := roots[0]
 
-		jobRepo := postgres.NewJobRepository(db.Pool)
-		jobService := jobs.NewService(jobRepo, jobs.ServiceOptions{})
-
+		var jobService *jobs.Service
 		var cancelTargetJobID atomic.Value
 		var cancelOnNthCommit atomic.Int32
 		hookTx := &hookAfterAssetCommitTransactor{
@@ -1320,24 +1209,9 @@ func TestScanModuleRunner_CancelAtFileBoundary(t *testing.T) {
 		}
 
 		sc := mustScanner(t, hookTx, scanner.Options{})
-		mod, err := scanner.NewModule(sc, scanner.ModuleOptions{Workers: 1})
-		if err != nil {
-			t.Fatalf("NewModule: %v", err)
-		}
-		reg := module.NewRegistry()
-		if err := reg.Register(mod); err != nil {
-			t.Fatalf("reg.Register: %v", err)
-		}
-		runner := jobs.NewRunner(jobRepo, jobs.RunnerOptions{})
-		if err := runner.RegisterModuleKinds(reg); err != nil {
-			t.Fatalf("RegisterModuleKinds: %v", err)
-		}
-		if err := runner.RegisterModuleHandlers(reg); err != nil {
-			t.Fatalf("RegisterModuleHandlers: %v", err)
-		}
-		if _, err := runner.Recover(ctx); err != nil {
-			t.Fatalf("Recover: %v", err)
-		}
+		var runner *jobs.Runner
+		var jobRepo *postgres.JobRepository
+		runner, jobRepo, jobService = newScanRunner(t, db, sc, scanner.ModuleOptions{Workers: 1}, jobs.RunnerOptions{})
 
 		// Baseline scan commits Existing + Vanish (2 CreateAsset commits).
 		if _, err := scanner.TriggerScan(ctx, jobService, lib.ID, scanner.TriggerScanOptions{}); err != nil {
@@ -1407,9 +1281,7 @@ func TestScanModuleRunner_CancelAtFileBoundary(t *testing.T) {
 		lib, roots := seedLibrary(t, transactor, "Final Write Cancel Lib", nil, []byte(rootDir))
 		root := roots[0]
 
-		jobRepo := postgres.NewJobRepository(db.Pool)
-		jobService := jobs.NewService(jobRepo, jobs.ServiceOptions{})
-
+		var jobService *jobs.Service
 		var targetJobID atomic.Value
 		var cancelIssued atomic.Bool
 		hookTx := &hookAfterAssetCommitTransactor{
@@ -1441,24 +1313,9 @@ func TestScanModuleRunner_CancelAtFileBoundary(t *testing.T) {
 				return os.Open(p)
 			},
 		})
-		mod, err := scanner.NewModule(sc, scanner.ModuleOptions{Workers: 1})
-		if err != nil {
-			t.Fatalf("NewModule: %v", err)
-		}
-		reg := module.NewRegistry()
-		if err := reg.Register(mod); err != nil {
-			t.Fatalf("reg.Register: %v", err)
-		}
-		runner := jobs.NewRunner(jobRepo, jobs.RunnerOptions{})
-		if err := runner.RegisterModuleKinds(reg); err != nil {
-			t.Fatalf("RegisterModuleKinds: %v", err)
-		}
-		if err := runner.RegisterModuleHandlers(reg); err != nil {
-			t.Fatalf("RegisterModuleHandlers: %v", err)
-		}
-		if _, err := runner.Recover(ctx); err != nil {
-			t.Fatalf("Recover: %v", err)
-		}
+		var runner *jobs.Runner
+		var jobRepo *postgres.JobRepository
+		runner, jobRepo, jobService = newScanRunner(t, db, sc, scanner.ModuleOptions{Workers: 1}, jobs.RunnerOptions{})
 
 		cancelJobID, err := scanner.TriggerScan(ctx, jobService, lib.ID, scanner.TriggerScanOptions{})
 		if err != nil {
@@ -1540,22 +1397,7 @@ func TestScanModuleRunner_RestartRecoveryAndMaxAttemptsExhaustion(t *testing.T) 
 		jobService := jobs.NewService(jobRepo, jobs.ServiceOptions{})
 
 		setupRunner := func(sc *scanner.Scanner) *jobs.Runner {
-			mod, mErr := scanner.NewModule(sc, scanner.ModuleOptions{Workers: 1})
-			if mErr != nil {
-				t.Fatalf("NewModule: %v", mErr)
-			}
-			reg := module.NewRegistry()
-			if rErr := reg.Register(mod); rErr != nil {
-				t.Fatalf("reg.Register: %v", rErr)
-			}
-			r := jobs.NewRunner(jobRepo, jobs.RunnerOptions{})
-			if err := r.RegisterModuleKinds(reg); err != nil {
-				t.Fatalf("RegisterModuleKinds: %v", err)
-			}
-			if err := r.RegisterModuleHandlers(reg); err != nil {
-				t.Fatalf("RegisterModuleHandlers: %v", err)
-			}
-			return r
+			return newScanRunnerForRepo(t, jobRepo, sc, scanner.ModuleOptions{Workers: 1}, jobs.RunnerOptions{})
 		}
 
 		// Baseline scan commits Existing/v01.cbz.
@@ -1693,22 +1535,7 @@ func TestScanModuleRunner_RestartRecoveryAndMaxAttemptsExhaustion(t *testing.T) 
 		jobService := jobs.NewService(jobRepo, jobs.ServiceOptions{})
 
 		setupRunner := func(sc *scanner.Scanner) *jobs.Runner {
-			mod, mErr := scanner.NewModule(sc, scanner.ModuleOptions{Workers: 1})
-			if mErr != nil {
-				t.Fatalf("NewModule: %v", mErr)
-			}
-			reg := module.NewRegistry()
-			if rErr := reg.Register(mod); rErr != nil {
-				t.Fatalf("reg.Register: %v", rErr)
-			}
-			r := jobs.NewRunner(jobRepo, jobs.RunnerOptions{})
-			if err := r.RegisterModuleKinds(reg); err != nil {
-				t.Fatalf("RegisterModuleKinds: %v", err)
-			}
-			if err := r.RegisterModuleHandlers(reg); err != nil {
-				t.Fatalf("RegisterModuleHandlers: %v", err)
-			}
-			return r
+			return newScanRunnerForRepo(t, jobRepo, sc, scanner.ModuleOptions{Workers: 1}, jobs.RunnerOptions{})
 		}
 
 		jobID1, err := scanner.TriggerScan(ctx, jobService, lib.ID, scanner.TriggerScanOptions{MaxAttempts: 2})
@@ -1958,24 +1785,9 @@ func TestScanModuleRunner_ThrottledCancelProbeBoundedQueriesAndStopWithinInterva
 				return os.ReadDir(string(rawDir))
 			},
 		})
-		mod, err := scanner.NewModule(sc, scanner.ModuleOptions{Workers: 2})
-		if err != nil {
-			t.Fatalf("NewModule: %v", err)
-		}
-		reg := module.NewRegistry()
-		if err := reg.Register(mod); err != nil {
-			t.Fatalf("reg.Register: %v", err)
-		}
-
 		rawRepo := postgres.NewJobRepository(db.Pool)
 		countingRepo := &countingCancelJobRepo{JobRepository: rawRepo}
-		runner := jobs.NewRunner(countingRepo, jobs.RunnerOptions{})
-		if err := runner.RegisterModuleKinds(reg); err != nil {
-			t.Fatalf("RegisterModuleKinds: %v", err)
-		}
-		if err := runner.RegisterModuleHandlers(reg); err != nil {
-			t.Fatalf("RegisterModuleHandlers: %v", err)
-		}
+		runner := newScanRunnerForRepo(t, countingRepo, sc, scanner.ModuleOptions{Workers: 2}, jobs.RunnerOptions{})
 		if _, err := runner.Recover(ctx); err != nil {
 			t.Fatalf("Recover: %v", err)
 		}
@@ -2066,24 +1878,9 @@ func TestScanModuleRunner_ThrottledCancelProbeBoundedQueriesAndStopWithinInterva
 				}, nil
 			},
 		})
-		mod, err := scanner.NewModule(sc, scanner.ModuleOptions{Workers: 1})
-		if err != nil {
-			t.Fatalf("NewModule: %v", err)
-		}
-		reg := module.NewRegistry()
-		if err := reg.Register(mod); err != nil {
-			t.Fatalf("reg.Register: %v", err)
-		}
-
 		rawRepo := postgres.NewJobRepository(db.Pool)
 		countingRepo := &countingCancelJobRepo{JobRepository: rawRepo}
-		runner := jobs.NewRunner(countingRepo, jobs.RunnerOptions{})
-		if err := runner.RegisterModuleKinds(reg); err != nil {
-			t.Fatalf("RegisterModuleKinds: %v", err)
-		}
-		if err := runner.RegisterModuleHandlers(reg); err != nil {
-			t.Fatalf("RegisterModuleHandlers: %v", err)
-		}
+		runner := newScanRunnerForRepo(t, countingRepo, sc, scanner.ModuleOptions{Workers: 1}, jobs.RunnerOptions{})
 		if _, err := runner.Recover(ctx); err != nil {
 			t.Fatalf("Recover: %v", err)
 		}
