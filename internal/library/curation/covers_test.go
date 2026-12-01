@@ -32,6 +32,7 @@ import (
 	"github.com/inexcession/tobiten/internal/app"
 	"github.com/inexcession/tobiten/internal/container"
 	"github.com/inexcession/tobiten/internal/container/cbz"
+	"github.com/inexcession/tobiten/internal/container/cbz/cbztest"
 	"github.com/inexcession/tobiten/internal/domain"
 	tobitenimage "github.com/inexcession/tobiten/internal/image"
 	"github.com/inexcession/tobiten/internal/image/purego"
@@ -67,44 +68,30 @@ func makeSolidPNG(t *testing.T, w, h int, c color.RGBA) []byte {
 	return buf.Bytes()
 }
 
-func buildCBZWithComment(t *testing.T, comment string, entries ...cbzEntry) []byte {
-	t.Helper()
-	var buf bytes.Buffer
-	zw := zip.NewWriter(&buf)
-	for _, e := range entries {
-		w, err := zw.Create(e.name)
-		if err != nil {
-			t.Fatalf("zip create %q: %v", e.name, err)
-		}
-		if _, err := w.Write(e.data); err != nil {
-			t.Fatalf("zip write %q: %v", e.name, err)
-		}
+func toDeflateEntries(entries []cbzEntry) []cbztest.Entry {
+	out := make([]cbztest.Entry, len(entries))
+	for i, e := range entries {
+		out[i] = cbztest.Deflate(e.name, e.data)
 	}
-	if comment != "" {
-		if err := zw.SetComment(comment); err != nil {
-			t.Fatalf("zip set comment: %v", err)
-		}
-	}
-	if err := zw.Close(); err != nil {
-		t.Fatalf("zip close: %v", err)
-	}
-	return buf.Bytes()
+	return out
 }
 
 func buildCBZ(t *testing.T, entries ...cbzEntry) []byte {
 	t.Helper()
-	return buildCBZWithComment(t, "", entries...)
+	return cbztest.Build(t, "", toDeflateEntries(entries)...)
 }
 
 func buildSameSizeCBZPair(t *testing.T, entriesA, entriesB []cbzEntry) ([]byte, []byte) {
 	t.Helper()
-	rawA := buildCBZ(t, entriesA...)
-	rawB := buildCBZ(t, entriesB...)
+	cbzA := toDeflateEntries(entriesA)
+	cbzB := toDeflateEntries(entriesB)
+	rawA := cbztest.Build(t, "", cbzA...)
+	rawB := cbztest.Build(t, "", cbzB...)
 	switch {
 	case len(rawA) < len(rawB):
-		rawA = buildCBZWithComment(t, strings.Repeat(" ", len(rawB)-len(rawA)), entriesA...)
+		rawA = cbztest.Build(t, strings.Repeat(" ", len(rawB)-len(rawA)), cbzA...)
 	case len(rawB) < len(rawA):
-		rawB = buildCBZWithComment(t, strings.Repeat(" ", len(rawA)-len(rawB)), entriesB...)
+		rawB = cbztest.Build(t, strings.Repeat(" ", len(rawA)-len(rawB)), cbzB...)
 	}
 	if len(rawA) != len(rawB) {
 		t.Fatalf("expected equal CBZ lengths, got %d vs %d", len(rawA), len(rawB))
@@ -545,19 +532,8 @@ func TestCoverService_RawBytePathsNFCNFDAndInvalidUTF8(t *testing.T) {
 		}
 	} else {
 		invalidAbs := append(append([]byte(rootDir), '/'), invalidRel...)
-		var buf bytes.Buffer
-		zw := zip.NewWriter(&buf)
-		w, err := zw.Create("001.png")
-		if err != nil {
-			t.Fatalf("zip create: %v", err)
-		}
-		if _, err := w.Write(blue); err != nil {
-			t.Fatalf("zip write: %v", err)
-		}
-		if err := zw.Close(); err != nil {
-			t.Fatalf("zip close: %v", err)
-		}
-		if err := os.WriteFile(string(invalidAbs), buf.Bytes(), 0o644); err != nil {
+		invalidBytes := cbztest.Build(t, "", cbztest.Deflate("001.png", blue))
+		if err := os.WriteFile(string(invalidAbs), invalidBytes, 0o644); err != nil {
 			if runtime.GOOS == "linux" || (!errors.Is(err, syscall.EILSEQ) && !errors.Is(err, syscall.EINVAL)) {
 				t.Fatalf("write invalid UTF-8 file: %v", err)
 			}
@@ -3249,20 +3225,7 @@ func TestCoverService_FailureMemoDeduplicatesBoundsAndExpires(t *testing.T) {
 		if err := png.Encode(&largePNGBuf, largeImg); err != nil {
 			t.Fatalf("encode large png: %v", err)
 		}
-		var cbzBuf bytes.Buffer
-		zw := zip.NewWriter(&cbzBuf)
-		fh := &zip.FileHeader{Name: "001.png", Method: zip.Store}
-		w, err := zw.CreateHeader(fh)
-		if err != nil {
-			t.Fatalf("create stored png header: %v", err)
-		}
-		if _, err := w.Write(largePNGBuf.Bytes()); err != nil {
-			t.Fatalf("write stored png: %v", err)
-		}
-		if err := zw.Close(); err != nil {
-			t.Fatalf("close stored cbz: %v", err)
-		}
-		validCBZ := cbzBuf.Bytes()
+		validCBZ := cbztest.Build(t, "", cbztest.Store("001.png", largePNGBuf.Bytes()))
 		if len(validCBZ) < 16*1024 {
 			t.Fatalf("expected stored CBZ >= 16 KiB to leave middle payload outside partial fingerprint, got %d", len(validCBZ))
 		}
@@ -3388,20 +3351,7 @@ func TestCoverService_FailureMemoDeduplicatesBoundsAndExpires(t *testing.T) {
 		if err := png.Encode(&largePNGBuf, largeImg); err != nil {
 			t.Fatalf("encode large png: %v", err)
 		}
-		var cbzBuf bytes.Buffer
-		zw := zip.NewWriter(&cbzBuf)
-		fh := &zip.FileHeader{Name: "001.png", Method: zip.Store}
-		w, err := zw.CreateHeader(fh)
-		if err != nil {
-			t.Fatalf("create stored png header: %v", err)
-		}
-		if _, err := w.Write(largePNGBuf.Bytes()); err != nil {
-			t.Fatalf("write stored png: %v", err)
-		}
-		if err := zw.Close(); err != nil {
-			t.Fatalf("close stored cbz: %v", err)
-		}
-		healthyCBZ := cbzBuf.Bytes()
+		healthyCBZ := cbztest.Build(t, "", cbztest.Store("001.png", largePNGBuf.Bytes()))
 		if len(healthyCBZ) < 16*1024 {
 			t.Fatalf("expected stored CBZ >= 16 KiB, got %d", len(healthyCBZ))
 		}
@@ -3704,19 +3654,7 @@ func TestCoverService_SharedTaskFailureRetriesCallerSource(t *testing.T) {
 		if err := png.Encode(&largePNGBuf, largeImg); err != nil {
 			t.Fatalf("encode large png: %v", err)
 		}
-		var cbzBuf bytes.Buffer
-		zw := zip.NewWriter(&cbzBuf)
-		w, err := zw.CreateHeader(&zip.FileHeader{Name: "001.png", Method: zip.Store})
-		if err != nil {
-			t.Fatalf("create stored png header: %v", err)
-		}
-		if _, err := w.Write(largePNGBuf.Bytes()); err != nil {
-			t.Fatalf("write stored png: %v", err)
-		}
-		if err := zw.Close(); err != nil {
-			t.Fatalf("close stored cbz: %v", err)
-		}
-		healthyCBZ := cbzBuf.Bytes()
+		healthyCBZ := cbztest.Build(t, "", cbztest.Store("001.png", largePNGBuf.Bytes()))
 		if len(healthyCBZ) < 16*1024 {
 			t.Fatalf("expected stored CBZ >= 16 KiB, got %d", len(healthyCBZ))
 		}

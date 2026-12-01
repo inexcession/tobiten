@@ -1,9 +1,7 @@
 package main
 
 import (
-	"archive/zip"
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -28,6 +26,7 @@ import (
 	"github.com/inexcession/tobiten/internal/app"
 	"github.com/inexcession/tobiten/internal/bootstrap"
 	"github.com/inexcession/tobiten/internal/config"
+	"github.com/inexcession/tobiten/internal/container/cbz/cbztest"
 	"github.com/inexcession/tobiten/internal/domain"
 	"github.com/inexcession/tobiten/internal/events"
 	"github.com/inexcession/tobiten/internal/jobs"
@@ -40,32 +39,7 @@ import (
 
 func buildTestCBZ(t *testing.T, series, title string, number string) []byte {
 	t.Helper()
-	var buf bytes.Buffer
-	zw := zip.NewWriter(&buf)
-	ci := fmt.Sprintf(`<?xml version="1.0" encoding="utf-8"?>
-<ComicInfo>
-  <Series>%s</Series>
-  <Title>%s</Title>
-  <Number>%s</Number>
-</ComicInfo>`, series, title, number)
-	wCI, err := zw.Create("ComicInfo.xml")
-	if err != nil {
-		t.Fatalf("zip create ComicInfo.xml: %v", err)
-	}
-	if _, err := wCI.Write([]byte(ci)); err != nil {
-		t.Fatalf("zip write ComicInfo.xml: %v", err)
-	}
-	wPage, err := zw.Create("001.jpg")
-	if err != nil {
-		t.Fatalf("zip create 001.jpg: %v", err)
-	}
-	if _, err := wPage.Write([]byte("page-bytes-" + series + "-" + number)); err != nil {
-		t.Fatalf("zip write 001.jpg: %v", err)
-	}
-	if err := zw.Close(); err != nil {
-		t.Fatalf("zip close: %v", err)
-	}
-	return buf.Bytes()
+	return cbztest.ComicCBZ(t, series, title, number, "page-bytes-"+series+"-"+number)
 }
 
 func writeTestFile(t *testing.T, path string, data []byte) {

@@ -1,7 +1,6 @@
 package roots_test
 
 import (
-	"archive/zip"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -19,6 +18,7 @@ import (
 	"time"
 
 	"github.com/inexcession/tobiten/internal/app"
+	"github.com/inexcession/tobiten/internal/container/cbz/cbztest"
 	"github.com/inexcession/tobiten/internal/domain"
 	"github.com/inexcession/tobiten/internal/jobs"
 	"github.com/inexcession/tobiten/internal/library/paths"
@@ -31,32 +31,6 @@ import (
 )
 
 func TestMain(m *testing.M) { os.Exit(testdb.Run(m)) }
-
-func buildTestCBZBytes(t *testing.T, series, title, number string, pageBody string) []byte {
-	t.Helper()
-	var buf bytes.Buffer
-	zw := zip.NewWriter(&buf)
-	ci := fmt.Sprintf(`<?xml version="1.0" encoding="utf-8"?><ComicInfo><Series>%s</Series><Title>%s</Title><Number>%s</Number></ComicInfo>`,
-		series, title, number)
-	wCI, err := zw.Create("ComicInfo.xml")
-	if err != nil {
-		t.Fatalf("zip create ComicInfo.xml: %v", err)
-	}
-	if _, err := wCI.Write([]byte(ci)); err != nil {
-		t.Fatalf("zip write ComicInfo.xml: %v", err)
-	}
-	wPage, err := zw.Create("001.jpg")
-	if err != nil {
-		t.Fatalf("zip create 001.jpg: %v", err)
-	}
-	if _, err := wPage.Write([]byte(pageBody)); err != nil {
-		t.Fatalf("zip write 001.jpg: %v", err)
-	}
-	if err := zw.Close(); err != nil {
-		t.Fatalf("zip close: %v", err)
-	}
-	return buf.Bytes()
-}
 
 func writeRelocateTestFile(t *testing.T, path string, data []byte) {
 	t.Helper()
@@ -172,9 +146,9 @@ func seedRelocateFixture(
 		}
 	}
 
-	availData := buildTestCBZBytes(t, "Reloc", "One", "1", "page-avail-001")
-	missData := buildTestCBZBytes(t, "Reloc", "Two", "2", "page-miss-002")
-	retData := buildTestCBZBytes(t, "Reloc", "Three", "3", "page-ret-003")
+	availData := cbztest.ComicCBZ(t, "Reloc", "One", "1", "page-avail-001")
+	missData := cbztest.ComicCBZ(t, "Reloc", "Two", "2", "page-miss-002")
+	retData := cbztest.ComicCBZ(t, "Reloc", "Three", "3", "page-ret-003")
 
 	availPath := filepath.Join(oldRoot, "Reloc/v01.cbz")
 	missPath := filepath.Join(oldRoot, "Reloc/v02-missing.cbz")
@@ -421,7 +395,7 @@ func TestRelocateRoot_VerificationAndOverlapFailures(t *testing.T) {
 	// Setup an unrelated library root + managed intake to test overlap rejection.
 	otherRoot := filepath.Join(canonBase, "other-root")
 	otherIntake := filepath.Join(canonBase, "other-intake")
-	writeRelocateTestFile(t, filepath.Join(otherRoot, "x.cbz"), buildTestCBZBytes(t, "Other", "1", "1", "x"))
+	writeRelocateTestFile(t, filepath.Join(otherRoot, "x.cbz"), cbztest.ComicCBZ(t, "Other", "1", "1", "x"))
 	if err := os.MkdirAll(otherIntake, 0o755); err != nil {
 		t.Fatalf("MkdirAll(otherIntake): %v", err)
 	}
@@ -603,7 +577,7 @@ func TestRelocateRoot_VerificationAndOverlapFailures(t *testing.T) {
 		fix, newRoot, _ := setupCase(t)
 		dst := filepath.Join(newRoot, "Reloc/v01.cbz")
 		writeRelocateTestFile(t, dst, fix.availData)
-		altered := buildTestCBZBytes(t, "Reloc", "Tampered", "1", "tampered-body-diff")
+		altered := cbztest.ComicCBZ(t, "Reloc", "Tampered", "1", "tampered-body-diff")
 		runAndExpectFail(t, fix, newRoot, roots.RelocatorOptions{
 			OnAfterVerify: func(_ context.Context, _ domain.Job) error {
 				tmp := dst + ".tmp"
@@ -1692,7 +1666,7 @@ func TestRelocateRoot_RejectsEscapingRelativeAssetPathWithoutCallingOpen(t *test
 			caseBase := filepath.Join(canonBase, tc.name+"-"+domain.MustNewID())
 			oldRoot := filepath.Join(caseBase, "old-root")
 			newRoot := filepath.Join(caseBase, "new-root")
-			cbzData := buildTestCBZBytes(t, "Reloc", "Escape", "1", "page-escape-001")
+			cbzData := cbztest.ComicCBZ(t, "Reloc", "Escape", "1", "page-escape-001")
 			writeRelocateTestFile(t, filepath.Join(oldRoot, "Reloc/v01.cbz"), cbzData)
 			// Place a matching file at the escaped target outside newRoot and create sub/
 			// so unvalidated joining would resolve and read an external file.
@@ -2240,7 +2214,7 @@ func TestRelocateRoot_ThrottledCancelProbeBoundedQueriesAndStopWithinInterval(t 
 	defer cancel()
 
 	canonBase := roots.CanonTempDir(t)
-	cbzData := buildTestCBZBytes(t, "ThrottleReloc", "Volume", "1", "page-reloc-throttle")
+	cbzData := cbztest.ComicCBZ(t, "ThrottleReloc", "Volume", "1", "page-reloc-throttle")
 	fp, err := scanner.PartialFingerprint(bytes.NewReader(cbzData), int64(len(cbzData)))
 	if err != nil {
 		t.Fatalf("PartialFingerprint: %v", err)

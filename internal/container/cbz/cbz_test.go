@@ -15,40 +15,11 @@ import (
 
 	"github.com/inexcession/tobiten/internal/container"
 	"github.com/inexcession/tobiten/internal/container/cbz"
+	"github.com/inexcession/tobiten/internal/container/cbz/cbztest"
 )
 
-type file struct {
-	name   string
-	data   string
-	method uint16 // zip.Store or zip.Deflate
-}
-
-func store(name, data string) file   { return file{name, data, zip.Store} }
-func deflate(name, data string) file { return file{name, data, zip.Deflate} }
-
-func buildZip(t testing.TB, comment string, files ...file) []byte {
-	t.Helper()
-	var buf bytes.Buffer
-	zw := zip.NewWriter(&buf)
-	for _, f := range files {
-		w, err := zw.CreateHeader(&zip.FileHeader{Name: f.name, Method: f.method})
-		if err != nil {
-			t.Fatalf("CreateHeader(%q): %v", f.name, err)
-		}
-		if _, err := io.WriteString(w, f.data); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if comment != "" {
-		if err := zw.SetComment(comment); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := zw.Close(); err != nil {
-		t.Fatal(err)
-	}
-	return buf.Bytes()
-}
+func store(name, data string) cbztest.Entry   { return cbztest.Store(name, []byte(data)) }
+func deflate(name, data string) cbztest.Entry { return cbztest.Deflate(name, []byte(data)) }
 
 func open(t testing.TB, data []byte) *cbz.Reader {
 	t.Helper()
@@ -113,7 +84,7 @@ func TestReader_StreamsStoreAndDeflateWithoutTempFiles(t *testing.T) {
 	pageA := strings.Repeat("A", 4096)
 	pageB := strings.Repeat("page-two-", 2000)
 	comic := `<?xml version="1.0"?><ComicInfo><Series>Test</Series></ComicInfo>`
-	data := buildZip(t, "",
+	data := cbztest.Build(t, "",
 		store("001.jpg", pageA),
 		deflate("002.png", pageB),
 		deflate("ComicInfo.xml", comic),
@@ -165,7 +136,7 @@ func TestReader_StreamsStoreAndDeflateWithoutTempFiles(t *testing.T) {
 
 func TestReader_ReadsOnlyThroughReaderAt(t *testing.T) {
 	big := strings.Repeat("x", 1<<20)
-	data := buildZip(t, "", store("001.jpg", big), store("002.jpg", "tiny"))
+	data := cbztest.Build(t, "", store("001.jpg", big), store("002.jpg", "tiny"))
 	spy := &spyReaderAt{data: data}
 	r, err := cbz.NewReader(spy, int64(len(data)))
 	if err != nil {
@@ -189,7 +160,7 @@ func TestReader_ReadsOnlyThroughReaderAt(t *testing.T) {
 }
 
 func TestReader_PageOrderingAndFiltering(t *testing.T) {
-	data := buildZip(t, "",
+	data := cbztest.Build(t, "",
 		store("10.jpg", "x"), store("2.jpg", "x"), store("1.jpg", "x"),
 		store("__MACOSX/1.jpg", "x"), store("__MACOSX/._2.jpg", "x"),
 		store("._1.jpg", "x"), store(".DS_Store", "x"), store(".hidden/9.jpg", "x"),
@@ -208,13 +179,13 @@ func TestReader_PageOrderingAndFiltering(t *testing.T) {
 
 func TestReader_ComicInfoLookup(t *testing.T) {
 	t.Run("case-insensitive root", func(t *testing.T) {
-		r := open(t, buildZip(t, "", store("1.jpg", "x"), store("comicinfo.XML", "<ComicInfo/>")))
+		r := open(t, cbztest.Build(t, "", store("1.jpg", "x"), store("comicinfo.XML", "<ComicInfo/>")))
 		if _, ok := r.ComicInfo(); !ok {
 			t.Error("lower-case comicinfo.XML not found")
 		}
 	})
 	t.Run("ignores nested and macOS debris", func(t *testing.T) {
-		r := open(t, buildZip(t, "",
+		r := open(t, cbztest.Build(t, "",
 			store("1.jpg", "x"),
 			store("__MACOSX/ComicInfo.xml", "junk"),
 			store("sub/ComicInfo.xml", "nested"),
@@ -224,7 +195,7 @@ func TestReader_ComicInfoLookup(t *testing.T) {
 		}
 	})
 	t.Run("absent", func(t *testing.T) {
-		r := open(t, buildZip(t, "", store("1.jpg", "x")))
+		r := open(t, cbztest.Build(t, "", store("1.jpg", "x")))
 		if _, ok := r.ComicInfo(); ok {
 			t.Error("ComicInfo.xml reported on archive without one")
 		}
@@ -232,7 +203,7 @@ func TestReader_ComicInfoLookup(t *testing.T) {
 }
 
 func TestReader_ImageCodecDiagnostics(t *testing.T) {
-	r := open(t, buildZip(t, "", store("1.jpg", "x"), store("2.avif", "x"), store("3.JXL", "x")))
+	r := open(t, cbztest.Build(t, "", store("1.jpg", "x"), store("2.avif", "x"), store("3.JXL", "x")))
 	d := r.Diagnostics()
 	if len(d.ImageCodecs) != 2 || d.ImageCodecs[0] != "jxl" || d.ImageCodecs[1] != "avif" {
 		t.Errorf("ImageCodecs = %v, want [jxl avif]", d.ImageCodecs)
@@ -241,7 +212,7 @@ func TestReader_ImageCodecDiagnostics(t *testing.T) {
 		t.Error("InvalidUTF8Path set for ASCII names")
 	}
 
-	plain := open(t, buildZip(t, "", store("1.jpg", "x"), store("2.webp", "x")))
+	plain := open(t, cbztest.Build(t, "", store("1.jpg", "x"), store("2.webp", "x")))
 	if got := plain.Diagnostics().ImageCodecs; len(got) != 0 {
 		t.Errorf("ImageCodecs = %v, want none", got)
 	}
@@ -254,7 +225,7 @@ func TestReader_ImageCodecDiagnostics(t *testing.T) {
 }
 
 func TestReader_NonUTF8EntryNames(t *testing.T) {
-	data := buildZip(t, "",
+	data := cbztest.Build(t, "",
 		store("caf\xe9/02.jpg", "two"),
 		store("caf\xe9/01.jpg", "one"),
 		store("\xff\xfe.png", "bin"),
@@ -283,7 +254,7 @@ func TestReader_NonUTF8EntryNames(t *testing.T) {
 }
 
 func TestReader_InsecurePathsAreListedNotRejected(t *testing.T) {
-	r := open(t, buildZip(t, "", store("../evil.jpg", "x"), store("/abs.jpg", "y"), store("1.jpg", "z")))
+	r := open(t, cbztest.Build(t, "", store("../evil.jpg", "x"), store("/abs.jpg", "y"), store("1.jpg", "z")))
 	if got := len(r.Entries()); got != 3 {
 		t.Fatalf("Entries() = %d, want 3", got)
 	}
@@ -293,7 +264,7 @@ func TestReader_InsecurePathsAreListedNotRejected(t *testing.T) {
 }
 
 func TestReader_EmptyArchive(t *testing.T) {
-	data := buildZip(t, "")
+	data := cbztest.Build(t, "")
 	r := open(t, data)
 	if len(r.Entries()) != 0 || len(r.Pages()) != 0 {
 		t.Error("empty archive has entries")
@@ -304,7 +275,7 @@ func TestReader_EmptyArchive(t *testing.T) {
 }
 
 func TestReader_OpenErrors(t *testing.T) {
-	r := open(t, buildZip(t, "", store("d/", ""), store("1.jpg", "x")))
+	r := open(t, cbztest.Build(t, "", store("d/", ""), store("1.jpg", "x")))
 	for _, idx := range []int{-1, 2, 99, 0} { // out of range and a directory
 		if _, err := r.Open(idx); !errors.Is(err, container.ErrEntryNotFound) {
 			t.Errorf("Open(%d) error = %v, want ErrEntryNotFound", idx, err)
@@ -345,7 +316,7 @@ func TestReader_EncryptedAndUnsupportedEntries(t *testing.T) {
 }
 
 func TestReader_CorruptArchivesFailCleanly(t *testing.T) {
-	good := buildZip(t, "", store("1.jpg", strings.Repeat("a", 500)), deflate("2.jpg", strings.Repeat("b", 500)))
+	good := cbztest.Build(t, "", store("1.jpg", strings.Repeat("a", 500)), deflate("2.jpg", strings.Repeat("b", 500)))
 
 	flipped := append([]byte(nil), good...)
 	// Make the central directory size in the end record larger than the file.
@@ -387,7 +358,7 @@ func TestReader_CorruptArchivesFailCleanly(t *testing.T) {
 
 func TestReader_CorruptEntryDataFailsOnRead(t *testing.T) {
 	payload := strings.Repeat("z", 300)
-	data := buildZip(t, "", store("1.jpg", payload))
+	data := cbztest.Build(t, "", store("1.jpg", payload))
 	i := bytes.Index(data, []byte(payload))
 	if i < 0 {
 		t.Fatal("payload not found")
@@ -426,7 +397,7 @@ func checkDirectory(t *testing.T, data []byte, d cbz.Directory, zip64 bool) {
 }
 
 func TestLocateDirectory_Plain(t *testing.T) {
-	data := buildZip(t, "", store("1.jpg", "aaaa"), deflate("2.jpg", strings.Repeat("b", 100)))
+	data := cbztest.Build(t, "", store("1.jpg", "aaaa"), deflate("2.jpg", strings.Repeat("b", 100)))
 	d, err := cbz.LocateDirectory(bytes.NewReader(data), int64(len(data)))
 	if err != nil {
 		t.Fatal(err)
@@ -443,7 +414,7 @@ func TestLocateDirectory_Plain(t *testing.T) {
 func TestLocateDirectory_Commented(t *testing.T) {
 	for _, n := range []int{1, 100, 65535} {
 		t.Run(fmt.Sprint(n), func(t *testing.T) {
-			data := buildZip(t, strings.Repeat("c", n), store("1.jpg", "a"), store("2.jpg", "b"))
+			data := cbztest.Build(t, strings.Repeat("c", n), store("1.jpg", "a"), store("2.jpg", "b"))
 			d, err := cbz.LocateDirectory(bytes.NewReader(data), int64(len(data)))
 			if err != nil {
 				t.Fatal(err)
@@ -500,7 +471,7 @@ func TestLocateDirectory_Zip64(t *testing.T) {
 }
 
 func TestLocateDirectory_PrependedData(t *testing.T) {
-	data := append(bytes.Repeat([]byte("#"), 37), buildZip(t, "", store("1.jpg", "a"))...)
+	data := append(bytes.Repeat([]byte("#"), 37), cbztest.Build(t, "", store("1.jpg", "a"))...)
 	if _, err := cbz.LocateDirectory(bytes.NewReader(data), int64(len(data))); !errors.Is(err, container.ErrCorrupt) {
 		t.Fatalf("ambiguous offset: %v", err)
 	}
@@ -522,7 +493,7 @@ func TestLocateDirectory_Errors(t *testing.T) {
 	}
 
 	// Truncated comment: the end record claims more comment than the file holds.
-	data := buildZip(t, "abcdef", store("1.jpg", "a"))
+	data := cbztest.Build(t, "abcdef", store("1.jpg", "a"))
 	data = data[:len(data)-3]
 	if _, err := cbz.LocateDirectory(bytes.NewReader(data), int64(len(data))); !errors.Is(err, container.ErrCorrupt) {
 		t.Errorf("truncated comment error = %v, want ErrCorrupt", err)
@@ -530,7 +501,7 @@ func TestLocateDirectory_Errors(t *testing.T) {
 }
 
 func TestLocateDirectory_ConfinesReadsToTailWindow(t *testing.T) {
-	data := buildZip(t, "tail", store("1.jpg", strings.Repeat("p", 1<<20)), store("2.jpg", strings.Repeat("q", 1<<20)))
+	data := cbztest.Build(t, "tail", store("1.jpg", strings.Repeat("p", 1<<20)), store("2.jpg", strings.Repeat("q", 1<<20)))
 	spy := &spyReaderAt{data: data}
 	if _, err := cbz.LocateDirectory(spy, int64(len(data))); err != nil {
 		t.Fatal(err)
@@ -563,7 +534,7 @@ func fakeDirectoryRecord(compressedSize uint32, extra []byte, nameLen, extraLen,
 // though both candidate directories have the same first name. Rejection must
 // not depend on that name or probe the candidate inside the payload.
 func TestLocateDirectory_AmbiguousZIP64DoesNotProbePayload(t *testing.T) {
-	zipData := buildZip(t, "", store("1.jpg", strings.Repeat("p", 1<<20)))
+	zipData := cbztest.Build(t, "", store("1.jpg", strings.Repeat("p", 1<<20)))
 	plain, err := cbz.LocateDirectory(bytes.NewReader(zipData), int64(len(zipData)))
 	if err != nil {
 		t.Fatal(err)
@@ -595,7 +566,7 @@ func TestLocateDirectory_AmbiguousZIP64DoesNotProbePayload(t *testing.T) {
 }
 
 func TestReader_ReturnsIndependentEntryNames(t *testing.T) {
-	r := open(t, buildZip(t, "", store("ComicInfo.xml", "<ComicInfo/>"), store("1.jpg", "x"), store("2.jpg", "y")))
+	r := open(t, cbztest.Build(t, "", store("ComicInfo.xml", "<ComicInfo/>"), store("1.jpg", "x"), store("2.jpg", "y")))
 
 	entries := r.Entries()
 	pages := r.Pages()
@@ -639,79 +610,9 @@ func mustComicInfo(t testing.TB, r *cbz.Reader) container.Entry {
 	return e
 }
 
-type failOnZip64EndReaderAt struct {
-	data         []byte
-	z64EndOffset int64
-	err          error
-}
-
-func (f *failOnZip64EndReaderAt) ReadAt(p []byte, off int64) (int, error) {
-	if off == f.z64EndOffset && len(p) == 56 {
-		return 0, f.err
-	}
-	return bytes.NewReader(f.data).ReadAt(p, off)
-}
-
-func buildMinimalZIP64Bytes(t testing.TB) (data []byte, z64EndOffset int64, locStart int64) {
-	t.Helper()
-	payload := strings.Repeat("p", 128)
-	name := "1.jpg"
-	var buf bytes.Buffer
-
-	var lh [30]byte
-	binary.LittleEndian.PutUint32(lh[0:4], 0x04034b50)
-	binary.LittleEndian.PutUint16(lh[4:6], 45)
-	binary.LittleEndian.PutUint32(lh[18:22], uint32(len(payload)))
-	binary.LittleEndian.PutUint32(lh[22:26], uint32(len(payload)))
-	binary.LittleEndian.PutUint16(lh[26:28], uint16(len(name)))
-	buf.Write(lh[:])
-	buf.WriteString(name)
-	buf.WriteString(payload)
-
-	cdOffset := uint64(buf.Len())
-	var cd [46]byte
-	binary.LittleEndian.PutUint32(cd[0:4], 0x02014b50)
-	binary.LittleEndian.PutUint16(cd[4:6], 45)
-	binary.LittleEndian.PutUint16(cd[6:8], 45)
-	binary.LittleEndian.PutUint32(cd[20:24], uint32(len(payload)))
-	binary.LittleEndian.PutUint32(cd[24:28], uint32(len(payload)))
-	binary.LittleEndian.PutUint16(cd[28:30], uint16(len(name)))
-	buf.Write(cd[:])
-	buf.WriteString(name)
-	cdSize := uint64(buf.Len()) - cdOffset
-
-	z64EndOffset = int64(buf.Len())
-	var z64End [56]byte
-	binary.LittleEndian.PutUint32(z64End[0:4], 0x06064b50)
-	binary.LittleEndian.PutUint64(z64End[4:12], 44)
-	binary.LittleEndian.PutUint16(z64End[12:14], 45)
-	binary.LittleEndian.PutUint16(z64End[14:16], 45)
-	binary.LittleEndian.PutUint64(z64End[24:32], 1)
-	binary.LittleEndian.PutUint64(z64End[32:40], 1)
-	binary.LittleEndian.PutUint64(z64End[40:48], cdSize)
-	binary.LittleEndian.PutUint64(z64End[48:56], cdOffset)
-	buf.Write(z64End[:])
-
-	locStart = int64(buf.Len())
-	var z64Loc [20]byte
-	binary.LittleEndian.PutUint32(z64Loc[0:4], 0x07064b50)
-	binary.LittleEndian.PutUint64(z64Loc[8:16], uint64(z64EndOffset))
-	binary.LittleEndian.PutUint32(z64Loc[16:20], 1)
-	buf.Write(z64Loc[:])
-
-	var eocd [22]byte
-	binary.LittleEndian.PutUint32(eocd[0:4], 0x06054b50)
-	binary.LittleEndian.PutUint16(eocd[8:10], 0xffff)
-	binary.LittleEndian.PutUint16(eocd[10:12], 0xffff)
-	binary.LittleEndian.PutUint32(eocd[12:16], 0xffffffff)
-	binary.LittleEndian.PutUint32(eocd[16:20], 0xffffffff)
-	buf.Write(eocd[:])
-
-	return buf.Bytes(), z64EndOffset, locStart
-}
-
 func TestLocateDirectory_ZIP64OutOfBoundsOffsetDoesNotRead(t *testing.T) {
-	base, _, locStart := buildMinimalZIP64Bytes(t)
+	fix := cbztest.MinimalZIP64(t, "1.jpg", bytes.Repeat([]byte("p"), 128), "")
+	base, locStart := fix.Data, fix.LocatorOffset
 
 	// Short file where locStart < 56 (cannot hold a 56-byte ZIP64 end record before locator).
 	var shortBuf bytes.Buffer
@@ -771,15 +672,15 @@ func TestLocateDirectory_ZIP64OutOfBoundsOffsetDoesNotRead(t *testing.T) {
 }
 
 func TestLocateDirectory_ZIP64EndRecordIOErrorPropagates(t *testing.T) {
-	data, z64EndOffset, _ := buildMinimalZIP64Bytes(t)
+	fix := cbztest.MinimalZIP64(t, "1.jpg", bytes.Repeat([]byte("p"), 128), "")
 	ioErr := errors.New("simulated zip64 end read error")
-	r := &failOnZip64EndReaderAt{
-		data:         data,
-		z64EndOffset: z64EndOffset,
-		err:          ioErr,
+	r := &cbztest.FailOnZIP64EndReaderAt{
+		Data:         fix.Data,
+		Z64EndOffset: fix.EndOffset,
+		Err:          ioErr,
 	}
 
-	_, err := cbz.LocateDirectory(r, int64(len(data)))
+	_, err := cbz.LocateDirectory(r, int64(len(fix.Data)))
 	if !errors.Is(err, ioErr) {
 		t.Fatalf("error = %v, want %v", err, ioErr)
 	}

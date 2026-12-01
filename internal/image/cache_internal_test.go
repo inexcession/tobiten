@@ -478,6 +478,37 @@ func TestCoverCache_FreshNestedRootSyncsAllCreatedDirectories(t *testing.T) {
 	}
 }
 
+func injectFailOnceSyncDir(cache *CoverCache, targetDir string, failErr error) {
+	failOnce := true
+	origSyncDir := cache.ops.syncDir
+	cache.ops.syncDir = func(dir string) error {
+		if failOnce && dir == targetDir {
+			failOnce = false
+			return failErr
+		}
+		return origSyncDir(dir)
+	}
+}
+
+func reopenAndRecordSyncDir(t *testing.T, cache *CoverCache, coversDir string, reopen bool) (*CoverCache, *[]string) {
+	t.Helper()
+	retryCache := cache
+	if reopen {
+		var err error
+		retryCache, err = NewCoverCache(coversDir)
+		if err != nil {
+			t.Fatalf("reopen NewCoverCache: %v", err)
+		}
+	}
+	var synced []string
+	retryOrigSync := retryCache.ops.syncDir
+	retryCache.ops.syncDir = func(dir string) error {
+		synced = append(synced, dir)
+		return retryOrigSync(dir)
+	}
+	return retryCache, &synced
+}
+
 func TestCoverCache_DirectorySyncFailuresFinishOnRetry(t *testing.T) {
 	ctx := context.Background()
 	boom := errors.New("injected syncDir failure")
@@ -503,43 +534,23 @@ func TestCoverCache_DirectorySyncFailuresFinishOnRetry(t *testing.T) {
 						t.Fatalf("NewCoverCache: %v", err)
 					}
 
-					failOnce := true
-					origSyncDir := cache.ops.syncDir
-					cache.ops.syncDir = func(dir string) error {
-						if failOnce && dir == failDir {
-							failOnce = false
-							return boom
-						}
-						return origSyncDir(dir)
-					}
+					injectFailOnceSyncDir(cache, failDir, boom)
 
 					key := ArchiveCoverKey("abcdef0123456789", 0, DefaultCoverOptions())
 					if _, err := cache.Put(ctx, key, []byte("retry-cover")); !errors.Is(err, boom) {
 						t.Fatalf("first Put err = %v, want %v", err, boom)
 					}
 
-					retryCache := cache
-					if reopen {
-						retryCache, err = NewCoverCache(coversDir)
-						if err != nil {
-							t.Fatalf("reopen NewCoverCache: %v", err)
-						}
-					}
-					var synced []string
-					retryOrigSync := retryCache.ops.syncDir
-					retryCache.ops.syncDir = func(dir string) error {
-						synced = append(synced, dir)
-						return retryOrigSync(dir)
-					}
+					retryCache, synced := reopenAndRecordSyncDir(t, cache, coversDir, reopen)
 
 					if _, err := retryCache.Put(ctx, key, []byte("retry-cover")); err != nil {
 						t.Fatalf("retry Put err = %v", err)
 					}
-					if !slices.Contains(synced, failDir) {
-						t.Errorf("retry Put skipped missing syncDir(%q); synced=%v", failDir, synced)
+					if !slices.Contains(*synced, failDir) {
+						t.Errorf("retry Put skipped missing syncDir(%q); synced=%v", failDir, *synced)
 					}
-					if !slices.Contains(synced, filepath.Join(shard1Dir, "cd")) {
-						t.Errorf("retry Put skipped leaf syncDir; synced=%v", synced)
+					if !slices.Contains(*synced, filepath.Join(shard1Dir, "cd")) {
+						t.Errorf("retry Put skipped leaf syncDir; synced=%v", *synced)
 					}
 				})
 			}
@@ -587,40 +598,20 @@ func TestCoverCache_DirectorySyncFailuresFinishOnRetry(t *testing.T) {
 						failTarget = coversDir
 					}
 
-					failOnce := true
-					origSyncDir := cache.ops.syncDir
-					cache.ops.syncDir = func(dir string) error {
-						if failOnce && dir == failTarget {
-							failOnce = false
-							return boom
-						}
-						return origSyncDir(dir)
-					}
+					injectFailOnceSyncDir(cache, failTarget, boom)
 
 					if _, err := cache.Rekey(ctx, ArchiveSource(oldDigest), ArchiveSource(newDigest)); !errors.Is(err, boom) {
 						t.Fatalf("first Rekey err = %v, want %v", err, boom)
 					}
 
-					retryCache := cache
-					if reopen {
-						retryCache, err = NewCoverCache(coversDir)
-						if err != nil {
-							t.Fatalf("reopen NewCoverCache: %v", err)
-						}
-					}
-					var synced []string
-					retryOrigSync := retryCache.ops.syncDir
-					retryCache.ops.syncDir = func(dir string) error {
-						synced = append(synced, dir)
-						return retryOrigSync(dir)
-					}
+					retryCache, synced := reopenAndRecordSyncDir(t, cache, coversDir, reopen)
 
 					moved, err := retryCache.Rekey(ctx, ArchiveSource(oldDigest), ArchiveSource(newDigest))
 					if err != nil || moved != tc.wantRetryMov {
 						t.Fatalf("retry Rekey = (%d, %v), want (%d, nil)", moved, err, tc.wantRetryMov)
 					}
-					if !slices.Contains(synced, failTarget) {
-						t.Errorf("retry Rekey skipped syncDir(%q); synced=%v", failTarget, synced)
+					if !slices.Contains(*synced, failTarget) {
+						t.Errorf("retry Rekey skipped syncDir(%q); synced=%v", failTarget, *synced)
 					}
 					if _, err := retryCache.Get(ctx, ArchiveCoverKey(newDigest, 0, DefaultCoverOptions())); err != nil {
 						t.Errorf("Get(newDigest) after retry Rekey: %v", err)
@@ -650,39 +641,19 @@ func TestCoverCache_DirectorySyncFailuresFinishOnRetry(t *testing.T) {
 				}
 
 				leafDir := filepath.Join(coversDir, "aa", "bb")
-				failOnce := true
-				origSyncDir := cache.ops.syncDir
-				cache.ops.syncDir = func(dir string) error {
-					if failOnce && dir == leafDir {
-						failOnce = false
-						return boom
-					}
-					return origSyncDir(dir)
-				}
+				injectFailOnceSyncDir(cache, leafDir, boom)
 
 				if _, err := cache.Invalidate(ctx, ArchiveSource(digest)); !errors.Is(err, boom) {
 					t.Fatalf("first Invalidate err = %v, want %v", err, boom)
 				}
 
-				retryCache := cache
-				if reopen {
-					retryCache, err = NewCoverCache(coversDir)
-					if err != nil {
-						t.Fatalf("reopen NewCoverCache: %v", err)
-					}
-				}
-				var synced []string
-				retryOrigSync := retryCache.ops.syncDir
-				retryCache.ops.syncDir = func(dir string) error {
-					synced = append(synced, dir)
-					return retryOrigSync(dir)
-				}
+				retryCache, synced := reopenAndRecordSyncDir(t, cache, coversDir, reopen)
 
 				if removed, err := retryCache.Invalidate(ctx, ArchiveSource(digest)); err != nil || removed != 0 {
 					t.Fatalf("retry Invalidate = (%d, %v), want (0, nil)", removed, err)
 				}
-				if !slices.Contains(synced, leafDir) {
-					t.Errorf("retry Invalidate skipped syncDir(%q); synced=%v", leafDir, synced)
+				if !slices.Contains(*synced, leafDir) {
+					t.Errorf("retry Invalidate skipped syncDir(%q); synced=%v", leafDir, *synced)
 				}
 			})
 		}
@@ -709,39 +680,19 @@ func TestCoverCache_DirectorySyncFailuresFinishOnRetry(t *testing.T) {
 					t.Fatalf("WriteFile: %v", err)
 				}
 
-				failOnce := true
-				origSyncDir := cache.ops.syncDir
-				cache.ops.syncDir = func(dir string) error {
-					if failOnce && dir == leafDir {
-						failOnce = false
-						return boom
-					}
-					return origSyncDir(dir)
-				}
+				injectFailOnceSyncDir(cache, leafDir, boom)
 
 				if _, err := cache.CleanupTemp(ctx); !errors.Is(err, boom) {
 					t.Fatalf("first CleanupTemp err = %v, want %v", err, boom)
 				}
 
-				retryCache := cache
-				if reopen {
-					retryCache, err = NewCoverCache(coversDir)
-					if err != nil {
-						t.Fatalf("reopen NewCoverCache: %v", err)
-					}
-				}
-				var synced []string
-				retryOrigSync := retryCache.ops.syncDir
-				retryCache.ops.syncDir = func(dir string) error {
-					synced = append(synced, dir)
-					return retryOrigSync(dir)
-				}
+				retryCache, synced := reopenAndRecordSyncDir(t, cache, coversDir, reopen)
 
 				if removed, err := retryCache.CleanupTemp(ctx); err != nil || removed != 0 {
 					t.Fatalf("retry CleanupTemp = (%d, %v), want (0, nil)", removed, err)
 				}
-				if !slices.Contains(synced, leafDir) {
-					t.Errorf("retry CleanupTemp skipped syncDir(%q); synced=%v", leafDir, synced)
+				if !slices.Contains(*synced, leafDir) {
+					t.Errorf("retry CleanupTemp skipped syncDir(%q); synced=%v", leafDir, *synced)
 				}
 			})
 		}

@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/inexcession/tobiten/internal/container/cbz"
+	"github.com/inexcession/tobiten/internal/container/cbz/cbztest"
 	"github.com/inexcession/tobiten/internal/library/scanner"
 	"github.com/zeebo/xxh3"
 )
@@ -71,30 +72,11 @@ type zipEntry struct {
 
 func buildDeterministicZip(t testing.TB, comment string, entries ...zipEntry) []byte {
 	t.Helper()
-	var buf bytes.Buffer
-	zw := zip.NewWriter(&buf)
-	for _, e := range entries {
-		fh := &zip.FileHeader{
-			Name:   e.name,
-			Method: e.method,
-		}
-		w, err := zw.CreateHeader(fh)
-		if err != nil {
-			t.Fatalf("CreateHeader(%q): %v", e.name, err)
-		}
-		if _, err := w.Write(e.data); err != nil {
-			t.Fatalf("Write(%q): %v", e.name, err)
-		}
+	cbzEntries := make([]cbztest.Entry, len(entries))
+	for i, e := range entries {
+		cbzEntries[i] = cbztest.Entry{Name: e.name, Data: e.data, Method: e.method}
 	}
-	if comment != "" {
-		if err := zw.SetComment(comment); err != nil {
-			t.Fatalf("SetComment: %v", err)
-		}
-	}
-	if err := zw.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
-	return buf.Bytes()
+	return cbztest.Build(t, comment, cbzEntries...)
 }
 
 func deterministicPattern(n int, seed byte) []byte {
@@ -507,19 +489,6 @@ func TestPartialFingerprint_ConfinesReads(t *testing.T) {
 	})
 }
 
-type failOnZip64EndReaderAt struct {
-	data         []byte
-	z64EndOffset int64
-	err          error
-}
-
-func (f *failOnZip64EndReaderAt) ReadAt(p []byte, off int64) (int, error) {
-	if off == f.z64EndOffset && len(p) == 56 {
-		return 0, f.err
-	}
-	return bytes.NewReader(f.data).ReadAt(p, off)
-}
-
 func TestPartialFingerprint_PrefixedReadableZIP(t *testing.T) {
 	// Non-ZIP preamble (8 KB) + zip.Writer with SetOffset + 5000-byte trailing comment
 	// so head[0:4096] has no ZIP magic and the central directory precedes the trailing 4 KB.
@@ -631,15 +600,16 @@ func TestPartialFingerprint_Errors(t *testing.T) {
 	}
 
 	// Underlying ReadAt failures at the ZIP64 end record must propagate rather than falling back.
-	z64Data := buildMinimalDeterministicZIP64(t)
+	z64Fix := cbztest.MinimalZIP64(t, "page1.jpg", deterministicPattern(9000, 33), "z64")
+	z64Data := z64Fix.Data
 	z64Dir, err := cbz.LocateDirectory(bytes.NewReader(z64Data), int64(len(z64Data)))
-	if err != nil {
-		t.Fatal(err)
+	if err != nil || !z64Dir.Zip64 {
+		t.Fatalf("minimal ZIP64 fixture invalid: dir=%+v err=%v", z64Dir, err)
 	}
-	z64Fail := &failOnZip64EndReaderAt{
-		data:         z64Data,
-		z64EndOffset: z64Dir.EndOffset,
-		err:          ioErr,
+	z64Fail := &cbztest.FailOnZIP64EndReaderAt{
+		Data:         z64Data,
+		Z64EndOffset: z64Dir.EndOffset,
+		Err:          ioErr,
 	}
 	if _, err := scanner.PartialFingerprint(z64Fail, int64(len(z64Data))); !errors.Is(err, ioErr) {
 		t.Fatalf("zip64 end-record I/O error = %v, want %v", err, ioErr)
@@ -647,8 +617,7 @@ func TestPartialFingerprint_Errors(t *testing.T) {
 
 	// Out-of-bounds ZIP64 end-record offset must fall back to trailing 4 KB without out-of-bounds reads.
 	badZ64 := append([]byte(nil), z64Data...)
-	locOffset := len(badZ64) - 22 - len("z64") - 20
-	binary.LittleEndian.PutUint64(badZ64[locOffset+8:locOffset+16], uint64(len(badZ64))+1024)
+	binary.LittleEndian.PutUint64(badZ64[z64Fix.LocatorOffset+8:z64Fix.LocatorOffset+16], uint64(len(badZ64))+1024)
 	badSpy := &spyReaderAt{data: badZ64}
 	gotBadZ64, err := scanner.PartialFingerprint(badSpy, int64(len(badZ64)))
 	if err != nil {
@@ -666,80 +635,6 @@ func TestPartialFingerprint_Errors(t *testing.T) {
 	if _, err := scanner.PartialFingerprint(bytes.NewReader([]byte("short")), 100); !errors.Is(err, io.ErrUnexpectedEOF) {
 		t.Fatalf("short reader error = %v, want io.ErrUnexpectedEOF", err)
 	}
-}
-
-func buildMinimalDeterministicZIP64(t testing.TB) []byte {
-	t.Helper()
-	// Build a deterministic ZIP64 fixture directly with one Store entry and
-	// explicit ZIP64 end-of-central-directory + locator records (no wall-clock fields).
-	payload := deterministicPattern(9000, 33)
-	name := []byte("page1.jpg")
-
-	var buf bytes.Buffer
-	// Local file header (30 bytes) + name + payload.
-	lhOffset := uint64(buf.Len())
-	var lh [30]byte
-	binary.LittleEndian.PutUint32(lh[0:4], 0x04034b50)
-	binary.LittleEndian.PutUint16(lh[4:6], 45) // version needed (ZIP64)
-	binary.LittleEndian.PutUint32(lh[18:22], uint32(len(payload)))
-	binary.LittleEndian.PutUint32(lh[22:26], uint32(len(payload)))
-	binary.LittleEndian.PutUint16(lh[26:28], uint16(len(name)))
-	buf.Write(lh[:])
-	buf.Write(name)
-	buf.Write(payload)
-
-	// Central directory header (46 bytes) + name.
-	cdOffset := uint64(buf.Len())
-	var cd [46]byte
-	binary.LittleEndian.PutUint32(cd[0:4], 0x02014b50)
-	binary.LittleEndian.PutUint16(cd[4:6], 45)
-	binary.LittleEndian.PutUint16(cd[6:8], 45)
-	binary.LittleEndian.PutUint32(cd[20:24], uint32(len(payload)))
-	binary.LittleEndian.PutUint32(cd[24:28], uint32(len(payload)))
-	binary.LittleEndian.PutUint16(cd[28:30], uint16(len(name)))
-	binary.LittleEndian.PutUint32(cd[42:46], uint32(lhOffset))
-	buf.Write(cd[:])
-	buf.Write(name)
-	cdSize := uint64(buf.Len()) - cdOffset
-
-	// ZIP64 end of central directory record (56 bytes).
-	z64EndOffset := uint64(buf.Len())
-	var z64End [56]byte
-	binary.LittleEndian.PutUint32(z64End[0:4], 0x06064b50)
-	binary.LittleEndian.PutUint64(z64End[4:12], 44) // remaining bytes
-	binary.LittleEndian.PutUint16(z64End[12:14], 45)
-	binary.LittleEndian.PutUint16(z64End[14:16], 45)
-	binary.LittleEndian.PutUint64(z64End[24:32], 1)
-	binary.LittleEndian.PutUint64(z64End[32:40], 1)
-	binary.LittleEndian.PutUint64(z64End[40:48], cdSize)
-	binary.LittleEndian.PutUint64(z64End[48:56], cdOffset)
-	buf.Write(z64End[:])
-
-	// ZIP64 end of central directory locator (20 bytes).
-	var z64Loc [20]byte
-	binary.LittleEndian.PutUint32(z64Loc[0:4], 0x07064b50)
-	binary.LittleEndian.PutUint64(z64Loc[8:16], z64EndOffset)
-	binary.LittleEndian.PutUint32(z64Loc[16:20], 1)
-	buf.Write(z64Loc[:])
-
-	// Classic end of central directory record (22 bytes) with 0xffff / 0xffffffff sentinels.
-	comment := []byte("z64")
-	var eocd [22]byte
-	binary.LittleEndian.PutUint32(eocd[0:4], 0x06054b50)
-	binary.LittleEndian.PutUint16(eocd[8:10], 0xffff)
-	binary.LittleEndian.PutUint16(eocd[10:12], 0xffff)
-	binary.LittleEndian.PutUint32(eocd[12:16], 0xffffffff)
-	binary.LittleEndian.PutUint32(eocd[16:20], 0xffffffff)
-	binary.LittleEndian.PutUint16(eocd[20:22], uint16(len(comment)))
-	buf.Write(eocd[:])
-	buf.Write(comment)
-
-	data := buf.Bytes()
-	dir, err := cbz.LocateDirectory(bytes.NewReader(data), int64(len(data)))
-	if err != nil || !dir.Zip64 {
-		t.Fatalf("minimal ZIP64 fixture invalid: dir=%+v err=%v", dir, err)
-	}
-	return data
 }
 
 func referenceLayoutHex(t *testing.T, data []byte, zipCD bool) string {
@@ -823,7 +718,7 @@ func TestPartialFingerprint_GoldenVectors(t *testing.T) {
 		},
 		{
 			name:  "zip64",
-			data:  buildMinimalDeterministicZIP64(t),
+			data:  cbztest.MinimalZIP64(t, "page1.jpg", deterministicPattern(9000, 33), "z64").Data,
 			zipCD: true,
 			want:  "f4210aa5ad4f6141",
 		},

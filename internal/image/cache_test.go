@@ -1,7 +1,6 @@
 package image_test
 
 import (
-	"archive/zip"
 	"bytes"
 	"context"
 	"errors"
@@ -16,6 +15,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/inexcession/tobiten/internal/container/cbz/cbztest"
 	tobitenimage "github.com/inexcession/tobiten/internal/image"
 	"github.com/inexcession/tobiten/internal/image/purego"
 	"github.com/inexcession/tobiten/internal/library/scanner"
@@ -703,7 +703,7 @@ func TestCoverCache_HitAfterSourceFileMovedOrRenamed(t *testing.T) {
 
 	// Build a valid CBZ containing a synthetic PNG cover page.
 	pngBytes := makeTestPNGBytes(t, 600, 900, color.RGBA{R: 30, G: 120, B: 210, A: 255})
-	cbzBytes := makeTestCBZBytes(t, "001.png", pngBytes)
+	cbzBytes := cbztest.Build(t, "", cbztest.Deflate("001.png", pngBytes))
 
 	origCBZ := filepath.Join(mediaDir, "Series v001.cbz")
 	if err := os.WriteFile(origCBZ, cbzBytes, 0o600); err != nil {
@@ -1050,23 +1050,6 @@ func makeTestPNGBytes(t *testing.T, w, h int, c color.RGBA) []byte {
 	var buf bytes.Buffer
 	if err := png.Encode(&buf, img); err != nil {
 		t.Fatalf("png.Encode: %v", err)
-	}
-	return buf.Bytes()
-}
-
-func makeTestCBZBytes(t *testing.T, entryName string, content []byte) []byte {
-	t.Helper()
-	var buf bytes.Buffer
-	zw := zip.NewWriter(&buf)
-	w, err := zw.Create(entryName)
-	if err != nil {
-		t.Fatalf("zip.Create: %v", err)
-	}
-	if _, err := w.Write(content); err != nil {
-		t.Fatalf("zip.Write: %v", err)
-	}
-	if err := zw.Close(); err != nil {
-		t.Fatalf("zip.Close: %v", err)
 	}
 	return buf.Bytes()
 }
