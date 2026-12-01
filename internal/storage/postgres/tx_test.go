@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
@@ -31,6 +32,7 @@ type stubPgxTx struct {
 	pgx.Tx
 	execSQLs       []string
 	execErr        error
+	onExec         func()
 	commitErr      error
 	rollbackErr    error
 	commitCalls    int
@@ -40,6 +42,9 @@ type stubPgxTx struct {
 
 func (t *stubPgxTx) Exec(_ context.Context, sql string, _ ...any) (pgconn.CommandTag, error) {
 	t.execSQLs = append(t.execSQLs, sql)
+	if t.onExec != nil {
+		t.onExec()
+	}
 	if t.execErr != nil {
 		return pgconn.CommandTag{}, t.execErr
 	}
@@ -60,12 +65,46 @@ func (t *stubPgxTx) Rollback(ctx context.Context) error {
 func TestRunReadCommittedTx_NilDB(t *testing.T) {
 	t.Parallel()
 
-	err := runReadCommittedTx(context.Background(), nil, "test", func(pgx.Tx, *Queries) error {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err := runReadCommittedTx(ctx, nil, "test", func(pgx.Tx, *Queries) error {
 		t.Fatal("callback must not run when db is nil")
 		return nil
 	})
-	if err == nil {
-		t.Fatal("expected error for nil db")
+	if err == nil || errors.Is(err, context.Canceled) {
+		t.Fatalf("expected nil-db error before ctx check, got %v", err)
+	}
+}
+
+func TestRunReadCommittedTx_PreCancelledContextDoesNotBegin(t *testing.T) {
+	t.Parallel()
+
+	beginCalls := 0
+	beginTxCalls := 0
+	db := &stubReadCommittedBeginner{
+		stubTxBeginner: stubTxBeginner{
+			beginFn: func(context.Context) (pgx.Tx, error) {
+				beginCalls++
+				return &stubPgxTx{}, nil
+			},
+		},
+		beginTxFn: func(context.Context, pgx.TxOptions) (pgx.Tx, error) {
+			beginTxCalls++
+			return &stubPgxTx{}, nil
+		},
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err := runReadCommittedTx(ctx, db, "cancelled", func(pgx.Tx, *Queries) error {
+		t.Fatal("callback must not run when context is already cancelled")
+		return nil
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if beginCalls != 0 || beginTxCalls != 0 {
+		t.Fatalf("expected no begin call on pre-cancelled context, got Begin=%d BeginTx=%d", beginCalls, beginTxCalls)
 	}
 }
 
@@ -173,6 +212,70 @@ func TestRunReadCommittedTx_SQLFallbackAndIsolationError(t *testing.T) {
 			t.Fatalf("expected rollback=1 commit=0, got rollback=%d commit=%d", tx.rollbackCalls, tx.commitCalls)
 		}
 	})
+
+	t.Run("joins rollback failure with isolation error using detached context", func(t *testing.T) {
+		t.Parallel()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		isoErr := errors.New("set isolation failed")
+		rbErr := errors.New("fallback rollback failed")
+		tx := &stubPgxTx{
+			execErr:     isoErr,
+			rollbackErr: rbErr,
+			onExec:      cancel,
+		}
+		db := &stubTxBeginner{
+			beginFn: func(context.Context) (pgx.Tx, error) {
+				return tx, nil
+			},
+		}
+
+		err := runReadCommittedTx(ctx, db, "fallback", func(pgx.Tx, *Queries) error {
+			t.Fatal("callback must not run after isolation failure")
+			return nil
+		})
+		if !errors.Is(err, isoErr) {
+			t.Fatalf("expected error wrapping %v, got %v", isoErr, err)
+		}
+		if !errors.Is(err, rbErr) {
+			t.Fatalf("expected error wrapping %v, got %v", rbErr, err)
+		}
+		if tx.rollbackCalls != 1 || tx.commitCalls != 0 {
+			t.Fatalf("expected rollback=1 commit=0, got rollback=%d commit=%d", tx.rollbackCalls, tx.commitCalls)
+		}
+		if tx.rollbackCtxErr != nil {
+			t.Fatalf("expected detached rollback context, got ctx.Err()=%v", tx.rollbackCtxErr)
+		}
+	})
+
+	t.Run("ignores ErrTxClosed during isolation failure cleanup", func(t *testing.T) {
+		t.Parallel()
+
+		isoErr := errors.New("set isolation failed")
+		tx := &stubPgxTx{
+			execErr:     isoErr,
+			rollbackErr: pgx.ErrTxClosed,
+		}
+		db := &stubTxBeginner{
+			beginFn: func(context.Context) (pgx.Tx, error) {
+				return tx, nil
+			},
+		}
+
+		err := runReadCommittedTx(context.Background(), db, "fallback", func(pgx.Tx, *Queries) error {
+			t.Fatal("callback must not run after isolation failure")
+			return nil
+		})
+		if !errors.Is(err, isoErr) {
+			t.Fatalf("expected error wrapping %v, got %v", isoErr, err)
+		}
+		if errors.Is(err, pgx.ErrTxClosed) {
+			t.Fatalf("expected pgx.ErrTxClosed not to be joined, got %v", err)
+		}
+		if tx.rollbackCalls != 1 || tx.commitCalls != 0 {
+			t.Fatalf("expected rollback=1 commit=0, got rollback=%d commit=%d", tx.rollbackCalls, tx.commitCalls)
+		}
+	})
 }
 
 func TestRunReadCommittedTx_JoinsRollbackFailureWithOriginalError(t *testing.T) {
@@ -234,4 +337,62 @@ func TestRunReadCommittedTx_JoinsRollbackFailureWithOriginalError(t *testing.T) 
 			t.Fatalf("expected commit=1 rollback=1, got commit=%d rollback=%d", tx.commitCalls, tx.rollbackCalls)
 		}
 	})
+
+	t.Run("commit error on top-level tx closed on rollback preserves commit error", func(t *testing.T) {
+		t.Parallel()
+
+		commitErr := errors.New("commit failed")
+		tx := &stubPgxTx{commitErr: commitErr, rollbackErr: pgx.ErrTxClosed}
+		db := &stubReadCommittedBeginner{
+			beginTxFn: func(context.Context, pgx.TxOptions) (pgx.Tx, error) {
+				return tx, nil
+			},
+		}
+
+		err := runReadCommittedTx(context.Background(), db, "event", func(pgx.Tx, *Queries) error {
+			return nil
+		})
+		if !errors.Is(err, commitErr) {
+			t.Fatalf("expected error to wrap commit error %v, got %v", commitErr, err)
+		}
+		if errors.Is(err, pgx.ErrTxClosed) {
+			t.Fatalf("expected pgx.ErrTxClosed not to be joined for top-level tx, got %v", err)
+		}
+		if strings.Contains(err.Error(), "savepoint") {
+			t.Fatalf("expected no savepoint error message for top-level tx, got %v", err)
+		}
+		if tx.commitCalls != 1 || tx.rollbackCalls != 1 {
+			t.Fatalf("expected commit=1 rollback=1, got commit=%d rollback=%d", tx.commitCalls, tx.rollbackCalls)
+		}
+	})
+}
+
+func TestRunTxWithOptions_NestedSavepointClosedCleanupAbortsParent(t *testing.T) {
+	t.Parallel()
+
+	commitErr := errors.New("release savepoint failed")
+	parentTx := &stubPgxTx{}
+	parentScope := &txScope{tx: parentTx}
+	childTx := &stubPgxTx{commitErr: commitErr, rollbackErr: pgx.ErrTxClosed}
+	db := &stubTxBeginner{
+		beginFn: func(context.Context) (pgx.Tx, error) {
+			return childTx, nil
+		},
+	}
+
+	err := runTxWithOptions(context.Background(), db, parentScope, "storage", txModeDefault, func(*txScope) error {
+		return nil
+	})
+	if !errors.Is(err, commitErr) {
+		t.Fatalf("expected error to wrap commit error %v, got %v", commitErr, err)
+	}
+	if !errors.Is(err, pgx.ErrTxClosed) || !strings.Contains(err.Error(), "savepoint cleanup") {
+		t.Fatalf("expected unconfirmed savepoint cleanup wrapping pgx.ErrTxClosed, got %v", err)
+	}
+	if parentTx.rollbackCalls != 1 {
+		t.Fatalf("expected parent rollback=1, got %d", parentTx.rollbackCalls)
+	}
+	if parentScope.unconfirmed() == nil {
+		t.Fatal("expected parent scope to be marked unconfirmed")
+	}
 }

@@ -188,10 +188,14 @@ func beginPoolTxWithSQLFallback(ctx context.Context, db TxBeginner, label string
 		return nil, err
 	}
 	if _, isoErr := tx.Exec(ctx, fallbackSQL); isoErr != nil {
+		err := fmt.Errorf("setting isolation mode for %s transaction: %w", label, isoErr)
 		rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), txRollbackTimeout)
-		_ = tx.Rollback(rollbackCtx)
+		rbErr := tx.Rollback(rollbackCtx)
 		cancel()
-		return nil, fmt.Errorf("setting isolation mode for %s transaction: %w", label, isoErr)
+		if rbErr != nil && !errors.Is(rbErr, pgx.ErrTxClosed) {
+			err = errors.Join(err, fmt.Errorf("rolling back %s transaction: %w", label, rbErr))
+		}
+		return nil, err
 	}
 	return tx, nil
 }
@@ -205,6 +209,9 @@ func runTxWithOptions(ctx context.Context, db TxBeginner, parentScope *txScope, 
 		return errors.New("db connection does not support transactions")
 	}
 	if err := parentScope.unconfirmed(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	tx, err := beginScopedTx(ctx, db, parentScope, label, mode)
@@ -232,6 +239,9 @@ func runTxWithOptions(ctx context.Context, db TxBeginner, parentScope *txScope, 
 		defer cancel()
 		rbErr := tx.Rollback(rollbackCtx)
 		if rbErr == nil {
+			return
+		}
+		if parentScope == nil && errors.Is(rbErr, pgx.ErrTxClosed) {
 			return
 		}
 		var rbWrapped error
