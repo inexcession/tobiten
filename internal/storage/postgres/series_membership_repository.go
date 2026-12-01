@@ -3,13 +3,10 @@ package postgres
 import (
 	"cmp"
 	"context"
-	"errors"
 	"fmt"
 	"maps"
 	"slices"
 	"strings"
-
-	"github.com/jackc/pgx/v5"
 
 	"github.com/inexcession/tobiten/internal/domain"
 	"github.com/inexcession/tobiten/internal/storage"
@@ -28,35 +25,12 @@ type SeriesMembershipRepository struct {
 
 // NewSeriesMembershipRepository creates a new SeriesMembershipRepository using the provided database handle.
 func NewSeriesMembershipRepository(db DBTX) *SeriesMembershipRepository {
-	var beginner TxBeginner
-	if b, ok := db.(TxBeginner); ok {
-		beginner = b
-	}
-	var scope *txScope
-	if extTx, ok := db.(pgx.Tx); ok {
-		scope = newCallerTxScope(extTx)
-	}
-	return &SeriesMembershipRepository{
-		q:     New(db),
-		tx:    beginner,
-		scope: scope,
-	}
-}
-
-func (r *SeriesMembershipRepository) runWriteTx(ctx context.Context, label string, fn func(q *Queries) error) error {
-	if r == nil {
-		return errors.New("series membership repository is required")
-	}
-	return runTx(ctx, r.tx, r.scope, label, func(child *txScope) error {
-		return fn(New(child.tx))
-	})
+	beginner, scope := extractTxSupport(db)
+	return &SeriesMembershipRepository{q: New(db), tx: beginner, scope: scope}
 }
 
 // ListMembershipsByVolume returns all series memberships for volumeID, primary first then by series_id.
 func (r *SeriesMembershipRepository) ListMembershipsByVolume(ctx context.Context, volumeID string) ([]domain.SeriesMembership, error) {
-	if r == nil {
-		return nil, errors.New("series membership repository is required")
-	}
 	if strings.TrimSpace(volumeID) == "" {
 		return nil, domain.ErrEmptyVolumeID
 	}
@@ -69,9 +43,6 @@ func (r *SeriesMembershipRepository) ListMembershipsByVolume(ctx context.Context
 
 // ListMembershipsBySeries returns all memberships for seriesID, ordered by primary status, position, and volume_id.
 func (r *SeriesMembershipRepository) ListMembershipsBySeries(ctx context.Context, seriesID string) ([]domain.SeriesMembership, error) {
-	if r == nil {
-		return nil, errors.New("series membership repository is required")
-	}
 	if strings.TrimSpace(seriesID) == "" {
 		return nil, domain.ErrEmptySeriesID
 	}
@@ -84,9 +55,6 @@ func (r *SeriesMembershipRepository) ListMembershipsBySeries(ctx context.Context
 
 // GetMembership returns the membership for (volumeID, seriesID), or storage.ErrNotFound.
 func (r *SeriesMembershipRepository) GetMembership(ctx context.Context, volumeID, seriesID string) (*domain.SeriesMembership, error) {
-	if r == nil {
-		return nil, errors.New("series membership repository is required")
-	}
 	if strings.TrimSpace(volumeID) == "" {
 		return nil, domain.ErrEmptyVolumeID
 	}
@@ -114,9 +82,6 @@ func (r *SeriesMembershipRepository) SetVolumeMemberships(
 	volumeID string,
 	memberships []domain.SeriesMembership,
 ) error {
-	if r == nil {
-		return errors.New("series membership repository is required")
-	}
 	if strings.TrimSpace(volumeID) == "" {
 		return domain.ErrEmptyVolumeID
 	}
@@ -124,7 +89,7 @@ func (r *SeriesMembershipRepository) SetVolumeMemberships(
 		return err
 	}
 
-	return r.runWriteTx(ctx, "set volume memberships", func(q *Queries) error {
+	return runWriteTx(ctx, r.tx, r.scope, "set volume memberships", func(q *Queries) error {
 		if _, err := q.LockVolumeForMembershipUpdate(ctx, volumeID); err != nil {
 			return mapPgError(err)
 		}
@@ -148,9 +113,6 @@ func (r *SeriesMembershipRepository) DetachVolumeToStandalone(ctx context.Contex
 // PromotePrimary atomically promotes an existing membership (volumeID, seriesID) to primary
 // and demotes the prior primary within a single deferred-constraint transaction.
 func (r *SeriesMembershipRepository) PromotePrimary(ctx context.Context, volumeID, seriesID string) error {
-	if r == nil {
-		return errors.New("series membership repository is required")
-	}
 	if strings.TrimSpace(volumeID) == "" {
 		return domain.ErrEmptyVolumeID
 	}
@@ -158,7 +120,7 @@ func (r *SeriesMembershipRepository) PromotePrimary(ctx context.Context, volumeI
 		return domain.ErrEmptySeriesID
 	}
 
-	return r.runWriteTx(ctx, "promote primary membership", func(q *Queries) error {
+	return runWriteTx(ctx, r.tx, r.scope, "promote primary membership", func(q *Queries) error {
 		if _, err := q.LockVolumeForMembershipUpdate(ctx, volumeID); err != nil {
 			return mapPgError(err)
 		}
@@ -205,9 +167,6 @@ func (r *SeriesMembershipRepository) SyncResolverMemberships(
 	volumeID string,
 	desired []domain.SeriesMembership,
 ) error {
-	if r == nil {
-		return errors.New("series membership repository is required")
-	}
 	if strings.TrimSpace(volumeID) == "" {
 		return domain.ErrEmptyVolumeID
 	}
@@ -223,7 +182,7 @@ func (r *SeriesMembershipRepository) SyncResolverMemberships(
 		}
 	}
 
-	return r.runWriteTx(ctx, "sync resolver memberships", func(q *Queries) error {
+	return runWriteTx(ctx, r.tx, r.scope, "sync resolver memberships", func(q *Queries) error {
 		if _, err := q.LockVolumeForMembershipUpdate(ctx, volumeID); err != nil {
 			return mapPgError(err)
 		}

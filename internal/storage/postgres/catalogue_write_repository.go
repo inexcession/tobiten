@@ -32,35 +32,12 @@ type CatalogueWriteRepository struct {
 
 // NewCatalogueWriteRepository creates a new CatalogueWriteRepository using the provided database handle.
 func NewCatalogueWriteRepository(db DBTX) *CatalogueWriteRepository {
-	var beginner TxBeginner
-	if b, ok := db.(TxBeginner); ok {
-		beginner = b
-	}
-	var scope *txScope
-	if extTx, ok := db.(pgx.Tx); ok {
-		scope = newCallerTxScope(extTx)
-	}
-	return &CatalogueWriteRepository{
-		q:     New(db),
-		tx:    beginner,
-		scope: scope,
-	}
-}
-
-func (r *CatalogueWriteRepository) runWriteTx(ctx context.Context, label string, fn func(q *Queries) error) error {
-	if r == nil {
-		return errors.New("catalogue write repository is required")
-	}
-	return runTx(ctx, r.tx, r.scope, label, func(child *txScope) error {
-		return fn(New(child.tx))
-	})
+	beginner, scope := extractTxSupport(db)
+	return &CatalogueWriteRepository{q: New(db), tx: beginner, scope: scope}
 }
 
 // CreateSeries persists a new series record.
 func (r *CatalogueWriteRepository) CreateSeries(ctx context.Context, series *domain.Series) error {
-	if r == nil {
-		return errors.New("catalogue write repository is required")
-	}
 	params, err := buildCreateSeriesParams(series)
 	if err != nil {
 		return err
@@ -80,18 +57,12 @@ func (r *CatalogueWriteRepository) CreateSeries(ctx context.Context, series *dom
 
 // GetSeriesByID retrieves a series by ID for system operations.
 func (r *CatalogueWriteRepository) GetSeriesByID(ctx context.Context, id string) (*domain.Series, error) {
-	if r == nil {
-		return nil, errors.New("catalogue write repository is required")
-	}
 	return r.fetchSeriesByID(ctx, id, r.q.GetSeriesByIDForWrite)
 }
 
 // GetSeriesByIDForUpdate retrieves and locks a series row FOR UPDATE within an
 // active transaction.
 func (r *CatalogueWriteRepository) GetSeriesByIDForUpdate(ctx context.Context, id string) (*domain.Series, error) {
-	if r == nil {
-		return nil, errors.New("catalogue write repository is required")
-	}
 	return r.fetchSeriesByID(ctx, id, r.q.GetSeriesByIDForWriteForUpdate)
 }
 
@@ -116,7 +87,7 @@ func (r *CatalogueWriteRepository) fetchSeriesByID(
 
 // GetSeriesByResolverKey retrieves a series by library ID and canonical resolver key.
 func (r *CatalogueWriteRepository) GetSeriesByResolverKey(ctx context.Context, libraryID, resolverKey string) (*domain.Series, error) {
-	if err := validateSeriesResolverKeyArgs(r, libraryID, resolverKey); err != nil {
+	if err := validateSeriesResolverKeyArgs(libraryID, resolverKey); err != nil {
 		return nil, err
 	}
 	row, err := r.q.GetSeriesByResolverKey(ctx, GetSeriesByResolverKeyParams{
@@ -136,10 +107,7 @@ func (r *CatalogueWriteRepository) GetSeriesByResolverKey(ctx context.Context, l
 	return &out, nil
 }
 
-func validateSeriesResolverKeyArgs(r *CatalogueWriteRepository, libraryID, resolverKey string) error {
-	if r == nil {
-		return errors.New("catalogue write repository is required")
-	}
+func validateSeriesResolverKeyArgs(libraryID, resolverKey string) error {
 	if strings.TrimSpace(libraryID) == "" {
 		return domain.ErrEmptyLibraryID
 	}
@@ -159,9 +127,6 @@ func (r *CatalogueWriteRepository) AcquireSeriesVariantLock(
 	kind domain.VolumeKind,
 	number float64,
 ) error {
-	if r == nil {
-		return errors.New("catalogue write repository is required")
-	}
 	if r.scope == nil {
 		return storage.ErrTransactionRequired
 	}
@@ -185,9 +150,6 @@ func (r *CatalogueWriteRepository) AcquireSeriesVariantLock(
 // by (series.LibraryID, *series.ResolverKey), returning created=true when newly
 // inserted or created=false with the existing row when already present.
 func (r *CatalogueWriteRepository) FindOrCreateSeriesByResolverKey(ctx context.Context, series *domain.Series) (bool, error) {
-	if r == nil {
-		return false, errors.New("catalogue write repository is required")
-	}
 	if series == nil {
 		return false, errors.New("series cannot be nil")
 	}
@@ -202,7 +164,7 @@ func (r *CatalogueWriteRepository) FindOrCreateSeriesByResolverKey(ctx context.C
 		out     domain.Series
 		created bool
 	)
-	err := r.runWriteTx(ctx, "find or create series by resolver key", func(q *Queries) error {
+	err := runWriteTx(ctx, r.tx, r.scope, "find or create series by resolver key", func(q *Queries) error {
 		var txErr error
 		out, created, txErr = findOrCreateSeriesByResolverKeyInTx(ctx, q, series)
 		return txErr
@@ -403,9 +365,6 @@ func (r *CatalogueWriteRepository) mutateSeries(
 	series *domain.Series,
 	exec func(candidate domain.Series, lockedBytes, externalBytes []byte, totalVols, releaseYear pgtype.Int4) (Series, error),
 ) error {
-	if r == nil {
-		return errors.New("catalogue write repository is required")
-	}
 	candidate, lockedBytes, externalBytes, totalVols, releaseYear, err := prepareSeriesWrite(series, false)
 	if err != nil {
 		return err
@@ -425,9 +384,6 @@ func (r *CatalogueWriteRepository) mutateSeries(
 
 // CreateVolume persists a new volume record. Memberships and assets are persisted separately.
 func (r *CatalogueWriteRepository) CreateVolume(ctx context.Context, volume *domain.Volume) error {
-	if r == nil {
-		return errors.New("catalogue write repository is required")
-	}
 	candidate, externalBytes, lockedBytes, pageCount, err := prepareVolumeWrite(volume, true)
 	if err != nil {
 		return err
@@ -464,9 +420,6 @@ func (r *CatalogueWriteRepository) CreateVolume(ctx context.Context, volume *dom
 
 // GetVolumeByID retrieves a volume by ID for system operations.
 func (r *CatalogueWriteRepository) GetVolumeByID(ctx context.Context, id string) (*domain.Volume, error) {
-	if r == nil {
-		return nil, errors.New("catalogue write repository is required")
-	}
 	return r.fetchVolumeByID(ctx, id, r.q.GetVolumeByIDForWrite)
 }
 
@@ -474,9 +427,6 @@ func (r *CatalogueWriteRepository) GetVolumeByID(ctx context.Context, id string)
 // active transaction so concurrent curator edits and field locks are observed
 // before merging or updating.
 func (r *CatalogueWriteRepository) GetVolumeByIDForUpdate(ctx context.Context, id string) (*domain.Volume, error) {
-	if r == nil {
-		return nil, errors.New("catalogue write repository is required")
-	}
 	return r.fetchVolumeByID(ctx, id, r.q.GetVolumeByIDForWriteForUpdate)
 }
 
@@ -508,9 +458,6 @@ func (r *CatalogueWriteRepository) FindVolumesByPrimarySeriesKindNumber(
 	kind domain.VolumeKind,
 	number float64,
 ) ([]domain.Volume, error) {
-	if r == nil {
-		return nil, errors.New("catalogue write repository is required")
-	}
 	if strings.TrimSpace(libraryID) == "" {
 		return nil, domain.ErrEmptyLibraryID
 	}
@@ -564,9 +511,6 @@ func (r *CatalogueWriteRepository) FindVolumesByPrimarySeriesKindNumber(
 
 // UpdateVolume persists changes to an existing volume record.
 func (r *CatalogueWriteRepository) UpdateVolume(ctx context.Context, volume *domain.Volume) error {
-	if r == nil {
-		return errors.New("catalogue write repository is required")
-	}
 	candidate, externalBytes, lockedBytes, pageCount, err := prepareVolumeWrite(volume, false)
 	if err != nil {
 		return err
@@ -604,9 +548,6 @@ func (r *CatalogueWriteRepository) UpdateVolume(ctx context.Context, volume *dom
 
 // CreateAsset persists a new media asset and any initial digests supplied in asset.Digests.
 func (r *CatalogueWriteRepository) CreateAsset(ctx context.Context, asset *domain.MediaAsset) error {
-	if r == nil {
-		return errors.New("catalogue write repository is required")
-	}
 	prepared, err := prepareAssetWrite(asset, true)
 	if err != nil {
 		return err
@@ -670,14 +611,11 @@ func (r *CatalogueWriteRepository) CreateAsset(ctx context.Context, asset *domai
 	if len(digests) == 0 {
 		return insert(r.q)
 	}
-	return r.runWriteTx(ctx, "create asset", insert)
+	return runWriteTx(ctx, r.tx, r.scope, "create asset", insert)
 }
 
 // GetAssetByID retrieves a media asset by ID along with its current and historical digests.
 func (r *CatalogueWriteRepository) GetAssetByID(ctx context.Context, id string) (*domain.MediaAsset, error) {
-	if r == nil {
-		return nil, errors.New("catalogue write repository is required")
-	}
 	if strings.TrimSpace(id) == "" {
 		return nil, domain.ErrEmptyAssetID
 	}
@@ -687,9 +625,6 @@ func (r *CatalogueWriteRepository) GetAssetByID(ctx context.Context, id string) 
 // GetAssetByIDForUpdate locks the media asset row FOR UPDATE within an active
 // transaction and retrieves it along with its current and historical digests.
 func (r *CatalogueWriteRepository) GetAssetByIDForUpdate(ctx context.Context, id string) (*domain.MediaAsset, error) {
-	if r == nil {
-		return nil, errors.New("catalogue write repository is required")
-	}
 	if r.scope == nil {
 		return nil, storage.ErrTransactionRequired
 	}
@@ -728,9 +663,6 @@ func (r *CatalogueWriteRepository) fetchAssetWithDigestsByID(ctx context.Context
 
 // UpdateAsset persists changes to an existing media asset record.
 func (r *CatalogueWriteRepository) UpdateAsset(ctx context.Context, asset *domain.MediaAsset) error {
-	if r == nil {
-		return errors.New("catalogue write repository is required")
-	}
 	prepared, err := prepareAssetWrite(asset, false)
 	if err != nil {
 		return err
@@ -769,9 +701,6 @@ func (r *CatalogueWriteRepository) UpdateAsset(ctx context.Context, asset *domai
 // UpdateAssetContent persists content, metadata-derived layout, and diagnostics
 // changes to an existing media asset without altering its volume or location.
 func (r *CatalogueWriteRepository) UpdateAssetContent(ctx context.Context, asset *domain.MediaAsset) error {
-	if r == nil {
-		return errors.New("catalogue write repository is required")
-	}
 	prepared, err := prepareAssetWrite(asset, false)
 	if err != nil {
 		return err
@@ -809,9 +738,6 @@ func (r *CatalogueWriteRepository) UpdateAssetLocation(
 	relPath domain.PathIdentity,
 	updatedAt time.Time,
 ) error {
-	if r == nil {
-		return errors.New("catalogue write repository is required")
-	}
 	if strings.TrimSpace(assetID) == "" {
 		return domain.ErrEmptyAssetID
 	}
@@ -841,7 +767,7 @@ func (r *CatalogueWriteRepository) UpdateAssetLocation(
 
 // ListAssetsByRoot returns all media assets belonging to libraryRootID along with their current digests.
 func (r *CatalogueWriteRepository) ListAssetsByRoot(ctx context.Context, libraryRootID string) ([]domain.MediaAsset, error) {
-	return listAssetsWithDigests(r, libraryRootID, domain.ErrEmptyLibraryRootID,
+	return listAssetsWithDigests(libraryRootID, domain.ErrEmptyLibraryRootID,
 		func(id string) ([]ListMediaAssetsWithCurrentDigestsByRootRow, error) {
 			return r.q.ListMediaAssetsWithCurrentDigestsByRoot(ctx, id)
 		},
@@ -861,7 +787,7 @@ func (r *CatalogueWriteRepository) ListAssetsByRoot(ctx context.Context, library
 // ListAssetsByLibrary returns all media assets across all roots of libraryID along
 // with both their current and historical digests.
 func (r *CatalogueWriteRepository) ListAssetsByLibrary(ctx context.Context, libraryID string) ([]domain.MediaAsset, error) {
-	return listAssetsWithDigests(r, libraryID, domain.ErrEmptyLibraryID,
+	return listAssetsWithDigests(libraryID, domain.ErrEmptyLibraryID,
 		func(id string) ([]ListMediaAssetsWithAllDigestsByLibraryRow, error) {
 			return r.q.ListMediaAssetsWithAllDigestsByLibrary(ctx, id)
 		},
@@ -879,15 +805,11 @@ func (r *CatalogueWriteRepository) ListAssetsByLibrary(ctx context.Context, libr
 }
 
 func listAssetsWithDigests[R any](
-	r *CatalogueWriteRepository,
 	id string,
 	emptyErr error,
 	fetch func(string) ([]R, error),
 	convert func(R) joinedAssetDigestRow,
 ) ([]domain.MediaAsset, error) {
-	if r == nil {
-		return nil, errors.New("catalogue write repository is required")
-	}
 	if strings.TrimSpace(id) == "" {
 		return nil, emptyErr
 	}
@@ -902,9 +824,6 @@ func listAssetsWithDigests[R any](
 // constraint check until CheckAssetPathUniqueness or commit within the active
 // transaction.
 func (r *CatalogueWriteRepository) DeferAssetPathUniqueness(ctx context.Context) error {
-	if r == nil {
-		return errors.New("catalogue write repository is required")
-	}
 	if r.scope == nil {
 		return storage.ErrTransactionRequired
 	}
@@ -916,9 +835,6 @@ func (r *CatalogueWriteRepository) DeferAssetPathUniqueness(ctx context.Context)
 // of the (library_root_id, rel_path_bytes) unique constraint within the active
 // transaction.
 func (r *CatalogueWriteRepository) CheckAssetPathUniqueness(ctx context.Context) error {
-	if r == nil {
-		return errors.New("catalogue write repository is required")
-	}
 	if r.scope == nil {
 		return storage.ErrTransactionRequired
 	}
@@ -929,9 +845,6 @@ func (r *CatalogueWriteRepository) CheckAssetPathUniqueness(ctx context.Context)
 // RecordAssetDigest records a new current digest for (digest.AssetID, digest.Kind),
 // demoting any prior current digest of that kind to is_current = FALSE.
 func (r *CatalogueWriteRepository) RecordAssetDigest(ctx context.Context, digest *domain.AssetDigest) error {
-	if r == nil {
-		return errors.New("catalogue write repository is required")
-	}
 	if digest == nil {
 		return errors.New("asset digest cannot be nil")
 	}
@@ -942,7 +855,7 @@ func (r *CatalogueWriteRepository) RecordAssetDigest(ctx context.Context, digest
 	candidate.RecordedAt = normalizeTimestampOrNow(candidate.RecordedAt)
 	candidate.IsCurrent = true
 
-	return r.runWriteTx(ctx, "record asset digest", func(q *Queries) error {
+	return runWriteTx(ctx, r.tx, r.scope, "record asset digest", func(q *Queries) error {
 		if _, err := q.LockMediaAssetForUpdate(ctx, candidate.AssetID); err != nil {
 			return mapPgError(err)
 		}
@@ -975,9 +888,6 @@ func (r *CatalogueWriteRepository) FindAssetsByDigest(
 	kind domain.DigestKind,
 	value string,
 ) ([]domain.MediaAsset, error) {
-	if r == nil {
-		return nil, errors.New("catalogue write repository is required")
-	}
 	if strings.TrimSpace(libraryID) == "" {
 		return nil, domain.ErrEmptyLibraryID
 	}

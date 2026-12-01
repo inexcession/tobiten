@@ -37,28 +37,13 @@ func NewPersonRepository(db DBTX) *PersonRepository {
 	return &PersonRepository{q: New(db), tx: beginner, scope: scope}
 }
 
-func (r *PersonRepository) runWriteTx(ctx context.Context, label string, fn func(q *Queries) error) error {
-	if r == nil {
-		return errors.New("person repository is required")
-	}
-	return runTx(ctx, r.tx, r.scope, label, func(child *txScope) error {
-		return fn(New(child.tx))
-	})
-}
-
 // CreatePerson persists a new person record (curated or with import_key).
 func (r *PersonRepository) CreatePerson(ctx context.Context, person *domain.Person) error {
-	if r == nil {
-		return errors.New("person repository is required")
-	}
 	return savePerson(ctx, r.q, person, true)
 }
 
 // GetPersonByID retrieves a person by ID.
 func (r *PersonRepository) GetPersonByID(ctx context.Context, id string) (*domain.Person, error) {
-	if r == nil {
-		return nil, errors.New("person repository is required")
-	}
 	if strings.TrimSpace(id) == "" {
 		return nil, domain.ErrEmptyPersonID
 	}
@@ -75,9 +60,6 @@ func (r *PersonRepository) GetPersonByID(ctx context.Context, id string) (*domai
 
 // GetPersonByImportKey retrieves a person by normalized import_key.
 func (r *PersonRepository) GetPersonByImportKey(ctx context.Context, importKey string) (*domain.Person, error) {
-	if r == nil {
-		return nil, errors.New("person repository is required")
-	}
 	if strings.TrimSpace(importKey) == "" {
 		return nil, domain.ErrEmptyImportKey
 	}
@@ -95,9 +77,6 @@ func (r *PersonRepository) GetPersonByImportKey(ctx context.Context, importKey s
 // FindOrCreatePersonByName resolves or atomically creates a shared person for a
 // name-only import per M1B-D4 (ADR-0008 §6), preserving the display name on creation.
 func (r *PersonRepository) FindOrCreatePersonByName(ctx context.Context, name string) (*domain.Person, error) {
-	if r == nil {
-		return nil, errors.New("person repository is required")
-	}
 	importKey := domain.NormalizeImportName(name)
 	if importKey == "" {
 		return nil, domain.ErrEmptyPersonName
@@ -130,18 +109,12 @@ func (r *PersonRepository) FindOrCreatePersonByName(ctx context.Context, name st
 
 // UpdatePerson persists explicit curator edits to all columns of an existing person.
 func (r *PersonRepository) UpdatePerson(ctx context.Context, person *domain.Person) error {
-	if r == nil {
-		return errors.New("person repository is required")
-	}
 	return savePerson(ctx, r.q, person, false)
 }
 
 // SyncPerson updates unlocked metadata fields on an existing person while
 // preserving locked fields, import_key, and locked_fields.
 func (r *PersonRepository) SyncPerson(ctx context.Context, person *domain.Person) error {
-	if r == nil {
-		return errors.New("person repository is required")
-	}
 	if person == nil {
 		return errors.New("person cannot be nil")
 	}
@@ -157,7 +130,8 @@ func (r *PersonRepository) SyncPerson(ctx context.Context, person *domain.Person
 
 	return syncRecord(
 		ctx,
-		r.runWriteTx,
+		r.tx,
+		r.scope,
 		"sync person",
 		person,
 		func(q *Queries) (domain.Person, error) {
@@ -175,9 +149,6 @@ func (r *PersonRepository) SyncPerson(ctx context.Context, person *domain.Person
 
 // DeletePerson deletes a person by ID.
 func (r *PersonRepository) DeletePerson(ctx context.Context, id string) error {
-	if r == nil {
-		return errors.New("person repository is required")
-	}
 	if strings.TrimSpace(id) == "" {
 		return domain.ErrEmptyPersonID
 	}
@@ -204,28 +175,13 @@ func NewCreditRepository(db DBTX) *CreditRepository {
 	return &CreditRepository{q: New(db), tx: beginner, scope: scope}
 }
 
-func (r *CreditRepository) runWriteTx(ctx context.Context, label string, fn func(q *Queries) error) error {
-	if r == nil {
-		return errors.New("credit repository is required")
-	}
-	return runTx(ctx, r.tx, r.scope, label, func(child *txScope) error {
-		return fn(New(child.tx))
-	})
-}
-
 // CreateCredit persists a new series or volume credit.
 func (r *CreditRepository) CreateCredit(ctx context.Context, credit *domain.Credit) error {
-	if r == nil {
-		return errors.New("credit repository is required")
-	}
 	return saveCredit(ctx, r.q, credit, true)
 }
 
 // GetCreditByID retrieves a credit by ID.
 func (r *CreditRepository) GetCreditByID(ctx context.Context, id string) (*domain.Credit, error) {
-	if r == nil {
-		return nil, errors.New("credit repository is required")
-	}
 	if strings.TrimSpace(id) == "" {
 		return nil, domain.ErrEmptyCreditID
 	}
@@ -242,17 +198,11 @@ func (r *CreditRepository) GetCreditByID(ctx context.Context, id string) (*domai
 
 // UpdateCredit persists explicit curator edits to an existing credit.
 func (r *CreditRepository) UpdateCredit(ctx context.Context, credit *domain.Credit) error {
-	if r == nil {
-		return errors.New("credit repository is required")
-	}
 	return saveCredit(ctx, r.q, credit, false)
 }
 
 // DeleteCredit deletes a credit by ID.
 func (r *CreditRepository) DeleteCredit(ctx context.Context, id string) error {
-	if r == nil {
-		return errors.New("credit repository is required")
-	}
 	if strings.TrimSpace(id) == "" {
 		return domain.ErrEmptyCreditID
 	}
@@ -268,9 +218,6 @@ func (r *CreditRepository) DeleteCredit(ctx context.Context, id string) error {
 
 // ListCreditsBySeries returns all credits attached to seriesID ordered by position, role, and ID.
 func (r *CreditRepository) ListCreditsBySeries(ctx context.Context, seriesID string) ([]domain.Credit, error) {
-	if r == nil {
-		return nil, errors.New("credit repository is required")
-	}
 	if strings.TrimSpace(seriesID) == "" {
 		return nil, domain.ErrEmptySeriesID
 	}
@@ -283,9 +230,6 @@ func (r *CreditRepository) ListCreditsBySeries(ctx context.Context, seriesID str
 
 // ListCreditsByVolume returns all credits attached to volumeID ordered by position, role, and ID.
 func (r *CreditRepository) ListCreditsByVolume(ctx context.Context, volumeID string) ([]domain.Credit, error) {
-	if r == nil {
-		return nil, errors.New("credit repository is required")
-	}
 	if strings.TrimSpace(volumeID) == "" {
 		return nil, domain.ErrEmptyVolumeID
 	}
@@ -298,9 +242,6 @@ func (r *CreditRepository) ListCreditsByVolume(ctx context.Context, volumeID str
 
 // ListCreditsByPerson returns all credits referencing personID ordered by position and ID.
 func (r *CreditRepository) ListCreditsByPerson(ctx context.Context, personID string) ([]domain.Credit, error) {
-	if r == nil {
-		return nil, errors.New("credit repository is required")
-	}
 	if strings.TrimSpace(personID) == "" {
 		return nil, domain.ErrEmptyPersonID
 	}
@@ -384,14 +325,11 @@ func (t creditTarget) lockAndListExisting(ctx context.Context, q *Queries) ([]do
 }
 
 func (r *CreditRepository) setCreditsForTarget(ctx context.Context, target creditTarget, credits []domain.Credit) error {
-	if r == nil {
-		return errors.New("credit repository is required")
-	}
 	prepared, err := target.validateInput(credits)
 	if err != nil {
 		return err
 	}
-	return r.runWriteTx(ctx, "set credits", func(q *Queries) error {
+	return runWriteTx(ctx, r.tx, r.scope, "set credits", func(q *Queries) error {
 		existing, err := target.lockAndListExisting(ctx, q)
 		if err != nil {
 			return err
@@ -405,9 +343,6 @@ func (r *CreditRepository) setCreditsForTarget(ctx context.Context, target credi
 }
 
 func (r *CreditRepository) syncCreditsForTarget(ctx context.Context, target creditTarget, desired []domain.Credit) error {
-	if r == nil {
-		return errors.New("credit repository is required")
-	}
 	for i := range desired {
 		if len(desired[i].LockedFields) > 0 {
 			return storage.ErrAutomaticSyncLockedFields
@@ -417,7 +352,7 @@ func (r *CreditRepository) syncCreditsForTarget(ctx context.Context, target cred
 	if err != nil {
 		return err
 	}
-	return r.runWriteTx(ctx, "sync credits", func(q *Queries) error {
+	return runWriteTx(ctx, r.tx, r.scope, "sync credits", func(q *Queries) error {
 		existing, err := target.lockAndListExisting(ctx, q)
 		if err != nil {
 			return err
@@ -444,28 +379,13 @@ func NewEntityRepository(db DBTX) *EntityRepository {
 	return &EntityRepository{q: New(db), tx: beginner, scope: scope}
 }
 
-func (r *EntityRepository) runWriteTx(ctx context.Context, label string, fn func(q *Queries) error) error {
-	if r == nil {
-		return errors.New("entity repository is required")
-	}
-	return runTx(ctx, r.tx, r.scope, label, func(child *txScope) error {
-		return fn(New(child.tx))
-	})
-}
-
 // CreateEntity persists a new entity record (curated or with import_key).
 func (r *EntityRepository) CreateEntity(ctx context.Context, entity *domain.Entity) error {
-	if r == nil {
-		return errors.New("entity repository is required")
-	}
 	return saveEntity(ctx, r.q, entity, true)
 }
 
 // GetEntityByID retrieves an entity by ID.
 func (r *EntityRepository) GetEntityByID(ctx context.Context, id string) (*domain.Entity, error) {
-	if r == nil {
-		return nil, errors.New("entity repository is required")
-	}
 	if strings.TrimSpace(id) == "" {
 		return nil, domain.ErrEmptyEntityID
 	}
@@ -482,9 +402,6 @@ func (r *EntityRepository) GetEntityByID(ctx context.Context, id string) (*domai
 
 // GetEntityByImportKey retrieves an entity by kind and normalized import_key.
 func (r *EntityRepository) GetEntityByImportKey(ctx context.Context, kind domain.EntityKind, importKey string) (*domain.Entity, error) {
-	if r == nil {
-		return nil, errors.New("entity repository is required")
-	}
 	if !kind.IsValid() {
 		return nil, domain.ErrInvalidEntityKind
 	}
@@ -508,9 +425,6 @@ func (r *EntityRepository) GetEntityByImportKey(ctx context.Context, kind domain
 // FindOrCreateEntityByName resolves or atomically creates a shared entity for a
 // name-only import keyed by (kind, domain.NormalizeImportName(name)) per M1B-D4.
 func (r *EntityRepository) FindOrCreateEntityByName(ctx context.Context, kind domain.EntityKind, name string) (*domain.Entity, error) {
-	if r == nil {
-		return nil, errors.New("entity repository is required")
-	}
 	if !kind.IsValid() {
 		return nil, domain.ErrInvalidEntityKind
 	}
@@ -550,9 +464,6 @@ func (r *EntityRepository) FindOrCreateEntityByName(ctx context.Context, kind do
 
 // UpdateEntity persists explicit curator edits to all columns of an existing entity.
 func (r *EntityRepository) UpdateEntity(ctx context.Context, entity *domain.Entity) error {
-	if r == nil {
-		return errors.New("entity repository is required")
-	}
 	return saveEntity(ctx, r.q, entity, false)
 }
 
@@ -560,9 +471,6 @@ func (r *EntityRepository) UpdateEntity(ctx context.Context, entity *domain.Enti
 // preserving locked fields, import_key, kind for keyed entities (import_key != nil),
 // and locked_fields.
 func (r *EntityRepository) SyncEntity(ctx context.Context, entity *domain.Entity) error {
-	if r == nil {
-		return errors.New("entity repository is required")
-	}
 	if entity == nil {
 		return errors.New("entity cannot be nil")
 	}
@@ -581,7 +489,8 @@ func (r *EntityRepository) SyncEntity(ctx context.Context, entity *domain.Entity
 
 	return syncRecord(
 		ctx,
-		r.runWriteTx,
+		r.tx,
+		r.scope,
 		"sync entity",
 		entity,
 		func(q *Queries) (domain.Entity, error) {
@@ -599,9 +508,6 @@ func (r *EntityRepository) SyncEntity(ctx context.Context, entity *domain.Entity
 
 // DeleteEntity deletes an entity by ID.
 func (r *EntityRepository) DeleteEntity(ctx context.Context, id string) error {
-	if r == nil {
-		return errors.New("entity repository is required")
-	}
 	if strings.TrimSpace(id) == "" {
 		return domain.ErrEmptyEntityID
 	}
@@ -617,9 +523,6 @@ func (r *EntityRepository) DeleteEntity(ctx context.Context, id string) error {
 
 // ListVolumeEntities returns all entity links for volumeID ordered by entity_id.
 func (r *EntityRepository) ListVolumeEntities(ctx context.Context, volumeID string) ([]domain.VolumeEntity, error) {
-	if r == nil {
-		return nil, errors.New("entity repository is required")
-	}
 	if strings.TrimSpace(volumeID) == "" {
 		return nil, domain.ErrEmptyVolumeID
 	}
@@ -632,9 +535,6 @@ func (r *EntityRepository) ListVolumeEntities(ctx context.Context, volumeID stri
 
 // ListVolumeEntitiesByEntity returns all volume links for entityID ordered by volume_id.
 func (r *EntityRepository) ListVolumeEntitiesByEntity(ctx context.Context, entityID string) ([]domain.VolumeEntity, error) {
-	if r == nil {
-		return nil, errors.New("entity repository is required")
-	}
 	if strings.TrimSpace(entityID) == "" {
 		return nil, domain.ErrEmptyEntityID
 	}
@@ -647,13 +547,10 @@ func (r *EntityRepository) ListVolumeEntitiesByEntity(ctx context.Context, entit
 
 // SetVolumeEntities replaces the full entity link set of volumeID inside a transaction.
 func (r *EntityRepository) SetVolumeEntities(ctx context.Context, volumeID string, links []domain.VolumeEntity) error {
-	if r == nil {
-		return errors.New("entity repository is required")
-	}
 	if err := domain.ValidateVolumeEntities(volumeID, links); err != nil {
 		return err
 	}
-	return r.runWriteTx(ctx, "set volume entities", func(q *Queries) error {
+	return runWriteTx(ctx, r.tx, r.scope, "set volume entities", func(q *Queries) error {
 		if _, err := q.LockVolumeForCreditUpdate(ctx, volumeID); err != nil {
 			return mapPgError(err)
 		}
@@ -672,9 +569,6 @@ func (r *EntityRepository) SetVolumeEntities(ctx context.Context, volumeID strin
 // SyncVolumeEntities replaces unlocked entity links on volumeID while leaving
 // locked link rows untouched.
 func (r *EntityRepository) SyncVolumeEntities(ctx context.Context, volumeID string, desired []domain.VolumeEntity) error {
-	if r == nil {
-		return errors.New("entity repository is required")
-	}
 	for i := range desired {
 		if len(desired[i].LockedFields) > 0 {
 			return storage.ErrAutomaticSyncLockedFields
@@ -683,7 +577,7 @@ func (r *EntityRepository) SyncVolumeEntities(ctx context.Context, volumeID stri
 	if err := domain.ValidateVolumeEntities(volumeID, desired); err != nil {
 		return err
 	}
-	return r.runWriteTx(ctx, "sync volume entities", func(q *Queries) error {
+	return runWriteTx(ctx, r.tx, r.scope, "sync volume entities", func(q *Queries) error {
 		if _, err := q.LockVolumeForCreditUpdate(ctx, volumeID); err != nil {
 			return mapPgError(err)
 		}
@@ -702,7 +596,8 @@ func (r *EntityRepository) SyncVolumeEntities(ctx context.Context, volumeID stri
 
 func syncRecord[T any](
 	ctx context.Context,
-	run func(context.Context, string, func(*Queries) error) error,
+	tx TxBeginner,
+	scope *txScope,
 	label string,
 	target *T,
 	fetch func(*Queries) (T, error),
@@ -710,7 +605,7 @@ func syncRecord[T any](
 	equal func(a, b T) (bool, error),
 	save func(context.Context, *Queries, *T, bool) error,
 ) error {
-	return run(ctx, label, func(q *Queries) error {
+	return runWriteTx(ctx, tx, scope, label, func(q *Queries) error {
 		existing, err := fetch(q)
 		if err != nil {
 			return err
@@ -742,6 +637,12 @@ func extractTxSupport(db DBTX) (TxBeginner, *txScope) {
 		scope = newCallerTxScope(extTx)
 	}
 	return beginner, scope
+}
+
+func runWriteTx(ctx context.Context, tx TxBeginner, scope *txScope, label string, fn func(q *Queries) error) error {
+	return runTx(ctx, tx, scope, label, func(child *txScope) error {
+		return fn(New(child.tx))
+	})
 }
 
 func findOrCreateByImportKey[T any](
