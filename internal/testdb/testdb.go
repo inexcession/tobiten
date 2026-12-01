@@ -58,10 +58,9 @@ func WaitForExactLockWaiter(ctx context.Context, db RowQuerier, extraPredicate s
 	return waitForLockWaiterCount(ctx, db, extraPredicate, exactWaiters, true, exited)
 }
 
-func waitForLockWaiterCount(ctx context.Context, db RowQuerier, extraPredicate string, wantWaiters int, exact bool, exited <-chan struct{}) error {
-	if wantWaiters < 1 {
-		return fmt.Errorf("testdb.WaitForLockWaiter: wantWaiters must be >= 1, got %d", wantWaiters)
-	}
+// CountLockWaiters returns the number of active sessions in the current database
+// waiting on a heavyweight lock matching extraPredicate.
+func CountLockWaiters(ctx context.Context, db RowQuerier, extraPredicate string, args ...any) (int, error) {
 	query := `
 		SELECT COUNT(*)
 		FROM pg_stat_activity
@@ -71,6 +70,18 @@ func waitForLockWaiterCount(ctx context.Context, db RowQuerier, extraPredicate s
 		  AND wait_event_type = 'Lock'`
 	if trimmed := strings.TrimSpace(extraPredicate); trimmed != "" {
 		query += "\n\t\t  AND (" + trimmed + ")"
+	}
+
+	var count int
+	if err := db.QueryRow(ctx, query, args...).Scan(&count); err != nil {
+		return 0, fmt.Errorf("polling pg_stat_activity for lock waiter: %w", err)
+	}
+	return count, nil
+}
+
+func waitForLockWaiterCount(ctx context.Context, db RowQuerier, extraPredicate string, wantWaiters int, exact bool, exited <-chan struct{}) error {
+	if wantWaiters < 1 {
+		return fmt.Errorf("testdb.WaitForLockWaiter: wantWaiters must be >= 1, got %d", wantWaiters)
 	}
 
 	ticker := time.NewTicker(5 * time.Millisecond)
@@ -86,8 +97,10 @@ func waitForLockWaiterCount(ctx context.Context, db RowQuerier, extraPredicate s
 		default:
 		}
 
-		if err := db.QueryRow(ctx, query).Scan(&lastCount); err != nil {
-			return fmt.Errorf("polling pg_stat_activity for lock waiter: %w", err)
+		var err error
+		lastCount, err = CountLockWaiters(ctx, db, extraPredicate)
+		if err != nil {
+			return err
 		}
 		if (exact && lastCount == wantWaiters) || (!exact && lastCount >= wantWaiters) {
 			return nil

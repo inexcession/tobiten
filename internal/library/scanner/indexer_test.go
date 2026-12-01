@@ -1327,15 +1327,45 @@ func TestIndexer_InputValidation(t *testing.T) {
 
 func waitForBlockedVolumeRowLock(ctx context.Context, t *testing.T, db *testdb.TestDB) {
 	t.Helper()
-	waitForBlockedTableRowLock(ctx, t, db, `EXISTS (SELECT 1 FROM pg_locks l WHERE l.pid = pg_stat_activity.pid AND l.relation = 'volumes'::regclass AND l.locktype = 'tuple' AND NOT l.granted) OR wait_event = 'transactionid'`)
+	waitForBlockedTableRowLock(ctx, t, db, "volumes", "")
 }
 
-func waitForBlockedTableRowLock(ctx context.Context, t *testing.T, db *testdb.TestDB, predicate string) {
+func waitForBlockedTableRowLock(ctx context.Context, t *testing.T, db *testdb.TestDB, relation, queryFilter string) {
 	t.Helper()
 	waitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	if err := testdb.WaitForLockWaiter(waitCtx, db, predicate, 1, nil); err != nil {
-		t.Fatalf("timed out waiting for concurrent indexer to block on lock: %v", err)
+
+	var extraPredicate string
+	var args []any
+	if queryFilter != "" {
+		extraPredicate = "query ILIKE $1"
+		args = []any{queryFilter}
+	}
+
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+
+	var err1, err2 error
+	for {
+		var blocked int
+		err1 = db.QueryRow(waitCtx,
+			`SELECT COUNT(*) FROM pg_locks WHERE relation = $1::regclass AND locktype = 'tuple' AND NOT granted`,
+			relation,
+		).Scan(&blocked)
+		if err1 == nil && blocked > 0 {
+			return
+		}
+		// Fallback check for transactionid lock when waiting on a row lock without tuple lock.
+		var waiting int
+		waiting, err2 = testdb.CountLockWaiters(waitCtx, db, extraPredicate, args...)
+		if err2 == nil && waiting > 0 {
+			return
+		}
+		select {
+		case <-waitCtx.Done():
+			t.Fatalf("timed out waiting for concurrent indexer to block on %s lock (err1=%v err2=%v)", relation, err1, err2)
+		case <-ticker.C:
+		}
 	}
 }
 
@@ -1946,7 +1976,7 @@ func TestIndexer_ConcurrentExistingVolumesSeriesMetadataRefreshNoDeadlock(t *tes
 	}()
 
 	// Wait until Import B holds Volume #2's lock and is blocked on GetSeriesByIDForWriteForUpdate.
-	waitForBlockedTableRowLock(ctx, t, db, `EXISTS (SELECT 1 FROM pg_locks l WHERE l.pid = pg_stat_activity.pid AND l.relation = 'series'::regclass AND l.locktype = 'tuple' AND NOT l.granted) OR query ILIKE '%FROM series%FOR UPDATE%'`)
+	waitForBlockedTableRowLock(ctx, t, db, "series", "%FROM series%FOR UPDATE%")
 	closeA()
 
 	outA := <-outACh

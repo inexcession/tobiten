@@ -382,6 +382,10 @@ func TestWaitForLockWaiter(t *testing.T) {
 	if err := testdb.WaitForExactLockWaiter(wait2Ctx, db, "wait_event = 'advisory'", 2, waiter2Done); err != nil {
 		t.Fatalf("WaitForExactLockWaiter(exactWaiters=2): %v", err)
 	}
+	gotCount, err := testdb.CountLockWaiters(ctx, db, "wait_event = $1", "advisory")
+	if err != nil || gotCount != 2 {
+		t.Fatalf("CountLockWaiters = (%d, %v), want (2, nil)", gotCount, err)
+	}
 
 	if err := holderTx.Rollback(ctx); err != nil {
 		t.Fatalf("rollback holder tx: %v", err)
