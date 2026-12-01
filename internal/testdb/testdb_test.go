@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/inexcession/tobiten/internal/storage/postgres/migrations"
 	"github.com/inexcession/tobiten/internal/testdb"
 )
@@ -262,6 +264,26 @@ func TestNewMigrated(t *testing.T) {
 	}
 }
 
+type staticCountRow int
+
+func (r staticCountRow) Scan(dest ...any) error {
+	if len(dest) != 1 {
+		return fmt.Errorf("unexpected dest len %d", len(dest))
+	}
+	ptr, ok := dest[0].(*int)
+	if !ok {
+		return fmt.Errorf("unexpected dest type %T", dest[0])
+	}
+	*ptr = int(r)
+	return nil
+}
+
+type staticCountQuerier int
+
+func (q staticCountQuerier) QueryRow(context.Context, string, ...any) pgx.Row {
+	return staticCountRow(q)
+}
+
 func TestWaitForLockWaiter(t *testing.T) {
 	db := testdb.New(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
@@ -270,12 +292,18 @@ func TestWaitForLockWaiter(t *testing.T) {
 	if err := testdb.WaitForLockWaiter(ctx, db, "", 0, nil); err == nil {
 		t.Fatal("expected error for minWaiters=0")
 	}
+	if err := testdb.WaitForExactLockWaiter(ctx, db, "", 0, nil); err == nil {
+		t.Fatal("expected error for exactWaiters=0")
+	}
 
 	// Early exit channel short-circuits before timeout.
 	exited := make(chan struct{})
 	close(exited)
 	if err := testdb.WaitForLockWaiter(ctx, db, "", 1, exited); err == nil {
 		t.Fatal("expected error when exited channel is already closed")
+	}
+	if err := testdb.WaitForExactLockWaiter(ctx, db, "", 1, exited); err == nil {
+		t.Fatal("expected error for exact waiter when exited channel is already closed")
 	}
 
 	// Deadline expires cleanly when no lock waiter exists.
@@ -285,18 +313,34 @@ func TestWaitForLockWaiter(t *testing.T) {
 		t.Fatalf("expected context.DeadlineExceeded without waiters, got %v", err)
 	}
 
-	// Real advisory lock contention with predicate and minWaiters=2.
+	// Minimum matching accepts excess waiters (3 >= 2), while exact matching rejects them (3 != 2).
+	if err := testdb.WaitForLockWaiter(ctx, staticCountQuerier(3), "wait_event = 'advisory'", 2, nil); err != nil {
+		t.Fatalf("WaitForLockWaiter(minWaiters=2, count=3): %v", err)
+	}
+	excessCtx, cancelExcess := context.WithTimeout(ctx, 25*time.Millisecond)
+	defer cancelExcess()
+	if err := testdb.WaitForExactLockWaiter(excessCtx, staticCountQuerier(3), "wait_event = 'advisory'", 2, nil); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded for WaitForExactLockWaiter(exactWaiters=2, count=3), got %v", err)
+	}
+
+	// Real advisory lock contention with predicate and minWaiters=2 / exactWaiters=2.
 	const lockKey int64 = 99112233
 	holderTx, err := db.Begin(ctx)
 	if err != nil {
 		t.Fatalf("begin holder tx: %v", err)
 	}
+
+	var wg sync.WaitGroup
+	waiterCtx, cancelWaiters := context.WithCancel(ctx)
+	// Defers run LIFO: cancel waiter context, rollback holder lock, then join all waiters on any exit.
+	defer wg.Wait()
 	defer func() { _ = holderTx.Rollback(context.Background()) }()
+	defer cancelWaiters()
+
 	if _, err := holderTx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", lockKey); err != nil {
 		t.Fatalf("acquire advisory lock: %v", err)
 	}
 
-	var wg sync.WaitGroup
 	waiter1Done := make(chan struct{})
 	waiter2Done := make(chan struct{})
 	startWaiter := func(done chan struct{}) {
@@ -304,13 +348,15 @@ func TestWaitForLockWaiter(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			defer close(done)
-			tx, txErr := db.Begin(ctx)
+			tx, txErr := db.Begin(waiterCtx)
 			if txErr != nil {
-				t.Errorf("begin waiter tx: %v", txErr)
+				if !errors.Is(txErr, context.Canceled) {
+					t.Errorf("begin waiter tx: %v", txErr)
+				}
 				return
 			}
 			defer func() { _ = tx.Rollback(context.Background()) }()
-			if _, execErr := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", lockKey); execErr != nil {
+			if _, execErr := tx.Exec(waiterCtx, "SELECT pg_advisory_xact_lock($1)", lockKey); execErr != nil && !errors.Is(execErr, context.Canceled) {
 				t.Errorf("waiter advisory lock: %v", execErr)
 			}
 		}()
@@ -333,8 +379,8 @@ func TestWaitForLockWaiter(t *testing.T) {
 	startWaiter(waiter2Done)
 	wait2Ctx, cancelWait2 := context.WithTimeout(ctx, 5*time.Second)
 	defer cancelWait2()
-	if err := testdb.WaitForLockWaiter(wait2Ctx, db, "wait_event = 'advisory'", 2, waiter2Done); err != nil {
-		t.Fatalf("WaitForLockWaiter(minWaiters=2): %v", err)
+	if err := testdb.WaitForExactLockWaiter(wait2Ctx, db, "wait_event = 'advisory'", 2, waiter2Done); err != nil {
+		t.Fatalf("WaitForExactLockWaiter(exactWaiters=2): %v", err)
 	}
 
 	if err := holderTx.Rollback(ctx); err != nil {

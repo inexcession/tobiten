@@ -1327,7 +1327,7 @@ func TestIndexer_InputValidation(t *testing.T) {
 
 func waitForBlockedVolumeRowLock(ctx context.Context, t *testing.T, db *testdb.TestDB) {
 	t.Helper()
-	waitForBlockedTableRowLock(ctx, t, db, "")
+	waitForBlockedTableRowLock(ctx, t, db, `EXISTS (SELECT 1 FROM pg_locks l WHERE l.pid = pg_stat_activity.pid AND l.relation = 'volumes'::regclass AND l.locktype = 'tuple' AND NOT l.granted) OR wait_event = 'transactionid'`)
 }
 
 func waitForBlockedTableRowLock(ctx context.Context, t *testing.T, db *testdb.TestDB, predicate string) {

@@ -717,10 +717,10 @@ func TestLibraryRepository_RootStatusDuplicatePathAndFK(t *testing.T) {
 	}
 }
 
-func waitForLockWaiter(ctx context.Context, db *testdb.TestDB, extraPredicate string, minWaiters int, earlyExit <-chan struct{}) error {
+func waitForLockWaiter(ctx context.Context, db *testdb.TestDB, extraPredicate string, earlyExit <-chan struct{}) error {
 	waitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	return testdb.WaitForLockWaiter(waitCtx, db, extraPredicate, minWaiters, earlyExit)
+	return testdb.WaitForLockWaiter(waitCtx, db, extraPredicate, 1, earlyExit)
 }
 
 func TestLibraryRepository_DeleteLibraryCatalogueGuardAndConcurrency(t *testing.T) {
@@ -913,7 +913,7 @@ func TestLibraryRepository_DeleteLibraryCatalogueGuardAndConcurrency(t *testing.
 			<-deleteDone
 		}()
 
-		if err := waitForLockWaiter(subCtx, db, `query LIKE '%FOR UPDATE%'`, 1, deleteDone); err != nil {
+		if err := waitForLockWaiter(subCtx, db, `query LIKE '%FOR UPDATE%'`, deleteDone); err != nil {
 			<-deleteDone
 			t.Fatalf("waiting for DeleteLibrary lock (deleteErr=%v): %v", deleteErr, err)
 		}
@@ -977,7 +977,7 @@ func TestLibraryRepository_DeleteLibraryCatalogueGuardAndConcurrency(t *testing.
 			<-deleteDone
 		}()
 
-		if err := waitForLockWaiter(subCtx, db, `query LIKE '%FOR UPDATE%'`, 1, deleteDone); err != nil {
+		if err := waitForLockWaiter(subCtx, db, `query LIKE '%FOR UPDATE%'`, deleteDone); err != nil {
 			<-deleteDone
 			t.Fatalf("waiting for DeleteLibrary lock (deleteErr=%v): %v", deleteErr, err)
 		}
@@ -1065,7 +1065,7 @@ func TestLibraryRepository_DeleteLibraryCatalogueGuardAndConcurrency(t *testing.
 			_, insertErr = db.Exec(subCtx, `INSERT INTO volumes (id, library_id) VALUES ($1, $2)`, domain.MustNewID(), libID)
 		}()
 
-		if err := waitForLockWaiter(subCtx, db, `query LIKE '%INSERT INTO volumes%'`, 1, insertDone); err != nil {
+		if err := waitForLockWaiter(subCtx, db, `query LIKE '%INSERT INTO volumes%'`, insertDone); err != nil {
 			subCancel()
 			closeRelease()
 			<-deleteDone
@@ -1155,7 +1155,7 @@ func TestLibraryRepository_LockConfiguration(t *testing.T) {
 		})
 	}()
 
-	if err := waitForLockWaiter(subCtx, db, `wait_event = 'advisory'`, 1, tx2Done); err != nil {
+	if err := waitForLockWaiter(subCtx, db, `wait_event = 'advisory'`, tx2Done); err != nil {
 		t.Fatalf("expected tx2 to block on advisory lock: %v", err)
 	}
 
@@ -1299,7 +1299,7 @@ func TestLibraryRepository_LockLibrary(t *testing.T) {
 		})
 	}()
 
-	if err := waitForLockWaiter(subCtx, db, `wait_event = 'transactionid'`, 1, tx2Done); err != nil {
+	if err := waitForLockWaiter(subCtx, db, `wait_event = 'transactionid'`, tx2Done); err != nil {
 		t.Fatalf("expected tx2 to block on library row lock: %v", err)
 	}
 
@@ -1471,7 +1471,10 @@ func TestLibraryRepository_LockLibraryForKeyShareAndRootsForNoKeyUpdate(t *testi
 		})
 	}()
 
-	if err := waitForLockWaiter(subCtx, db, `wait_event IN ('tuple', 'transactionid')`, 2, forUpdDone); err != nil {
+	waitCtx, cancelWait := context.WithTimeout(subCtx, 5*time.Second)
+	err := testdb.WaitForExactLockWaiter(waitCtx, db, `wait_event IN ('tuple', 'transactionid')`, 2, forUpdDone)
+	cancelWait()
+	if err != nil {
 		t.Fatalf("expected FOR UPDATE and UpdateLibraryRoot to block on tx1 locks: %v", err)
 	}
 

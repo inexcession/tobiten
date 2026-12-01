@@ -48,8 +48,19 @@ func NewMigrated(t testing.TB) *TestDB {
 // in the current database are waiting on a heavyweight lock matching extraPredicate,
 // or until exited closes or ctx is cancelled.
 func WaitForLockWaiter(ctx context.Context, db RowQuerier, extraPredicate string, minWaiters int, exited <-chan struct{}) error {
-	if minWaiters < 1 {
-		return fmt.Errorf("testdb.WaitForLockWaiter: minWaiters must be >= 1, got %d", minWaiters)
+	return waitForLockWaiterCount(ctx, db, extraPredicate, minWaiters, false, exited)
+}
+
+// WaitForExactLockWaiter polls pg_stat_activity until exactly exactWaiters active sessions
+// in the current database are waiting on a heavyweight lock matching extraPredicate,
+// or until exited closes or ctx is cancelled.
+func WaitForExactLockWaiter(ctx context.Context, db RowQuerier, extraPredicate string, exactWaiters int, exited <-chan struct{}) error {
+	return waitForLockWaiterCount(ctx, db, extraPredicate, exactWaiters, true, exited)
+}
+
+func waitForLockWaiterCount(ctx context.Context, db RowQuerier, extraPredicate string, wantWaiters int, exact bool, exited <-chan struct{}) error {
+	if wantWaiters < 1 {
+		return fmt.Errorf("testdb.WaitForLockWaiter: wantWaiters must be >= 1, got %d", wantWaiters)
 	}
 	query := `
 		SELECT COUNT(*)
@@ -71,14 +82,14 @@ func WaitForLockWaiter(ctx context.Context, db RowQuerier, extraPredicate string
 		case <-exited:
 			return errors.New("waiting operation exited before blocking on lock")
 		case <-ctx.Done():
-			return fmt.Errorf("waiting for lock waiter (min=%d, last=%d): %w", minWaiters, lastCount, ctx.Err())
+			return fmt.Errorf("waiting for lock waiter (want=%d, exact=%t, last=%d): %w", wantWaiters, exact, lastCount, ctx.Err())
 		default:
 		}
 
 		if err := db.QueryRow(ctx, query).Scan(&lastCount); err != nil {
 			return fmt.Errorf("polling pg_stat_activity for lock waiter: %w", err)
 		}
-		if lastCount >= minWaiters {
+		if (exact && lastCount == wantWaiters) || (!exact && lastCount >= wantWaiters) {
 			return nil
 		}
 
@@ -86,7 +97,7 @@ func WaitForLockWaiter(ctx context.Context, db RowQuerier, extraPredicate string
 		case <-exited:
 			return errors.New("waiting operation exited before blocking on lock")
 		case <-ctx.Done():
-			return fmt.Errorf("waiting for lock waiter (min=%d, last=%d): %w", minWaiters, lastCount, ctx.Err())
+			return fmt.Errorf("waiting for lock waiter (want=%d, exact=%t, last=%d): %w", wantWaiters, exact, lastCount, ctx.Err())
 		case <-ticker.C:
 		}
 	}
