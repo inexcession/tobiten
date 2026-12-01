@@ -151,17 +151,7 @@ func captureDaemonAssembly(t *testing.T) (**daemonServices, **daemonWorkers) {
 }
 
 func TestRunDaemonScanJob_ProductionWiringCatalogueMissingAndProgress(t *testing.T) {
-	db := testdb.NewMigrated(t)
-
-	originalLogger := slog.Default()
-	t.Cleanup(func() {
-		slog.SetDefault(originalLogger)
-	})
-
-	dsPtr, workersPtr := captureDaemonAssembly(t)
-
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
-	defer cancel()
+	dt := newDaemonTest(t, 20*time.Second)
 
 	rootDir := filepath.Join(t.TempDir(), "manga")
 	file1 := filepath.Join(rootDir, "Horizon/Vol01.cbz")
@@ -169,12 +159,12 @@ func TestRunDaemonScanJob_ProductionWiringCatalogueMissingAndProgress(t *testing
 	writeTestFile(t, file1, buildTestCBZ(t, "Horizon", "First", "1"))
 	writeTestFile(t, file2, buildTestCBZ(t, "Horizon", "Second", "2"))
 
-	lib, root := seedTestLibrary(ctx, t, db.Pool, "Prod Scan Library", rootDir)
-	jobRepo := postgres.NewJobRepository(db.Pool)
+	lib, root := seedTestLibrary(dt.ctx, t, dt.db.Pool, "Prod Scan Library", rootDir)
+	jobRepo := postgres.NewJobRepository(dt.db.Pool)
 
-	err := runDaemon(ctx, hostedConfig(t, db.URL), func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, _ *app.Services) error {
-		workers := *workersPtr
-		ds := *dsPtr
+	dt.serve(func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, _ *app.Services) error {
+		workers := *dt.workers
+		ds := *dt.ds
 		if workers == nil || workers.runner == nil || workers.progressHub == nil {
 			return errors.New("daemonWorkers not initialized")
 		}
@@ -221,10 +211,10 @@ func TestRunDaemonScanJob_ProductionWiringCatalogueMissingAndProgress(t *testing
 		}
 
 		// Verify populated catalogue tables.
-		seriesCount := testdb.QueryVal[int](serveCtx, t, db, `SELECT COUNT(*) FROM series WHERE library_id = $1`, lib.ID)
-		volumeCount := testdb.QueryVal[int](serveCtx, t, db, `SELECT COUNT(*) FROM volumes WHERE library_id = $1`, lib.ID)
-		assetCount := testdb.QueryVal[int](serveCtx, t, db, `SELECT COUNT(*) FROM media_assets WHERE library_root_id = $1 AND missing_since IS NULL`, root.ID)
-		digestCount := testdb.QueryVal[int](serveCtx, t, db, `SELECT COUNT(*) FROM asset_digests ad JOIN media_assets ma ON ma.id = ad.asset_id WHERE ma.library_root_id = $1 AND ad.is_current`, root.ID)
+		seriesCount := testdb.QueryVal[int](serveCtx, t, dt.db, `SELECT COUNT(*) FROM series WHERE library_id = $1`, lib.ID)
+		volumeCount := testdb.QueryVal[int](serveCtx, t, dt.db, `SELECT COUNT(*) FROM volumes WHERE library_id = $1`, lib.ID)
+		assetCount := testdb.QueryVal[int](serveCtx, t, dt.db, `SELECT COUNT(*) FROM media_assets WHERE library_root_id = $1 AND missing_since IS NULL`, root.ID)
+		digestCount := testdb.QueryVal[int](serveCtx, t, dt.db, `SELECT COUNT(*) FROM asset_digests ad JOIN media_assets ma ON ma.id = ad.asset_id WHERE ma.library_root_id = $1 AND ad.is_current`, root.ID)
 		if seriesCount != 1 || volumeCount != 2 || assetCount != 2 || digestCount != 2 {
 			return fmt.Errorf("catalogue counts = (series=%d, volumes=%d, assets=%d, digests=%d), want (1, 2, 2, 2)",
 				seriesCount, volumeCount, assetCount, digestCount)
@@ -240,34 +230,19 @@ func TestRunDaemonScanJob_ProductionWiringCatalogueMissingAndProgress(t *testing
 		}
 		waitDaemonJobState(serveCtx, t, jobRepo, jobID2, domain.JobStateSucceeded)
 
-		missingAssets := testdb.QueryVal[int](serveCtx, t, db, `SELECT COUNT(*) FROM media_assets WHERE library_root_id = $1 AND missing_since IS NOT NULL`, root.ID)
-		missingEvents := testdb.QueryVal[int](serveCtx, t, db, `SELECT COUNT(*) FROM domain_events WHERE kind = 'asset.missing'`)
+		missingAssets := testdb.QueryVal[int](serveCtx, t, dt.db, `SELECT COUNT(*) FROM media_assets WHERE library_root_id = $1 AND missing_since IS NOT NULL`, root.ID)
+		missingEvents := testdb.QueryVal[int](serveCtx, t, dt.db, `SELECT COUNT(*) FROM domain_events WHERE kind = 'asset.missing'`)
 		if missingAssets != 1 || missingEvents != 1 {
 			return fmt.Errorf("missing reconciliation = (assets=%d, events=%d), want (1, 1)", missingAssets, missingEvents)
 		}
 		return nil
 	})
-	if err != nil {
-		t.Fatalf("runDaemon err = %v", err)
-	}
 }
 
 func TestRunDaemonScanJob_DedupeAndPoolIsolationM1BD2(t *testing.T) {
-	originalNewScanner := newDaemonScanner
-	originalLogger := slog.Default()
-	t.Cleanup(func() {
-		newDaemonScanner = originalNewScanner
-		slog.SetDefault(originalLogger)
-	})
-
 	t.Run("jobs.pool.scan=1 serializes SCAN jobs while TOBITEN_SCANNER_WORKERS=3 inspects concurrently", func(t *testing.T) {
-		db := testdb.NewMigrated(t)
-		putSetting(t, db, "jobs.pool.scan", "1")
-
-		dsPtr, workersPtr := captureDaemonAssembly(t)
-
-		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
-		defer cancel()
+		dt := newDaemonTest(t, 20*time.Second)
+		putSetting(t, dt.db, "jobs.pool.scan", "1")
 
 		rootA := filepath.Join(t.TempDir(), "lib-a")
 		rootB := filepath.Join(t.TempDir(), "lib-b")
@@ -276,15 +251,15 @@ func TestRunDaemonScanJob_DedupeAndPoolIsolationM1BD2(t *testing.T) {
 		}
 		writeTestFile(t, filepath.Join(rootB, "Beta/v01.cbz"), buildTestCBZ(t, "Beta", "B1", "1"))
 
-		libA, _ := seedTestLibrary(ctx, t, db.Pool, "Lib A", rootA)
-		libB, _ := seedTestLibrary(ctx, t, db.Pool, "Lib B", rootB)
+		libA, _ := seedTestLibrary(dt.ctx, t, dt.db.Pool, "Lib A", rootA)
+		libB, _ := seedTestLibrary(dt.ctx, t, dt.db.Pool, "Lib B", rootB)
 
 		var activeInspects atomic.Int32
 		var maxActiveInspects atomic.Int32
 		libAEntered := make(chan struct{}, 4)
 		releaseLibA := make(chan struct{})
 
-		newDaemonScanner = func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
+		stubDaemonScanner(t, func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
 			return scanner.NewScanner(postgres.NewTransactor(pool), scanner.Options{
 				Open: func(openCtx context.Context, rawPath []byte) (scanner.ReadAtCloser, error) {
 					if strings.HasPrefix(string(rawPath), rootA) {
@@ -306,23 +281,12 @@ func TestRunDaemonScanJob_DedupeAndPoolIsolationM1BD2(t *testing.T) {
 					return os.Open(string(rawPath))
 				},
 			})
-		}
+		})
 
-		cfg, err := config.Load(nil, config.WithoutEnvFile(), config.WithEnviron([]string{
-			"TOBITEN_STORAGE_MODE=postgres",
-			"TOBITEN_DATABASE_URL=" + db.URL,
-			"TOBITEN_ADMIN_USER=alice",
-			"TOBITEN_ADMIN_PASS=initial-password",
-			"TOBITEN_SCANNER_WORKERS=3",
-		}))
-		if err != nil {
-			t.Fatalf("config.Load: %v", err)
-		}
-
-		jobRepo := postgres.NewJobRepository(db.Pool)
-		err = runDaemon(ctx, cfg, func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, _ *app.Services) error {
-			workers := *workersPtr
-			ds := *dsPtr
+		jobRepo := postgres.NewJobRepository(dt.db.Pool)
+		dt.serve(func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, _ *app.Services) error {
+			workers := *dt.workers
+			ds := *dt.ds
 			if sz, active := workers.runner.ActivePoolSize(domain.JobKindScan); !active || sz != 1 {
 				return fmt.Errorf("SCAN ActivePoolSize = (%d, %v), want (1, true)", sz, active)
 			}
@@ -374,20 +338,12 @@ func TestRunDaemonScanJob_DedupeAndPoolIsolationM1BD2(t *testing.T) {
 				return fmt.Errorf("maxActiveInspects = %d, want 3 from TOBITEN_SCANNER_WORKERS", got)
 			}
 			return nil
-		})
-		if err != nil {
-			t.Fatalf("runDaemon err = %v", err)
-		}
+		}, "TOBITEN_SCANNER_WORKERS=3")
 	})
 
 	t.Run("jobs.pool.scan=2 runs 2 SCAN jobs concurrently while TOBITEN_SCANNER_WORKERS=1 serializes inspections per scan", func(t *testing.T) {
-		db := testdb.NewMigrated(t)
-		putSetting(t, db, "jobs.pool.scan", "2")
-
-		dsPtr, workersPtr := captureDaemonAssembly(t)
-
-		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
-		defer cancel()
+		dt := newDaemonTest(t, 20*time.Second)
+		putSetting(t, dt.db, "jobs.pool.scan", "2")
 
 		root1 := filepath.Join(t.TempDir(), "lib-1")
 		root2 := filepath.Join(t.TempDir(), "lib-2")
@@ -397,9 +353,9 @@ func TestRunDaemonScanJob_DedupeAndPoolIsolationM1BD2(t *testing.T) {
 			writeTestFile(t, filepath.Join(r, "Series/v02.cbz"), buildTestCBZ(t, "S", fmt.Sprintf("V2-%d", idx), "2"))
 		}
 
-		lib1, _ := seedTestLibrary(ctx, t, db.Pool, "Concurrent Lib 1", root1)
-		lib2, _ := seedTestLibrary(ctx, t, db.Pool, "Concurrent Lib 2", root2)
-		lib3, _ := seedTestLibrary(ctx, t, db.Pool, "Concurrent Lib 3", root3)
+		lib1, _ := seedTestLibrary(dt.ctx, t, dt.db.Pool, "Concurrent Lib 1", root1)
+		lib2, _ := seedTestLibrary(dt.ctx, t, dt.db.Pool, "Concurrent Lib 2", root2)
+		lib3, _ := seedTestLibrary(dt.ctx, t, dt.db.Pool, "Concurrent Lib 3", root3)
 
 		var mu sync.Mutex
 		activePerRoot := make(map[string]int)
@@ -407,7 +363,7 @@ func TestRunDaemonScanJob_DedupeAndPoolIsolationM1BD2(t *testing.T) {
 		enteredRoots := make(chan string, 10)
 		releaseRoots := make(chan struct{})
 
-		newDaemonScanner = func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
+		stubDaemonScanner(t, func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
 			return scanner.NewScanner(postgres.NewTransactor(pool), scanner.Options{
 				Open: func(openCtx context.Context, rawPath []byte) (scanner.ReadAtCloser, error) {
 					p := string(rawPath)
@@ -440,23 +396,12 @@ func TestRunDaemonScanJob_DedupeAndPoolIsolationM1BD2(t *testing.T) {
 					return os.Open(p)
 				},
 			})
-		}
+		})
 
-		cfg, err := config.Load(nil, config.WithoutEnvFile(), config.WithEnviron([]string{
-			"TOBITEN_STORAGE_MODE=postgres",
-			"TOBITEN_DATABASE_URL=" + db.URL,
-			"TOBITEN_ADMIN_USER=alice",
-			"TOBITEN_ADMIN_PASS=initial-password",
-			"TOBITEN_SCANNER_WORKERS=1",
-		}))
-		if err != nil {
-			t.Fatalf("config.Load: %v", err)
-		}
-
-		jobRepo := postgres.NewJobRepository(db.Pool)
-		err = runDaemon(ctx, cfg, func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, _ *app.Services) error {
-			workers := *workersPtr
-			ds := *dsPtr
+		jobRepo := postgres.NewJobRepository(dt.db.Pool)
+		dt.serve(func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, _ *app.Services) error {
+			workers := *dt.workers
+			ds := *dt.ds
 			if sz, active := workers.runner.ActivePoolSize(domain.JobKindScan); !active || sz != 2 {
 				return fmt.Errorf("SCAN ActivePoolSize = (%d, %v), want (2, true)", sz, active)
 			}
@@ -490,8 +435,8 @@ func TestRunDaemonScanJob_DedupeAndPoolIsolationM1BD2(t *testing.T) {
 
 			// Give time to prove neither job opens a 2nd file concurrently (cap=1) and 3rd job stays QUEUED.
 			time.Sleep(150 * time.Millisecond)
-			runningCount := testdb.QueryVal[int](serveCtx, t, db, `SELECT COUNT(*) FROM jobs WHERE kind = 'SCAN' AND state = 'RUNNING'`)
-			queuedCount := testdb.QueryVal[int](serveCtx, t, db, `SELECT COUNT(*) FROM jobs WHERE kind = 'SCAN' AND state = 'QUEUED'`)
+			runningCount := testdb.QueryVal[int](serveCtx, t, dt.db, `SELECT COUNT(*) FROM jobs WHERE kind = 'SCAN' AND state = 'RUNNING'`)
+			queuedCount := testdb.QueryVal[int](serveCtx, t, dt.db, `SELECT COUNT(*) FROM jobs WHERE kind = 'SCAN' AND state = 'QUEUED'`)
 			if runningCount != 2 || queuedCount != 1 {
 				return fmt.Errorf("while pool=2 saturated: running=%d queued=%d, want 2 and 1", runningCount, queuedCount)
 			}
@@ -509,10 +454,7 @@ func TestRunDaemonScanJob_DedupeAndPoolIsolationM1BD2(t *testing.T) {
 				}
 			}
 			return nil
-		})
-		if err != nil {
-			t.Fatalf("runDaemon err = %v", err)
-		}
+		}, "TOBITEN_SCANNER_WORKERS=1")
 	})
 }
 
@@ -536,24 +478,12 @@ func (f *failNTimesTransactor) WithReadCommittedTx(ctx context.Context, fn func(
 }
 
 func TestRunDaemonScanJob_RetryBackoffMaxAttemptsAndUnknownLibrary(t *testing.T) {
-	originalNewScanner := newDaemonScanner
-	originalLogger := slog.Default()
-	t.Cleanup(func() {
-		newDaemonScanner = originalNewScanner
-		slog.SetDefault(originalLogger)
-	})
-
 	t.Run("unknown library fails permanently without retry and releases dedupe key", func(t *testing.T) {
-		db := testdb.NewMigrated(t)
+		dt := newDaemonTest(t, 15*time.Second)
+		jobRepo := postgres.NewJobRepository(dt.db.Pool)
 
-		dsPtr, _ := captureDaemonAssembly(t)
-
-		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
-		defer cancel()
-		jobRepo := postgres.NewJobRepository(db.Pool)
-
-		err := runDaemon(ctx, hostedConfig(t, db.URL), func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, _ *app.Services) error {
-			ds := *dsPtr
+		dt.serve(func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, _ *app.Services) error {
+			ds := *dt.ds
 			jobID, err := ds.triggerScan(serveCtx, "nonexistent-lib", scanner.TriggerScanOptions{MaxAttempts: 3})
 			if err != nil {
 				return err
@@ -562,7 +492,7 @@ func TestRunDaemonScanJob_RetryBackoffMaxAttemptsAndUnknownLibrary(t *testing.T)
 			if got.Attempts != 1 {
 				return fmt.Errorf("unknown library job attempts = %d, want 1 (no retry)", got.Attempts)
 			}
-			if failedEvents := testdb.QueryVal[int](serveCtx, t, db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1 AND kind = 'job.failed'`, jobID); failedEvents != 1 {
+			if failedEvents := testdb.QueryVal[int](serveCtx, t, dt.db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1 AND kind = 'job.failed'`, jobID); failedEvents != 1 {
 				return fmt.Errorf("job.failed count = %d, want 1", failedEvents)
 			}
 			retriggeredID, err := ds.triggerScan(serveCtx, "nonexistent-lib", scanner.TriggerScanOptions{MaxAttempts: 3})
@@ -575,36 +505,28 @@ func TestRunDaemonScanJob_RetryBackoffMaxAttemptsAndUnknownLibrary(t *testing.T)
 			waitDaemonJobState(serveCtx, t, jobRepo, retriggeredID, domain.JobStateFailed)
 			return nil
 		})
-		if err != nil {
-			t.Fatalf("runDaemon err = %v", err)
-		}
 	})
 
 	t.Run("handler error requeues with backoff and no job.failed then succeeds on retry", func(t *testing.T) {
-		db := testdb.NewMigrated(t)
-
-		dsPtr, _ := captureDaemonAssembly(t)
-
-		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
-		defer cancel()
+		dt := newDaemonTest(t, 20*time.Second)
 
 		rootDir := filepath.Join(t.TempDir(), "retry-root")
 		writeTestFile(t, filepath.Join(rootDir, "RetrySaga/v01.cbz"), buildTestCBZ(t, "RetrySaga", "One", "1"))
-		lib, root := seedTestLibrary(ctx, t, db.Pool, "Retry Lib", rootDir)
+		lib, root := seedTestLibrary(dt.ctx, t, dt.db.Pool, "Retry Lib", rootDir)
 
 		var failingTx *failNTimesTransactor
-		newDaemonScanner = func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
+		stubDaemonScanner(t, func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
 			failingTx = &failNTimesTransactor{
 				inner: postgres.NewTransactor(pool),
 				err:   errors.New("transient database blip"),
 			}
 			failingTx.failUntil.Store(1)
 			return scanner.NewScanner(failingTx, scanner.Options{})
-		}
+		})
 
-		jobRepo := postgres.NewJobRepository(db.Pool)
-		err := runDaemon(ctx, hostedConfig(t, db.URL), func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, _ *app.Services) error {
-			ds := *dsPtr
+		jobRepo := postgres.NewJobRepository(dt.db.Pool)
+		dt.serve(func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, _ *app.Services) error {
+			ds := *dt.ds
 			jobID, err := ds.triggerScan(serveCtx, lib.ID, scanner.TriggerScanOptions{MaxAttempts: 2})
 			if err != nil {
 				return err
@@ -628,7 +550,7 @@ func TestRunDaemonScanJob_RetryBackoffMaxAttemptsAndUnknownLibrary(t *testing.T)
 			if !requeued.RunAfter.After(requeued.UpdatedAt) {
 				return fmt.Errorf("expected backoff RunAfter > UpdatedAt, got run_after=%v updated_at=%v", requeued.RunAfter, requeued.UpdatedAt)
 			}
-			if failedDuringRetry := testdb.QueryVal[int](serveCtx, t, db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1 AND kind = 'job.failed'`, jobID); failedDuringRetry != 0 {
+			if failedDuringRetry := testdb.QueryVal[int](serveCtx, t, dt.db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1 AND kind = 'job.failed'`, jobID); failedDuringRetry != 0 {
 				return fmt.Errorf("job.failed appended on retryable attempt 1: count=%d", failedDuringRetry)
 			}
 
@@ -637,40 +559,32 @@ func TestRunDaemonScanJob_RetryBackoffMaxAttemptsAndUnknownLibrary(t *testing.T)
 			if gotSucc.Attempts != 2 {
 				return fmt.Errorf("succeeded Attempts = %d, want 2", gotSucc.Attempts)
 			}
-			if assetCount := testdb.QueryVal[int](serveCtx, t, db, `SELECT COUNT(*) FROM media_assets WHERE library_root_id = $1`, root.ID); assetCount != 1 {
+			if assetCount := testdb.QueryVal[int](serveCtx, t, dt.db, `SELECT COUNT(*) FROM media_assets WHERE library_root_id = $1`, root.ID); assetCount != 1 {
 				return fmt.Errorf("assetCount after retry = %d, want 1", assetCount)
 			}
 			return nil
 		})
-		if err != nil {
-			t.Fatalf("runDaemon err = %v", err)
-		}
 	})
 
 	t.Run("exhausting max_attempts ends FAILED with one job.failed event and releases dedupe key", func(t *testing.T) {
-		db := testdb.NewMigrated(t)
-
-		dsPtr, _ := captureDaemonAssembly(t)
-
-		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
-		defer cancel()
+		dt := newDaemonTest(t, 20*time.Second)
 
 		rootDir := filepath.Join(t.TempDir(), "exhaust-root")
 		writeTestFile(t, filepath.Join(rootDir, "Exhaust/v01.cbz"), buildTestCBZ(t, "Exhaust", "One", "1"))
-		lib, _ := seedTestLibrary(ctx, t, db.Pool, "Exhaust Lib", rootDir)
+		lib, _ := seedTestLibrary(dt.ctx, t, dt.db.Pool, "Exhaust Lib", rootDir)
 
-		newDaemonScanner = func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
+		stubDaemonScanner(t, func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
 			failingTx := &failNTimesTransactor{
 				inner: postgres.NewTransactor(pool),
 				err:   errors.New("persistent scan failure"),
 			}
 			failingTx.failUntil.Store(100)
 			return scanner.NewScanner(failingTx, scanner.Options{})
-		}
+		})
 
-		jobRepo := postgres.NewJobRepository(db.Pool)
-		err := runDaemon(ctx, hostedConfig(t, db.URL), func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, _ *app.Services) error {
-			ds := *dsPtr
+		jobRepo := postgres.NewJobRepository(dt.db.Pool)
+		dt.serve(func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, _ *app.Services) error {
+			ds := *dt.ds
 			jobID, err := ds.triggerScan(serveCtx, lib.ID, scanner.TriggerScanOptions{MaxAttempts: 2})
 			if err != nil {
 				return err
@@ -680,7 +594,7 @@ func TestRunDaemonScanJob_RetryBackoffMaxAttemptsAndUnknownLibrary(t *testing.T)
 			if gotFailed.Attempts != 2 || gotFailed.FinishedAt == nil {
 				return fmt.Errorf("exhausted job = %+v, want FAILED attempts=2 finished_at!=nil", gotFailed)
 			}
-			if failedEvents := testdb.QueryVal[int](serveCtx, t, db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1 AND kind = 'job.failed'`, jobID); failedEvents != 1 {
+			if failedEvents := testdb.QueryVal[int](serveCtx, t, dt.db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1 AND kind = 'job.failed'`, jobID); failedEvents != 1 {
 				return fmt.Errorf("job.failed count = %d, want 1", failedEvents)
 			}
 
@@ -694,29 +608,21 @@ func TestRunDaemonScanJob_RetryBackoffMaxAttemptsAndUnknownLibrary(t *testing.T)
 			}
 			return nil
 		})
-		if err != nil {
-			t.Fatalf("runDaemon err = %v", err)
-		}
 	})
 
 	t.Run("incomplete ONLINE walk retries with backoff then succeeds on recovery", func(t *testing.T) {
-		db := testdb.NewMigrated(t)
-
-		dsPtr, _ := captureDaemonAssembly(t)
-
-		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
-		defer cancel()
+		dt := newDaemonTest(t, 20*time.Second)
 
 		rootDir := filepath.Join(t.TempDir(), "incomplete-root")
 		blockedDir := filepath.Join(rootDir, "Blocked")
 		writeTestFile(t, filepath.Join(blockedDir, "v01.cbz"), buildTestCBZ(t, "BlockedSaga", "One", "1"))
 		writeTestFile(t, filepath.Join(rootDir, "Good/v02.cbz"), buildTestCBZ(t, "GoodSaga", "Two", "2"))
-		lib, root := seedTestLibrary(ctx, t, db.Pool, "Incomplete Daemon Lib", rootDir)
+		lib, root := seedTestLibrary(dt.ctx, t, dt.db.Pool, "Incomplete Daemon Lib", rootDir)
 
 		var blockRoot atomic.Bool
 		blockRoot.Store(true)
 		var rootReads atomic.Int32
-		newDaemonScanner = func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
+		stubDaemonScanner(t, func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
 			return scanner.NewScanner(postgres.NewTransactor(pool), scanner.Options{
 				ReadDir: func(rawDir []byte) ([]os.DirEntry, error) {
 					if blockRoot.Load() && string(rawDir) == rootDir && rootReads.Add(1) >= 2 {
@@ -725,11 +631,11 @@ func TestRunDaemonScanJob_RetryBackoffMaxAttemptsAndUnknownLibrary(t *testing.T)
 					return os.ReadDir(string(rawDir))
 				},
 			})
-		}
+		})
 
-		jobRepo := postgres.NewJobRepository(db.Pool)
-		err := runDaemon(ctx, hostedConfig(t, db.URL), func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, _ *app.Services) error {
-			ds := *dsPtr
+		jobRepo := postgres.NewJobRepository(dt.db.Pool)
+		dt.serve(func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, _ *app.Services) error {
+			ds := *dt.ds
 			jobID, err := ds.triggerScan(serveCtx, lib.ID, scanner.TriggerScanOptions{MaxAttempts: 2})
 			if err != nil {
 				return err
@@ -749,7 +655,7 @@ func TestRunDaemonScanJob_RetryBackoffMaxAttemptsAndUnknownLibrary(t *testing.T)
 				got, _ := jobRepo.GetJobByID(serveCtx, jobID)
 				return fmt.Errorf("expected incomplete ONLINE walk requeue after attempt 1, got %+v", got)
 			}
-			if assetCountBefore := testdb.QueryVal[int](serveCtx, t, db, `SELECT COUNT(*) FROM media_assets WHERE library_root_id = $1`, root.ID); assetCountBefore != 0 {
+			if assetCountBefore := testdb.QueryVal[int](serveCtx, t, dt.db, `SELECT COUNT(*) FROM media_assets WHERE library_root_id = $1`, root.ID); assetCountBefore != 0 {
 				return fmt.Errorf("assets after incomplete walk = %d, want 0", assetCountBefore)
 			}
 
@@ -758,30 +664,22 @@ func TestRunDaemonScanJob_RetryBackoffMaxAttemptsAndUnknownLibrary(t *testing.T)
 			if gotSucc.Attempts != 2 {
 				return fmt.Errorf("recovered walk Attempts = %d, want 2", gotSucc.Attempts)
 			}
-			if assetCountAfter := testdb.QueryVal[int](serveCtx, t, db, `SELECT COUNT(*) FROM media_assets WHERE library_root_id = $1`, root.ID); assetCountAfter != 2 {
+			if assetCountAfter := testdb.QueryVal[int](serveCtx, t, dt.db, `SELECT COUNT(*) FROM media_assets WHERE library_root_id = $1`, root.ID); assetCountAfter != 2 {
 				return fmt.Errorf("assets after recovered walk = %d, want 2", assetCountAfter)
 			}
 			return nil
 		})
-		if err != nil {
-			t.Fatalf("runDaemon err = %v", err)
-		}
 	})
 
 	t.Run("offline library stops cleanly without retrying", func(t *testing.T) {
-		db := testdb.NewMigrated(t)
-
-		dsPtr, _ := captureDaemonAssembly(t)
-
-		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
-		defer cancel()
+		dt := newDaemonTest(t, 15*time.Second)
 
 		missingRoot := filepath.Join(t.TempDir(), "unmounted-drive")
-		lib, _ := seedTestLibrary(ctx, t, db.Pool, "Offline Daemon Lib", missingRoot)
+		lib, _ := seedTestLibrary(dt.ctx, t, dt.db.Pool, "Offline Daemon Lib", missingRoot)
 
-		jobRepo := postgres.NewJobRepository(db.Pool)
-		err := runDaemon(ctx, hostedConfig(t, db.URL), func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, _ *app.Services) error {
-			ds := *dsPtr
+		jobRepo := postgres.NewJobRepository(dt.db.Pool)
+		dt.serve(func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, _ *app.Services) error {
+			ds := *dt.ds
 			jobID, err := ds.triggerScan(serveCtx, lib.ID, scanner.TriggerScanOptions{MaxAttempts: 3})
 			if err != nil {
 				return err
@@ -792,9 +690,6 @@ func TestRunDaemonScanJob_RetryBackoffMaxAttemptsAndUnknownLibrary(t *testing.T)
 			}
 			return nil
 		})
-		if err != nil {
-			t.Fatalf("runDaemon err = %v", err)
-		}
 	})
 }
 
@@ -861,19 +756,8 @@ func (r *daemonAssetCommitHookRepo) CreateAsset(ctx context.Context, asset *doma
 }
 
 func TestRunDaemonScanJob_CancelAtFileBoundary(t *testing.T) {
-	originalNewScanner := newDaemonScanner
-	originalLogger := slog.Default()
-	t.Cleanup(func() {
-		newDaemonScanner = originalNewScanner
-		slog.SetDefault(originalLogger)
-	})
-
 	t.Run("cancel mid-walk stops at next file boundary without missing marks or partial move/modify", func(t *testing.T) {
-		db := testdb.NewMigrated(t)
-		dsPtr, _ := captureDaemonAssembly(t)
-
-		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
-		defer cancel()
+		dt := newDaemonTest(t, 20*time.Second)
 
 		rootDir := filepath.Join(t.TempDir(), "cancel-walk-root")
 		existingPath := filepath.Join(rootDir, "Existing/v01.cbz")
@@ -890,7 +774,7 @@ func TestRunDaemonScanJob_CancelAtFileBoundary(t *testing.T) {
 		writeTestFile(t, oldMovePath, buildTestCBZ(t, "Move", "One", "1"))
 		writeTestFile(t, gonePath, buildTestCBZ(t, "Vanish", "One", "1"))
 
-		lib, root := seedTestLibrary(ctx, t, db.Pool, "Daemon Cancel Walk Lib", rootDir)
+		lib, root := seedTestLibrary(dt.ctx, t, dt.db.Pool, "Daemon Cancel Walk Lib", rootDir)
 
 		var blockActive atomic.Bool
 		enteredBlock := make(chan struct{}, 1)
@@ -898,7 +782,7 @@ func TestRunDaemonScanJob_CancelAtFileBoundary(t *testing.T) {
 		var openMu sync.Mutex
 		openedOnCancel := make(map[string]int)
 
-		newDaemonScanner = func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
+		stubDaemonScanner(t, func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
 			return scanner.NewScanner(postgres.NewTransactor(pool), scanner.Options{
 				Open: func(openCtx context.Context, rawPath []byte) (scanner.ReadAtCloser, error) {
 					p := string(rawPath)
@@ -921,22 +805,11 @@ func TestRunDaemonScanJob_CancelAtFileBoundary(t *testing.T) {
 					return os.Open(p)
 				},
 			})
-		}
+		})
 
-		cfg, err := config.Load(nil, config.WithoutEnvFile(), config.WithEnviron([]string{
-			"TOBITEN_STORAGE_MODE=postgres",
-			"TOBITEN_DATABASE_URL=" + db.URL,
-			"TOBITEN_ADMIN_USER=alice",
-			"TOBITEN_ADMIN_PASS=initial-password",
-			"TOBITEN_SCANNER_WORKERS=1",
-		}))
-		if err != nil {
-			t.Fatalf("config.Load: %v", err)
-		}
-
-		jobRepo := postgres.NewJobRepository(db.Pool)
-		err = runDaemon(ctx, cfg, func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, services *app.Services) error {
-			ds := *dsPtr
+		jobRepo := postgres.NewJobRepository(dt.db.Pool)
+		dt.serve(func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, services *app.Services) error {
+			ds := *dt.ds
 			baseID, err := ds.triggerScan(serveCtx, lib.ID, scanner.TriggerScanOptions{})
 			if err != nil {
 				return err
@@ -944,7 +817,7 @@ func TestRunDaemonScanJob_CancelAtFileBoundary(t *testing.T) {
 			waitDaemonJobState(serveCtx, t, jobRepo, baseID, domain.JobStateSucceeded)
 
 			var origModDigest string
-			if err := db.QueryRow(serveCtx, `
+			if err := dt.db.QueryRow(serveCtx, `
 				SELECT ad.value FROM asset_digests ad
 				JOIN media_assets ma ON ma.id = ad.asset_id
 				WHERE ma.library_root_id = $1 AND ma.rel_path_display = 'Modify/m01.cbz' AND ad.is_current
@@ -1005,20 +878,20 @@ func TestRunDaemonScanJob_CancelAtFileBoundary(t *testing.T) {
 			}
 
 			var assetCount, missingCount int
-			if err := db.QueryRow(serveCtx, `SELECT COUNT(*), COUNT(*) FILTER (WHERE missing_since IS NOT NULL) FROM media_assets WHERE library_root_id = $1`, root.ID).Scan(&assetCount, &missingCount); err != nil {
+			if err := dt.db.QueryRow(serveCtx, `SELECT COUNT(*), COUNT(*) FILTER (WHERE missing_since IS NOT NULL) FROM media_assets WHERE library_root_id = $1`, root.ID).Scan(&assetCount, &missingCount); err != nil {
 				return err
 			}
 			if assetCount != 4 || missingCount != 0 {
 				return fmt.Errorf("assets after cancel = (total=%d, missing=%d), want (4, 0)", assetCount, missingCount)
 			}
-			if movedOrModifiedCount := testdb.QueryVal[int](serveCtx, t, db, `SELECT COUNT(*) FROM domain_events WHERE kind IN ('asset.moved', 'asset.modified', 'asset.missing')`); movedOrModifiedCount != 0 {
+			if movedOrModifiedCount := testdb.QueryVal[int](serveCtx, t, dt.db, `SELECT COUNT(*) FROM domain_events WHERE kind IN ('asset.moved', 'asset.modified', 'asset.missing')`); movedOrModifiedCount != 0 {
 				return fmt.Errorf("partial-walk reconcile events = %d, want 0", movedOrModifiedCount)
 			}
-			if cancelEvents := testdb.QueryVal[int](serveCtx, t, db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1 AND kind = 'job.cancelled'`, cancelJobID); cancelEvents != 1 {
+			if cancelEvents := testdb.QueryVal[int](serveCtx, t, dt.db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1 AND kind = 'job.cancelled'`, cancelJobID); cancelEvents != 1 {
 				return fmt.Errorf("job.cancelled count = %d, want 1", cancelEvents)
 			}
 
-			curModDigest := testdb.QueryVal[string](serveCtx, t, db, `
+			curModDigest := testdb.QueryVal[string](serveCtx, t, dt.db, `
 				SELECT ad.value FROM asset_digests ad
 				JOIN media_assets ma ON ma.id = ad.asset_id
 				WHERE ma.library_root_id = $1 AND ma.rel_path_display = 'Modify/m01.cbz' AND ad.is_current
@@ -1026,7 +899,7 @@ func TestRunDaemonScanJob_CancelAtFileBoundary(t *testing.T) {
 			if curModDigest != origModDigest {
 				return fmt.Errorf("Modify/m01.cbz digest changed from %q to %q", origModDigest, curModDigest)
 			}
-			if !testdb.QueryVal[bool](serveCtx, t, db, `SELECT EXISTS (SELECT 1 FROM media_assets WHERE library_root_id = $1 AND rel_path_display = 'Move/old.cbz')`, root.ID) {
+			if !testdb.QueryVal[bool](serveCtx, t, dt.db, `SELECT EXISTS (SELECT 1 FROM media_assets WHERE library_root_id = $1 AND rel_path_display = 'Move/old.cbz')`, root.ID) {
 				return errors.New("Move/old.cbz was unexpectedly moved during cancelled partial walk")
 			}
 
@@ -1041,25 +914,18 @@ func TestRunDaemonScanJob_CancelAtFileBoundary(t *testing.T) {
 			}
 			waitDaemonJobState(serveCtx, t, jobRepo, followID, domain.JobStateSucceeded)
 			return nil
-		})
-		if err != nil {
-			t.Fatalf("runDaemon err = %v", err)
-		}
+		}, "TOBITEN_SCANNER_WORKERS=1")
 	})
 
 	t.Run("cancel during write phase keeps committed files intact and skips missing marks", func(t *testing.T) {
-		db := testdb.NewMigrated(t)
-		dsPtr, _ := captureDaemonAssembly(t)
-
-		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
-		defer cancel()
+		dt := newDaemonTest(t, 20*time.Second)
 
 		rootDir := filepath.Join(t.TempDir(), "cancel-write-root")
 		writeTestFile(t, filepath.Join(rootDir, "Existing/v01.cbz"), buildTestCBZ(t, "Existing", "One", "1"))
 		gonePath := filepath.Join(rootDir, "Vanish/gone.cbz")
 		writeTestFile(t, gonePath, buildTestCBZ(t, "Vanish", "One", "1"))
 
-		lib, root := seedTestLibrary(ctx, t, db.Pool, "Daemon Cancel Write Lib", rootDir)
+		lib, root := seedTestLibrary(dt.ctx, t, dt.db.Pool, "Daemon Cancel Write Lib", rootDir)
 
 		var targetJobID atomic.Value
 		var cancelAtCreate atomic.Int32
@@ -1069,7 +935,7 @@ func TestRunDaemonScanJob_CancelAtFileBoundary(t *testing.T) {
 			Permissions: []domain.Permission{domain.PermissionJobsReadAll, domain.PermissionJobsCancelAll},
 		}
 
-		newDaemonScanner = func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
+		stubDaemonScanner(t, func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
 			hookTx := &daemonAssetCommitHookTransactor{
 				inner: postgres.NewTransactor(pool),
 				onAfterCommit: func(txCtx context.Context, createCount int32) {
@@ -1087,12 +953,12 @@ func TestRunDaemonScanJob_CancelAtFileBoundary(t *testing.T) {
 				},
 			}
 			return scanner.NewScanner(hookTx, scanner.Options{})
-		}
+		})
 
-		jobRepo := postgres.NewJobRepository(db.Pool)
-		err := runDaemon(ctx, hostedConfig(t, db.URL), func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, services *app.Services) error {
+		jobRepo := postgres.NewJobRepository(dt.db.Pool)
+		dt.serve(func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, services *app.Services) error {
 			servicesRef.Store(services)
-			ds := *dsPtr
+			ds := *dt.ds
 
 			baseID, err := ds.triggerScan(serveCtx, lib.ID, scanner.TriggerScanOptions{})
 			if err != nil {
@@ -1117,33 +983,26 @@ func TestRunDaemonScanJob_CancelAtFileBoundary(t *testing.T) {
 			waitDaemonJobState(serveCtx, t, jobRepo, cancelID, domain.JobStateCancelled)
 
 			var total, missing int
-			if err := db.QueryRow(serveCtx, `SELECT COUNT(*), COUNT(*) FILTER (WHERE missing_since IS NOT NULL) FROM media_assets WHERE library_root_id = $1`, root.ID).Scan(&total, &missing); err != nil {
+			if err := dt.db.QueryRow(serveCtx, `SELECT COUNT(*), COUNT(*) FILTER (WHERE missing_since IS NOT NULL) FROM media_assets WHERE library_root_id = $1`, root.ID).Scan(&total, &missing); err != nil {
 				return err
 			}
 			if total != 3 || missing != 0 {
 				return fmt.Errorf("assets after write-phase cancel = (total=%d, missing=%d), want (3, 0)", total, missing)
 			}
-			if !testdb.QueryVal[bool](serveCtx, t, db, `SELECT EXISTS (SELECT 1 FROM media_assets WHERE library_root_id = $1 AND rel_path_display = 'New/a.cbz')`, root.ID) {
+			if !testdb.QueryVal[bool](serveCtx, t, dt.db, `SELECT EXISTS (SELECT 1 FROM media_assets WHERE library_root_id = $1 AND rel_path_display = 'New/a.cbz')`, root.ID) {
 				return errors.New("expected committed New/a.cbz to remain intact")
 			}
 			return nil
 		})
-		if err != nil {
-			t.Fatalf("runDaemon err = %v", err)
-		}
 	})
 
 	t.Run("cancel accepted during final write with no other work ends CANCELLED with committed asset and released dedupe key", func(t *testing.T) {
-		db := testdb.NewMigrated(t)
-		dsPtr, _ := captureDaemonAssembly(t)
-
-		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
-		defer cancel()
+		dt := newDaemonTest(t, 20*time.Second)
 
 		rootDir := filepath.Join(t.TempDir(), "cancel-final-write-root")
 		soloPath := filepath.Join(rootDir, "Solo/v01.cbz")
 		writeTestFile(t, soloPath, buildTestCBZ(t, "Solo", "One", "1"))
-		lib, root := seedTestLibrary(ctx, t, db.Pool, "Daemon Cancel Final Write Lib", rootDir)
+		lib, root := seedTestLibrary(dt.ctx, t, dt.db.Pool, "Daemon Cancel Final Write Lib", rootDir)
 
 		var targetJobID atomic.Value
 		var cancelIssued atomic.Bool
@@ -1153,7 +1012,7 @@ func TestRunDaemonScanJob_CancelAtFileBoundary(t *testing.T) {
 			Permissions: []domain.Permission{domain.PermissionJobsReadAll, domain.PermissionJobsCancelAll},
 		}
 
-		newDaemonScanner = func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
+		stubDaemonScanner(t, func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
 			hookTx := &daemonAssetCommitHookTransactor{
 				inner: postgres.NewTransactor(pool),
 				onAfterCommit: func(txCtx context.Context, createCount int32) {
@@ -1178,12 +1037,12 @@ func TestRunDaemonScanJob_CancelAtFileBoundary(t *testing.T) {
 				},
 			}
 			return scanner.NewScanner(hookTx, scanner.Options{})
-		}
+		})
 
-		jobRepo := postgres.NewJobRepository(db.Pool)
-		err := runDaemon(ctx, hostedConfig(t, db.URL), func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, services *app.Services) error {
+		jobRepo := postgres.NewJobRepository(dt.db.Pool)
+		dt.serve(func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, services *app.Services) error {
 			servicesRef.Store(services)
-			ds := *dsPtr
+			ds := *dt.ds
 
 			cancelID, err := ds.triggerScan(serveCtx, lib.ID, scanner.TriggerScanOptions{})
 			if err != nil {
@@ -1197,13 +1056,13 @@ func TestRunDaemonScanJob_CancelAtFileBoundary(t *testing.T) {
 			}
 
 			var total, missing int
-			if err := db.QueryRow(serveCtx, `SELECT COUNT(*), COUNT(*) FILTER (WHERE missing_since IS NOT NULL) FROM media_assets WHERE library_root_id = $1`, root.ID).Scan(&total, &missing); err != nil {
+			if err := dt.db.QueryRow(serveCtx, `SELECT COUNT(*), COUNT(*) FILTER (WHERE missing_since IS NOT NULL) FROM media_assets WHERE library_root_id = $1`, root.ID).Scan(&total, &missing); err != nil {
 				return err
 			}
 			if total != 1 || missing != 0 {
 				return fmt.Errorf("assets after final-write cancel = (total=%d, missing=%d), want (1, 0)", total, missing)
 			}
-			if cancelEvents := testdb.QueryVal[int](serveCtx, t, db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1 AND kind = 'job.cancelled'`, cancelID); cancelEvents != 1 {
+			if cancelEvents := testdb.QueryVal[int](serveCtx, t, dt.db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1 AND kind = 'job.cancelled'`, cancelID); cancelEvents != 1 {
 				return fmt.Errorf("job.cancelled count = %d, want 1", cancelEvents)
 			}
 
@@ -1217,23 +1076,11 @@ func TestRunDaemonScanJob_CancelAtFileBoundary(t *testing.T) {
 			waitDaemonJobState(serveCtx, t, jobRepo, followID, domain.JobStateSucceeded)
 			return nil
 		})
-		if err != nil {
-			t.Fatalf("runDaemon err = %v", err)
-		}
 	})
 }
 
 func TestRunDaemonScanJob_StopMidScanAndRestartRecovery(t *testing.T) {
-	originalNewScanner := newDaemonScanner
-	originalLogger := slog.Default()
-	t.Cleanup(func() {
-		newDaemonScanner = originalNewScanner
-		slog.SetDefault(originalLogger)
-	})
-
-	db := testdb.NewMigrated(t)
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	defer cancel()
+	dt := newDaemonTest(t, 30*time.Second)
 
 	rootDir := filepath.Join(t.TempDir(), "stop-restart-root")
 	existingPath := filepath.Join(rootDir, "Existing/v01.cbz")
@@ -1242,12 +1089,11 @@ func TestRunDaemonScanJob_StopMidScanAndRestartRecovery(t *testing.T) {
 	newCPath := filepath.Join(rootDir, "New/c.cbz")
 	writeTestFile(t, existingPath, buildTestCBZ(t, "Existing", "One", "1"))
 
-	lib, root := seedTestLibrary(ctx, t, db.Pool, "Daemon Stop Restart Lib", rootDir)
-	jobRepo := postgres.NewJobRepository(db.Pool)
+	lib, root := seedTestLibrary(dt.ctx, t, dt.db.Pool, "Daemon Stop Restart Lib", rootDir)
+	jobRepo := postgres.NewJobRepository(dt.db.Pool)
 
 	// Daemon 1: baseline scan commits Existing/v01.cbz, then second scan commits New/a.cbz
 	// and blocks before New/b.cbz so stopping the daemon leaves the SCAN job RUNNING.
-	dsPtr1, _ := captureDaemonAssembly(t)
 	var blockOnSecondCreate atomic.Int32
 	blockedBeforeNewB := make(chan struct{}, 1)
 	unblockCh := make(chan struct{})
@@ -1259,7 +1105,7 @@ func TestRunDaemonScanJob_StopMidScanAndRestartRecovery(t *testing.T) {
 		}
 	})
 
-	newDaemonScanner = func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
+	stubDaemonScanner(t, func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
 		var hookTx *daemonAssetCommitHookTransactor
 		hookTx = &daemonAssetCommitHookTransactor{
 			inner:            postgres.NewTransactor(pool),
@@ -1277,11 +1123,11 @@ func TestRunDaemonScanJob_StopMidScanAndRestartRecovery(t *testing.T) {
 			},
 		}
 		return scanner.NewScanner(hookTx, scanner.Options{})
-	}
+	})
 
 	var interruptedJobID string
-	err := runDaemon(ctx, hostedConfig(t, db.URL), func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, _ *app.Services) error {
-		ds := *dsPtr1
+	dt.serve(func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, _ *app.Services) error {
+		ds := *dt.ds
 		baseID, err := ds.triggerScan(serveCtx, lib.ID, scanner.TriggerScanOptions{})
 		if err != nil {
 			return err
@@ -1306,11 +1152,8 @@ func TestRunDaemonScanJob_StopMidScanAndRestartRecovery(t *testing.T) {
 		// Returning from serve cancels runDaemon's worker context and stops workers mid-scan.
 		return nil
 	})
-	if err != nil {
-		t.Fatalf("daemon 1 runDaemon err = %v", err)
-	}
 
-	midJob, err := jobRepo.GetJobByID(ctx, interruptedJobID)
+	midJob, err := jobRepo.GetJobByID(dt.ctx, interruptedJobID)
 	if err != nil {
 		t.Fatalf("GetJobByID mid-stop: %v", err)
 	}
@@ -1321,7 +1164,7 @@ func TestRunDaemonScanJob_StopMidScanAndRestartRecovery(t *testing.T) {
 	// Daemon 2: startup recovery requeues the RUNNING job and completes without re-opening committed unchanged files.
 	var openMu sync.Mutex
 	openedOnRestart := make(map[string]int)
-	newDaemonScanner = func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
+	stubDaemonScanner(t, func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
 		return scanner.NewScanner(postgres.NewTransactor(pool), scanner.Options{
 			Open: func(_ context.Context, rawPath []byte) (scanner.ReadAtCloser, error) {
 				p := string(rawPath)
@@ -1331,18 +1174,15 @@ func TestRunDaemonScanJob_StopMidScanAndRestartRecovery(t *testing.T) {
 				return os.Open(p)
 			},
 		})
-	}
+	})
 
-	err = runDaemon(ctx, hostedConfig(t, db.URL), func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, _ *app.Services) error {
+	dt.serve(func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, _ *app.Services) error {
 		got := waitDaemonJobState(serveCtx, t, jobRepo, interruptedJobID, domain.JobStateSucceeded)
 		if got.Attempts != 2 {
 			return fmt.Errorf("recovered job Attempts = %d, want 2", got.Attempts)
 		}
 		return nil
 	})
-	if err != nil {
-		t.Fatalf("daemon 2 runDaemon err = %v", err)
-	}
 
 	openMu.Lock()
 	existingOpens := openedOnRestart[existingPath]
@@ -1357,38 +1197,28 @@ func TestRunDaemonScanJob_StopMidScanAndRestartRecovery(t *testing.T) {
 	}
 
 	var totalAssets, missingAssets int
-	if err := db.QueryRow(ctx, `SELECT COUNT(*), COUNT(*) FILTER (WHERE missing_since IS NOT NULL) FROM media_assets WHERE library_root_id = $1`, root.ID).Scan(&totalAssets, &missingAssets); err != nil {
+	if err := dt.db.QueryRow(dt.ctx, `SELECT COUNT(*), COUNT(*) FILTER (WHERE missing_since IS NOT NULL) FROM media_assets WHERE library_root_id = $1`, root.ID).Scan(&totalAssets, &missingAssets); err != nil {
 		t.Fatalf("count media_assets: %v", err)
 	}
 	if totalAssets != 4 || missingAssets != 0 {
 		t.Fatalf("final media_assets = (total=%d, missing=%d), want (4, 0)", totalAssets, missingAssets)
 	}
-	if missingEvents := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM domain_events WHERE kind = 'asset.missing'`); missingEvents != 0 {
+	if missingEvents := testdb.QueryVal[int](dt.ctx, t, dt.db, `SELECT COUNT(*) FROM domain_events WHERE kind = 'asset.missing'`); missingEvents != 0 {
 		t.Fatalf("asset.missing count = %d, want 0", missingEvents)
 	}
 }
 
 func TestRunDaemonScanJob_StopOnFinalWriteRemainsRecoverable(t *testing.T) {
-	originalNewScanner := newDaemonScanner
-	originalLogger := slog.Default()
-	t.Cleanup(func() {
-		newDaemonScanner = originalNewScanner
-		slog.SetDefault(originalLogger)
-	})
-
-	db := testdb.NewMigrated(t)
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
-	defer cancel()
+	dt := newDaemonTest(t, 20*time.Second)
 
 	rootDir := filepath.Join(t.TempDir(), "stop-final-write-root")
 	soloPath := filepath.Join(rootDir, "Solo/v01.cbz")
 	writeTestFile(t, soloPath, buildTestCBZ(t, "Solo", "One", "1"))
-	lib, root := seedTestLibrary(ctx, t, db.Pool, "Daemon Stop Final Write Lib", rootDir)
-	jobRepo := postgres.NewJobRepository(db.Pool)
+	lib, root := seedTestLibrary(dt.ctx, t, dt.db.Pool, "Daemon Stop Final Write Lib", rootDir)
+	jobRepo := postgres.NewJobRepository(dt.db.Pool)
 
-	dsPtr1, _ := captureDaemonAssembly(t)
 	finalCommitted := make(chan struct{}, 1)
-	newDaemonScanner = func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
+	stubDaemonScanner(t, func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
 		hookTx := &daemonAssetCommitHookTransactor{
 			inner: postgres.NewTransactor(pool),
 			onAfterCommit: func(txCtx context.Context, createCount int32) {
@@ -1402,11 +1232,11 @@ func TestRunDaemonScanJob_StopOnFinalWriteRemainsRecoverable(t *testing.T) {
 			},
 		}
 		return scanner.NewScanner(hookTx, scanner.Options{})
-	}
+	})
 
 	var interruptedID string
-	if err := runDaemon(ctx, hostedConfig(t, db.URL), func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, _ *app.Services) error {
-		ds := *dsPtr1
+	dt.serve(func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, _ *app.Services) error {
+		ds := *dt.ds
 		var err error
 		interruptedID, err = ds.triggerScan(serveCtx, lib.ID, scanner.TriggerScanOptions{})
 		if err != nil {
@@ -1418,11 +1248,9 @@ func TestRunDaemonScanJob_StopOnFinalWriteRemainsRecoverable(t *testing.T) {
 			return errors.New("timed out waiting for final write commit")
 		}
 		return nil
-	}); err != nil {
-		t.Fatalf("daemon 1 runDaemon err = %v", err)
-	}
+	})
 
-	midJob, err := jobRepo.GetJobByID(ctx, interruptedID)
+	midJob, err := jobRepo.GetJobByID(dt.ctx, interruptedID)
 	if err != nil {
 		t.Fatalf("GetJobByID mid-stop: %v", err)
 	}
@@ -1432,7 +1260,7 @@ func TestRunDaemonScanJob_StopOnFinalWriteRemainsRecoverable(t *testing.T) {
 
 	var openMu sync.Mutex
 	openedOnRecover := make(map[string]int)
-	newDaemonScanner = func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
+	stubDaemonScanner(t, func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
 		return scanner.NewScanner(postgres.NewTransactor(pool), scanner.Options{
 			Open: func(_ context.Context, rawPath []byte) (scanner.ReadAtCloser, error) {
 				p := string(rawPath)
@@ -1442,17 +1270,15 @@ func TestRunDaemonScanJob_StopOnFinalWriteRemainsRecoverable(t *testing.T) {
 				return os.Open(p)
 			},
 		})
-	}
+	})
 
-	if err := runDaemon(ctx, hostedConfig(t, db.URL), func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, _ *app.Services) error {
+	dt.serve(func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, _ *app.Services) error {
 		got := waitDaemonJobState(serveCtx, t, jobRepo, interruptedID, domain.JobStateSucceeded)
 		if got.Attempts != 2 {
 			return fmt.Errorf("recovered job Attempts = %d, want 2", got.Attempts)
 		}
 		return nil
-	}); err != nil {
-		t.Fatalf("daemon 2 runDaemon err = %v", err)
-	}
+	})
 
 	openMu.Lock()
 	soloOpens := openedOnRecover[soloPath]
@@ -1461,7 +1287,7 @@ func TestRunDaemonScanJob_StopOnFinalWriteRemainsRecoverable(t *testing.T) {
 		t.Fatalf("Solo/v01.cbz re-opened %d times on recovery, want 0", soloOpens)
 	}
 	var total, missing int
-	if err := db.QueryRow(ctx, `SELECT COUNT(*), COUNT(*) FILTER (WHERE missing_since IS NOT NULL) FROM media_assets WHERE library_root_id = $1`, root.ID).Scan(&total, &missing); err != nil {
+	if err := dt.db.QueryRow(dt.ctx, `SELECT COUNT(*), COUNT(*) FILTER (WHERE missing_since IS NOT NULL) FROM media_assets WHERE library_root_id = $1`, root.ID).Scan(&total, &missing); err != nil {
 		t.Fatalf("count media_assets: %v", err)
 	}
 	if total != 1 || missing != 0 {
@@ -1479,14 +1305,9 @@ func TestScanKillRecoveryHelperProcess(t *testing.T) {
 		t.Fatal("missing TOBITEN_SCAN_KILL_DB_URL or TOBITEN_SCAN_KILL_LIB_ID")
 	}
 
-	originalNewScanner := newDaemonScanner
-	t.Cleanup(func() {
-		newDaemonScanner = originalNewScanner
-	})
-
 	readyOnce := sync.Once{}
 	unblock := make(chan struct{})
-	newDaemonScanner = func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
+	stubDaemonScanner(t, func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
 		var hookTx *daemonAssetCommitHookTransactor
 		hookTx = &daemonAssetCommitHookTransactor{
 			inner:            postgres.NewTransactor(pool),
@@ -1503,7 +1324,7 @@ func TestScanKillRecoveryHelperProcess(t *testing.T) {
 			},
 		}
 		return scanner.NewScanner(hookTx, scanner.Options{})
-	}
+	})
 
 	dsPtr, _ := captureDaemonAssembly(t)
 	ctx := context.Background()
@@ -1521,16 +1342,7 @@ func TestScanKillRecoveryHelperProcess(t *testing.T) {
 }
 
 func TestRunDaemonScanJob_ProcessKilledMidScanRecovers(t *testing.T) {
-	originalNewScanner := newDaemonScanner
-	originalLogger := slog.Default()
-	t.Cleanup(func() {
-		newDaemonScanner = originalNewScanner
-		slog.SetDefault(originalLogger)
-	})
-
-	db := testdb.NewMigrated(t)
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	defer cancel()
+	dt := newDaemonTest(t, 30*time.Second)
 
 	rootDir := filepath.Join(t.TempDir(), "kill-recover-root")
 	existingPath := filepath.Join(rootDir, "Existing/v01.cbz")
@@ -1539,22 +1351,19 @@ func TestRunDaemonScanJob_ProcessKilledMidScanRecovers(t *testing.T) {
 	newCPath := filepath.Join(rootDir, "New/c.cbz")
 	writeTestFile(t, existingPath, buildTestCBZ(t, "Existing", "One", "1"))
 
-	lib, root := seedTestLibrary(ctx, t, db.Pool, "Daemon Kill Recover Lib", rootDir)
-	jobRepo := postgres.NewJobRepository(db.Pool)
+	lib, root := seedTestLibrary(dt.ctx, t, dt.db.Pool, "Daemon Kill Recover Lib", rootDir)
+	jobRepo := postgres.NewJobRepository(dt.db.Pool)
 
 	// Daemon 1: baseline scan commits Existing/v01.cbz, then exits before launching crash subprocess.
-	dsPtr1, _ := captureDaemonAssembly(t)
-	if err := runDaemon(ctx, hostedConfig(t, db.URL), func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, _ *app.Services) error {
-		ds := *dsPtr1
+	dt.serve(func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, _ *app.Services) error {
+		ds := *dt.ds
 		baseID, err := ds.triggerScan(serveCtx, lib.ID, scanner.TriggerScanOptions{})
 		if err != nil {
 			return err
 		}
 		waitDaemonJobState(serveCtx, t, jobRepo, baseID, domain.JobStateSucceeded)
 		return nil
-	}); err != nil {
-		t.Fatalf("baseline runDaemon err = %v", err)
-	}
+	})
 
 	writeTestFile(t, newAPath, buildTestCBZ(t, "New", "A", "1"))
 	writeTestFile(t, newBPath, buildTestCBZ(t, "New", "B", "2"))
@@ -1567,9 +1376,9 @@ func TestRunDaemonScanJob_ProcessKilledMidScanRecovers(t *testing.T) {
 
 	crashCmd := exec.Command(exePath, "-test.run=^TestScanKillRecoveryHelperProcess$")
 	crashCmd.Env = append(os.Environ(),
-		"TOBITEN_TEST_DATABASE_URL="+db.URL,
+		"TOBITEN_TEST_DATABASE_URL="+dt.db.URL,
 		"TOBITEN_SCAN_KILL_HELPER=crash",
-		"TOBITEN_SCAN_KILL_DB_URL="+db.URL,
+		"TOBITEN_SCAN_KILL_DB_URL="+dt.db.URL,
 		"TOBITEN_SCAN_KILL_LIB_ID="+lib.ID,
 	)
 	stdout, err := crashCmd.StdoutPipe()
@@ -1617,7 +1426,7 @@ func TestRunDaemonScanJob_ProcessKilledMidScanRecovers(t *testing.T) {
 		t.Fatalf("timed out waiting for crash helper; stderr:\n%s", msg)
 	}
 
-	running, err := jobRepo.ListRunningJobs(ctx)
+	running, err := jobRepo.ListRunningJobs(dt.ctx)
 	if err != nil || len(running) != 1 {
 		t.Fatalf("running jobs before SIGKILL = (%d, %v), want 1", len(running), err)
 	}
@@ -1634,7 +1443,7 @@ func TestRunDaemonScanJob_ProcessKilledMidScanRecovers(t *testing.T) {
 	lockDeadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(lockDeadline) {
 		var locks int
-		if qErr := db.QueryRow(ctx, `SELECT COUNT(*) FROM pg_locks WHERE locktype = 'advisory'`).Scan(&locks); qErr == nil && locks == 0 {
+		if qErr := dt.db.QueryRow(dt.ctx, `SELECT COUNT(*) FROM pg_locks WHERE locktype = 'advisory'`).Scan(&locks); qErr == nil && locks == 0 {
 			break
 		}
 		time.Sleep(15 * time.Millisecond)
@@ -1643,7 +1452,7 @@ func TestRunDaemonScanJob_ProcessKilledMidScanRecovers(t *testing.T) {
 	// Recovery daemon: tracks opened files and verifies committed files are not re-opened.
 	var openMu sync.Mutex
 	openedOnRecover := make(map[string]int)
-	newDaemonScanner = func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
+	stubDaemonScanner(t, func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
 		return scanner.NewScanner(postgres.NewTransactor(pool), scanner.Options{
 			Open: func(_ context.Context, rawPath []byte) (scanner.ReadAtCloser, error) {
 				p := string(rawPath)
@@ -1653,17 +1462,15 @@ func TestRunDaemonScanJob_ProcessKilledMidScanRecovers(t *testing.T) {
 				return os.Open(p)
 			},
 		})
-	}
+	})
 
-	if err := runDaemon(ctx, hostedConfig(t, db.URL), func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, _ *app.Services) error {
+	dt.serve(func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, _ *app.Services) error {
 		got := waitDaemonJobState(serveCtx, t, jobRepo, killedJobID, domain.JobStateSucceeded)
 		if got.Attempts != 2 {
 			return fmt.Errorf("recovered killed job Attempts = %d, want 2", got.Attempts)
 		}
 		return nil
-	}); err != nil {
-		t.Fatalf("recovery runDaemon err = %v", err)
-	}
+	})
 
 	openMu.Lock()
 	existingOpens := openedOnRecover[existingPath]
@@ -1677,13 +1484,13 @@ func TestRunDaemonScanJob_ProcessKilledMidScanRecovers(t *testing.T) {
 	}
 
 	var totalAssets, missingAssets int
-	if err := db.QueryRow(ctx, `SELECT COUNT(*), COUNT(*) FILTER (WHERE missing_since IS NOT NULL) FROM media_assets WHERE library_root_id = $1`, root.ID).Scan(&totalAssets, &missingAssets); err != nil {
+	if err := dt.db.QueryRow(dt.ctx, `SELECT COUNT(*), COUNT(*) FILTER (WHERE missing_since IS NOT NULL) FROM media_assets WHERE library_root_id = $1`, root.ID).Scan(&totalAssets, &missingAssets); err != nil {
 		t.Fatalf("count media_assets: %v", err)
 	}
 	if totalAssets != 4 || missingAssets != 0 {
 		t.Fatalf("final media_assets = (total=%d, missing=%d), want (4, 0)", totalAssets, missingAssets)
 	}
-	if missingEvents := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM domain_events WHERE kind = 'asset.missing'`); missingEvents != 0 {
+	if missingEvents := testdb.QueryVal[int](dt.ctx, t, dt.db, `SELECT COUNT(*) FROM domain_events WHERE kind = 'asset.missing'`); missingEvents != 0 {
 		t.Fatalf("asset.missing count = %d, want 0", missingEvents)
 	}
 }
@@ -1700,16 +1507,7 @@ func (w *lockedWriter) Write(p []byte) (int, error) {
 }
 
 func TestRunDaemonScanJob_InterruptionsExhaustMaxAttemptsAndFreshTriggerCompletes(t *testing.T) {
-	originalNewScanner := newDaemonScanner
-	originalLogger := slog.Default()
-	t.Cleanup(func() {
-		newDaemonScanner = originalNewScanner
-		slog.SetDefault(originalLogger)
-	})
-
-	db := testdb.NewMigrated(t)
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	defer cancel()
+	dt := newDaemonTest(t, 30*time.Second)
 
 	rootDir := filepath.Join(t.TempDir(), "exhaust-restart-root")
 	existingPath := filepath.Join(rootDir, "Existing/v01.cbz")
@@ -1717,22 +1515,19 @@ func TestRunDaemonScanJob_InterruptionsExhaustMaxAttemptsAndFreshTriggerComplete
 	newBPath := filepath.Join(rootDir, "New/b.cbz")
 	writeTestFile(t, existingPath, buildTestCBZ(t, "Existing", "One", "1"))
 
-	lib, root := seedTestLibrary(ctx, t, db.Pool, "Daemon Exhaust Interruption Lib", rootDir)
-	jobRepo := postgres.NewJobRepository(db.Pool)
+	lib, root := seedTestLibrary(dt.ctx, t, dt.db.Pool, "Daemon Exhaust Interruption Lib", rootDir)
+	jobRepo := postgres.NewJobRepository(dt.db.Pool)
 
 	// Baseline scan commits Existing/v01.cbz.
-	dsPtrBase, _ := captureDaemonAssembly(t)
-	if err := runDaemon(ctx, hostedConfig(t, db.URL), func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, _ *app.Services) error {
-		ds := *dsPtrBase
+	dt.serve(func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, _ *app.Services) error {
+		ds := *dt.ds
 		baseID, err := ds.triggerScan(serveCtx, lib.ID, scanner.TriggerScanOptions{})
 		if err != nil {
 			return err
 		}
 		waitDaemonJobState(serveCtx, t, jobRepo, baseID, domain.JobStateSucceeded)
 		return nil
-	}); err != nil {
-		t.Fatalf("baseline runDaemon err = %v", err)
-	}
+	})
 
 	writeTestFile(t, newAPath, buildTestCBZ(t, "New", "A", "1"))
 	writeTestFile(t, newBPath, buildTestCBZ(t, "New", "B", "2"))
@@ -1744,7 +1539,7 @@ func TestRunDaemonScanJob_InterruptionsExhaustMaxAttemptsAndFreshTriggerComplete
 		interrupted := make(chan struct{}, 1)
 		unblock := make(chan struct{})
 		if attempt == 1 {
-			newDaemonScanner = func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
+			stubDaemonScanner(t, func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
 				var hookTx *daemonAssetCommitHookTransactor
 				hookTx = &daemonAssetCommitHookTransactor{
 					inner:            postgres.NewTransactor(pool),
@@ -1762,9 +1557,9 @@ func TestRunDaemonScanJob_InterruptionsExhaustMaxAttemptsAndFreshTriggerComplete
 					},
 				}
 				return scanner.NewScanner(hookTx, scanner.Options{})
-			}
+			})
 		} else {
-			newDaemonScanner = func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
+			stubDaemonScanner(t, func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
 				return scanner.NewScanner(postgres.NewTransactor(pool), scanner.Options{
 					Open: func(openCtx context.Context, rawPath []byte) (scanner.ReadAtCloser, error) {
 						if string(rawPath) == newBPath {
@@ -1778,13 +1573,12 @@ func TestRunDaemonScanJob_InterruptionsExhaustMaxAttemptsAndFreshTriggerComplete
 						return os.Open(string(rawPath))
 					},
 				})
-			}
+			})
 		}
 
-		dsPtr, _ := captureDaemonAssembly(t)
-		err := runDaemon(ctx, hostedConfig(t, db.URL), func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, _ *app.Services) error {
+		dt.serve(func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, _ *app.Services) error {
 			if attempt == 1 {
-				ds := *dsPtr
+				ds := *dt.ds
 				var tErr error
 				exhaustedJobID, tErr = ds.triggerScan(serveCtx, lib.ID, scanner.TriggerScanOptions{})
 				if tErr != nil {
@@ -1799,11 +1593,8 @@ func TestRunDaemonScanJob_InterruptionsExhaustMaxAttemptsAndFreshTriggerComplete
 			return nil
 		})
 		close(unblock)
-		if err != nil {
-			t.Fatalf("attempt %d runDaemon err = %v", attempt, err)
-		}
 
-		got, err := jobRepo.GetJobByID(ctx, exhaustedJobID)
+		got, err := jobRepo.GetJobByID(dt.ctx, exhaustedJobID)
 		if err != nil {
 			t.Fatalf("GetJobByID after attempt %d: %v", attempt, err)
 		}
@@ -1816,7 +1607,7 @@ func TestRunDaemonScanJob_InterruptionsExhaustMaxAttemptsAndFreshTriggerComplete
 	// releases dedupe key, and a fresh trigger completes the scan without re-opening committed files.
 	var openMu sync.Mutex
 	openedOnFresh := make(map[string]int)
-	newDaemonScanner = func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
+	stubDaemonScanner(t, func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
 		return scanner.NewScanner(postgres.NewTransactor(pool), scanner.Options{
 			Open: func(_ context.Context, rawPath []byte) (scanner.ReadAtCloser, error) {
 				p := string(rawPath)
@@ -1826,11 +1617,10 @@ func TestRunDaemonScanJob_InterruptionsExhaustMaxAttemptsAndFreshTriggerComplete
 				return os.Open(p)
 			},
 		})
-	}
+	})
 
-	dsPtrFinal, _ := captureDaemonAssembly(t)
-	if err := runDaemon(ctx, hostedConfig(t, db.URL), func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, _ *app.Services) error {
-		ds := *dsPtrFinal
+	dt.serve(func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, _ *app.Services) error {
+		ds := *dt.ds
 		failedJob, err := jobRepo.GetJobByID(serveCtx, exhaustedJobID)
 		if err != nil {
 			return err
@@ -1838,13 +1628,13 @@ func TestRunDaemonScanJob_InterruptionsExhaustMaxAttemptsAndFreshTriggerComplete
 		if failedJob.State != domain.JobStateFailed || failedJob.Attempts != scanner.DefaultScanMaxAttempts || failedJob.FinishedAt == nil {
 			return fmt.Errorf("recovered exhausted job = %+v, want FAILED attempts=%d finished_at!=nil", failedJob, scanner.DefaultScanMaxAttempts)
 		}
-		if failedEvents := testdb.QueryVal[int](serveCtx, t, db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1 AND kind = 'job.failed'`, exhaustedJobID); failedEvents != 1 {
+		if failedEvents := testdb.QueryVal[int](serveCtx, t, dt.db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1 AND kind = 'job.failed'`, exhaustedJobID); failedEvents != 1 {
 			return fmt.Errorf("job.failed count = %d, want 1", failedEvents)
 		}
 
 		// Verify consistent pre-fresh catalogue (Existing + New/a.cbz intact, no missing marks).
 		var preTotal, preMissing int
-		if err := db.QueryRow(serveCtx, `SELECT COUNT(*), COUNT(*) FILTER (WHERE missing_since IS NOT NULL) FROM media_assets WHERE library_root_id = $1`, root.ID).Scan(&preTotal, &preMissing); err != nil {
+		if err := dt.db.QueryRow(serveCtx, `SELECT COUNT(*), COUNT(*) FILTER (WHERE missing_since IS NOT NULL) FROM media_assets WHERE library_root_id = $1`, root.ID).Scan(&preTotal, &preMissing); err != nil {
 			return err
 		}
 		if preTotal != 2 || preMissing != 0 {
@@ -1863,9 +1653,7 @@ func TestRunDaemonScanJob_InterruptionsExhaustMaxAttemptsAndFreshTriggerComplete
 			return fmt.Errorf("fresh job Attempts = %d, want 1", gotSucc.Attempts)
 		}
 		return nil
-	}); err != nil {
-		t.Fatalf("final runDaemon err = %v", err)
-	}
+	})
 
 	openMu.Lock()
 	existingOpens := openedOnFresh[existingPath]
@@ -1877,29 +1665,19 @@ func TestRunDaemonScanJob_InterruptionsExhaustMaxAttemptsAndFreshTriggerComplete
 	}
 
 	var totalAssets, missingAssets int
-	if err := db.QueryRow(ctx, `SELECT COUNT(*), COUNT(*) FILTER (WHERE missing_since IS NOT NULL) FROM media_assets WHERE library_root_id = $1`, root.ID).Scan(&totalAssets, &missingAssets); err != nil {
+	if err := dt.db.QueryRow(dt.ctx, `SELECT COUNT(*), COUNT(*) FILTER (WHERE missing_since IS NOT NULL) FROM media_assets WHERE library_root_id = $1`, root.ID).Scan(&totalAssets, &missingAssets); err != nil {
 		t.Fatalf("count final media_assets: %v", err)
 	}
 	if totalAssets != 3 || missingAssets != 0 {
 		t.Fatalf("final media_assets = (total=%d, missing=%d), want (3, 0)", totalAssets, missingAssets)
 	}
-	if missingEvents := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM domain_events WHERE kind = 'asset.missing'`); missingEvents != 0 {
+	if missingEvents := testdb.QueryVal[int](dt.ctx, t, dt.db, `SELECT COUNT(*) FROM domain_events WHERE kind = 'asset.missing'`); missingEvents != 0 {
 		t.Fatalf("asset.missing count = %d, want 0", missingEvents)
 	}
 }
 
 func TestDaemonScanTriggerJobsAndSSEEndToEnd(t *testing.T) {
-	originalNewScanner := newDaemonScanner
-	originalLogger := slog.Default()
-	t.Cleanup(func() {
-		newDaemonScanner = originalNewScanner
-		slog.SetDefault(originalLogger)
-	})
-
-	db := testdb.NewMigrated(t)
-
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	defer cancel()
+	dt := newDaemonTest(t, 30*time.Second)
 
 	// Seed 3 libraries on disk:
 	// - lib1: 2 CBZs, used for active-scan dedupe + creator/jobs:read_all SSE + finish + post-finish re-trigger
@@ -1924,9 +1702,9 @@ func TestDaemonScanTriggerJobsAndSSEEndToEnd(t *testing.T) {
 	writeTestFile(t, lib2File3, buildTestCBZ(t, "CancelSaga", "Three", "3"))
 	writeTestFile(t, lib3File1, buildTestCBZ(t, "Other", "One", "1"))
 
-	lib1, _ := seedTestLibrary(ctx, t, db.Pool, "E2E Scan Lib 1", root1)
-	lib2, _ := seedTestLibrary(ctx, t, db.Pool, "E2E Scan Lib 2", root2)
-	lib3, _ := seedTestLibrary(ctx, t, db.Pool, "E2E Scan Lib 3", root3)
+	lib1, _ := seedTestLibrary(dt.ctx, t, dt.db.Pool, "E2E Scan Lib 1", root1)
+	lib2, _ := seedTestLibrary(dt.ctx, t, dt.db.Pool, "E2E Scan Lib 2", root2)
+	lib3, _ := seedTestLibrary(dt.ctx, t, dt.db.Pool, "E2E Scan Lib 3", root3)
 
 	// Gate hooks so we deterministically hold lib1's first scan RUNNING during dedupe/snapshot checks
 	// and hold lib2's first scan RUNNING on 02.cbz during cancel checks without racing fast disk I/O.
@@ -1941,7 +1719,7 @@ func TestDaemonScanTriggerJobsAndSSEEndToEnd(t *testing.T) {
 	releaseLib2 := make(chan struct{})
 	var lib2File3Opened atomic.Bool
 
-	newDaemonScanner = func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
+	stubDaemonScanner(t, func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
 		return scanner.NewScanner(postgres.NewTransactor(pool), scanner.Options{
 			Open: func(openCtx context.Context, rawPath []byte) (scanner.ReadAtCloser, error) {
 				p := string(rawPath)
@@ -1973,26 +1751,12 @@ func TestDaemonScanTriggerJobsAndSSEEndToEnd(t *testing.T) {
 				return os.Open(p)
 			},
 		})
-	}
+	})
 
-	cfg, err := config.Load(nil, config.WithoutEnvFile(), config.WithEnviron([]string{
-		"TOBITEN_STORAGE_MODE=postgres",
-		"TOBITEN_DATABASE_URL=" + db.URL,
-		"TOBITEN_ADMIN_USER=sysadmin",
-		"TOBITEN_ADMIN_PASS=admin-secret-123",
-		"TOBITEN_BASE_URL=http://localhost:8080/comics",
-		"TOBITEN_LOG_FORMAT=json",
-		"TOBITEN_SCANNER_WORKERS=1",
-	}))
-	if err != nil {
-		t.Fatalf("config.Load: %v", err)
-	}
+	userRepo := postgres.NewUserRepository(dt.db.Pool)
 
-	dsPtr, _ := captureDaemonAssembly(t)
-	userRepo := postgres.NewUserRepository(db.Pool)
-
-	err = runDaemon(ctx, cfg, func(serveCtx context.Context, cfg *config.Config, logger *slog.Logger, services *app.Services) error {
-		ds := *dsPtr
+	dt.serve(func(serveCtx context.Context, cfg *config.Config, logger *slog.Logger, services *app.Services) error {
+		ds := *dt.ds
 		reg := BuildRegistryWithServices(cfg, services)
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
@@ -2030,14 +1794,14 @@ func TestDaemonScanTriggerJobsAndSSEEndToEnd(t *testing.T) {
 			roleLibAdminNoJobsAllID = "019318a0-0000-7000-8000-000000000201"
 			roleJobsReadAllOnlyID   = "019318a0-0000-7000-8000-000000000202"
 		)
-		if _, err := db.Exec(serveCtx, `
+		if _, err := dt.db.Exec(serveCtx, `
 			INSERT INTO roles (id, name, built_in, requires_allow_labels) VALUES
 				($1, 'Library Admin No ReadAll', FALSE, FALSE),
 				($2, 'Jobs ReadAll Only', FALSE, FALSE)
 		`, roleLibAdminNoJobsAllID, roleJobsReadAllOnlyID); err != nil {
 			return err
 		}
-		if _, err := db.Exec(serveCtx, `
+		if _, err := dt.db.Exec(serveCtx, `
 			INSERT INTO role_permissions (role_id, permission) VALUES
 				($1, 'library:read'), ($1, 'library:admin'), ($1, 'jobs:cancel_own'),
 				($2, 'library:read'), ($2, 'jobs:read_all')
@@ -2140,7 +1904,7 @@ func TestDaemonScanTriggerJobsAndSSEEndToEnd(t *testing.T) {
 		if code404 != http.StatusNotFound {
 			return fmt.Errorf("unknown library POST /scan = %d, want 404", code404)
 		}
-		if preJobs := testdb.QueryVal[int](serveCtx, t, db, `SELECT COUNT(*) FROM jobs`); preJobs != 0 {
+		if preJobs := testdb.QueryVal[int](serveCtx, t, dt.db, `SELECT COUNT(*) FROM jobs`); preJobs != 0 {
 			return fmt.Errorf("expected 0 jobs after denied/404 requests, got %d", preJobs)
 		}
 
@@ -2394,10 +2158,13 @@ func TestDaemonScanTriggerJobsAndSSEEndToEnd(t *testing.T) {
 		var otherResp middleware.JobAcceptedResponse
 		mustUnmarshal(t, otherBody, &otherResp)
 		return otherTracker.collectFinishedWithProgress(otherResp.JobID)
-	})
-	if err != nil {
-		t.Fatalf("runDaemon err = %v", err)
-	}
+	},
+		"TOBITEN_ADMIN_USER=sysadmin",
+		"TOBITEN_ADMIN_PASS=admin-secret-123",
+		"TOBITEN_BASE_URL=http://localhost:8080/comics",
+		"TOBITEN_LOG_FORMAT=json",
+		"TOBITEN_SCANNER_WORKERS=1",
+	)
 }
 
 type scanSSETracker struct {

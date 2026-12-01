@@ -56,17 +56,11 @@ func seedAdminUserForRelocateTest(ctx context.Context, t *testing.T, pool *pgxpo
 
 func TestRunDaemonRelocateRoot_ProductionWiringExclusionAndPostRelocateScan(t *testing.T) {
 	originalNewRelocator := newDaemonRelocator
-	originalLogger := slog.Default()
 	t.Cleanup(func() {
 		newDaemonRelocator = originalNewRelocator
-		slog.SetDefault(originalLogger)
 	})
 
-	db := testdb.NewMigrated(t)
-	dsPtr, workersPtr := captureDaemonAssembly(t)
-
-	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
-	defer cancel()
+	dt := newDaemonTest(t, 25*time.Second)
 
 	base := t.TempDir()
 	canonBase, err := paths.CanonicalPath(base)
@@ -82,9 +76,9 @@ func TestRunDaemonRelocateRoot_ProductionWiringExclusionAndPostRelocateScan(t *t
 	writeTestFile(t, filepath.Join(newRootA, "RelocDaemon/v01.cbz"), cbzA)
 	writeTestFile(t, filepath.Join(rootB, "OtherDaemon/v01.cbz"), cbzB)
 
-	libA, rootA := seedTestLibrary(ctx, t, db.Pool, "Daemon Reloc A", oldRootA)
-	libB, _ := seedTestLibrary(ctx, t, db.Pool, "Daemon Reloc B", rootB)
-	admin := seedAdminUserForRelocateTest(ctx, t, db.Pool)
+	libA, rootA := seedTestLibrary(dt.ctx, t, dt.db.Pool, "Daemon Reloc A", oldRootA)
+	libB, _ := seedTestLibrary(dt.ctx, t, dt.db.Pool, "Daemon Reloc B", rootB)
+	admin := seedAdminUserForRelocateTest(dt.ctx, t, dt.db.Pool)
 
 	// Hold RELOCATE_ROOT mid-verification briefly to test live RUNNING exclusion via production services.
 	enteredVerify := make(chan struct{}, 1)
@@ -106,10 +100,10 @@ func TestRunDaemonRelocateRoot_ProductionWiringExclusionAndPostRelocateScan(t *t
 		})
 	}
 
-	jobRepo := postgres.NewJobRepository(db.Pool)
-	err = runDaemon(ctx, hostedConfig(t, db.URL), func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, appSvcs *app.Services) error {
-		workers := *workersPtr
-		ds := *dsPtr
+	jobRepo := postgres.NewJobRepository(dt.db.Pool)
+	dt.serve(func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, appSvcs *app.Services) error {
+		workers := *dt.workers
+		ds := *dt.ds
 		if sz, active := workers.runner.ActivePoolSize(domain.JobKindRelocateRoot); !active || sz != jobs.DefaultWorkerPoolSize {
 			return fmt.Errorf("RELOCATE_ROOT ActivePoolSize = (%d, %v), want (%d, true)", sz, active, jobs.DefaultWorkerPoolSize)
 		}
@@ -122,10 +116,10 @@ func TestRunDaemonRelocateRoot_ProductionWiringExclusionAndPostRelocateScan(t *t
 		waitDaemonJobState(serveCtx, t, jobRepo, initScanID, domain.JobStateSucceeded)
 
 		var volID, assetID string
-		if err := db.QueryRow(serveCtx, `SELECT id, volume_id FROM media_assets WHERE library_root_id = $1`, rootA.ID).Scan(&assetID, &volID); err != nil {
+		if err := dt.db.QueryRow(serveCtx, `SELECT id, volume_id FROM media_assets WHERE library_root_id = $1`, rootA.ID).Scan(&assetID, &volID); err != nil {
 			return err
 		}
-		if _, err := db.Exec(serveCtx, `
+		if _, err := dt.db.Exec(serveCtx, `
 			INSERT INTO reading_progress (user_id, volume_id, locator, total_progression, source, completed)
 			VALUES ($1, $2, '{"type":"page","page":3}'::jsonb, 0.5, 'KOMGA', false)
 		`, admin.User.ID, volID); err != nil {
@@ -169,17 +163,17 @@ func TestRunDaemonRelocateRoot_ProductionWiringExclusionAndPostRelocateScan(t *t
 		waitDaemonJobState(serveCtx, t, jobRepo, relocJobID, domain.JobStateSucceeded)
 
 		// Verify root updated on same row, asset & reading_progress preserved, and post-relocate scan succeeds.
-		gotRoot, err := postgres.NewLibraryRepository(db.Pool).GetLibraryRootByID(serveCtx, rootA.ID)
+		gotRoot, err := postgres.NewLibraryRepository(dt.db.Pool).GetLibraryRootByID(serveCtx, rootA.ID)
 		if err != nil {
 			return err
 		}
 		if !bytes.Equal(gotRoot.Path.Bytes, []byte(newRootA)) {
 			return fmt.Errorf("relocated path = %q, want %q", gotRoot.Path.Bytes, newRootA)
 		}
-		if postScanAssetID := testdb.QueryVal[string](serveCtx, t, db, `SELECT id FROM media_assets WHERE library_root_id = $1`, rootA.ID); postScanAssetID != assetID {
+		if postScanAssetID := testdb.QueryVal[string](serveCtx, t, dt.db, `SELECT id FROM media_assets WHERE library_root_id = $1`, rootA.ID); postScanAssetID != assetID {
 			return fmt.Errorf("asset ID changed across relocate: %q != %q", postScanAssetID, assetID)
 		}
-		if prog := testdb.QueryVal[float64](serveCtx, t, db, `SELECT total_progression FROM reading_progress WHERE user_id = $1 AND volume_id = $2`, admin.User.ID, volID); prog < 0.49 || prog > 0.51 {
+		if prog := testdb.QueryVal[float64](serveCtx, t, dt.db, `SELECT total_progression FROM reading_progress WHERE user_id = $1 AND volume_id = $2`, admin.User.ID, volID); prog < 0.49 || prog > 0.51 {
 			return fmt.Errorf("reading_progress = %v, want 0.5", prog)
 		}
 
@@ -190,9 +184,6 @@ func TestRunDaemonRelocateRoot_ProductionWiringExclusionAndPostRelocateScan(t *t
 		waitDaemonJobState(serveCtx, t, jobRepo, postScanID, domain.JobStateSucceeded)
 		return nil
 	})
-	if err != nil {
-		t.Fatalf("runDaemon err = %v", err)
-	}
 }
 
 func TestRelocateKillRecoveryHelperProcess(t *testing.T) {
@@ -406,19 +397,11 @@ func TestRunDaemonRelocateRoot_SIGKILLBothSidesRecovery(t *testing.T) {
 
 func TestRunDaemonRelocateRoot_HTTPAuthVisibilityAndConflict(t *testing.T) {
 	originalNewRelocator := newDaemonRelocator
-	originalNewScanner := newDaemonScanner
-	originalLogger := slog.Default()
 	t.Cleanup(func() {
 		newDaemonRelocator = originalNewRelocator
-		newDaemonScanner = originalNewScanner
-		slog.SetDefault(originalLogger)
 	})
 
-	db := testdb.NewMigrated(t)
-	dsPtr, _ := captureDaemonAssembly(t)
-
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	defer cancel()
+	dt := newDaemonTest(t, 30*time.Second)
 
 	base := t.TempDir()
 	canonBase, err := paths.CanonicalPath(base)
@@ -437,8 +420,8 @@ func TestRunDaemonRelocateRoot_HTTPAuthVisibilityAndConflict(t *testing.T) {
 	writeTestFile(t, scanPauseFile, cbzB)
 	writeTestFile(t, filepath.Join(newRootB, "ScanConflict/v01.cbz"), cbzB)
 
-	libA, rootA := seedTestLibrary(ctx, t, db.Pool, "HTTP Reloc A", oldRootA)
-	libB, rootBRec := seedTestLibrary(ctx, t, db.Pool, "HTTP Reloc B", rootB)
+	libA, rootA := seedTestLibrary(dt.ctx, t, dt.db.Pool, "HTTP Reloc A", oldRootA)
+	libB, rootBRec := seedTestLibrary(dt.ctx, t, dt.db.Pool, "HTTP Reloc B", rootB)
 
 	// Hold RELOCATE_ROOT mid-verification when armed so HTTP concurrency/visibility assertions run deterministically.
 	var pauseRelocate atomic.Bool
@@ -468,7 +451,7 @@ func TestRunDaemonRelocateRoot_HTTPAuthVisibilityAndConflict(t *testing.T) {
 	var pauseScan atomic.Bool
 	scanEntered := make(chan struct{}, 4)
 	releaseScan := make(chan struct{})
-	newDaemonScanner = func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
+	stubDaemonScanner(t, func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
 		return scanner.NewScanner(postgres.NewTransactor(pool), scanner.Options{
 			Open: func(openCtx context.Context, rawPath []byte) (scanner.ReadAtCloser, error) {
 				p := string(rawPath)
@@ -486,26 +469,13 @@ func TestRunDaemonRelocateRoot_HTTPAuthVisibilityAndConflict(t *testing.T) {
 				return os.Open(p)
 			},
 		})
-	}
+	})
 
-	cfg, err := config.Load(nil, config.WithoutEnvFile(), config.WithEnviron([]string{
-		"TOBITEN_STORAGE_MODE=postgres",
-		"TOBITEN_DATABASE_URL=" + db.URL,
-		"TOBITEN_ADMIN_USER=relocsysadmin",
-		"TOBITEN_ADMIN_PASS=admin-secret-123",
-		"TOBITEN_BASE_URL=http://localhost:8080/comics",
-		"TOBITEN_LOG_FORMAT=json",
-		"TOBITEN_SCANNER_WORKERS=1",
-	}))
-	if err != nil {
-		t.Fatalf("config.Load: %v", err)
-	}
+	userRepo := postgres.NewUserRepository(dt.db.Pool)
+	jobRepo := postgres.NewJobRepository(dt.db.Pool)
 
-	userRepo := postgres.NewUserRepository(db.Pool)
-	jobRepo := postgres.NewJobRepository(db.Pool)
-
-	err = runDaemon(ctx, cfg, func(serveCtx context.Context, cfg *config.Config, logger *slog.Logger, services *app.Services) error {
-		ds := *dsPtr
+	dt.serve(func(serveCtx context.Context, cfg *config.Config, logger *slog.Logger, services *app.Services) error {
+		ds := *dt.ds
 		reg := BuildRegistryWithServices(cfg, services)
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
@@ -543,14 +513,14 @@ func TestRunDaemonRelocateRoot_HTTPAuthVisibilityAndConflict(t *testing.T) {
 			roleLibAdminNoJobsAllID = "019318a0-0000-7000-8000-000000000301"
 			roleJobsReadAllOnlyID   = "019318a0-0000-7000-8000-000000000302"
 		)
-		if _, err := db.Exec(serveCtx, `
+		if _, err := dt.db.Exec(serveCtx, `
 			INSERT INTO roles (id, name, built_in, requires_allow_labels) VALUES
 				($1, 'Reloc Admin No ReadAll', FALSE, FALSE),
 				($2, 'Reloc Auditor ReadAll', FALSE, FALSE)
 		`, roleLibAdminNoJobsAllID, roleJobsReadAllOnlyID); err != nil {
 			return err
 		}
-		if _, err := db.Exec(serveCtx, `
+		if _, err := dt.db.Exec(serveCtx, `
 			INSERT INTO role_permissions (role_id, permission) VALUES
 				($1, 'library:read'), ($1, 'library:admin'), ($1, 'jobs:cancel_own'),
 				($2, 'library:read'), ($2, 'jobs:read_all')
@@ -658,7 +628,7 @@ func TestRunDaemonRelocateRoot_HTTPAuthVisibilityAndConflict(t *testing.T) {
 		if codeOverlap != http.StatusConflict {
 			return fmt.Errorf("overlapping target POST /relocate = %d, want 409", codeOverlap)
 		}
-		if preJobs := testdb.QueryVal[int](serveCtx, t, db, `SELECT COUNT(*) FROM jobs`); preJobs != 0 {
+		if preJobs := testdb.QueryVal[int](serveCtx, t, dt.db, `SELECT COUNT(*) FROM jobs`); preJobs != 0 {
 			return fmt.Errorf("expected 0 jobs after denied/404/overlap requests, got %d", preJobs)
 		}
 
@@ -674,10 +644,10 @@ func TestRunDaemonRelocateRoot_HTTPAuthVisibilityAndConflict(t *testing.T) {
 		waitDaemonJobState(serveCtx, t, jobRepo, initScanResp.JobID, domain.JobStateSucceeded)
 
 		var volID, assetID string
-		if err := db.QueryRow(serveCtx, `SELECT id, volume_id FROM media_assets WHERE library_root_id = $1`, rootA.ID).Scan(&assetID, &volID); err != nil {
+		if err := dt.db.QueryRow(serveCtx, `SELECT id, volume_id FROM media_assets WHERE library_root_id = $1`, rootA.ID).Scan(&assetID, &volID); err != nil {
 			return err
 		}
-		if _, err := db.Exec(serveCtx, `
+		if _, err := dt.db.Exec(serveCtx, `
 			INSERT INTO reading_progress (user_id, volume_id, locator, total_progression, source, completed)
 			VALUES ($1, $2, '{"type":"page","page":2}'::jsonb, 0.4, 'KOMGA', false)
 		`, reader.ID, volID); err != nil {
@@ -757,17 +727,17 @@ func TestRunDaemonRelocateRoot_HTTPAuthVisibilityAndConflict(t *testing.T) {
 		close(releaseReloc)
 		waitDaemonJobState(serveCtx, t, jobRepo, relocJobID, domain.JobStateSucceeded)
 
-		gotRootA, err := postgres.NewLibraryRepository(db.Pool).GetLibraryRootByID(serveCtx, rootA.ID)
+		gotRootA, err := postgres.NewLibraryRepository(dt.db.Pool).GetLibraryRootByID(serveCtx, rootA.ID)
 		if err != nil {
 			return err
 		}
 		if !bytes.Equal(gotRootA.Path.Bytes, []byte(newRootA)) {
 			return fmt.Errorf("relocated rootA path = %q, want %q", gotRootA.Path.Bytes, newRootA)
 		}
-		if postAssetID := testdb.QueryVal[string](serveCtx, t, db, `SELECT id FROM media_assets WHERE library_root_id = $1`, rootA.ID); postAssetID != assetID {
+		if postAssetID := testdb.QueryVal[string](serveCtx, t, dt.db, `SELECT id FROM media_assets WHERE library_root_id = $1`, rootA.ID); postAssetID != assetID {
 			return fmt.Errorf("asset ID changed across relocate: %q != %q", postAssetID, assetID)
 		}
-		if prog := testdb.QueryVal[float64](serveCtx, t, db, `SELECT total_progression FROM reading_progress WHERE user_id = $1 AND volume_id = $2`, reader.ID, volID); prog < 0.39 || prog > 0.41 {
+		if prog := testdb.QueryVal[float64](serveCtx, t, dt.db, `SELECT total_progression FROM reading_progress WHERE user_id = $1 AND volume_id = $2`, reader.ID, volID); prog < 0.39 || prog > 0.41 {
 			return fmt.Errorf("reading_progress = %v, want 0.4", prog)
 		}
 
@@ -836,8 +806,11 @@ func TestRunDaemonRelocateRoot_HTTPAuthVisibilityAndConflict(t *testing.T) {
 		}
 
 		return nil
-	})
-	if err != nil {
-		t.Fatalf("runDaemon err = %v", err)
-	}
+	},
+		"TOBITEN_ADMIN_USER=relocsysadmin",
+		"TOBITEN_ADMIN_PASS=admin-secret-123",
+		"TOBITEN_BASE_URL=http://localhost:8080/comics",
+		"TOBITEN_LOG_FORMAT=json",
+		"TOBITEN_SCANNER_WORKERS=1",
+	)
 }

@@ -31,16 +31,68 @@ import (
 
 func TestMain(m *testing.M) { os.Exit(testdb.Run(m)) }
 
-func hostedConfig(t *testing.T, databaseURL string) *config.Config {
+func hostedConfig(t *testing.T, databaseURL string, extraEnv ...string) *config.Config {
 	t.Helper()
-	cfg, err := config.Load(nil, config.WithoutEnvFile(), config.WithEnviron([]string{
+	env := append([]string{
 		"TOBITEN_STORAGE_MODE=postgres", "TOBITEN_DATABASE_URL=" + databaseURL,
 		"TOBITEN_ADMIN_USER=alice", "TOBITEN_ADMIN_PASS=initial-password",
-	}))
+	}, extraEnv...)
+	cfg, err := config.Load(nil, config.WithoutEnvFile(), config.WithEnviron(env))
 	if err != nil {
 		t.Fatal(err)
 	}
 	return cfg
+}
+
+type daemonTest struct {
+	t       *testing.T
+	db      *testdb.TestDB
+	ctx     context.Context
+	ds      **daemonServices
+	workers **daemonWorkers
+}
+
+func newDaemonTest(t *testing.T, timeout time.Duration) *daemonTest {
+	t.Helper()
+	originalLogger := slog.Default()
+	t.Cleanup(func() { slog.SetDefault(originalLogger) })
+
+	db := testdb.NewMigrated(t)
+	ds, workers := captureDaemonAssembly(t)
+
+	ctx := t.Context()
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		t.Cleanup(cancel)
+	}
+
+	return &daemonTest{
+		t:       t,
+		db:      db,
+		ctx:     ctx,
+		ds:      ds,
+		workers: workers,
+	}
+}
+
+func (d *daemonTest) serve(fn func(context.Context, *config.Config, *slog.Logger, *app.Services) error, extraEnv ...string) {
+	d.t.Helper()
+	if err := d.serveErr(fn, extraEnv...); err != nil {
+		d.t.Fatalf("runDaemon err = %v", err)
+	}
+}
+
+func (d *daemonTest) serveErr(fn func(context.Context, *config.Config, *slog.Logger, *app.Services) error, extraEnv ...string) error {
+	d.t.Helper()
+	return runDaemon(d.ctx, hostedConfig(d.t, d.db.URL, extraEnv...), fn)
+}
+
+func stubDaemonScanner(t *testing.T, fn func(*pgxpool.Pool, *config.Config) (*scanner.Scanner, error)) {
+	t.Helper()
+	original := newDaemonScanner
+	t.Cleanup(func() { newDaemonScanner = original })
+	newDaemonScanner = fn
 }
 
 func putSetting(t *testing.T, db *testdb.TestDB, key, value string) {
@@ -141,17 +193,15 @@ func TestDaemonEnvironmentAdminProvisioning(t *testing.T) {
 }
 
 func TestStartupSettingsBeforeProvisioningAndServing(t *testing.T) {
-	db := testdb.NewMigrated(t)
-	putSetting(t, db, "server.base_url", "https://books.example.test/sub")
-	putSetting(t, db, "log.level", "debug")
-	putSetting(t, db, "log.format", "text")
+	dt := newDaemonTest(t, 0)
+	putSetting(t, dt.db, "server.base_url", "https://books.example.test/sub")
+	putSetting(t, dt.db, "log.level", "debug")
+	putSetting(t, dt.db, "log.format", "text")
 	// Secret rows are not applied, including a corrupted value that would fail config validation.
-	if _, err := db.Exec(t.Context(), "INSERT INTO system_settings(key,value,is_secret) VALUES ('server.port','\"secret-ciphertext\"',true)"); err != nil {
+	if _, err := dt.db.Exec(t.Context(), "INSERT INTO system_settings(key,value,is_secret) VALUES ('server.port','\"secret-ciphertext\"',true)"); err != nil {
 		t.Fatal(err)
 	}
-	original := slog.Default()
-	t.Cleanup(func() { slog.SetDefault(original) })
-	err := runDaemon(t.Context(), hostedConfig(t, db.URL), func(ctx context.Context, cfg *config.Config, logger *slog.Logger, _ *app.Services) error {
+	dt.serve(func(ctx context.Context, cfg *config.Config, logger *slog.Logger, _ *app.Services) error {
 		if cfg.BaseURL != "https://books.example.test/sub" || !logger.Enabled(ctx, slog.LevelDebug) || cfg.LogFormat != "text" {
 			t.Error("stored settings not resolved before serving/logging")
 		}
@@ -160,31 +210,28 @@ func TestStartupSettingsBeforeProvisioningAndServing(t *testing.T) {
 		}
 		return nil
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
 }
 
 func TestStartupIdentityConflictNoAdminAndCleanup(t *testing.T) {
-	db := testdb.NewMigrated(t)
-	putSetting(t, db, "storage.data_dir", t.TempDir())
+	dt := newDaemonTest(t, 0)
+	putSetting(t, dt.db, "storage.data_dir", t.TempDir())
 	called := false
-	err := runDaemon(t.Context(), hostedConfig(t, db.URL), func(context.Context, *config.Config, *slog.Logger, *app.Services) error { called = true; return nil })
+	err := dt.serveErr(func(context.Context, *config.Config, *slog.Logger, *app.Services) error { called = true; return nil })
 	if err == nil || !strings.Contains(err.Error(), "restart") {
 		t.Fatalf("expected actionable conflict: %v", err)
 	}
 	if called {
 		t.Fatal("served on conflict")
 	}
-	count, err := postgres.NewUserRepository(db.Pool).CountUsers(t.Context())
+	count, err := postgres.NewUserRepository(dt.db.Pool).CountUsers(t.Context())
 	if err != nil || count != 0 {
 		t.Fatalf("users=%d err=%v", count, err)
 	}
 	// Failed startup must release its lifetime session lock and application connections.
-	if _, err := db.Exec(t.Context(), "DELETE FROM system_settings"); err != nil {
+	if _, err := dt.db.Exec(t.Context(), "DELETE FROM system_settings"); err != nil {
 		t.Fatal(err)
 	}
-	d, err := openDaemonStorage(t.Context(), hostedConfig(t, db.URL))
+	d, err := openDaemonStorage(t.Context(), hostedConfig(t, dt.db.URL))
 	if err != nil {
 		t.Fatalf("restart after conflict: %v", err)
 	}
@@ -375,14 +422,7 @@ func TestLocalStartupConflictCleansUp(t *testing.T) {
 }
 
 func TestDaemonReservedCoversPathAndRelocatorWiring(t *testing.T) {
-	db := testdb.NewMigrated(t)
-	dsPtr, _ := captureDaemonAssembly(t)
-
-	originalLogger := slog.Default()
-	t.Cleanup(func() { slog.SetDefault(originalLogger) })
-
-	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
-	defer cancel()
+	dt := newDaemonTest(t, 25*time.Second)
 
 	base := t.TempDir()
 	canonBase, err := paths.CanonicalPath(base)
@@ -423,20 +463,20 @@ func TestDaemonReservedCoversPathAndRelocatorWiring(t *testing.T) {
 	writeTestFile(t, filepath.Join(oldRoot, "ReservedDaemon/v01.cbz"), cbzBytes)
 	writeTestFile(t, filepath.Join(disk1Covers, "ReservedDaemon/v01.cbz"), cbzBytes)
 
-	lib, root := seedTestLibrary(ctx, t, db.Pool, "Daemon Reserved Lib", oldRoot)
-	sc, err := scanner.NewScanner(postgres.NewTransactor(db.Pool), scanner.Options{})
+	lib, root := seedTestLibrary(dt.ctx, t, dt.db.Pool, "Daemon Reserved Lib", oldRoot)
+	sc, err := scanner.NewScanner(postgres.NewTransactor(dt.db.Pool), scanner.Options{})
 	if err != nil {
 		t.Fatalf("NewScanner: %v", err)
 	}
-	if res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{}); err != nil || !res.Complete || res.IndexedCount != 1 {
+	if res, err := sc.ScanLibrary(dt.ctx, lib.ID, scanner.ScanOptions{}); err != nil || !res.Complete || res.IndexedCount != 1 {
 		t.Fatalf("seed ScanLibrary = (%+v, %v)", res, err)
 	}
 
 	// Enqueue a RELOCATE_ROOT job directly targeting disk1Covers before daemon startup,
 	// simulating a queued job carried across a storage configuration change or upgrade.
-	jobRepo := postgres.NewJobRepository(db.Pool)
+	jobRepo := postgres.NewJobRepository(dt.db.Pool)
 	jobSvc := jobs.NewService(jobRepo, jobs.ServiceOptions{})
-	queuedRelocID, err := seedDaemonRelocateJob(ctx, jobSvc, lib.ID, root.ID, []byte(disk1Covers))
+	queuedRelocID, err := seedDaemonRelocateJob(dt.ctx, jobSvc, lib.ID, root.ID, []byte(disk1Covers))
 	if err != nil {
 		t.Fatalf("seedDaemonRelocateJob: %v", err)
 	}
@@ -456,26 +496,13 @@ func TestDaemonReservedCoversPathAndRelocatorWiring(t *testing.T) {
 		return origStartJobs(jobsCtx, cancelCause, pool, c, appServices)
 	}
 
-	cfg, err := config.Load(nil, config.WithoutEnvFile(), config.WithEnviron([]string{
-		"TOBITEN_STORAGE_MODE=postgres",
-		"TOBITEN_DATABASE_URL=" + db.URL,
-		"TOBITEN_ADMIN_USER=alice",
-		"TOBITEN_ADMIN_PASS=initial-password",
-		"TOBITEN_DATA_DIR=" + dataDir,
-		"TOBITEN_COVERS_DIR=" + rawCovers,
-		"TOBITEN_CACHE_DIR=" + cacheDir,
-	}))
-	if err != nil {
-		t.Fatalf("config.Load: %v", err)
-	}
-
 	admin := &domain.Principal{
 		User:        domain.User{ID: "", Username: "sys"},
 		Permissions: []domain.Permission{domain.PermissionLibraryAdmin},
 	}
 
-	err = runDaemon(ctx, cfg, func(serveCtx context.Context, liveCfg *config.Config, _ *slog.Logger, appSvcs *app.Services) error {
-		ds := *dsPtr
+	dt.serve(func(serveCtx context.Context, liveCfg *config.Config, _ *slog.Logger, appSvcs *app.Services) error {
+		ds := *dt.ds
 		if ds.coverCache == nil {
 			return errors.New("cover cache was not initialized")
 		}
@@ -508,7 +535,7 @@ func TestDaemonReservedCoversPathAndRelocatorWiring(t *testing.T) {
 		if gotJob.LastError == nil || !strings.Contains(*gotJob.LastError, roots.ErrPathOverlap.Error()) {
 			return errors.New("queued relocation failed without ErrPathOverlap")
 		}
-		gotRoot, err := postgres.NewLibraryRepository(db.Pool).GetLibraryRootByID(serveCtx, root.ID)
+		gotRoot, err := postgres.NewLibraryRepository(dt.db.Pool).GetLibraryRootByID(serveCtx, root.ID)
 		if err != nil {
 			return err
 		}
@@ -559,21 +586,15 @@ func TestDaemonReservedCoversPathAndRelocatorWiring(t *testing.T) {
 			return err
 		}
 		return nil
-	})
-	if err != nil {
-		t.Fatalf("runDaemon err = %v", err)
-	}
+	},
+		"TOBITEN_DATA_DIR="+dataDir,
+		"TOBITEN_COVERS_DIR="+rawCovers,
+		"TOBITEN_CACHE_DIR="+cacheDir,
+	)
 }
 
 func TestDaemonStartupRelocatorSurvivesAliasResolutionFailure(t *testing.T) {
-	db := testdb.NewMigrated(t)
-	dsPtr, _ := captureDaemonAssembly(t)
-
-	originalLogger := slog.Default()
-	t.Cleanup(func() { slog.SetDefault(originalLogger) })
-
-	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
-	defer cancel()
+	dt := newDaemonTest(t, 25*time.Second)
 
 	base := t.TempDir()
 	canonBase, err := paths.CanonicalPath(base)
@@ -600,18 +621,18 @@ func TestDaemonStartupRelocatorSurvivesAliasResolutionFailure(t *testing.T) {
 	writeTestFile(t, filepath.Join(oldRoot, "LoopDaemon/v01.cbz"), cbzBytes)
 	writeTestFile(t, filepath.Join(disk1Covers, "LoopDaemon/v01.cbz"), cbzBytes)
 
-	lib, root := seedTestLibrary(ctx, t, db.Pool, "Daemon Loop Lib", oldRoot)
-	sc, err := scanner.NewScanner(postgres.NewTransactor(db.Pool), scanner.Options{})
+	lib, root := seedTestLibrary(dt.ctx, t, dt.db.Pool, "Daemon Loop Lib", oldRoot)
+	sc, err := scanner.NewScanner(postgres.NewTransactor(dt.db.Pool), scanner.Options{})
 	if err != nil {
 		t.Fatalf("NewScanner: %v", err)
 	}
-	if res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{}); err != nil || !res.Complete || res.IndexedCount != 1 {
+	if res, err := sc.ScanLibrary(dt.ctx, lib.ID, scanner.ScanOptions{}); err != nil || !res.Complete || res.IndexedCount != 1 {
 		t.Fatalf("seed ScanLibrary = (%+v, %v)", res, err)
 	}
 
-	jobRepo := postgres.NewJobRepository(db.Pool)
+	jobRepo := postgres.NewJobRepository(dt.db.Pool)
 	jobSvc := jobs.NewService(jobRepo, jobs.ServiceOptions{})
-	queuedRelocID, err := seedDaemonRelocateJob(ctx, jobSvc, lib.ID, root.ID, []byte(disk1Covers))
+	queuedRelocID, err := seedDaemonRelocateJob(dt.ctx, jobSvc, lib.ID, root.ID, []byte(disk1Covers))
 	if err != nil {
 		t.Fatalf("seedDaemonRelocateJob: %v", err)
 	}
@@ -631,26 +652,13 @@ func TestDaemonStartupRelocatorSurvivesAliasResolutionFailure(t *testing.T) {
 		return origStartJobs(jobsCtx, cancelCause, pool, c, appServices)
 	}
 
-	cfg, err := config.Load(nil, config.WithoutEnvFile(), config.WithEnviron([]string{
-		"TOBITEN_STORAGE_MODE=postgres",
-		"TOBITEN_DATABASE_URL=" + db.URL,
-		"TOBITEN_ADMIN_USER=alice",
-		"TOBITEN_ADMIN_PASS=initial-password",
-		"TOBITEN_DATA_DIR=" + dataDir,
-		"TOBITEN_COVERS_DIR=" + coversAlias,
-		"TOBITEN_CACHE_DIR=" + cacheDir,
-	}))
-	if err != nil {
-		t.Fatalf("config.Load: %v", err)
-	}
-
 	admin := &domain.Principal{
 		User:        domain.User{ID: "", Username: "sys"},
 		Permissions: []domain.Permission{domain.PermissionLibraryAdmin},
 	}
 
-	err = runDaemon(ctx, cfg, func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, appSvcs *app.Services) error {
-		ds := *dsPtr
+	dt.serve(func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, appSvcs *app.Services) error {
+		ds := *dt.ds
 		if ds.coverCache == nil {
 			return errors.New("cover cache was not initialized")
 		}
@@ -669,7 +677,7 @@ func TestDaemonStartupRelocatorSurvivesAliasResolutionFailure(t *testing.T) {
 		if gotJob.LastError == nil || !strings.Contains(*gotJob.LastError, roots.ErrPathOverlap.Error()) {
 			return errors.New("queued relocation failed without ErrPathOverlap")
 		}
-		gotRoot, err := postgres.NewLibraryRepository(db.Pool).GetLibraryRootByID(serveCtx, root.ID)
+		gotRoot, err := postgres.NewLibraryRepository(dt.db.Pool).GetLibraryRootByID(serveCtx, root.ID)
 		if err != nil {
 			return err
 		}
@@ -683,8 +691,9 @@ func TestDaemonStartupRelocatorSurvivesAliasResolutionFailure(t *testing.T) {
 			return errors.New("AddRoot did not reject captured covers directory")
 		}
 		return nil
-	})
-	if err != nil {
-		t.Fatalf("runDaemon err = %v", err)
-	}
+	},
+		"TOBITEN_DATA_DIR="+dataDir,
+		"TOBITEN_COVERS_DIR="+coversAlias,
+		"TOBITEN_CACHE_DIR="+cacheDir,
+	)
 }

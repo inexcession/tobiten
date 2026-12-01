@@ -29,33 +29,28 @@ import (
 )
 
 func TestRunDaemon_WatchersStartAfterRecoveryAndStopBeforeStorageCleanup(t *testing.T) {
-	db := testdb.NewMigrated(t)
+	dt := newDaemonTest(t, 20*time.Second)
 
 	originalRegistryBuilder := buildDaemonRegistry
 	originalNewWatcher := newDaemonWatcher
 	originalStartWatchers := startDaemonWatchers
 	originalStopWatchers := stopDaemonWatchers
-	originalLogger := slog.Default()
 	t.Cleanup(func() {
 		buildDaemonRegistry = originalRegistryBuilder
 		newDaemonWatcher = originalNewWatcher
 		startDaemonWatchers = originalStartWatchers
 		stopDaemonWatchers = originalStopWatchers
-		slog.SetDefault(originalLogger)
 	})
-
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
-	defer cancel()
 
 	rootDir1 := filepath.Join(t.TempDir(), "slow-nas-1")
 	rootDir2 := filepath.Join(t.TempDir(), "slow-nas-2")
 	writeTestFile(t, filepath.Join(rootDir1, "Vol01.cbz"), buildTestCBZ(t, "Slow", "One", "1"))
 	writeTestFile(t, filepath.Join(rootDir2, "Vol02.cbz"), buildTestCBZ(t, "Slow", "Two", "2"))
-	seedTestLibrary(ctx, t, db.Pool, "Slow NAS Library 1", rootDir1)
-	seedTestLibrary(ctx, t, db.Pool, "Slow NAS Library 2", rootDir2)
+	seedTestLibrary(dt.ctx, t, dt.db.Pool, "Slow NAS Library 1", rootDir1)
+	seedTestLibrary(dt.ctx, t, dt.db.Pool, "Slow NAS Library 2", rootDir2)
 
 	// Seed an interrupted RUNNING SCAN job so runner.Recover must reconcile it before watchers start.
-	jobRepo := postgres.NewJobRepository(db.Pool)
+	jobRepo := postgres.NewJobRepository(dt.db.Pool)
 	t0 := time.Date(2026, 11, 23, 12, 0, 0, 0, time.UTC)
 	seeded := &domain.Job{
 		Kind:        domain.JobKindScan,
@@ -64,10 +59,10 @@ func TestRunDaemon_WatchersStartAfterRecoveryAndStopBeforeStorageCleanup(t *test
 		CreatedAt:   t0,
 		RunAfter:    t0,
 	}
-	if _, err := jobRepo.Enqueue(ctx, seeded); err != nil {
+	if _, err := jobRepo.Enqueue(dt.ctx, seeded); err != nil {
 		t.Fatalf("Enqueue seeded job: %v", err)
 	}
-	if _, err := jobRepo.ClaimNext(ctx, domain.JobKindScan, t0.Add(time.Second)); err != nil {
+	if _, err := jobRepo.ClaimNext(dt.ctx, domain.JobKindScan, t0.Add(time.Second)); err != nil {
 		t.Fatalf("ClaimNext seeded job: %v", err)
 	}
 
@@ -129,7 +124,7 @@ func TestRunDaemon_WatchersStartAfterRecoveryAndStopBeforeStorageCleanup(t *test
 					close(probeEntered)
 					select {
 					case <-releaseProbe:
-					case <-ctx.Done():
+					case <-dt.ctx.Done():
 					}
 				})
 				return mount.FilesystemInfo{Type: "nfs", IsNetwork: true}, nil
@@ -159,7 +154,7 @@ func TestRunDaemon_WatchersStartAfterRecoveryAndStopBeforeStorageCleanup(t *test
 		} else if err := dbPool.Ping(context.Background()); err != nil {
 			t.Errorf("storage pool already closed before watcher stop: %v", err)
 		}
-		if pids := queryDaemonLockPIDs(t, db); len(pids) != 1 {
+		if pids := queryDaemonLockPIDs(t, dt.db); len(pids) != 1 {
 			t.Errorf("expected daemon advisory lock held during watcher stop, got pids=%v", pids)
 		}
 		// Start watcher shutdown while the first mount probe is still blocked, verify Stop
@@ -195,13 +190,13 @@ func TestRunDaemon_WatchersStartAfterRecoveryAndStopBeforeStorageCleanup(t *test
 				t.Errorf("storage pool closed before watcher join finished: %v", err)
 			}
 		}
-		if pids := queryDaemonLockPIDs(t, db); len(pids) != 1 {
+		if pids := queryDaemonLockPIDs(t, dt.db); len(pids) != 1 {
 			t.Errorf("expected daemon advisory lock still held right after watcher stop, got pids=%v", pids)
 		}
 		record("watcher_stop")
 	}
 
-	err := runDaemon(ctx, hostedConfig(t, db.URL), func(_ context.Context, _ *config.Config, _ *slog.Logger, _ *app.Services) error {
+	dt.serve(func(_ context.Context, _ *config.Config, _ *slog.Logger, _ *app.Services) error {
 		record("serve")
 		// HTTP serving must begin before the held initial mount probe returns.
 		select {
@@ -211,9 +206,6 @@ func TestRunDaemon_WatchersStartAfterRecoveryAndStopBeforeStorageCleanup(t *test
 		}
 		return nil
 	})
-	if err != nil {
-		t.Fatalf("runDaemon err = %v", err)
-	}
 
 	if gotProbes := probeCalls.Load(); gotProbes != 1 {
 		t.Fatalf("mount probe calls = %d, want 1 (second root must not be probed after shutdown begins)", gotProbes)
@@ -224,7 +216,7 @@ func TestRunDaemon_WatchersStartAfterRecoveryAndStopBeforeStorageCleanup(t *test
 	var pids []int32
 	releaseDeadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(releaseDeadline) {
-		pids = queryDaemonLockPIDs(t, db)
+		pids = queryDaemonLockPIDs(t, dt.db)
 		if len(pids) == 0 {
 			break
 		}
@@ -256,21 +248,16 @@ func (c contextCapturingRootLister) ListAllLibraryRoots(ctx context.Context) ([]
 }
 
 func TestRunDaemon_PollingWatcherTriggersDurableAutomaticScan(t *testing.T) {
-	db := testdb.NewMigrated(t)
+	dt := newDaemonTest(t, 20*time.Second)
 
 	originalNewWatcher := newDaemonWatcher
-	originalLogger := slog.Default()
 	t.Cleanup(func() {
 		newDaemonWatcher = originalNewWatcher
-		slog.SetDefault(originalLogger)
 	})
-
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
-	defer cancel()
 
 	rootDir := filepath.Join(t.TempDir(), "nas-manga")
 	writeTestFile(t, filepath.Join(rootDir, "Horizon/Vol01.cbz"), buildTestCBZ(t, "Horizon", "One", "1"))
-	lib, _ := seedTestLibrary(ctx, t, db.Pool, "NAS Polling Library", rootDir)
+	lib, _ := seedTestLibrary(dt.ctx, t, dt.db.Pool, "NAS Polling Library", rootDir)
 
 	newDaemonWatcher = func(pool *pgxpool.Pool, _ *config.Config, ds *daemonServices) (*scanner.Watcher, error) {
 		return scanner.NewWatcher(scanner.WatcherOptions{
@@ -285,9 +272,9 @@ func TestRunDaemon_PollingWatcherTriggersDurableAutomaticScan(t *testing.T) {
 		})
 	}
 
-	jobRepo := postgres.NewJobRepository(db.Pool)
+	jobRepo := postgres.NewJobRepository(dt.db.Pool)
 
-	err := runDaemon(ctx, hostedConfig(t, db.URL), func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, _ *app.Services) error {
+	dt.serve(func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, _ *app.Services) error {
 		kindScan := domain.JobKindScan
 		// Unchanged baseline must not enqueue any SCAN across multiple ticks.
 		time.Sleep(75 * time.Millisecond)
@@ -331,38 +318,28 @@ func TestRunDaemon_PollingWatcherTriggersDurableAutomaticScan(t *testing.T) {
 		}
 
 		// Verify newly added files were indexed into the catalogue.
-		if volumeCount := testdb.QueryVal[int](serveCtx, t, db, `SELECT COUNT(*) FROM volumes WHERE library_id = $1`, lib.ID); volumeCount != 3 {
+		if volumeCount := testdb.QueryVal[int](serveCtx, t, dt.db, `SELECT COUNT(*) FROM volumes WHERE library_id = $1`, lib.ID); volumeCount != 3 {
 			return fmt.Errorf("indexed volumes = %d, want 3", volumeCount)
 		}
 		return nil
 	})
-	if err != nil {
-		t.Fatalf("runDaemon err = %v", err)
-	}
 }
 
 func TestRunDaemon_PollingWatcherRetriesAfterRelocationAndRunningScan(t *testing.T) {
-	db := testdb.NewMigrated(t)
+	dt := newDaemonTest(t, 20*time.Second)
 
 	originalNewWatcher := newDaemonWatcher
 	originalNewRelocator := newDaemonRelocator
-	originalNewScanner := newDaemonScanner
-	originalLogger := slog.Default()
 	t.Cleanup(func() {
 		newDaemonWatcher = originalNewWatcher
 		newDaemonRelocator = originalNewRelocator
-		newDaemonScanner = originalNewScanner
-		slog.SetDefault(originalLogger)
 	})
-
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
-	defer cancel()
 
 	rootDir := filepath.Join(t.TempDir(), "nas-retry")
 	relocTarget := filepath.Join(t.TempDir(), "nas-retry-reloc")
 	writeTestFile(t, filepath.Join(rootDir, "Horizon/Vol01.cbz"), buildTestCBZ(t, "Horizon", "One", "1"))
 	writeTestFile(t, filepath.Join(relocTarget, "Horizon/Vol01.cbz"), buildTestCBZ(t, "Horizon", "One", "1"))
-	lib, root := seedTestLibrary(ctx, t, db.Pool, "Retry Polling Library", rootDir)
+	lib, root := seedTestLibrary(dt.ctx, t, dt.db.Pool, "Retry Polling Library", rootDir)
 
 	relocStarted := make(chan struct{})
 	releaseReloc := make(chan struct{})
@@ -381,7 +358,7 @@ func TestRunDaemon_PollingWatcherRetriesAfterRelocationAndRunningScan(t *testing
 					select {
 					case <-releaseReloc:
 					case <-hookCtx.Done():
-					case <-ctx.Done():
+					case <-dt.ctx.Done():
 					}
 				})
 				return nil
@@ -399,7 +376,7 @@ func TestRunDaemon_PollingWatcherRetriesAfterRelocationAndRunningScan(t *testing
 
 	var holdScanOnce sync.Once
 	var holdFirstRead atomic.Bool
-	newDaemonScanner = func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
+	stubDaemonScanner(t, func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
 		return scanner.NewScanner(postgres.NewTransactor(pool), scanner.Options{
 			ReadDir: func(rawDir []byte) ([]os.DirEntry, error) {
 				if holdFirstRead.Load() {
@@ -407,14 +384,14 @@ func TestRunDaemon_PollingWatcherRetriesAfterRelocationAndRunningScan(t *testing
 						close(scanHoldEntered)
 						select {
 						case <-releaseHeldScan:
-						case <-ctx.Done():
+						case <-dt.ctx.Done():
 						}
 					})
 				}
 				return os.ReadDir(string(rawDir))
 			},
 		})
-	}
+	})
 
 	var (
 		trigMu        sync.Mutex
@@ -446,14 +423,13 @@ func TestRunDaemon_PollingWatcherRetriesAfterRelocationAndRunningScan(t *testing
 		})
 	}
 
-	dsPtr, _ := captureDaemonAssembly(t)
-	jobRepo := postgres.NewJobRepository(db.Pool)
+	jobRepo := postgres.NewJobRepository(dt.db.Pool)
 
-	err := runDaemon(ctx, hostedConfig(t, db.URL), func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, appSvcs *app.Services) error {
+	dt.serve(func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, appSvcs *app.Services) error {
 		defer releaseRelocFn()
 		defer releaseHeldScanFn()
 
-		ds := *dsPtr
+		ds := *dt.ds
 		kindScan := domain.JobKindScan
 		admin := &domain.Principal{
 			User:        domain.User{Username: "sys"},
@@ -517,7 +493,7 @@ func TestRunDaemon_PollingWatcherRetriesAfterRelocationAndRunningScan(t *testing
 			return fmt.Errorf("after relocation: CreatedBy = %v, want nil", *scanJobs[0].CreatedBy)
 		}
 
-		if volumeCount := testdb.QueryVal[int](serveCtx, t, db, `SELECT COUNT(*) FROM volumes WHERE library_id = $1`, lib.ID); volumeCount != 2 {
+		if volumeCount := testdb.QueryVal[int](serveCtx, t, dt.db, `SELECT COUNT(*) FROM volumes WHERE library_id = $1`, lib.ID); volumeCount != 2 {
 			return fmt.Errorf("volumes after post-relocation scan = %d, want 2", volumeCount)
 		}
 
@@ -568,14 +544,11 @@ func TestRunDaemon_PollingWatcherRetriesAfterRelocationAndRunningScan(t *testing
 			return fmt.Errorf("unexpected follow-up SCAN job: %+v (manual=%s)", followUp, manualScanID)
 		}
 
-		if volumeCount := testdb.QueryVal[int](serveCtx, t, db, `SELECT COUNT(*) FROM volumes WHERE library_id = $1`, lib.ID); volumeCount != 3 {
+		if volumeCount := testdb.QueryVal[int](serveCtx, t, dt.db, `SELECT COUNT(*) FROM volumes WHERE library_id = $1`, lib.ID); volumeCount != 3 {
 			return fmt.Errorf("volumes after follow-up scan = %d, want 3", volumeCount)
 		}
 		return nil
 	})
-	if err != nil {
-		t.Fatalf("runDaemon err = %v", err)
-	}
 }
 
 func TestRunDaemon_ConfiguredPollIntervalReachesProductionWatcher(t *testing.T) {
@@ -589,14 +562,12 @@ func TestRunDaemon_ConfiguredPollIntervalReachesProductionWatcher(t *testing.T) 
 			{name: "integer seconds", raw: "30", want: 30 * time.Second},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				db := testdb.NewMigrated(t)
-				putSetting(t, db, scanner.PollIntervalSettingKey, tc.raw)
+				dt := newDaemonTest(t, 0)
+				putSetting(t, dt.db, scanner.PollIntervalSettingKey, tc.raw)
 
 				originalStartWatchers := startDaemonWatchers
-				originalLogger := slog.Default()
 				t.Cleanup(func() {
 					startDaemonWatchers = originalStartWatchers
-					slog.SetDefault(originalLogger)
 				})
 
 				var observedInterval time.Duration
@@ -608,12 +579,9 @@ func TestRunDaemon_ConfiguredPollIntervalReachesProductionWatcher(t *testing.T) 
 					return w, err
 				}
 
-				err := runDaemon(t.Context(), hostedConfig(t, db.URL), func(context.Context, *config.Config, *slog.Logger, *app.Services) error {
+				dt.serve(func(context.Context, *config.Config, *slog.Logger, *app.Services) error {
 					return nil
 				})
-				if err != nil {
-					t.Fatalf("runDaemon err = %v", err)
-				}
 				if observedInterval != tc.want {
 					t.Fatalf("production watcher PollInterval = %v, want %v", observedInterval, tc.want)
 				}
@@ -624,15 +592,10 @@ func TestRunDaemon_ConfiguredPollIntervalReachesProductionWatcher(t *testing.T) 
 	t.Run("invalid and overflowing system_settings poll intervals fail startup", func(t *testing.T) {
 		for _, raw := range []string{"0s", "-5s", "0", "-1", "18446744074", "99999999999999999999", "not-a-duration"} {
 			t.Run("raw_"+raw, func(t *testing.T) {
-				db := testdb.NewMigrated(t)
-				putSetting(t, db, scanner.PollIntervalSettingKey, raw)
+				dt := newDaemonTest(t, 0)
+				putSetting(t, dt.db, scanner.PollIntervalSettingKey, raw)
 
-				originalLogger := slog.Default()
-				t.Cleanup(func() {
-					slog.SetDefault(originalLogger)
-				})
-
-				err := runDaemon(t.Context(), hostedConfig(t, db.URL), func(context.Context, *config.Config, *slog.Logger, *app.Services) error {
+				err := dt.serveErr(func(context.Context, *config.Config, *slog.Logger, *app.Services) error {
 					return nil
 				})
 				if !errors.Is(err, scanner.ErrInvalidPollInterval) {
@@ -644,17 +607,12 @@ func TestRunDaemon_ConfiguredPollIntervalReachesProductionWatcher(t *testing.T) 
 }
 
 func TestRunDaemon_LocalFSNotifyWatcherTriggersScanReleasesWatchesAndStopsCleanly(t *testing.T) {
-	db := testdb.NewMigrated(t)
+	dt := newDaemonTest(t, 20*time.Second)
 
 	originalNewWatcher := newDaemonWatcher
-	originalLogger := slog.Default()
 	t.Cleanup(func() {
 		newDaemonWatcher = originalNewWatcher
-		slog.SetDefault(originalLogger)
 	})
-
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
-	defer cancel()
 
 	rootDirA := filepath.Join(t.TempDir(), "local-manga-a")
 	rootDirB := filepath.Join(t.TempDir(), "local-manga-b")
@@ -665,8 +623,8 @@ func TestRunDaemon_LocalFSNotifyWatcherTriggersScanReleasesWatchesAndStopsCleanl
 	}
 	writeTestFile(t, filepath.Join(rootDirB, scanner.RootMarkerFilename), nil)
 
-	lib, rootA := seedTestLibrary(ctx, t, db.Pool, "Local FSNotify Library", rootDirA)
-	libRepo := postgres.NewLibraryRepository(db.Pool)
+	lib, rootA := seedTestLibrary(dt.ctx, t, dt.db.Pool, "Local FSNotify Library", rootDirA)
+	libRepo := postgres.NewLibraryRepository(dt.db.Pool)
 	rootBPath, err := domain.NewRootPathIdentity([]byte(rootDirB))
 	if err != nil {
 		t.Fatalf("NewRootPathIdentity(%s): %v", rootDirB, err)
@@ -676,7 +634,7 @@ func TestRunDaemon_LocalFSNotifyWatcherTriggersScanReleasesWatchesAndStopsCleanl
 		Path:      rootBPath,
 		State:     domain.LibraryRootStateOnline,
 	}
-	if err := libRepo.CreateLibraryRoot(ctx, &rootB); err != nil {
+	if err := libRepo.CreateLibraryRoot(dt.ctx, &rootB); err != nil {
 		t.Fatalf("CreateLibraryRoot(rootB): %v", err)
 	}
 
@@ -700,9 +658,9 @@ func TestRunDaemon_LocalFSNotifyWatcherTriggersScanReleasesWatchesAndStopsCleanl
 		return w, err
 	}
 
-	jobRepo := postgres.NewJobRepository(db.Pool)
+	jobRepo := postgres.NewJobRepository(dt.db.Pool)
 
-	err = runDaemon(ctx, hostedConfig(t, db.URL), func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, services *app.Services) error {
+	dt.serve(func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, services *app.Services) error {
 		w := activeWatcher.Load()
 		if w == nil {
 			return errors.New("expected active daemon watcher")
@@ -764,7 +722,7 @@ func TestRunDaemon_LocalFSNotifyWatcherTriggersScanReleasesWatchesAndStopsCleanl
 			return fmt.Errorf("WatchedPaths %v missing newly created subdir %q", w.WatchedPaths(), newSeriesDir)
 		}
 
-		if volumeCount := testdb.QueryVal[int](serveCtx, t, db, `SELECT COUNT(*) FROM volumes WHERE library_id = $1`, lib.ID); volumeCount != 2 {
+		if volumeCount := testdb.QueryVal[int](serveCtx, t, dt.db, `SELECT COUNT(*) FROM volumes WHERE library_id = $1`, lib.ID); volumeCount != 2 {
 			return fmt.Errorf("indexed volumes = %d, want 2", volumeCount)
 		}
 
@@ -808,9 +766,6 @@ func TestRunDaemon_LocalFSNotifyWatcherTriggersScanReleasesWatchesAndStopsCleanl
 		}
 		return nil
 	})
-	if err != nil {
-		t.Fatalf("runDaemon err = %v", err)
-	}
 
 	w := activeWatcher.Load()
 	if w == nil {
