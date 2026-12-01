@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"image"
 	"image/color"
 	"image/png"
@@ -579,12 +580,11 @@ func TestRunDaemon_WatcherAndCoverShutdownGraceExpiryLogsComponent(t *testing.T)
 				return nil, rErr
 			}
 			coverSvc, cErr := curation.NewCoverService(curation.CoverServiceOptions{
-				ReadTx:      postgres.NewTransactor(pool),
-				Cache:       coverCache,
-				Pipelines:   imgReg,
-				Formats:     formats,
-				Workers:     1,
-				WaitTimeout: 25 * time.Millisecond,
+				ReadTx:    postgres.NewTransactor(pool),
+				Cache:     coverCache,
+				Pipelines: imgReg,
+				Formats:   formats,
+				Workers:   1,
 				OpenFile: func(_ context.Context, rawPath []byte) (curation.ReadAtCloser, error) {
 					if blockOpen.Load() {
 						openStarted.Store(true)
@@ -668,18 +668,28 @@ func TestRunDaemon_WatcherAndCoverShutdownGraceExpiryLogsComponent(t *testing.T)
 			principal := domain.NewPrincipal(adminUser, []domain.Role{adminRole}, domain.CredentialKindPassword, "c-grace", nil)
 
 			blockOpen.Store(true)
+			reqCtx, cancelReq := context.WithCancel(serveCtx)
+			defer cancelReq()
 			reqDone := make(chan error, 1)
 			go func() {
-				_, gErr := ds.cover.GetCover(serveCtx, principal, domain.ItemTypeVolume, assets[0].VolumeID)
+				_, gErr := ds.cover.GetCover(reqCtx, principal, domain.ItemTypeVolume, assets[0].VolumeID)
 				reqDone <- gErr
 			}()
 			select {
 			case <-enteredOpen:
+			case gErr := <-reqDone:
+				return fmt.Errorf("GetCover exited before entering OpenFile: %w", gErr)
 			case <-time.After(5 * time.Second):
 				return errors.New("cover worker did not enter OpenFile")
 			}
-			if gErr := <-reqDone; !errors.Is(gErr, curation.ErrCoverWaitTimeout) {
-				return errors.New("expected ErrCoverWaitTimeout from blocked cover worker")
+			cancelReq()
+			if gErr := <-reqDone; !errors.Is(gErr, context.Canceled) {
+				return fmt.Errorf("expected context.Canceled after cancelling cover wait, got %v", gErr)
+			}
+			select {
+			case <-openExited:
+				return errors.New("cover worker exited before shutdown started")
+			default:
 			}
 			slog.SetDefault(slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn})))
 			shutdownStart = time.Now()
@@ -694,6 +704,23 @@ func TestRunDaemon_WatcherAndCoverShutdownGraceExpiryLogsComponent(t *testing.T)
 		logged := logBuf.String()
 		if !strings.Contains(logged, "cover service") || !strings.Contains(logged, "shutdown grace period") {
 			t.Fatalf("expected warning log naming cover service, got %q", logged)
+		}
+		releaseDeadline := time.Now().Add(5 * time.Second)
+		var lockPIDs []int32
+		for time.Now().Before(releaseDeadline) {
+			lockPIDs = queryDaemonLockPIDs(t, db)
+			if len(lockPIDs) == 0 {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if len(lockPIDs) != 0 {
+			t.Fatalf("daemon advisory lock remained held after cover shutdown grace expiry: pids=%v", lockPIDs)
+		}
+		select {
+		case <-openExited:
+			t.Fatal("cover worker exited without release during shutdown")
+		default:
 		}
 	})
 }

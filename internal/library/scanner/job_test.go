@@ -1528,13 +1528,10 @@ func TestScanModuleRunner_CancelAtFileBoundary(t *testing.T) {
 				if createCount == 1 && cancelIssued.CompareAndSwap(false, true) {
 					jid, _ := targetJobID.Load().(string)
 					snap, cErr := jobService.CancelJob(ctx, adminPrincipal, jid)
-					switch {
-					case cErr != nil:
+					if cErr != nil {
 						t.Errorf("CancelJob during final write: %v", cErr)
-					case snap.State != string(domain.JobStateRunning) || !snap.CancelRequested:
+					} else if snap.State != string(domain.JobStateRunning) || !snap.CancelRequested {
 						t.Errorf("CancelJob snapshot = %+v, want RUNNING with cancel_requested=true", snap)
-					default:
-						time.Sleep(scanner.DefaultCancelCheckInterval + 20*time.Millisecond)
 					}
 				}
 			},
@@ -2156,7 +2153,7 @@ func TestScanModuleRunner_ThrottledCancelProbeBoundedQueriesAndStopWithinInterva
 			t.Fatalf("job = (%+v, %v), want SUCCEEDED", gotJob, err)
 		}
 		queries := countingRepo.cancelChecks.Load()
-		maxAllowed := int64(1+int(elapsed/scanner.DefaultCancelCheckInterval)) + 1
+		maxAllowed := int64(2+int(elapsed/scanner.DefaultCancelCheckInterval)) + 1
 		if queries == 0 || queries > maxAllowed || queries >= 50 {
 			t.Fatalf("cancel queries for 1,000-entry walk = %d (elapsed=%s, maxAllowed=%d), want bounded << 1,000",
 				queries, elapsed, maxAllowed)

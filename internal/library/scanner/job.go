@@ -308,5 +308,12 @@ func (m *Module) handleScanJob(ctx context.Context, exec *jobs.Execution) error 
 	if !res.Offline && !res.Complete && !res.ApplyRemovals && len(res.IncompletePrefixes) == 0 {
 		return fmt.Errorf("%w: library %q", ErrIncompleteWalk, payload.LibraryID)
 	}
+	cancelled, cancelErr := exec.CheckCancelled(ctx)
+	if cancelErr != nil {
+		return cancelErr
+	}
+	if cancelled {
+		return jobs.ErrJobCancelled
+	}
 	return nil
 }

@@ -1239,13 +1239,10 @@ func TestRunDaemonScanJob_CancelAtFileBoundary(t *testing.T) {
 						}
 						if svc != nil && jid != "" {
 							snap, cErr := svc.Jobs.CancelJob(txCtx, adminPrincipal, jid)
-							switch {
-							case cErr != nil:
+							if cErr != nil {
 								t.Errorf("CancelJob during final write: %v", cErr)
-							case snap.State != string(domain.JobStateRunning) || !snap.CancelRequested:
+							} else if snap.State != string(domain.JobStateRunning) || !snap.CancelRequested {
 								t.Errorf("CancelJob snapshot = %+v, want RUNNING with cancel_requested=true", snap)
-							default:
-								time.Sleep(scanner.DefaultCancelCheckInterval + 20*time.Millisecond)
 							}
 						}
 					}
