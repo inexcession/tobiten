@@ -124,7 +124,7 @@ func TestFreshDatabaseIsolation(t *testing.T) {
 	}
 
 	// Verify table does not exist in db2.
-	exists := testdb.QueryVal[bool](t, db2, `
+	exists := testdb.QueryVal[bool](ctx, t, db2, `
 		SELECT EXISTS (
 			SELECT FROM information_schema.tables 
 			WHERE table_name = 'db1_only_table'
@@ -142,7 +142,10 @@ func TestNewPackageDB(t *testing.T) {
 	}
 	defer cleanup()
 
-	one := testdb.QueryVal[int](t, pkgDB, "SELECT 1")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	one := testdb.QueryVal[int](ctx, t, pkgDB, "SELECT 1")
 	if one != 1 {
 		t.Fatalf("expected 1, got %d", one)
 	}
@@ -150,17 +153,12 @@ func TestNewPackageDB(t *testing.T) {
 
 type fatalCaptureTB struct {
 	testing.TB
-	ctx     context.Context
 	helped  bool
 	message string
 }
 
 func (tb *fatalCaptureTB) Helper() {
 	tb.helped = true
-}
-
-func (tb *fatalCaptureTB) Context() context.Context {
-	return tb.ctx
 }
 
 func (tb *fatalCaptureTB) Fatalf(format string, args ...any) {
@@ -173,12 +171,12 @@ func TestQueryVal(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 
-	gotSum := testdb.QueryVal[int](t, db, "SELECT $1::int + $2::int", 19, 23)
+	gotSum := testdb.QueryVal[int](ctx, t, db, "SELECT $1::int + $2::int", 19, 23)
 	if gotSum != 42 {
 		t.Fatalf("expected sum 42, got %d", gotSum)
 	}
 
-	gotText := testdb.QueryVal[string](t, db.Pool, "SELECT $1::text", "tobiten")
+	gotText := testdb.QueryVal[string](ctx, t, db.Pool, "SELECT $1::text", "tobiten")
 	if gotText != "tobiten" {
 		t.Fatalf("expected %q, got %q", "tobiten", gotText)
 	}
@@ -189,17 +187,17 @@ func TestQueryVal(t *testing.T) {
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	gotInTx := testdb.QueryVal[bool](t, tx, "SELECT TRUE")
+	gotInTx := testdb.QueryVal[bool](ctx, t, tx, "SELECT TRUE")
 	if !gotInTx {
 		t.Fatal("expected TRUE inside transaction")
 	}
 
 	const failingQuery = "SELECT missing_column FROM nonexistent_table_for_queryval_test"
-	recorder := &fatalCaptureTB{TB: t, ctx: ctx}
+	recorder := &fatalCaptureTB{TB: t}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		_ = testdb.QueryVal[int](recorder, db, failingQuery)
+		_ = testdb.QueryVal[int](ctx, recorder, db, failingQuery)
 	}()
 	<-done
 
@@ -208,6 +206,25 @@ func TestQueryVal(t *testing.T) {
 	}
 	if !strings.Contains(recorder.message, failingQuery) {
 		t.Fatalf("expected failure message to identify failing query %q, got %q", failingQuery, recorder.message)
+	}
+
+	// QueryVal must honor the caller's ctx even when t.Context() is still live.
+	cancelledCtx, cancelQuery := context.WithCancel(ctx)
+	cancelQuery()
+	const cancelledQuery = "SELECT 1"
+	cancelRecorder := &fatalCaptureTB{TB: t}
+	cancelDone := make(chan struct{})
+	go func() {
+		defer close(cancelDone)
+		_ = testdb.QueryVal[int](cancelledCtx, cancelRecorder, db, cancelledQuery)
+	}()
+	<-cancelDone
+
+	if !cancelRecorder.helped {
+		t.Error("expected QueryVal to call t.Helper() on cancelled caller context")
+	}
+	if !strings.Contains(cancelRecorder.message, cancelledQuery) || !strings.Contains(cancelRecorder.message, context.Canceled.Error()) {
+		t.Fatalf("expected cancelled context failure for %q with context.Canceled, got %q", cancelledQuery, cancelRecorder.message)
 	}
 }
 
@@ -228,11 +245,11 @@ func TestNewMigrated(t *testing.T) {
 		t.Fatalf("expected %d applied migrations, got %d", len(coreMigs), len(applied))
 	}
 
-	migCount := testdb.QueryVal[int](t, db, "SELECT COUNT(*) FROM schema_migrations")
+	migCount := testdb.QueryVal[int](ctx, t, db, "SELECT COUNT(*) FROM schema_migrations")
 	if migCount != len(coreMigs) {
 		t.Fatalf("expected %d rows in schema_migrations, got %d", len(coreMigs), migCount)
 	}
-	usersExists := testdb.QueryVal[bool](t, db, `
+	usersExists := testdb.QueryVal[bool](ctx, t, db, `
 		SELECT EXISTS (
 			SELECT FROM information_schema.tables
 			WHERE table_schema = 'public' AND table_name = 'users'

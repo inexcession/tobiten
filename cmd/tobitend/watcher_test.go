@@ -331,7 +331,7 @@ func TestRunDaemon_PollingWatcherTriggersDurableAutomaticScan(t *testing.T) {
 		}
 
 		// Verify newly added files were indexed into the catalogue.
-		if volumeCount := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM volumes WHERE library_id = $1`, lib.ID); volumeCount != 3 {
+		if volumeCount := testdb.QueryVal[int](serveCtx, t, db, `SELECT COUNT(*) FROM volumes WHERE library_id = $1`, lib.ID); volumeCount != 3 {
 			return fmt.Errorf("indexed volumes = %d, want 3", volumeCount)
 		}
 		return nil
@@ -517,7 +517,7 @@ func TestRunDaemon_PollingWatcherRetriesAfterRelocationAndRunningScan(t *testing
 			return fmt.Errorf("after relocation: CreatedBy = %v, want nil", *scanJobs[0].CreatedBy)
 		}
 
-		if volumeCount := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM volumes WHERE library_id = $1`, lib.ID); volumeCount != 2 {
+		if volumeCount := testdb.QueryVal[int](serveCtx, t, db, `SELECT COUNT(*) FROM volumes WHERE library_id = $1`, lib.ID); volumeCount != 2 {
 			return fmt.Errorf("volumes after post-relocation scan = %d, want 2", volumeCount)
 		}
 
@@ -568,7 +568,7 @@ func TestRunDaemon_PollingWatcherRetriesAfterRelocationAndRunningScan(t *testing
 			return fmt.Errorf("unexpected follow-up SCAN job: %+v (manual=%s)", followUp, manualScanID)
 		}
 
-		if volumeCount := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM volumes WHERE library_id = $1`, lib.ID); volumeCount != 3 {
+		if volumeCount := testdb.QueryVal[int](serveCtx, t, db, `SELECT COUNT(*) FROM volumes WHERE library_id = $1`, lib.ID); volumeCount != 3 {
 			return fmt.Errorf("volumes after follow-up scan = %d, want 3", volumeCount)
 		}
 		return nil
@@ -764,7 +764,7 @@ func TestRunDaemon_LocalFSNotifyWatcherTriggersScanReleasesWatchesAndStopsCleanl
 			return fmt.Errorf("WatchedPaths %v missing newly created subdir %q", w.WatchedPaths(), newSeriesDir)
 		}
 
-		if volumeCount := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM volumes WHERE library_id = $1`, lib.ID); volumeCount != 2 {
+		if volumeCount := testdb.QueryVal[int](serveCtx, t, db, `SELECT COUNT(*) FROM volumes WHERE library_id = $1`, lib.ID); volumeCount != 2 {
 			return fmt.Errorf("indexed volumes = %d, want 2", volumeCount)
 		}
 

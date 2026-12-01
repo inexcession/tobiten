@@ -650,9 +650,8 @@ func startLibraryTestServer(t *testing.T, db *testdb.TestDB, env []string) (*htt
 
 func countLibraryAndRootRows(ctx context.Context, t *testing.T, db *testdb.TestDB) (int, int) {
 	t.Helper()
-	_ = ctx
-	libs := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM libraries`)
-	roots := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM library_roots`)
+	libs := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM libraries`)
+	roots := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM library_roots`)
 	return libs, roots
 }
 
@@ -1168,16 +1167,16 @@ func TestDaemonLibraryRootRemovalGuardRoute(t *testing.T) {
 		}
 	}
 
-	if assetCount := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM media_assets WHERE library_root_id IN ('r-main-1', 'r-main-2')`); assetCount != 7 {
+	if assetCount := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM media_assets WHERE library_root_id IN ('r-main-1', 'r-main-2')`); assetCount != 7 {
 		t.Fatalf("media_assets preserved = %d, want 7", assetCount)
 	}
-	if volCount := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM volumes WHERE library_id = 'lib-main'`); volCount != 5 {
+	if volCount := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM volumes WHERE library_id = 'lib-main'`); volCount != 5 {
 		t.Fatalf("volumes preserved = %d, want 5", volCount)
 	}
-	if serCount := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM series WHERE library_id = 'lib-main'`); serCount != 4 {
+	if serCount := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM series WHERE library_id = 'lib-main'`); serCount != 4 {
 		t.Fatalf("series preserved = %d, want 4", serCount)
 	}
-	if progCount := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM reading_progress WHERE user_id = $1 AND volume_id = 'vol-clean'`, reader.ID); progCount != 1 {
+	if progCount := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM reading_progress WHERE user_id = $1 AND volume_id = 'vol-clean'`, reader.ID); progCount != 1 {
 		t.Fatalf("reading_progress preserved = %d, want 1", progCount)
 	}
 

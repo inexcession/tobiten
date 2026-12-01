@@ -160,7 +160,7 @@ func TestRunDaemonRecoversInterruptedJobsUnderOwnershipBeforeServing(t *testing.
 		}
 
 		// No RUNNING rows may survive recovery before serving/claims begin.
-		if runningCount := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM jobs WHERE state = 'RUNNING'`); runningCount != 0 {
+		if runningCount := testdb.QueryVal[int](serveCtx, t, db, `SELECT COUNT(*) FROM jobs WHERE state = 'RUNNING'`); runningCount != 0 {
 			return fmt.Errorf("runningCount = %d, want 0", runningCount)
 		}
 
@@ -487,7 +487,7 @@ func TestJobRecoveryHelperProcess(t *testing.T) {
 		}
 
 		// Verify 0 RUNNING rows survive recovery BEFORE any normal claim.
-		if runningCount := testdb.QueryVal[int](t, d.pool, `SELECT COUNT(*) FROM jobs WHERE state = 'RUNNING'`); runningCount != 0 {
+		if runningCount := testdb.QueryVal[int](ctx, t, d.pool, `SELECT COUNT(*) FROM jobs WHERE state = 'RUNNING'`); runningCount != 0 {
 			t.Fatalf("runningCount after recovery = %d, want 0", runningCount)
 		}
 

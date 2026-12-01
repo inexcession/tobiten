@@ -659,7 +659,7 @@ func TestDaemonJobsTriggerDetailAndCancelAPI(t *testing.T) {
 		}
 
 		// Verify job.cancelled outbox events were recorded for cancelled jobs.
-		if cancelledEvents := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM domain_events WHERE kind = 'job.cancelled' AND aggregate_id IN ($1, $2, $3, $4)`,
+		if cancelledEvents := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM domain_events WHERE kind = 'job.cancelled' AND aggregate_id IN ($1, $2, $3, $4)`,
 			queuedJob.ID, runTrigResp.JobID, autoJob.ID, deletedCreatorJob.ID); cancelledEvents != 4 {
 			t.Fatalf("job.cancelled outbox events = %d, want 4", cancelledEvents)
 		}

@@ -62,7 +62,7 @@ func TestMigration0005_BuiltInMarkedForDeletionSeed(t *testing.T) {
 	if err := migrations.RunFS(ctx, db, migrations.CoreFS); err != nil {
 		t.Fatalf("second RunFS(CoreFS) failed: %v", err)
 	}
-	if count := testdb.QueryVal[int](t, db,
+	if count := testdb.QueryVal[int](ctx, t, db,
 		`SELECT COUNT(*) FROM labels WHERE scope = 'SERVER' AND name = $1`,
 		domain.LabelMarkedForDeletion,
 	); count != 1 {
@@ -172,7 +172,7 @@ func TestMigration0005_RepeatableRead_ScopeChangeVsPolicyInsert(t *testing.T) {
 		}
 		rollbackQuiet(ctx, txChange)
 
-		if scope := testdb.QueryVal[string](t, db, `SELECT scope FROM labels WHERE id = $1`, labelID); scope != "SERVER" {
+		if scope := testdb.QueryVal[string](ctx, t, db, `SELECT scope FROM labels WHERE id = $1`, labelID); scope != "SERVER" {
 			t.Fatalf("expected label scope to remain SERVER, got %q", scope)
 		}
 	})
@@ -219,7 +219,7 @@ func TestMigration0005_RepeatableRead_ScopeChangeVsPolicyInsert(t *testing.T) {
 		}
 		rollbackQuiet(ctx, txPolicy)
 
-		if policyCount := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM user_label_policies WHERE label_id = $1`, labelID); policyCount != 0 {
+		if policyCount := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM user_label_policies WHERE label_id = $1`, labelID); policyCount != 0 {
 			t.Fatalf("expected 0 policies for converted USER label, got %d", policyCount)
 		}
 	})
@@ -371,7 +371,7 @@ func TestMigration0005_PersonalBuiltInBackfillAndTrashProtection(t *testing.T) {
 	}
 
 	// Existing personal item assignment must survive upgrade untouched.
-	if wantCount := testdb.QueryVal[int](t, db,
+	if wantCount := testdb.QueryVal[int](ctx, t, db,
 		`SELECT COUNT(*) FROM item_labels WHERE label_id = $1 AND item_type = 'SERIES' AND item_id = $2`,
 		existingWantID, seriesID,
 	); wantCount != 1 {
@@ -379,13 +379,13 @@ func TestMigration0005_PersonalBuiltInBackfillAndTrashProtection(t *testing.T) {
 	}
 
 	// Legacy trash label marks and policies must migrate onto the canonical trash label ID cleanly.
-	if trashMarks := testdb.QueryVal[int](t, db,
+	if trashMarks := testdb.QueryVal[int](ctx, t, db,
 		`SELECT COUNT(*) FROM item_labels WHERE label_id = $1 AND item_type = 'VOLUME' AND item_id = $2`,
 		domain.LabelMarkedForDeletionID, volumeID,
 	); trashMarks != 1 {
 		t.Fatalf("expected legacy trash mark on canonical ID %s, count=%d", domain.LabelMarkedForDeletionID, trashMarks)
 	}
-	if trashPolicies := testdb.QueryVal[int](t, db,
+	if trashPolicies := testdb.QueryVal[int](ctx, t, db,
 		`SELECT COUNT(*) FROM user_label_policies WHERE user_id = $1 AND label_id = $2 AND effect = 'RESTRICT'`,
 		userEmptyID, domain.LabelMarkedForDeletionID,
 	); trashPolicies != 1 {
@@ -421,7 +421,7 @@ func TestMigration0005_PersonalBuiltInBackfillAndTrashProtection(t *testing.T) {
 	}
 
 	// Verify canonical trash row and its staged mark are completely untouched.
-	if trashMarksAfter := testdb.QueryVal[int](t, db,
+	if trashMarksAfter := testdb.QueryVal[int](ctx, t, db,
 		`SELECT COUNT(*) FROM item_labels WHERE label_id = $1 AND item_type = 'VOLUME' AND item_id = $2`,
 		domain.LabelMarkedForDeletionID, volumeID,
 	); trashMarksAfter != 1 {
@@ -525,7 +525,7 @@ func TestMigration0005_RejectsUnrelatedLabelAtReservedTrashID(t *testing.T) {
 			t.Fatalf("unrelated occupant changed after rollback: scope=%q owner=%v name=%q built_in=%v", gotScope, gotOwnerID, gotName, gotBuiltIn)
 		}
 
-		if cnt := testdb.QueryVal[int](t, db,
+		if cnt := testdb.QueryVal[int](ctx, t, db,
 			`SELECT COUNT(*) FROM item_labels WHERE label_id = $1 AND item_type = 'SERIES' AND item_id = $2`,
 			domain.LabelMarkedForDeletionID, seriesID,
 		); cnt != 1 {
@@ -542,14 +542,14 @@ func TestMigration0005_RejectsUnrelatedLabelAtReservedTrashID(t *testing.T) {
 			t.Fatalf("legacy trash changed after rollback: scope=%q owner=%v name=%q built_in=%v", gotScope, gotOwnerID, gotName, gotBuiltIn)
 		}
 
-		if gotEffect := testdb.QueryVal[string](t, db,
+		if gotEffect := testdb.QueryVal[string](ctx, t, db,
 			`SELECT effect FROM user_label_policies WHERE user_id = $1 AND label_id = $2`,
 			userID, legacyTrashID,
 		); gotEffect != "RESTRICT" {
 			t.Fatalf("legacy trash policy lost or altered: effect=%q", gotEffect)
 		}
 
-		if builtInCount := testdb.QueryVal[int](t, db,
+		if builtInCount := testdb.QueryVal[int](ctx, t, db,
 			`SELECT COUNT(*) FROM labels WHERE owner_id = $1 AND built_in = TRUE`,
 			userID,
 		); builtInCount != 0 {
@@ -623,20 +623,20 @@ func TestMigration0005_RejectsUnrelatedLabelAtReservedTrashID(t *testing.T) {
 			t.Fatalf("unrelated SERVER occupant altered: name=%q built_in=%v err=%v", gotName, gotBuiltIn, err)
 		}
 
-		if gotOccupantEffect := testdb.QueryVal[string](t, db,
+		if gotOccupantEffect := testdb.QueryVal[string](ctx, t, db,
 			`SELECT effect FROM user_label_policies WHERE user_id = $1 AND label_id = $2`,
 			userID, domain.LabelMarkedForDeletionID,
 		); gotOccupantEffect != "ALLOW" {
 			t.Fatalf("unrelated SERVER policy lost or altered: effect=%q", gotOccupantEffect)
 		}
-		if gotTrashEffect := testdb.QueryVal[string](t, db,
+		if gotTrashEffect := testdb.QueryVal[string](ctx, t, db,
 			`SELECT effect FROM user_label_policies WHERE user_id = $1 AND label_id = $2`,
 			userID, legacyTrashID,
 		); gotTrashEffect != "RESTRICT" {
 			t.Fatalf("legacy trash policy lost or altered: effect=%q", gotTrashEffect)
 		}
 
-		if cnt := testdb.QueryVal[int](t, db,
+		if cnt := testdb.QueryVal[int](ctx, t, db,
 			`SELECT COUNT(*) FROM item_labels WHERE label_id = $1 AND item_type = 'SERIES' AND item_id = $2`,
 			domain.LabelMarkedForDeletionID, seriesID,
 		); cnt != 1 {

@@ -548,7 +548,7 @@ func TestPeopleAndEntities_ConcurrentFindOrCreate(t *testing.T) {
 			t.Fatalf("concurrent FindOrCreatePersonByName returned different IDs: %q vs %q", ids[0], ids[1])
 		}
 
-		if count := testdb.QueryVal[int](t, db, `SELECT count(*) FROM people WHERE import_key = $1`, domain.NormalizeImportName("Stan Lee")); count != 1 {
+		if count := testdb.QueryVal[int](ctx, t, db, `SELECT count(*) FROM people WHERE import_key = $1`, domain.NormalizeImportName("Stan Lee")); count != 1 {
 			t.Fatalf("expected 1 person row for concurrent import, got %d", count)
 		}
 	})
@@ -569,7 +569,7 @@ func TestPeopleAndEntities_ConcurrentFindOrCreate(t *testing.T) {
 			t.Fatalf("concurrent FindOrCreateEntityByName returned different IDs: %q vs %q", ids[0], ids[1])
 		}
 
-		if count := testdb.QueryVal[int](t, db,
+		if count := testdb.QueryVal[int](ctx, t, db,
 			`SELECT count(*) FROM entities WHERE kind = 'TEAM' AND import_key = $1`,
 			domain.NormalizeImportName("X-Men"),
 		); count != 1 {
@@ -1038,11 +1038,11 @@ func TestPeopleCreditsEntities_IdempotentSyncAndCRUD(t *testing.T) {
 
 	readXmins := func() (pXmin, eXmin, vcXmin, scXmin, veXmin string) {
 		t.Helper()
-		pXmin = testdb.QueryVal[string](t, db, `SELECT xmin::text FROM people WHERE id = $1`, person.ID)
-		eXmin = testdb.QueryVal[string](t, db, `SELECT xmin::text FROM entities WHERE id = $1`, entity.ID)
-		vcXmin = testdb.QueryVal[string](t, db, `SELECT xmin::text FROM credits WHERE id = $1`, credit.ID)
-		scXmin = testdb.QueryVal[string](t, db, `SELECT xmin::text FROM credits WHERE series_id = $1`, series.ID)
-		veXmin = testdb.QueryVal[string](t, db, `SELECT xmin::text FROM volume_entities WHERE volume_id = $1 AND entity_id = $2`, vol.ID, entity.ID)
+		pXmin = testdb.QueryVal[string](ctx, t, db, `SELECT xmin::text FROM people WHERE id = $1`, person.ID)
+		eXmin = testdb.QueryVal[string](ctx, t, db, `SELECT xmin::text FROM entities WHERE id = $1`, entity.ID)
+		vcXmin = testdb.QueryVal[string](ctx, t, db, `SELECT xmin::text FROM credits WHERE id = $1`, credit.ID)
+		scXmin = testdb.QueryVal[string](ctx, t, db, `SELECT xmin::text FROM credits WHERE series_id = $1`, series.ID)
+		veXmin = testdb.QueryVal[string](ctx, t, db, `SELECT xmin::text FROM volume_entities WHERE volume_id = $1 AND entity_id = $2`, vol.ID, entity.ID)
 		return
 	}
 

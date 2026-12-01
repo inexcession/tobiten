@@ -48,7 +48,7 @@ func TestMigration0001_Applies(t *testing.T) {
 	}
 
 	for _, table := range expectedTables {
-		if !testdb.QueryVal[bool](t, db,
+		if !testdb.QueryVal[bool](ctx, t, db,
 			"SELECT EXISTS(SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = $1)",
 			table,
 		) {
@@ -436,7 +436,7 @@ func TestMigration0002_Sessions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("delete credential: %v", err)
 	}
-	if count := testdb.QueryVal[int](t, db, `SELECT count(*) FROM sessions WHERE id = 's1'`); count != 0 {
+	if count := testdb.QueryVal[int](ctx, t, db, `SELECT count(*) FROM sessions WHERE id = 's1'`); count != 0 {
 		t.Fatalf("expected session s1 to be cascade-deleted when credential c1 deleted, count=%d", count)
 	}
 }
@@ -476,7 +476,7 @@ func TestMigration0003_SessionCredentialInvalidationTrigger(t *testing.T) {
 	if _, err := db.Exec(ctx, `UPDATE credentials SET last_used_at = now() WHERE id = 'c1'`); err != nil {
 		t.Fatalf("update last_used_at: %v", err)
 	}
-	if rev1 := testdb.QueryVal[*time.Time](t, db, `SELECT revoked_at FROM sessions WHERE id = 's1'`); rev1 != nil {
+	if rev1 := testdb.QueryVal[*time.Time](ctx, t, db, `SELECT revoked_at FROM sessions WHERE id = 's1'`); rev1 != nil {
 		t.Fatalf("expected last_used_at update not to revoke s1, got %v", rev1)
 	}
 
@@ -484,8 +484,8 @@ func TestMigration0003_SessionCredentialInvalidationTrigger(t *testing.T) {
 	if _, err := db.Exec(ctx, `UPDATE credentials SET secret_hash = 'hash-new' WHERE id = 'c1'`); err != nil {
 		t.Fatalf("update secret_hash: %v", err)
 	}
-	rev1 := testdb.QueryVal[*time.Time](t, db, `SELECT revoked_at FROM sessions WHERE id = 's1'`)
-	rev2 := testdb.QueryVal[*time.Time](t, db, `SELECT revoked_at FROM sessions WHERE id = 's2'`)
+	rev1 := testdb.QueryVal[*time.Time](ctx, t, db, `SELECT revoked_at FROM sessions WHERE id = 's1'`)
+	rev2 := testdb.QueryVal[*time.Time](ctx, t, db, `SELECT revoked_at FROM sessions WHERE id = 's2'`)
 	if rev1 == nil || rev2 != nil {
 		t.Fatalf("expected s1 revoked (%v) and s2 untouched (%v)", rev1, rev2)
 	}
@@ -494,7 +494,7 @@ func TestMigration0003_SessionCredentialInvalidationTrigger(t *testing.T) {
 	if _, err := db.Exec(ctx, `UPDATE credentials SET secret_hash = 'hash-orig' WHERE id = 'c1'`); err != nil {
 		t.Fatalf("restore secret_hash: %v", err)
 	}
-	if rev1Restored := testdb.QueryVal[*time.Time](t, db, `SELECT revoked_at FROM sessions WHERE id = 's1'`); rev1Restored == nil {
+	if rev1Restored := testdb.QueryVal[*time.Time](ctx, t, db, `SELECT revoked_at FROM sessions WHERE id = 's1'`); rev1Restored == nil {
 		t.Fatal("expected s1 to remain permanently revoked after old secret_hash restoration")
 	}
 
@@ -502,7 +502,7 @@ func TestMigration0003_SessionCredentialInvalidationTrigger(t *testing.T) {
 	if _, err := db.Exec(ctx, `UPDATE credentials SET revoked_at = now() WHERE id = 'c2'`); err != nil {
 		t.Fatalf("revoke c2: %v", err)
 	}
-	if rev2 = testdb.QueryVal[*time.Time](t, db, `SELECT revoked_at FROM sessions WHERE id = 's2'`); rev2 == nil {
+	if rev2 = testdb.QueryVal[*time.Time](ctx, t, db, `SELECT revoked_at FROM sessions WHERE id = 's2'`); rev2 == nil {
 		t.Fatal("expected s2 to be persistently revoked when c2 revoked")
 	}
 }

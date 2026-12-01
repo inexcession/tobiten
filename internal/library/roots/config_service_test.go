@@ -1157,7 +1157,7 @@ func TestConfigService_IsolationContract(t *testing.T) {
 			t.Fatalf("BeginTx(ReadCommitted): %v", err)
 		}
 		defer func() { _ = callerTx.Rollback(context.Background()) }()
-		_ = testdb.QueryVal[int](t, callerTx, "SELECT COUNT(*) FROM library_roots")
+		_ = testdb.QueryVal[int](subCtx, t, callerTx, "SELECT COUNT(*) FROM library_roots")
 		callerSvc, err := roots.NewConfigService(postgres.NewTransactor(callerTx), roots.ConfigServiceOptions{})
 		if err != nil {
 			t.Fatalf("NewConfigService(callerTx): %v", err)
@@ -1857,7 +1857,7 @@ func TestConfigService_RemoveRoot_GuardsAssetsAndDeletesEmpty(t *testing.T) {
 			if _, err := libRepo.GetLibraryRootByID(ctx, keepRoot.ID); err != nil {
 				t.Fatalf("keepRoot must be preserved after 409 (%s): %v", tc.name, err)
 			}
-			if count := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM media_assets WHERE id = $1`, assetID); count != 1 {
+			if count := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM media_assets WHERE id = $1`, assetID); count != 1 {
 				t.Fatalf("asset must be preserved after 409 (%s): count=%d", tc.name, count)
 			}
 		})

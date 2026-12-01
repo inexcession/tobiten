@@ -532,7 +532,7 @@ func TestSeriesMembershipRepository_CrossLibraryAndCoverVolumeRejections(t *test
 		t.Fatalf("expected PostgreSQL trigger error, got %v", crossErr)
 	}
 
-	if eventCount := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1`, volA.ID); eventCount != 0 {
+	if eventCount := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1`, volA.ID); eventCount != 0 {
 		t.Fatalf("expected rolled-back outbox event count 0, got %d", eventCount)
 	}
 
@@ -1120,7 +1120,7 @@ func TestSeriesMembershipRepository_TransactionAtomicityAcrossRepositories(t *te
 	if len(rbMemberships) != 0 {
 		t.Fatalf("expected 0 memberships after rollback, got %+v", rbMemberships)
 	}
-	if rbEventCount := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1`, rolledBackVolID); rbEventCount != 0 {
+	if rbEventCount := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1`, rolledBackVolID); rbEventCount != 0 {
 		t.Fatalf("expected 0 events after rollback, got %d", rbEventCount)
 	}
 }

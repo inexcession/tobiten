@@ -120,7 +120,7 @@ func TestRunDaemonEventDeliveryPipelineAndLifecycleSuppression(t *testing.T) {
 		t.Fatalf("seen aggregate IDs = %v, want [pre-1 pre-2 live-ack-3 live-skip-4]", gotIDs)
 	}
 
-	if jobEventCount := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM domain_events WHERE kind LIKE 'job.%'`); jobEventCount != 0 {
+	if jobEventCount := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM domain_events WHERE kind LIKE 'job.%'`); jobEventCount != 0 {
 		t.Fatalf("expected 0 job.* events from EVENT_DELIVERY execution, got %d", jobEventCount)
 	}
 }
@@ -204,8 +204,8 @@ func TestRunDaemonRegularJobPositiveControlAndEventDeliverySuppression(t *testin
 		t.Fatalf("delivered kinds = %v, want [job.started job.finished]", gotKinds)
 	}
 
-	totalEvents := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM domain_events`)
-	nonScanEvents := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id <> $1`, scanJobID)
+	totalEvents := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM domain_events`)
+	nonScanEvents := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id <> $1`, scanJobID)
 	if totalEvents != 2 || nonScanEvents != 0 {
 		t.Fatalf("totalEvents=%d nonScanEvents=%d, want total=2 nonScan=0", totalEvents, nonScanEvents)
 	}

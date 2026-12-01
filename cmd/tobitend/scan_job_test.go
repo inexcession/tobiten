@@ -221,10 +221,10 @@ func TestRunDaemonScanJob_ProductionWiringCatalogueMissingAndProgress(t *testing
 		}
 
 		// Verify populated catalogue tables.
-		seriesCount := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM series WHERE library_id = $1`, lib.ID)
-		volumeCount := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM volumes WHERE library_id = $1`, lib.ID)
-		assetCount := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM media_assets WHERE library_root_id = $1 AND missing_since IS NULL`, root.ID)
-		digestCount := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM asset_digests ad JOIN media_assets ma ON ma.id = ad.asset_id WHERE ma.library_root_id = $1 AND ad.is_current`, root.ID)
+		seriesCount := testdb.QueryVal[int](serveCtx, t, db, `SELECT COUNT(*) FROM series WHERE library_id = $1`, lib.ID)
+		volumeCount := testdb.QueryVal[int](serveCtx, t, db, `SELECT COUNT(*) FROM volumes WHERE library_id = $1`, lib.ID)
+		assetCount := testdb.QueryVal[int](serveCtx, t, db, `SELECT COUNT(*) FROM media_assets WHERE library_root_id = $1 AND missing_since IS NULL`, root.ID)
+		digestCount := testdb.QueryVal[int](serveCtx, t, db, `SELECT COUNT(*) FROM asset_digests ad JOIN media_assets ma ON ma.id = ad.asset_id WHERE ma.library_root_id = $1 AND ad.is_current`, root.ID)
 		if seriesCount != 1 || volumeCount != 2 || assetCount != 2 || digestCount != 2 {
 			return fmt.Errorf("catalogue counts = (series=%d, volumes=%d, assets=%d, digests=%d), want (1, 2, 2, 2)",
 				seriesCount, volumeCount, assetCount, digestCount)
@@ -240,8 +240,8 @@ func TestRunDaemonScanJob_ProductionWiringCatalogueMissingAndProgress(t *testing
 		}
 		waitDaemonJobState(serveCtx, t, jobRepo, jobID2, domain.JobStateSucceeded)
 
-		missingAssets := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM media_assets WHERE library_root_id = $1 AND missing_since IS NOT NULL`, root.ID)
-		missingEvents := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM domain_events WHERE kind = 'asset.missing'`)
+		missingAssets := testdb.QueryVal[int](serveCtx, t, db, `SELECT COUNT(*) FROM media_assets WHERE library_root_id = $1 AND missing_since IS NOT NULL`, root.ID)
+		missingEvents := testdb.QueryVal[int](serveCtx, t, db, `SELECT COUNT(*) FROM domain_events WHERE kind = 'asset.missing'`)
 		if missingAssets != 1 || missingEvents != 1 {
 			return fmt.Errorf("missing reconciliation = (assets=%d, events=%d), want (1, 1)", missingAssets, missingEvents)
 		}
@@ -490,8 +490,8 @@ func TestRunDaemonScanJob_DedupeAndPoolIsolationM1BD2(t *testing.T) {
 
 			// Give time to prove neither job opens a 2nd file concurrently (cap=1) and 3rd job stays QUEUED.
 			time.Sleep(150 * time.Millisecond)
-			runningCount := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM jobs WHERE kind = 'SCAN' AND state = 'RUNNING'`)
-			queuedCount := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM jobs WHERE kind = 'SCAN' AND state = 'QUEUED'`)
+			runningCount := testdb.QueryVal[int](serveCtx, t, db, `SELECT COUNT(*) FROM jobs WHERE kind = 'SCAN' AND state = 'RUNNING'`)
+			queuedCount := testdb.QueryVal[int](serveCtx, t, db, `SELECT COUNT(*) FROM jobs WHERE kind = 'SCAN' AND state = 'QUEUED'`)
 			if runningCount != 2 || queuedCount != 1 {
 				return fmt.Errorf("while pool=2 saturated: running=%d queued=%d, want 2 and 1", runningCount, queuedCount)
 			}
@@ -562,7 +562,7 @@ func TestRunDaemonScanJob_RetryBackoffMaxAttemptsAndUnknownLibrary(t *testing.T)
 			if got.Attempts != 1 {
 				return fmt.Errorf("unknown library job attempts = %d, want 1 (no retry)", got.Attempts)
 			}
-			if failedEvents := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1 AND kind = 'job.failed'`, jobID); failedEvents != 1 {
+			if failedEvents := testdb.QueryVal[int](serveCtx, t, db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1 AND kind = 'job.failed'`, jobID); failedEvents != 1 {
 				return fmt.Errorf("job.failed count = %d, want 1", failedEvents)
 			}
 			retriggeredID, err := ds.triggerScan(serveCtx, "nonexistent-lib", scanner.TriggerScanOptions{MaxAttempts: 3})
@@ -628,7 +628,7 @@ func TestRunDaemonScanJob_RetryBackoffMaxAttemptsAndUnknownLibrary(t *testing.T)
 			if !requeued.RunAfter.After(requeued.UpdatedAt) {
 				return fmt.Errorf("expected backoff RunAfter > UpdatedAt, got run_after=%v updated_at=%v", requeued.RunAfter, requeued.UpdatedAt)
 			}
-			if failedDuringRetry := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1 AND kind = 'job.failed'`, jobID); failedDuringRetry != 0 {
+			if failedDuringRetry := testdb.QueryVal[int](serveCtx, t, db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1 AND kind = 'job.failed'`, jobID); failedDuringRetry != 0 {
 				return fmt.Errorf("job.failed appended on retryable attempt 1: count=%d", failedDuringRetry)
 			}
 
@@ -637,7 +637,7 @@ func TestRunDaemonScanJob_RetryBackoffMaxAttemptsAndUnknownLibrary(t *testing.T)
 			if gotSucc.Attempts != 2 {
 				return fmt.Errorf("succeeded Attempts = %d, want 2", gotSucc.Attempts)
 			}
-			if assetCount := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM media_assets WHERE library_root_id = $1`, root.ID); assetCount != 1 {
+			if assetCount := testdb.QueryVal[int](serveCtx, t, db, `SELECT COUNT(*) FROM media_assets WHERE library_root_id = $1`, root.ID); assetCount != 1 {
 				return fmt.Errorf("assetCount after retry = %d, want 1", assetCount)
 			}
 			return nil
@@ -680,7 +680,7 @@ func TestRunDaemonScanJob_RetryBackoffMaxAttemptsAndUnknownLibrary(t *testing.T)
 			if gotFailed.Attempts != 2 || gotFailed.FinishedAt == nil {
 				return fmt.Errorf("exhausted job = %+v, want FAILED attempts=2 finished_at!=nil", gotFailed)
 			}
-			if failedEvents := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1 AND kind = 'job.failed'`, jobID); failedEvents != 1 {
+			if failedEvents := testdb.QueryVal[int](serveCtx, t, db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1 AND kind = 'job.failed'`, jobID); failedEvents != 1 {
 				return fmt.Errorf("job.failed count = %d, want 1", failedEvents)
 			}
 
@@ -749,7 +749,7 @@ func TestRunDaemonScanJob_RetryBackoffMaxAttemptsAndUnknownLibrary(t *testing.T)
 				got, _ := jobRepo.GetJobByID(serveCtx, jobID)
 				return fmt.Errorf("expected incomplete ONLINE walk requeue after attempt 1, got %+v", got)
 			}
-			if assetCountBefore := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM media_assets WHERE library_root_id = $1`, root.ID); assetCountBefore != 0 {
+			if assetCountBefore := testdb.QueryVal[int](serveCtx, t, db, `SELECT COUNT(*) FROM media_assets WHERE library_root_id = $1`, root.ID); assetCountBefore != 0 {
 				return fmt.Errorf("assets after incomplete walk = %d, want 0", assetCountBefore)
 			}
 
@@ -758,7 +758,7 @@ func TestRunDaemonScanJob_RetryBackoffMaxAttemptsAndUnknownLibrary(t *testing.T)
 			if gotSucc.Attempts != 2 {
 				return fmt.Errorf("recovered walk Attempts = %d, want 2", gotSucc.Attempts)
 			}
-			if assetCountAfter := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM media_assets WHERE library_root_id = $1`, root.ID); assetCountAfter != 2 {
+			if assetCountAfter := testdb.QueryVal[int](serveCtx, t, db, `SELECT COUNT(*) FROM media_assets WHERE library_root_id = $1`, root.ID); assetCountAfter != 2 {
 				return fmt.Errorf("assets after recovered walk = %d, want 2", assetCountAfter)
 			}
 			return nil
@@ -1011,14 +1011,14 @@ func TestRunDaemonScanJob_CancelAtFileBoundary(t *testing.T) {
 			if assetCount != 4 || missingCount != 0 {
 				return fmt.Errorf("assets after cancel = (total=%d, missing=%d), want (4, 0)", assetCount, missingCount)
 			}
-			if movedOrModifiedCount := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM domain_events WHERE kind IN ('asset.moved', 'asset.modified', 'asset.missing')`); movedOrModifiedCount != 0 {
+			if movedOrModifiedCount := testdb.QueryVal[int](serveCtx, t, db, `SELECT COUNT(*) FROM domain_events WHERE kind IN ('asset.moved', 'asset.modified', 'asset.missing')`); movedOrModifiedCount != 0 {
 				return fmt.Errorf("partial-walk reconcile events = %d, want 0", movedOrModifiedCount)
 			}
-			if cancelEvents := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1 AND kind = 'job.cancelled'`, cancelJobID); cancelEvents != 1 {
+			if cancelEvents := testdb.QueryVal[int](serveCtx, t, db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1 AND kind = 'job.cancelled'`, cancelJobID); cancelEvents != 1 {
 				return fmt.Errorf("job.cancelled count = %d, want 1", cancelEvents)
 			}
 
-			curModDigest := testdb.QueryVal[string](t, db, `
+			curModDigest := testdb.QueryVal[string](serveCtx, t, db, `
 				SELECT ad.value FROM asset_digests ad
 				JOIN media_assets ma ON ma.id = ad.asset_id
 				WHERE ma.library_root_id = $1 AND ma.rel_path_display = 'Modify/m01.cbz' AND ad.is_current
@@ -1026,7 +1026,7 @@ func TestRunDaemonScanJob_CancelAtFileBoundary(t *testing.T) {
 			if curModDigest != origModDigest {
 				return fmt.Errorf("Modify/m01.cbz digest changed from %q to %q", origModDigest, curModDigest)
 			}
-			if !testdb.QueryVal[bool](t, db, `SELECT EXISTS (SELECT 1 FROM media_assets WHERE library_root_id = $1 AND rel_path_display = 'Move/old.cbz')`, root.ID) {
+			if !testdb.QueryVal[bool](serveCtx, t, db, `SELECT EXISTS (SELECT 1 FROM media_assets WHERE library_root_id = $1 AND rel_path_display = 'Move/old.cbz')`, root.ID) {
 				return errors.New("Move/old.cbz was unexpectedly moved during cancelled partial walk")
 			}
 
@@ -1123,7 +1123,7 @@ func TestRunDaemonScanJob_CancelAtFileBoundary(t *testing.T) {
 			if total != 3 || missing != 0 {
 				return fmt.Errorf("assets after write-phase cancel = (total=%d, missing=%d), want (3, 0)", total, missing)
 			}
-			if !testdb.QueryVal[bool](t, db, `SELECT EXISTS (SELECT 1 FROM media_assets WHERE library_root_id = $1 AND rel_path_display = 'New/a.cbz')`, root.ID) {
+			if !testdb.QueryVal[bool](serveCtx, t, db, `SELECT EXISTS (SELECT 1 FROM media_assets WHERE library_root_id = $1 AND rel_path_display = 'New/a.cbz')`, root.ID) {
 				return errors.New("expected committed New/a.cbz to remain intact")
 			}
 			return nil
@@ -1203,7 +1203,7 @@ func TestRunDaemonScanJob_CancelAtFileBoundary(t *testing.T) {
 			if total != 1 || missing != 0 {
 				return fmt.Errorf("assets after final-write cancel = (total=%d, missing=%d), want (1, 0)", total, missing)
 			}
-			if cancelEvents := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1 AND kind = 'job.cancelled'`, cancelID); cancelEvents != 1 {
+			if cancelEvents := testdb.QueryVal[int](serveCtx, t, db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1 AND kind = 'job.cancelled'`, cancelID); cancelEvents != 1 {
 				return fmt.Errorf("job.cancelled count = %d, want 1", cancelEvents)
 			}
 
@@ -1363,7 +1363,7 @@ func TestRunDaemonScanJob_StopMidScanAndRestartRecovery(t *testing.T) {
 	if totalAssets != 4 || missingAssets != 0 {
 		t.Fatalf("final media_assets = (total=%d, missing=%d), want (4, 0)", totalAssets, missingAssets)
 	}
-	if missingEvents := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM domain_events WHERE kind = 'asset.missing'`); missingEvents != 0 {
+	if missingEvents := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM domain_events WHERE kind = 'asset.missing'`); missingEvents != 0 {
 		t.Fatalf("asset.missing count = %d, want 0", missingEvents)
 	}
 }
@@ -1683,7 +1683,7 @@ func TestRunDaemonScanJob_ProcessKilledMidScanRecovers(t *testing.T) {
 	if totalAssets != 4 || missingAssets != 0 {
 		t.Fatalf("final media_assets = (total=%d, missing=%d), want (4, 0)", totalAssets, missingAssets)
 	}
-	if missingEvents := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM domain_events WHERE kind = 'asset.missing'`); missingEvents != 0 {
+	if missingEvents := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM domain_events WHERE kind = 'asset.missing'`); missingEvents != 0 {
 		t.Fatalf("asset.missing count = %d, want 0", missingEvents)
 	}
 }
@@ -1838,7 +1838,7 @@ func TestRunDaemonScanJob_InterruptionsExhaustMaxAttemptsAndFreshTriggerComplete
 		if failedJob.State != domain.JobStateFailed || failedJob.Attempts != scanner.DefaultScanMaxAttempts || failedJob.FinishedAt == nil {
 			return fmt.Errorf("recovered exhausted job = %+v, want FAILED attempts=%d finished_at!=nil", failedJob, scanner.DefaultScanMaxAttempts)
 		}
-		if failedEvents := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1 AND kind = 'job.failed'`, exhaustedJobID); failedEvents != 1 {
+		if failedEvents := testdb.QueryVal[int](serveCtx, t, db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1 AND kind = 'job.failed'`, exhaustedJobID); failedEvents != 1 {
 			return fmt.Errorf("job.failed count = %d, want 1", failedEvents)
 		}
 
@@ -1883,7 +1883,7 @@ func TestRunDaemonScanJob_InterruptionsExhaustMaxAttemptsAndFreshTriggerComplete
 	if totalAssets != 3 || missingAssets != 0 {
 		t.Fatalf("final media_assets = (total=%d, missing=%d), want (3, 0)", totalAssets, missingAssets)
 	}
-	if missingEvents := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM domain_events WHERE kind = 'asset.missing'`); missingEvents != 0 {
+	if missingEvents := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM domain_events WHERE kind = 'asset.missing'`); missingEvents != 0 {
 		t.Fatalf("asset.missing count = %d, want 0", missingEvents)
 	}
 }
@@ -2140,7 +2140,7 @@ func TestDaemonScanTriggerJobsAndSSEEndToEnd(t *testing.T) {
 		if code404 != http.StatusNotFound {
 			return fmt.Errorf("unknown library POST /scan = %d, want 404", code404)
 		}
-		if preJobs := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM jobs`); preJobs != 0 {
+		if preJobs := testdb.QueryVal[int](serveCtx, t, db, `SELECT COUNT(*) FROM jobs`); preJobs != 0 {
 			return fmt.Errorf("expected 0 jobs after denied/404 requests, got %d", preJobs)
 		}
 

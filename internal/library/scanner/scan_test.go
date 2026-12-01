@@ -130,10 +130,9 @@ func (r *cancelOnThirdAssetRepo) CreateAsset(ctx context.Context, asset *domain.
 
 func tableCounts(ctx context.Context, t *testing.T, db *testdb.TestDB, tables ...string) map[string]int {
 	t.Helper()
-	_ = ctx
 	out := make(map[string]int, len(tables))
 	for _, table := range tables {
-		out[table] = testdb.QueryVal[int](t, db, "SELECT COUNT(*) FROM "+table)
+		out[table] = testdb.QueryVal[int](ctx, t, db, "SELECT COUNT(*) FROM "+table)
 	}
 	return out
 }
@@ -247,9 +246,9 @@ func TestScanner_MultiRootIndexingUnchangedRescanAndChangedFile(t *testing.T) {
 		t.Fatalf("expected 2 assets per root, got %d and %d", len(assetsA), len(assetsB))
 	}
 
-	seriesCount := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM series WHERE library_id = $1`, lib.ID)
-	volumeCount := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM volumes WHERE library_id = $1`, lib.ID)
-	personCount := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM people`)
+	seriesCount := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM series WHERE library_id = $1`, lib.ID)
+	volumeCount := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM volumes WHERE library_id = $1`, lib.ID)
+	personCount := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM people`)
 	if seriesCount != 2 || volumeCount != 4 || personCount != 1 {
 		t.Fatalf("unexpected catalogue counts series=%d volumes=%d people=%d (want 2, 4, 1)", seriesCount, volumeCount, personCount)
 	}
@@ -259,7 +258,7 @@ func TestScanner_MultiRootIndexingUnchangedRescanAndChangedFile(t *testing.T) {
 		"asset_digests", "people", "credits", "entities", "volume_entities", "domain_events",
 	}
 	beforeRescanCounts := tableCounts(ctx, t, db, trackedTables...)
-	maxUpdatedBefore := testdb.QueryVal[time.Time](t, db, `SELECT MAX(updated_at) FROM media_assets`)
+	maxUpdatedBefore := testdb.QueryVal[time.Time](ctx, t, db, `SELECT MAX(updated_at) FROM media_assets`)
 
 	// Second scan on unchanged tree: must open zero archives and write zero rows.
 	var openCalls atomic.Int32
@@ -285,7 +284,7 @@ func TestScanner_MultiRootIndexingUnchangedRescanAndChangedFile(t *testing.T) {
 			t.Fatalf("table %s row count changed on unchanged rescan: %d -> %d", table, beforeRescanCounts[table], afterRescanCounts[table])
 		}
 	}
-	maxUpdatedAfter := testdb.QueryVal[time.Time](t, db, `SELECT MAX(updated_at) FROM media_assets`)
+	maxUpdatedAfter := testdb.QueryVal[time.Time](ctx, t, db, `SELECT MAX(updated_at) FROM media_assets`)
 	if !maxUpdatedAfter.Equal(maxUpdatedBefore) {
 		t.Fatalf("media_assets.updated_at changed on unchanged rescan: %v -> %v", maxUpdatedBefore, maxUpdatedAfter)
 	}
@@ -366,7 +365,7 @@ func TestScanner_MultiRootIndexingUnchangedRescanAndChangedFile(t *testing.T) {
 		t.Fatalf("unexpected digest rotation counts total=%d current=%d extModCurrent=%d", digestTotal, digestCurrent, extModCurrent)
 	}
 
-	if evKind := testdb.QueryVal[string](t, db, `
+	if evKind := testdb.QueryVal[string](ctx, t, db, `
 		SELECT kind
 		FROM domain_events
 		WHERE aggregate_id = $1
@@ -641,7 +640,7 @@ func TestScanner_MetadataFirstVsFolderFirstAndStandalones(t *testing.T) {
 	}
 
 	for _, libID := range []string{metaLib.ID, folderLib.ID} {
-		if standaloneCount := testdb.QueryVal[int](t, db, `
+		if standaloneCount := testdb.QueryVal[int](ctx, t, db, `
 			SELECT COUNT(*)
 			FROM volumes v
 			WHERE v.library_id = $1
@@ -729,8 +728,8 @@ func TestScanner_FailuresSkippedAndWalkCompleteness(t *testing.T) {
 		}
 
 		// Verify fail.cbz left zero orphan volumes/events and alpha/omega committed.
-		volCount := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM volumes WHERE library_id = $1`, lib.ID)
-		eventCount := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM domain_events`)
+		volCount := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM volumes WHERE library_id = $1`, lib.ID)
+		eventCount := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM domain_events`)
 		if volCount != 2 || eventCount != 2 {
 			t.Fatalf("expected 2 volumes and 2 events after rollback of fail.cbz, got %d and %d", volCount, eventCount)
 		}

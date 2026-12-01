@@ -108,7 +108,7 @@ func runUpgradeSeedCase(
 	prepare(ctx, db)
 
 	// 2. Verify all seeded tables at the seed's starting version.
-	verifySeededData(t, db, seedVersion, seedVersion >= 9)
+	verifySeededData(ctx, t, db, seedVersion, seedVersion >= 9)
 	switch {
 	case seedVersion >= 9:
 		verifySeededCatalogue0009Data(ctx, t, db, false)
@@ -145,7 +145,7 @@ func runUpgradeSeedCase(
 	}
 
 	// 5. Verify seeded data survived the migration to head intact.
-	verifySeededData(t, db, len(coreMigrations), seedVersion >= 9)
+	verifySeededData(ctx, t, db, len(coreMigrations), seedVersion >= 9)
 	switch {
 	case seedVersion >= 9:
 		verifySeededCatalogue0009Data(ctx, t, db, true)
@@ -168,7 +168,7 @@ func runUpgradeSeedCase(
 		"asset_digests",
 		"reading_progress",
 	} {
-		if !testdb.QueryVal[bool](t, db,
+		if !testdb.QueryVal[bool](ctx, t, db,
 			"SELECT EXISTS(SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = $1)",
 			table,
 		) {
@@ -222,21 +222,21 @@ func runUpgradeSeedCase(
 		{id: "019318a0-0000-7000-8000-000000000034", name: domain.LabelWantToRead},
 	}
 	for _, want := range aliceExisting {
-		if gotName := testdb.QueryVal[string](t, db,
+		if gotName := testdb.QueryVal[string](ctx, t, db,
 			`SELECT name FROM labels WHERE id = $1 AND scope = 'USER' AND owner_id = '019318a0-0000-7000-8000-000000000011'`,
 			want.id,
 		); gotName != want.name {
 			t.Fatalf("alice pre-existing label %s (%s) was not preserved: name=%q", want.id, want.name, gotName)
 		}
 	}
-	if assignedCount := testdb.QueryVal[int](t, db,
+	if assignedCount := testdb.QueryVal[int](ctx, t, db,
 		`SELECT COUNT(*) FROM item_labels WHERE label_id = '019318a0-0000-7000-8000-000000000033' AND item_type = 'VOLUME' AND item_id = '019318a0-0000-7000-8000-000000000092'`,
 	); assignedCount != 1 {
 		t.Fatalf("alice pre-existing item_labels assignment did not survive upgrade: count=%d", assignedCount)
 	}
 
 	// Verify 0006_domain_event_sequence.sql initialized last_sequence from seeded domain_events.
-	if lastEventSeq := testdb.QueryVal[int64](t, db,
+	if lastEventSeq := testdb.QueryVal[int64](ctx, t, db,
 		`SELECT last_sequence FROM domain_event_sequence WHERE id = TRUE`,
 	); lastEventSeq != 1 {
 		t.Fatalf("expected domain_event_sequence.last_sequence = 1 after upgrade, got %d", lastEventSeq)
@@ -297,7 +297,7 @@ func TestUpgradeSeeds_FailsOnBrokenMigration(t *testing.T) {
 	}
 
 	// Verify sample rows exist
-	initialUsers := testdb.QueryVal[int](t, db, "SELECT count(*) FROM users")
+	initialUsers := testdb.QueryVal[int](ctx, t, db, "SELECT count(*) FROM users")
 	if initialUsers != 3 {
 		t.Fatalf("expected 3 initial users, got %d", initialUsers)
 	}
@@ -359,12 +359,12 @@ func TestUpgradeSeeds_FailsOnBrokenMigration(t *testing.T) {
 			SELECT 1 FROM information_schema.columns
 			WHERE table_name = 'users' AND column_name = 'email'
 		)`
-	if testdb.QueryVal[bool](t, db, colCheckSQL) {
+	if testdb.QueryVal[bool](ctx, t, db, colCheckSQL) {
 		t.Errorf("column 'email' was added to users despite migration rollback")
 	}
 
 	// - Seeded data remains unharmed
-	if postUsers := testdb.QueryVal[int](t, db, "SELECT count(*) FROM users"); postUsers != initialUsers {
+	if postUsers := testdb.QueryVal[int](ctx, t, db, "SELECT count(*) FROM users"); postUsers != initialUsers {
 		t.Errorf("expected user count %d preserved after rollback, got %d", initialUsers, postUsers)
 	}
 }
@@ -426,7 +426,7 @@ func TestUpgradeSeeds_FailsOnIncompatibleConstraint(t *testing.T) {
 			SELECT 1 FROM information_schema.table_constraints
 			WHERE constraint_name = 'check_short_keys'
 		)`
-	if testdb.QueryVal[bool](t, db, conCheckSQL) {
+	if testdb.QueryVal[bool](ctx, t, db, conCheckSQL) {
 		t.Errorf("constraint 'check_short_keys' exists despite migration failure")
 	}
 }
@@ -520,7 +520,7 @@ func TestUpgradeSeeds_PsqlRestore(t *testing.T) {
 	}
 
 	// Verify sample data
-	if userCount := testdb.QueryVal[int](t, db, "SELECT count(*) FROM users"); userCount != 3 {
+	if userCount := testdb.QueryVal[int](ctx, t, db, "SELECT count(*) FROM users"); userCount != 3 {
 		t.Errorf("expected 3 users after psql restore, got %d", userCount)
 	}
 
@@ -530,41 +530,41 @@ func TestUpgradeSeeds_PsqlRestore(t *testing.T) {
 	}
 }
 
-func checkTableCount(t testing.TB, db testdb.RowQuerier, table string, expected int) {
+func checkTableCount(ctx context.Context, t testing.TB, db testdb.RowQuerier, table string, expected int) {
 	t.Helper()
 	query := fmt.Sprintf("SELECT count(*) FROM %s", table)
-	if count := testdb.QueryVal[int](t, db, query); count != expected {
+	if count := testdb.QueryVal[int](ctx, t, db, query); count != expected {
 		t.Errorf("table %s: expected %d rows, got %d", table, expected, count)
 	}
 }
 
-func verifySeededData(t testing.TB, db migrations.DB, expectedMigrations int, has0009Data bool) {
+func verifySeededData(ctx context.Context, t testing.TB, db migrations.DB, expectedMigrations int, has0009Data bool) {
 	t.Helper()
 
-	checkTableCount(t, db, "users", 3)
-	checkTableCount(t, db, "credentials", 4)
-	checkTableCount(t, db, "user_roles", 3)
+	checkTableCount(ctx, t, db, "users", 3)
+	checkTableCount(ctx, t, db, "credentials", 4)
+	checkTableCount(ctx, t, db, "user_roles", 3)
 	if expectedMigrations == 1 {
-		checkTableCount(t, db, "labels", 5)
+		checkTableCount(ctx, t, db, "labels", 5)
 	} else {
 		// 0005_labels.sql retains the 5 seeded labels (preserving IDs/assignments) and
 		// completes the 3 personal built-in USER labels for all 3 existing users (12 total).
-		checkTableCount(t, db, "labels", 12)
+		checkTableCount(ctx, t, db, "labels", 12)
 	}
 	if has0009Data {
-		checkTableCount(t, db, "item_labels", 4)
+		checkTableCount(ctx, t, db, "item_labels", 4)
 	} else {
-		checkTableCount(t, db, "item_labels", 3)
+		checkTableCount(ctx, t, db, "item_labels", 3)
 	}
-	checkTableCount(t, db, "user_label_policies", 2)
-	checkTableCount(t, db, "domain_events", 2)
-	checkTableCount(t, db, "event_subscribers", 2)
-	checkTableCount(t, db, "jobs", 2)
-	checkTableCount(t, db, "system_settings", 3)
-	checkTableCount(t, db, "schema_migrations", expectedMigrations)
+	checkTableCount(ctx, t, db, "user_label_policies", 2)
+	checkTableCount(ctx, t, db, "domain_events", 2)
+	checkTableCount(ctx, t, db, "event_subscribers", 2)
+	checkTableCount(ctx, t, db, "jobs", 2)
+	checkTableCount(ctx, t, db, "system_settings", 3)
+	checkTableCount(ctx, t, db, "schema_migrations", expectedMigrations)
 
 	// Roles: 4 built-in roles + 1 custom Junior Curator = 5
-	if roleCount := testdb.QueryVal[int](t, db, "SELECT count(*) FROM roles"); roleCount < 5 {
+	if roleCount := testdb.QueryVal[int](ctx, t, db, "SELECT count(*) FROM roles"); roleCount < 5 {
 		t.Errorf("expected at least 5 roles, got %d", roleCount)
 	}
 }
@@ -572,17 +572,17 @@ func verifySeededData(t testing.TB, db migrations.DB, expectedMigrations int, ha
 func verifySeededCatalogue0007Data(ctx context.Context, t testing.TB, db migrations.DB, postUpgrade bool) {
 	t.Helper()
 
-	checkTableCount(t, db, "libraries", 2)
-	checkTableCount(t, db, "library_roots", 2)
-	checkTableCount(t, db, "series", 2)
-	checkTableCount(t, db, "volumes", 2)
-	checkTableCount(t, db, "series_memberships", 2)
-	checkTableCount(t, db, "media_assets", 1)
-	checkTableCount(t, db, "asset_digests", 1)
-	checkTableCount(t, db, "people", 3)
-	checkTableCount(t, db, "credits", 4)
-	checkTableCount(t, db, "entities", 4)
-	checkTableCount(t, db, "volume_entities", 4)
+	checkTableCount(ctx, t, db, "libraries", 2)
+	checkTableCount(ctx, t, db, "library_roots", 2)
+	checkTableCount(ctx, t, db, "series", 2)
+	checkTableCount(ctx, t, db, "volumes", 2)
+	checkTableCount(ctx, t, db, "series_memberships", 2)
+	checkTableCount(ctx, t, db, "media_assets", 1)
+	checkTableCount(ctx, t, db, "asset_digests", 1)
+	checkTableCount(ctx, t, db, "people", 3)
+	checkTableCount(ctx, t, db, "credits", 4)
+	checkTableCount(ctx, t, db, "entities", 4)
+	checkTableCount(ctx, t, db, "volume_entities", 4)
 
 	// Verify exact pre-existing people IDs, names, and duplicate-name preservation.
 	type wantPerson struct {
@@ -672,7 +672,7 @@ func verifySeededCatalogue0007Data(ctx context.Context, t testing.TB, db migrati
 		{volID: "019318a0-0000-7000-8000-000000000093", entID: "019318a0-0000-7000-8000-000000000303"},
 		{volID: "019318a0-0000-7000-8000-000000000093", entID: "019318a0-0000-7000-8000-000000000304"},
 	} {
-		if !testdb.QueryVal[bool](t, db,
+		if !testdb.QueryVal[bool](ctx, t, db,
 			`SELECT EXISTS(SELECT 1 FROM volume_entities WHERE volume_id = $1 AND entity_id = $2)`,
 			want.volID, want.entID,
 		) {
@@ -686,8 +686,8 @@ func verifySeededCatalogue0007Data(ctx context.Context, t testing.TB, db migrati
 
 	// Post-upgrade (0008): pre-existing rows have import_key NULL and coexist with new keyed imports,
 	// while duplicate keyed imports are rejected by idx_people_import_key and idx_entities_import_key.
-	nonNullPeopleKeys := testdb.QueryVal[int](t, db, `SELECT count(*) FROM people WHERE import_key IS NOT NULL`)
-	nonNullEntityKeys := testdb.QueryVal[int](t, db, `SELECT count(*) FROM entities WHERE import_key IS NOT NULL`)
+	nonNullPeopleKeys := testdb.QueryVal[int](ctx, t, db, `SELECT count(*) FROM people WHERE import_key IS NOT NULL`)
+	nonNullEntityKeys := testdb.QueryVal[int](ctx, t, db, `SELECT count(*) FROM entities WHERE import_key IS NOT NULL`)
 	if nonNullPeopleKeys != 0 || nonNullEntityKeys != 0 {
 		t.Errorf("expected pre-existing rows to retain NULL import_key, got people=%d entities=%d", nonNullPeopleKeys, nonNullEntityKeys)
 	}
@@ -711,8 +711,8 @@ func verifySeededCatalogue0007Data(ctx context.Context, t testing.TB, db migrati
 	// Post-upgrade (0009 + 0010): pre-existing series retain resolver_key IS NULL and
 	// resolver_key_hash IS NULL; DB-enforced uniqueness over (library_id, resolver_key_hash)
 	// accepts arbitrarily long keys and rejects mismatched key/hash pairs.
-	nonNullSeriesKeys := testdb.QueryVal[int](t, db, `SELECT count(*) FROM series WHERE resolver_key IS NOT NULL`)
-	nonNullSeriesHashes := testdb.QueryVal[int](t, db, `SELECT count(*) FROM series WHERE resolver_key_hash IS NOT NULL`)
+	nonNullSeriesKeys := testdb.QueryVal[int](ctx, t, db, `SELECT count(*) FROM series WHERE resolver_key IS NOT NULL`)
+	nonNullSeriesHashes := testdb.QueryVal[int](ctx, t, db, `SELECT count(*) FROM series WHERE resolver_key_hash IS NOT NULL`)
 	if nonNullSeriesKeys != 0 || nonNullSeriesHashes != 0 {
 		t.Errorf("expected pre-existing series to retain NULL resolver_key/hash, got keys=%d hashes=%d", nonNullSeriesKeys, nonNullSeriesHashes)
 	}
@@ -723,17 +723,17 @@ func verifySeededCatalogue0007Data(ctx context.Context, t testing.TB, db migrati
 func verifySeededCatalogue0009Data(ctx context.Context, t testing.TB, db migrations.DB, postUpgrade bool) {
 	t.Helper()
 
-	checkTableCount(t, db, "libraries", 2)
-	checkTableCount(t, db, "library_roots", 2)
-	checkTableCount(t, db, "series", 3)
-	checkTableCount(t, db, "volumes", 3)
-	checkTableCount(t, db, "series_memberships", 3)
-	checkTableCount(t, db, "media_assets", 2)
-	checkTableCount(t, db, "asset_digests", 2)
-	checkTableCount(t, db, "people", 3)
-	checkTableCount(t, db, "credits", 5)
-	checkTableCount(t, db, "entities", 4)
-	checkTableCount(t, db, "volume_entities", 4)
+	checkTableCount(ctx, t, db, "libraries", 2)
+	checkTableCount(ctx, t, db, "library_roots", 2)
+	checkTableCount(ctx, t, db, "series", 3)
+	checkTableCount(ctx, t, db, "volumes", 3)
+	checkTableCount(ctx, t, db, "series_memberships", 3)
+	checkTableCount(ctx, t, db, "media_assets", 2)
+	checkTableCount(ctx, t, db, "asset_digests", 2)
+	checkTableCount(ctx, t, db, "people", 3)
+	checkTableCount(ctx, t, db, "credits", 5)
+	checkTableCount(ctx, t, db, "entities", 4)
+	checkTableCount(ctx, t, db, "volume_entities", 4)
 
 	// Verify the 0009-seeded keyed series and all of its references survived.
 	const (
@@ -778,7 +778,7 @@ func verifySeededCatalogue0009Data(ctx context.Context, t testing.TB, db migrati
 
 	// Verify 0010 backfilled resolver_key_hash for pre-existing keyed series while
 	// leaving pre-existing unkeyed series (0090, 0091) with NULL resolver_key_hash.
-	if !testdb.QueryVal[bool](t, db,
+	if !testdb.QueryVal[bool](ctx, t, db,
 		`SELECT resolver_key_hash IS NOT NULL
 		    AND octet_length(resolver_key_hash) = 32
 		    AND resolver_key_hash = sha256(convert_to($2, 'UTF8'))
@@ -788,7 +788,7 @@ func verifySeededCatalogue0009Data(ctx context.Context, t testing.TB, db migrati
 		t.Fatalf("expected backfilled 32-byte SHA-256 resolver_key_hash on seeded keyed series %s", keyedSeriesID)
 	}
 
-	if unkeyedNullCount := testdb.QueryVal[int](t, db,
+	if unkeyedNullCount := testdb.QueryVal[int](ctx, t, db,
 		`SELECT count(*) FROM series WHERE id IN ('019318a0-0000-7000-8000-000000000090', '019318a0-0000-7000-8000-000000000091') AND resolver_key IS NULL AND resolver_key_hash IS NULL`,
 	); unkeyedNullCount != 2 {
 		t.Fatalf("expected 2 unkeyed series to retain NULL key/hash, got %d", unkeyedNullCount)

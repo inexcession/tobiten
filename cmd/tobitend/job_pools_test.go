@@ -213,8 +213,13 @@ func TestRunDaemonBoundedWorkerPoolsNoStarvationAndJoinBeforeCleanup(t *testing.
 			if got := maxActiveScan.Load(); got != scanCap {
 				return fmt.Errorf("maxActiveScan = %d, want %d", got, scanCap)
 			}
-			runningScanCount := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM jobs WHERE kind = 'SCAN' AND state = 'RUNNING'`)
-			queuedScanCount := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM jobs WHERE kind = 'SCAN' AND state = 'QUEUED'`)
+			var runningScanCount, queuedScanCount int
+			if err := db.QueryRow(serveCtx, `SELECT COUNT(*) FROM jobs WHERE kind = 'SCAN' AND state = 'RUNNING'`).Scan(&runningScanCount); err != nil {
+				return err
+			}
+			if err := db.QueryRow(serveCtx, `SELECT COUNT(*) FROM jobs WHERE kind = 'SCAN' AND state = 'QUEUED'`).Scan(&queuedScanCount); err != nil {
+				return err
+			}
 			if runningScanCount != scanCap || queuedScanCount != 1 {
 				return fmt.Errorf("while saturated: SCAN running=%d queued=%d, want running=%d queued=1", runningScanCount, queuedScanCount, scanCap)
 			}

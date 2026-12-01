@@ -20,10 +20,10 @@ type RowQuerier interface {
 
 // QueryVal executes a query expected to return a single row with a single column
 // and scans the result into T, failing the test with the query text on error.
-func QueryVal[T any](t testing.TB, db RowQuerier, query string, args ...any) T {
+func QueryVal[T any](ctx context.Context, t testing.TB, db RowQuerier, query string, args ...any) T {
 	t.Helper()
 	var val T
-	if err := db.QueryRow(t.Context(), query, args...).Scan(&val); err != nil {
+	if err := db.QueryRow(ctx, query, args...).Scan(&val); err != nil {
 		t.Fatalf("testdb.QueryVal(%q): %v", query, err)
 	}
 	return val

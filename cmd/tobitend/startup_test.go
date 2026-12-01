@@ -263,7 +263,7 @@ func TestMonitorOwnershipDetectsLockUnlock(t *testing.T) {
 			t.Error(err)
 		}
 	}()
-	if unlocked := testdb.QueryVal[bool](t, d.owner, "SELECT pg_advisory_unlock($1)", daemonLockID); !unlocked {
+	if unlocked := testdb.QueryVal[bool](t.Context(), t, d.owner, "SELECT pg_advisory_unlock($1)", daemonLockID); !unlocked {
 		t.Fatal("expected daemon advisory lock to be held and unlockable")
 	}
 	ctx, cancel := context.WithCancelCause(t.Context())
@@ -306,7 +306,7 @@ func TestLocalDaemonProvisioningAndRestart(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer conn.Close(ctx)
-			id := testdb.QueryVal[string](t, conn, "SELECT id FROM users WHERE username='local-user'")
+			id := testdb.QueryVal[string](ctx, t, conn, "SELECT id FROM users WHERE username='local-user'")
 			if firstID == "" {
 				firstID = id
 			} else if firstID != id {

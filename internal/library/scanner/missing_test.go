@@ -251,7 +251,7 @@ func TestMissing_SoftDeleteRetainsCatalogueAndExcludesAvailableReads(t *testing.
 	assertAvailableReadsExcludeAsset(ctx, t, catRepo, adminScope, orig.ID, orig.VolumeID, lib.ID)
 	assertReadingProgressPreserved(ctx, t, db, userID, orig.VolumeID, orig.ID, 1)
 
-	if labelCount := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM item_labels WHERE (item_type = 'ASSET' AND item_id = $1 AND label_id = $2) OR (item_type = 'VOLUME' AND item_id = $3)`,
+	if labelCount := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM item_labels WHERE (item_type = 'ASSET' AND item_id = $1 AND label_id = $2) OR (item_type = 'VOLUME' AND item_id = $3)`,
 		orig.ID, serverLblID, orig.VolumeID); labelCount != 2 {
 		t.Fatalf("expected 2 retained item_labels, got %d", labelCount)
 	}

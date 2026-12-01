@@ -939,8 +939,8 @@ func TestCatalogueWriteRepository_CrossLibraryAssetRootRejectedAtCommit(t *testi
 		t.Fatal("expected cross-library CreateAsset transaction to fail at commit")
 	}
 
-	assetCount := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM media_assets WHERE id = $1`, badAssetID)
-	eventCount := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1`, badAssetID)
+	assetCount := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM media_assets WHERE id = $1`, badAssetID)
+	eventCount := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1`, badAssetID)
 	if assetCount != 0 || eventCount != 0 {
 		t.Fatalf("expected rollback on trigger failure, got assets=%d events=%d", assetCount, eventCount)
 	}
@@ -1192,7 +1192,7 @@ func TestCatalogueWriteRepository_RollbackLeavesNeitherRowsNorEvents(t *testing.
 		{"SELECT COUNT(*) FROM asset_digests WHERE asset_id = $1", assetID, "asset_digests"},
 		{"SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1", assetID, "domain_events"},
 	} {
-		if count := testdb.QueryVal[int](t, db, check.query, check.arg); count != 0 {
+		if count := testdb.QueryVal[int](ctx, t, db, check.query, check.arg); count != 0 {
 			t.Fatalf("expected 0 %s rows after rollback, got %d", check.label, count)
 		}
 	}
@@ -1648,7 +1648,7 @@ func TestCatalogueWriteRepository_PreserveLargeNumericExternalIDs(t *testing.T) 
 		t.Fatalf("UpdateVolume in-place comicvine = %T(%v), want json.Number(%s)", gotVol.ExternalIDs["comicvine"], gotVol.ExternalIDs["comicvine"], largeVolumeID)
 	}
 
-	if rawVolComicvine := testdb.QueryVal[string](t, db, `SELECT external_ids->>'comicvine' FROM volumes WHERE id = $1`, volID); rawVolComicvine != largeVolumeID {
+	if rawVolComicvine := testdb.QueryVal[string](ctx, t, db, `SELECT external_ids->>'comicvine' FROM volumes WHERE id = $1`, volID); rawVolComicvine != largeVolumeID {
 		t.Fatalf("persisted volume external_ids.comicvine = %q, want %q", rawVolComicvine, largeVolumeID)
 	}
 
@@ -1985,8 +1985,8 @@ func TestCatalogueWriteRepository_RepeatableReadResolverKeyUniqueness(t *testing
 		defer func() { _ = tx2.Rollback(ctx) }()
 
 		// Establish both REPEATABLE READ snapshots before either writes.
-		_ = testdb.QueryVal[int](t, tx1, `SELECT count(*) FROM series WHERE library_id = $1`, libID)
-		_ = testdb.QueryVal[int](t, tx2, `SELECT count(*) FROM series WHERE library_id = $1`, libID)
+		_ = testdb.QueryVal[int](ctx, t, tx1, `SELECT count(*) FROM series WHERE library_id = $1`, libID)
+		_ = testdb.QueryVal[int](ctx, t, tx2, `SELECT count(*) FROM series WHERE library_id = $1`, libID)
 
 		s1 := domain.Series{
 			LibraryID:   libID,
@@ -2014,7 +2014,7 @@ func TestCatalogueWriteRepository_RepeatableReadResolverKeyUniqueness(t *testing
 			t.Fatalf("tx2 CreateSeries err = %v, want storage.ErrAlreadyExists", err)
 		}
 
-		if count := testdb.QueryVal[int](t, db, `SELECT count(*) FROM series WHERE library_id = $1 AND resolver_key = $2`, libID, key); count != 1 {
+		if count := testdb.QueryVal[int](ctx, t, db, `SELECT count(*) FROM series WHERE library_id = $1 AND resolver_key = $2`, libID, key); count != 1 {
 			t.Fatalf("committed series count = %d, want 1", count)
 		}
 	})
@@ -2035,8 +2035,8 @@ func TestCatalogueWriteRepository_RepeatableReadResolverKeyUniqueness(t *testing
 		defer func() { _ = tx2.Rollback(ctx) }()
 
 		// Establish both REPEATABLE READ snapshots before either transaction writes.
-		_ = testdb.QueryVal[int](t, tx1, `SELECT count(*) FROM series WHERE library_id = $1`, libID)
-		_ = testdb.QueryVal[int](t, tx2, `SELECT count(*) FROM series WHERE library_id = $1`, libID)
+		_ = testdb.QueryVal[int](ctx, t, tx1, `SELECT count(*) FROM series WHERE library_id = $1`, libID)
+		_ = testdb.QueryVal[int](ctx, t, tx2, `SELECT count(*) FROM series WHERE library_id = $1`, libID)
 
 		s1 := domain.Series{
 			LibraryID:   libID,
@@ -2067,7 +2067,7 @@ func TestCatalogueWriteRepository_RepeatableReadResolverKeyUniqueness(t *testing
 			t.Fatalf("tx2 FindOrCreateSeriesByResolverKey = (created=%v, err=%v), want ErrTransactionIsolation or SQLSTATE 40001", created2, err)
 		}
 
-		if count := testdb.QueryVal[int](t, db, `SELECT count(*) FROM series WHERE library_id = $1 AND resolver_key = $2`, libID, key); count != 1 {
+		if count := testdb.QueryVal[int](ctx, t, db, `SELECT count(*) FROM series WHERE library_id = $1 AND resolver_key = $2`, libID, key); count != 1 {
 			t.Fatalf("committed series count = %d, want 1", count)
 		}
 	})

@@ -57,7 +57,7 @@ func TestMigration0004_AppliesAndTablesExist(t *testing.T) {
 		"reading_progress",
 	}
 	for _, table := range expectedTables {
-		if !testdb.QueryVal[bool](t, db,
+		if !testdb.QueryVal[bool](ctx, t, db,
 			"SELECT EXISTS(SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = $1)",
 			table,
 		) {
@@ -490,7 +490,7 @@ func TestMigration0004_SeriesManualCoverLinks(t *testing.T) {
 	if _, err := db.Exec(ctx, `DELETE FROM volumes WHERE id = 'v1'`); err != nil {
 		t.Fatalf("deleting cover volume v1 failed: %v", err)
 	}
-	if coverVol := testdb.QueryVal[*string](t, db, `SELECT cover_volume_id FROM series WHERE id = 's1'`); coverVol != nil {
+	if coverVol := testdb.QueryVal[*string](ctx, t, db, `SELECT cover_volume_id FROM series WHERE id = 's1'`); coverVol != nil {
 		t.Fatalf("expected cover_volume_id to be NULL after volume delete, got %q", *coverVol)
 	}
 }
@@ -578,7 +578,7 @@ func TestMigration0004_PreferredAssetOwnership(t *testing.T) {
 	if _, err := db.Exec(ctx, `DELETE FROM media_assets WHERE id = 'a1'`); err != nil {
 		t.Fatalf("deleting preferred asset a1 failed: %v", err)
 	}
-	if pref := testdb.QueryVal[*string](t, db, `SELECT preferred_asset_id FROM volumes WHERE id = 'v1'`); pref != nil {
+	if pref := testdb.QueryVal[*string](ctx, t, db, `SELECT preferred_asset_id FROM volumes WHERE id = 'v1'`); pref != nil {
 		t.Fatalf("expected preferred_asset_id to be NULL after asset delete, got %q", *pref)
 	}
 }
@@ -859,7 +859,7 @@ func TestMigration0004_ConcurrentCrossTableRaces(t *testing.T) {
 			t.Fatal("expected at least one concurrent transaction to fail, but both committed")
 		}
 
-		mismatchCount := testdb.QueryVal[int](t, db, `
+		mismatchCount := testdb.QueryVal[int](ctx, t, db, `
 			SELECT COUNT(*)
 			FROM series_memberships m
 			JOIN volumes v ON v.id = m.volume_id
@@ -941,7 +941,7 @@ func TestMigration0004_ConcurrentCrossTableRaces(t *testing.T) {
 			t.Fatal("expected at least one concurrent transaction to fail, but both committed")
 		}
 
-		orphaned := testdb.QueryVal[int](t, db, `
+		orphaned := testdb.QueryVal[int](ctx, t, db, `
 			SELECT COUNT(*)
 			FROM series s
 			WHERE s.id = 'r3-s'
@@ -982,7 +982,7 @@ func TestMigration0004_ConcurrentCrossTableRaces(t *testing.T) {
 			t.Fatal("expected at least one concurrent transaction to fail, but both committed")
 		}
 
-		mismatched := testdb.QueryVal[int](t, db, `
+		mismatched := testdb.QueryVal[int](ctx, t, db, `
 			SELECT COUNT(*)
 			FROM volumes v
 			JOIN media_assets a ON a.id = v.preferred_asset_id
@@ -1021,7 +1021,7 @@ func TestMigration0004_ConcurrentCrossTableRaces(t *testing.T) {
 			t.Fatal("expected at least one concurrent transaction to fail, but both committed")
 		}
 
-		mismatched := testdb.QueryVal[int](t, db, `
+		mismatched := testdb.QueryVal[int](ctx, t, db, `
 			SELECT COUNT(*)
 			FROM media_assets a
 			JOIN volumes v ON v.id = a.volume_id
@@ -1585,8 +1585,7 @@ func beginPairWithIso(ctx context.Context, t *testing.T, db migrations.DB, iso p
 
 func pinRepeatableReadSnapshot(ctx context.Context, t *testing.T, tx pgx.Tx) {
 	t.Helper()
-	_ = ctx
-	_ = testdb.QueryVal[int](t, tx, `SELECT 1`)
+	_ = testdb.QueryVal[int](ctx, t, tx, `SELECT 1`)
 }
 
 func beginPair(ctx context.Context, t *testing.T, db migrations.DB) (pgx.Tx, pgx.Tx) {

@@ -333,7 +333,7 @@ func TestJobRepository_ConcurrentDuplicateEnqueue(t *testing.T) {
 		t.Fatalf("expected exactly 1 Enqueue call to report created=true, got %d", createdCount)
 	}
 
-	if rowCount := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM jobs WHERE dedupe_key = $1`, dedupe); rowCount != 1 {
+	if rowCount := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM jobs WHERE dedupe_key = $1`, dedupe); rowCount != 1 {
 		t.Fatalf("expected 1 persisted job row, got %d", rowCount)
 	}
 }

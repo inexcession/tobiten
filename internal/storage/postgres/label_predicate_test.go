@@ -772,9 +772,9 @@ func (c *seededCatalogue) queryIDs(ctx context.Context, t *testing.T, sql string
 	return ids
 }
 
-func (c *seededCatalogue) queryCount(_ context.Context, t *testing.T, sql string, args ...any) int64 {
+func (c *seededCatalogue) queryCount(ctx context.Context, t *testing.T, sql string, args ...any) int64 {
 	t.Helper()
-	return testdb.QueryVal[int64](t, c.tdb, sql, args...)
+	return testdb.QueryVal[int64](ctx, t, c.tdb, sql, args...)
 }
 
 func (c *seededCatalogue) domainReferenceVisible(

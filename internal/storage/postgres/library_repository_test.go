@@ -854,8 +854,8 @@ func TestLibraryRepository_DeleteLibraryCatalogueGuardAndConcurrency(t *testing.
 		if _, err := postgres.NewLibraryRepository(db.Pool).GetLibraryByID(ctx, libID); err != nil {
 			t.Fatalf("library should remain after rejected delete: %v", err)
 		}
-		volCount := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM volumes WHERE id = $1`, volID)
-		progCount := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM reading_progress WHERE user_id = $1 AND volume_id = $2`, userID, volID)
+		volCount := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM volumes WHERE id = $1`, volID)
+		progCount := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM reading_progress WHERE user_id = $1 AND volume_id = $2`, userID, volID)
 		if volCount != 1 || progCount != 1 {
 			t.Fatalf("expected volume and reading_progress preserved, got vol=%d prog=%d", volCount, progCount)
 		}
@@ -889,7 +889,7 @@ func TestLibraryRepository_DeleteLibraryCatalogueGuardAndConcurrency(t *testing.
 		if _, err := postgres.NewLibraryRepository(db.Pool).GetLibraryByID(ctx, libID); err != nil {
 			t.Fatalf("library should remain after rejected delete: %v", err)
 		}
-		if seriesCount := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM series WHERE id = $1`, seriesID); seriesCount != 1 {
+		if seriesCount := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM series WHERE id = $1`, seriesID); seriesCount != 1 {
 			t.Fatalf("expected series preserved, got count=%d", seriesCount)
 		}
 	})
@@ -967,8 +967,8 @@ func TestLibraryRepository_DeleteLibraryCatalogueGuardAndConcurrency(t *testing.
 		if _, err := postgres.NewLibraryRepository(db.Pool).GetLibraryByID(subCtx, libID); err != nil {
 			t.Fatalf("library should remain after concurrent insert commit: %v", err)
 		}
-		volCount := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM volumes WHERE id = $1`, volID)
-		progCount := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM reading_progress WHERE user_id = $1 AND volume_id = $2`, userID, volID)
+		volCount := testdb.QueryVal[int](subCtx, t, db, `SELECT COUNT(*) FROM volumes WHERE id = $1`, volID)
+		progCount := testdb.QueryVal[int](subCtx, t, db, `SELECT COUNT(*) FROM reading_progress WHERE user_id = $1 AND volume_id = $2`, userID, volID)
 		if volCount != 1 || progCount != 1 {
 			t.Fatalf("expected volume and reading_progress preserved after race, got vol=%d prog=%d", volCount, progCount)
 		}
@@ -1036,7 +1036,7 @@ func TestLibraryRepository_DeleteLibraryCatalogueGuardAndConcurrency(t *testing.
 		if !errors.Is(deleteErr, storage.ErrLibraryInUse) {
 			t.Fatalf("concurrent DeleteLibrary = %v, want ErrLibraryInUse", deleteErr)
 		}
-		if seriesCount := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM series WHERE id = $1`, seriesID); seriesCount != 1 {
+		if seriesCount := testdb.QueryVal[int](subCtx, t, db, `SELECT COUNT(*) FROM series WHERE id = $1`, seriesID); seriesCount != 1 {
 			t.Fatalf("expected series preserved after race, got count=%d", seriesCount)
 		}
 	})

@@ -60,7 +60,7 @@ func TestEventRepository_RejectsPoolBackedAppend(t *testing.T) {
 		t.Fatalf("expected ErrTransactionRequired for pool-backed AppendEvent, got %v", err)
 	}
 
-	if count := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1`, "job-pool-rejected"); count != 0 {
+	if count := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1`, "job-pool-rejected"); count != 0 {
 		t.Fatalf("expected 0 domain_events rows after rejected pool append, got %d", count)
 	}
 }
@@ -116,7 +116,7 @@ func TestEventRepository_AppendVisibilityRollbackAndCommit(t *testing.T) {
 		t.Fatalf("rolled-back event %d must never appear, got err=%v", rolledBackID, err)
 	}
 
-	if count := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1`, "job-rollback-1"); count != 0 {
+	if count := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1`, "job-rollback-1"); count != 0 {
 		t.Fatalf("expected 0 domain_events rows after rollback, got %d", count)
 	}
 
@@ -307,7 +307,7 @@ func TestEventRepository_CancelledInnerSavepointCannotSurviveOuterCommit(t *test
 		t.Fatalf("cancelled-on-commit inner event %d survived outer commit! err=%v", cancelledCommitID, err)
 	}
 
-	if leakedCount := testdb.QueryVal[int](t, db,
+	if leakedCount := testdb.QueryVal[int](outerCtx, t, db,
 		`SELECT COUNT(*) FROM domain_events WHERE aggregate_id IN ('asset-inner-cancel-err', 'asset-inner-cancel-commit')`,
 	); leakedCount != 0 {
 		t.Fatalf("expected 0 leaked inner events after outer commit, got %d", leakedCount)
@@ -371,7 +371,7 @@ func TestEventRepository_CancelledReleaseSavepointAbortsParentBeforeCommit(t *te
 		t.Fatal("expected outerTx.Commit to fail after unconfirmed savepoint cleanup, but it succeeded")
 	}
 
-	if count := testdb.QueryVal[int](t, db,
+	if count := testdb.QueryVal[int](outerCtx, t, db,
 		`SELECT COUNT(*) FROM domain_events WHERE aggregate_id = 'asset-release-sp-cancel'`,
 	); count != 0 {
 		t.Fatalf("expected 0 rows after aborted parent commit, got %d", count)
@@ -497,7 +497,7 @@ func TestEventRepository_TwoLevelSavepointRollbackFailurePreventsRootCommit(t *t
 		t.Fatalf("expected rollback escalation across all levels, got %+v", ctrlBothFail.rollbackCalls)
 	}
 
-	if leakedCount := testdb.QueryVal[int](t, db,
+	if leakedCount := testdb.QueryVal[int](ctx, t, db,
 		`SELECT COUNT(*) FROM domain_events WHERE aggregate_id IN ('twolevel-root-aborted', 'twolevel-parent-aborted', 'twolevel-inner-aborted')`,
 	); leakedCount != 0 {
 		t.Fatalf("expected 0 committed events after root abort, got %d", leakedCount)
@@ -555,7 +555,7 @@ func TestEventRepository_TwoLevelSavepointRollbackFailurePreventsRootCommit(t *t
 	if _, err := poolRepo.GetEventByID(ctx, rootSurvivesID); err != nil {
 		t.Fatalf("expected root event %d to commit, got %v", rootSurvivesID, err)
 	}
-	if rolledBackChildren := testdb.QueryVal[int](t, db,
+	if rolledBackChildren := testdb.QueryVal[int](ctx, t, db,
 		`SELECT COUNT(*) FROM domain_events WHERE aggregate_id IN ('twolevel-parent-rolledback', 'twolevel-inner-rolledback')`,
 	); rolledBackChildren != 0 {
 		t.Fatalf("expected 0 child events after parent savepoint rollback, got %d", rolledBackChildren)
@@ -719,7 +719,7 @@ func TestEventRepository_CallerSuppliedPgxSavepointRollbackFailurePreventsRawRoo
 			t.Fatalf("%s: expected rawRoot.Commit to fail after unconfirmed savepoint rollback, but it succeeded", name)
 		}
 
-		if count := testdb.QueryVal[int](t, db,
+		if count := testdb.QueryVal[int](ctx, t, db,
 			`SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1`, name,
 		); count != 0 {
 			t.Fatalf("%s: expected 0 committed events after raw root commit failure, got %d", name, count)
@@ -1268,7 +1268,7 @@ func TestEventRepository_PublishUnsequenced_RollbackLeavesUnpublishedAndConsumes
 			t.Fatalf("expected event %d unpublished after rollback, got seq=%v at=%v", id, got.PublishedSequence, got.PublishedAt)
 		}
 	}
-	if watermark := testdb.QueryVal[int64](t, db, `SELECT last_sequence FROM domain_event_sequence WHERE id = TRUE`); watermark != 1 {
+	if watermark := testdb.QueryVal[int64](ctx, t, db, `SELECT last_sequence FROM domain_event_sequence WHERE id = TRUE`); watermark != 1 {
 		t.Fatalf("expected watermark 1 after rollback, got %d", watermark)
 	}
 
@@ -1815,7 +1815,7 @@ func TestEventRepository_RepeatableReadAndLockContentionPreserveRetryLimit(t *te
 	}
 	defer func() { _ = rrTx.Rollback(context.Background()) }()
 
-	_ = testdb.QueryVal[int64](t, rrTx, `SELECT position FROM event_subscribers WHERE id = $1`, "sub:rr")
+	_ = testdb.QueryVal[int64](ctx, t, rrTx, `SELECT position FROM event_subscribers WHERE id = $1`, "sub:rr")
 
 	// Now on the root connection: schedule the first job (maxAttempts=1), claim it, and commit FAILED
 	// without modifying event_subscribers.

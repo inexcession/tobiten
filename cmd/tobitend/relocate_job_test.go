@@ -176,10 +176,10 @@ func TestRunDaemonRelocateRoot_ProductionWiringExclusionAndPostRelocateScan(t *t
 		if !bytes.Equal(gotRoot.Path.Bytes, []byte(newRootA)) {
 			return fmt.Errorf("relocated path = %q, want %q", gotRoot.Path.Bytes, newRootA)
 		}
-		if postScanAssetID := testdb.QueryVal[string](t, db, `SELECT id FROM media_assets WHERE library_root_id = $1`, rootA.ID); postScanAssetID != assetID {
+		if postScanAssetID := testdb.QueryVal[string](serveCtx, t, db, `SELECT id FROM media_assets WHERE library_root_id = $1`, rootA.ID); postScanAssetID != assetID {
 			return fmt.Errorf("asset ID changed across relocate: %q != %q", postScanAssetID, assetID)
 		}
-		if prog := testdb.QueryVal[float64](t, db, `SELECT total_progression FROM reading_progress WHERE user_id = $1 AND volume_id = $2`, admin.User.ID, volID); prog < 0.49 || prog > 0.51 {
+		if prog := testdb.QueryVal[float64](serveCtx, t, db, `SELECT total_progression FROM reading_progress WHERE user_id = $1 AND volume_id = $2`, admin.User.ID, volID); prog < 0.49 || prog > 0.51 {
 			return fmt.Errorf("reading_progress = %v, want 0.5", prog)
 		}
 
@@ -658,7 +658,7 @@ func TestRunDaemonRelocateRoot_HTTPAuthVisibilityAndConflict(t *testing.T) {
 		if codeOverlap != http.StatusConflict {
 			return fmt.Errorf("overlapping target POST /relocate = %d, want 409", codeOverlap)
 		}
-		if preJobs := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM jobs`); preJobs != 0 {
+		if preJobs := testdb.QueryVal[int](serveCtx, t, db, `SELECT COUNT(*) FROM jobs`); preJobs != 0 {
 			return fmt.Errorf("expected 0 jobs after denied/404/overlap requests, got %d", preJobs)
 		}
 
@@ -764,10 +764,10 @@ func TestRunDaemonRelocateRoot_HTTPAuthVisibilityAndConflict(t *testing.T) {
 		if !bytes.Equal(gotRootA.Path.Bytes, []byte(newRootA)) {
 			return fmt.Errorf("relocated rootA path = %q, want %q", gotRootA.Path.Bytes, newRootA)
 		}
-		if postAssetID := testdb.QueryVal[string](t, db, `SELECT id FROM media_assets WHERE library_root_id = $1`, rootA.ID); postAssetID != assetID {
+		if postAssetID := testdb.QueryVal[string](serveCtx, t, db, `SELECT id FROM media_assets WHERE library_root_id = $1`, rootA.ID); postAssetID != assetID {
 			return fmt.Errorf("asset ID changed across relocate: %q != %q", postAssetID, assetID)
 		}
-		if prog := testdb.QueryVal[float64](t, db, `SELECT total_progression FROM reading_progress WHERE user_id = $1 AND volume_id = $2`, reader.ID, volID); prog < 0.39 || prog > 0.41 {
+		if prog := testdb.QueryVal[float64](serveCtx, t, db, `SELECT total_progression FROM reading_progress WHERE user_id = $1 AND volume_id = $2`, reader.ID, volID); prog < 0.39 || prog > 0.41 {
 			return fmt.Errorf("reading_progress = %v, want 0.4", prog)
 		}
 

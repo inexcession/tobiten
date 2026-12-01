@@ -516,7 +516,7 @@ func TestPreCheckLibrary_AtomicRollbackConcurrencyAndScanStop(t *testing.T) {
 			t.Fatal("expected at least one concurrent pre-check to commit")
 		}
 
-		if offlineEventCount := testdb.QueryVal[int](t, db, `
+		if offlineEventCount := testdb.QueryVal[int](ctx, t, db, `
 			SELECT COUNT(*)
 			FROM domain_events
 			WHERE aggregate_type = 'library' AND aggregate_id = $1 AND kind = 'library.offline'
