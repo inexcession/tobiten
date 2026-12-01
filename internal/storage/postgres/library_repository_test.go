@@ -14,7 +14,6 @@ import (
 	"github.com/inexcession/tobiten/internal/domain"
 	"github.com/inexcession/tobiten/internal/storage"
 	"github.com/inexcession/tobiten/internal/storage/postgres"
-	"github.com/inexcession/tobiten/internal/storage/postgres/migrations"
 	"github.com/inexcession/tobiten/internal/testdb"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -22,15 +21,7 @@ import (
 
 func setupLibraryTestDB(t *testing.T) (*testdb.TestDB, *postgres.Transactor) {
 	t.Helper()
-	db := testdb.New(t)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-
-	if err := migrations.RunFS(ctx, db, migrations.CoreFS); err != nil {
-		t.Fatalf("setupLibraryTestDB: applying migrations: %v", err)
-	}
-
+	db := testdb.NewMigrated(t)
 	return db, postgres.NewTransactor(db.Pool)
 }
 
@@ -863,13 +854,8 @@ func TestLibraryRepository_DeleteLibraryCatalogueGuardAndConcurrency(t *testing.
 		if _, err := postgres.NewLibraryRepository(db.Pool).GetLibraryByID(ctx, libID); err != nil {
 			t.Fatalf("library should remain after rejected delete: %v", err)
 		}
-		var volCount, progCount int
-		if err := db.QueryRow(ctx, `SELECT COUNT(*) FROM volumes WHERE id = $1`, volID).Scan(&volCount); err != nil {
-			t.Fatalf("count volume: %v", err)
-		}
-		if err := db.QueryRow(ctx, `SELECT COUNT(*) FROM reading_progress WHERE user_id = $1 AND volume_id = $2`, userID, volID).Scan(&progCount); err != nil {
-			t.Fatalf("count reading_progress: %v", err)
-		}
+		volCount := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM volumes WHERE id = $1`, volID)
+		progCount := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM reading_progress WHERE user_id = $1 AND volume_id = $2`, userID, volID)
 		if volCount != 1 || progCount != 1 {
 			t.Fatalf("expected volume and reading_progress preserved, got vol=%d prog=%d", volCount, progCount)
 		}
@@ -903,11 +889,7 @@ func TestLibraryRepository_DeleteLibraryCatalogueGuardAndConcurrency(t *testing.
 		if _, err := postgres.NewLibraryRepository(db.Pool).GetLibraryByID(ctx, libID); err != nil {
 			t.Fatalf("library should remain after rejected delete: %v", err)
 		}
-		var seriesCount int
-		if err := db.QueryRow(ctx, `SELECT COUNT(*) FROM series WHERE id = $1`, seriesID).Scan(&seriesCount); err != nil {
-			t.Fatalf("count series: %v", err)
-		}
-		if seriesCount != 1 {
+		if seriesCount := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM series WHERE id = $1`, seriesID); seriesCount != 1 {
 			t.Fatalf("expected series preserved, got count=%d", seriesCount)
 		}
 	})
@@ -985,13 +967,8 @@ func TestLibraryRepository_DeleteLibraryCatalogueGuardAndConcurrency(t *testing.
 		if _, err := postgres.NewLibraryRepository(db.Pool).GetLibraryByID(subCtx, libID); err != nil {
 			t.Fatalf("library should remain after concurrent insert commit: %v", err)
 		}
-		var volCount, progCount int
-		if err := db.QueryRow(subCtx, `SELECT COUNT(*) FROM volumes WHERE id = $1`, volID).Scan(&volCount); err != nil {
-			t.Fatalf("count volume: %v", err)
-		}
-		if err := db.QueryRow(subCtx, `SELECT COUNT(*) FROM reading_progress WHERE user_id = $1 AND volume_id = $2`, userID, volID).Scan(&progCount); err != nil {
-			t.Fatalf("count reading_progress: %v", err)
-		}
+		volCount := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM volumes WHERE id = $1`, volID)
+		progCount := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM reading_progress WHERE user_id = $1 AND volume_id = $2`, userID, volID)
 		if volCount != 1 || progCount != 1 {
 			t.Fatalf("expected volume and reading_progress preserved after race, got vol=%d prog=%d", volCount, progCount)
 		}
@@ -1059,11 +1036,7 @@ func TestLibraryRepository_DeleteLibraryCatalogueGuardAndConcurrency(t *testing.
 		if !errors.Is(deleteErr, storage.ErrLibraryInUse) {
 			t.Fatalf("concurrent DeleteLibrary = %v, want ErrLibraryInUse", deleteErr)
 		}
-		var seriesCount int
-		if err := db.QueryRow(subCtx, `SELECT COUNT(*) FROM series WHERE id = $1`, seriesID).Scan(&seriesCount); err != nil {
-			t.Fatalf("count series: %v", err)
-		}
-		if seriesCount != 1 {
+		if seriesCount := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM series WHERE id = $1`, seriesID); seriesCount != 1 {
 			t.Fatalf("expected series preserved after race, got count=%d", seriesCount)
 		}
 	})

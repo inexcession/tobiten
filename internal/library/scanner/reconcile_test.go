@@ -423,11 +423,7 @@ func TestReconcile_MoveViaHistoricalDigest(t *testing.T) {
 		t.Fatalf("expected V2 digest %s retained in asset_digests history, got %+v", v2Digest.Value, moved.Digests)
 	}
 
-	var volPageCount int
-	if err := db.QueryRow(ctx, `SELECT page_count FROM volumes WHERE id = $1`, orig.VolumeID).Scan(&volPageCount); err != nil {
-		t.Fatalf("query volume page_count: %v", err)
-	}
-	if volPageCount != 1 {
+	if volPageCount := testdb.QueryVal[int](t, db, `SELECT page_count FROM volumes WHERE id = $1`, orig.VolumeID); volPageCount != 1 {
 		t.Fatalf("expected volume page_count synced back to 1, got %d", volPageCount)
 	}
 
@@ -1034,11 +1030,7 @@ func TestReconcile_ExternalModifyPreservesLockedFieldsAndTouchRefreshesMtime(t *
 	if err != nil || !res3.Complete || res3.ModifiedCount != 1 {
 		t.Fatalf("scan 3 (diff series under MANUAL) = (%+v, %v)", res3, err)
 	}
-	var seriesCount int
-	if err := db.QueryRow(ctx, `SELECT COUNT(*) FROM series WHERE library_id = $1`, lib.ID).Scan(&seriesCount); err != nil {
-		t.Fatalf("count series: %v", err)
-	}
-	if seriesCount != 1 {
+	if seriesCount := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM series WHERE library_id = $1`, lib.ID); seriesCount != 1 {
 		t.Fatalf("expected 1 series (no orphan created under MANUAL membership), got %d", seriesCount)
 	}
 

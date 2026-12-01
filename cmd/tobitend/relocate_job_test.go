@@ -62,8 +62,7 @@ func TestRunDaemonRelocateRoot_ProductionWiringExclusionAndPostRelocateScan(t *t
 		slog.SetDefault(originalLogger)
 	})
 
-	db := testdb.New(t)
-	migrateStartupDB(t, db)
+	db := testdb.NewMigrated(t)
 	dsPtr, workersPtr := captureDaemonAssembly(t)
 
 	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
@@ -177,18 +176,10 @@ func TestRunDaemonRelocateRoot_ProductionWiringExclusionAndPostRelocateScan(t *t
 		if !bytes.Equal(gotRoot.Path.Bytes, []byte(newRootA)) {
 			return fmt.Errorf("relocated path = %q, want %q", gotRoot.Path.Bytes, newRootA)
 		}
-		var postScanAssetID string
-		if err := db.QueryRow(serveCtx, `SELECT id FROM media_assets WHERE library_root_id = $1`, rootA.ID).Scan(&postScanAssetID); err != nil {
-			return err
-		}
-		if postScanAssetID != assetID {
+		if postScanAssetID := testdb.QueryVal[string](t, db, `SELECT id FROM media_assets WHERE library_root_id = $1`, rootA.ID); postScanAssetID != assetID {
 			return fmt.Errorf("asset ID changed across relocate: %q != %q", postScanAssetID, assetID)
 		}
-		var prog float64
-		if err := db.QueryRow(serveCtx, `SELECT total_progression FROM reading_progress WHERE user_id = $1 AND volume_id = $2`, admin.User.ID, volID).Scan(&prog); err != nil {
-			return err
-		}
-		if prog < 0.49 || prog > 0.51 {
+		if prog := testdb.QueryVal[float64](t, db, `SELECT total_progression FROM reading_progress WHERE user_id = $1 AND volume_id = $2`, admin.User.ID, volID); prog < 0.49 || prog > 0.51 {
 			return fmt.Errorf("reading_progress = %v, want 0.5", prog)
 		}
 
@@ -281,8 +272,7 @@ func TestRelocateKillRecoveryHelperProcess(t *testing.T) {
 }
 
 func TestRunDaemonRelocateRoot_SIGKILLBothSidesRecovery(t *testing.T) {
-	db := testdb.New(t)
-	migrateStartupDB(t, db)
+	db := testdb.NewMigrated(t)
 
 	exePath, err := os.Executable()
 	if err != nil {
@@ -424,8 +414,7 @@ func TestRunDaemonRelocateRoot_HTTPAuthVisibilityAndConflict(t *testing.T) {
 		slog.SetDefault(originalLogger)
 	})
 
-	db := testdb.New(t)
-	migrateStartupDB(t, db)
+	db := testdb.NewMigrated(t)
 	dsPtr, _ := captureDaemonAssembly(t)
 
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
@@ -669,11 +658,7 @@ func TestRunDaemonRelocateRoot_HTTPAuthVisibilityAndConflict(t *testing.T) {
 		if codeOverlap != http.StatusConflict {
 			return fmt.Errorf("overlapping target POST /relocate = %d, want 409", codeOverlap)
 		}
-		var preJobs int
-		if err := db.QueryRow(serveCtx, `SELECT COUNT(*) FROM jobs`).Scan(&preJobs); err != nil {
-			return err
-		}
-		if preJobs != 0 {
+		if preJobs := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM jobs`); preJobs != 0 {
 			return fmt.Errorf("expected 0 jobs after denied/404/overlap requests, got %d", preJobs)
 		}
 
@@ -779,18 +764,10 @@ func TestRunDaemonRelocateRoot_HTTPAuthVisibilityAndConflict(t *testing.T) {
 		if !bytes.Equal(gotRootA.Path.Bytes, []byte(newRootA)) {
 			return fmt.Errorf("relocated rootA path = %q, want %q", gotRootA.Path.Bytes, newRootA)
 		}
-		var postAssetID string
-		if err := db.QueryRow(serveCtx, `SELECT id FROM media_assets WHERE library_root_id = $1`, rootA.ID).Scan(&postAssetID); err != nil {
-			return err
-		}
-		if postAssetID != assetID {
+		if postAssetID := testdb.QueryVal[string](t, db, `SELECT id FROM media_assets WHERE library_root_id = $1`, rootA.ID); postAssetID != assetID {
 			return fmt.Errorf("asset ID changed across relocate: %q != %q", postAssetID, assetID)
 		}
-		var prog float64
-		if err := db.QueryRow(serveCtx, `SELECT total_progression FROM reading_progress WHERE user_id = $1 AND volume_id = $2`, reader.ID, volID).Scan(&prog); err != nil {
-			return err
-		}
-		if prog < 0.39 || prog > 0.41 {
+		if prog := testdb.QueryVal[float64](t, db, `SELECT total_progression FROM reading_progress WHERE user_id = $1 AND volume_id = $2`, reader.ID, volID); prog < 0.39 || prog > 0.41 {
 			return fmt.Errorf("reading_progress = %v, want 0.4", prog)
 		}
 

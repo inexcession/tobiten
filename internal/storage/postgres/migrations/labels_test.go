@@ -16,16 +16,6 @@ import (
 	"github.com/inexcession/tobiten/internal/testdb"
 )
 
-func applyHeadMigrations(t *testing.T) migrations.DB {
-	t.Helper()
-	ctx := context.Background()
-	db := testdb.New(t)
-	if err := migrations.RunFS(ctx, db, migrations.CoreFS); err != nil {
-		t.Fatalf("RunFS(CoreFS) failed: %v", err)
-	}
-	return db
-}
-
 func insertTestUser(ctx context.Context, t *testing.T, db migrations.DB, id, username string) {
 	t.Helper()
 	_, err := db.Exec(ctx, `INSERT INTO users (id, username) VALUES ($1, $2)`, id, username)
@@ -44,7 +34,7 @@ func isPgSQLState(err error, codes ...string) bool {
 
 func TestMigration0005_BuiltInMarkedForDeletionSeed(t *testing.T) {
 	ctx := context.Background()
-	db := applyHeadMigrations(t)
+	db := testdb.NewMigrated(t)
 
 	for _, want := range domain.BuiltInServerLabels() {
 		var (
@@ -72,21 +62,17 @@ func TestMigration0005_BuiltInMarkedForDeletionSeed(t *testing.T) {
 	if err := migrations.RunFS(ctx, db, migrations.CoreFS); err != nil {
 		t.Fatalf("second RunFS(CoreFS) failed: %v", err)
 	}
-	var count int
-	if err := db.QueryRow(ctx,
+	if count := testdb.QueryVal[int](t, db,
 		`SELECT COUNT(*) FROM labels WHERE scope = 'SERVER' AND name = $1`,
 		domain.LabelMarkedForDeletion,
-	).Scan(&count); err != nil {
-		t.Fatalf("count marked_for_deletion: %v", err)
-	}
-	if count != 1 {
+	); count != 1 {
 		t.Fatalf("expected 1 marked_for_deletion label after idempotent rerun, got %d", count)
 	}
 }
 
 func TestMigration0005_ServerOnlyPolicyAndRestrictDelete(t *testing.T) {
 	ctx := context.Background()
-	db := applyHeadMigrations(t)
+	db := testdb.NewMigrated(t)
 
 	userID := domain.MustNewID()
 	userLabelID := domain.MustNewID()
@@ -145,7 +131,7 @@ func TestMigration0005_RepeatableRead_ScopeChangeVsPolicyInsert(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("PolicyCommitsFirst_RepeatableReadScopeChangeBlocked", func(t *testing.T) {
-		db := applyHeadMigrations(t)
+		db := testdb.NewMigrated(t)
 		userID := domain.MustNewID()
 		labelID := domain.MustNewID()
 		insertTestUser(ctx, t, db, userID, "rr-user-1")
@@ -186,17 +172,13 @@ func TestMigration0005_RepeatableRead_ScopeChangeVsPolicyInsert(t *testing.T) {
 		}
 		rollbackQuiet(ctx, txChange)
 
-		var scope string
-		if err := db.QueryRow(ctx, `SELECT scope FROM labels WHERE id = $1`, labelID).Scan(&scope); err != nil {
-			t.Fatalf("verify label scope: %v", err)
-		}
-		if scope != "SERVER" {
+		if scope := testdb.QueryVal[string](t, db, `SELECT scope FROM labels WHERE id = $1`, labelID); scope != "SERVER" {
 			t.Fatalf("expected label scope to remain SERVER, got %q", scope)
 		}
 	})
 
 	t.Run("ScopeChangeCommitsFirst_RepeatableReadPolicyInsertBlocked", func(t *testing.T) {
-		db := applyHeadMigrations(t)
+		db := testdb.NewMigrated(t)
 		userID := domain.MustNewID()
 		labelID := domain.MustNewID()
 		insertTestUser(ctx, t, db, userID, "rr-user-2")
@@ -237,17 +219,13 @@ func TestMigration0005_RepeatableRead_ScopeChangeVsPolicyInsert(t *testing.T) {
 		}
 		rollbackQuiet(ctx, txPolicy)
 
-		var policyCount int
-		if err := db.QueryRow(ctx, `SELECT COUNT(*) FROM user_label_policies WHERE label_id = $1`, labelID).Scan(&policyCount); err != nil {
-			t.Fatalf("count policies: %v", err)
-		}
-		if policyCount != 0 {
+		if policyCount := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM user_label_policies WHERE label_id = $1`, labelID); policyCount != 0 {
 			t.Fatalf("expected 0 policies for converted USER label, got %d", policyCount)
 		}
 	})
 
 	t.Run("ConcurrentInFlightPolicyInsertBlocksScopeChange", func(t *testing.T) {
-		db := applyHeadMigrations(t)
+		db := testdb.NewMigrated(t)
 		userID := domain.MustNewID()
 		labelID := domain.MustNewID()
 		insertTestUser(ctx, t, db, userID, "rc-user-3")
@@ -393,28 +371,25 @@ func TestMigration0005_PersonalBuiltInBackfillAndTrashProtection(t *testing.T) {
 	}
 
 	// Existing personal item assignment must survive upgrade untouched.
-	var wantCount int
-	if err := db.QueryRow(ctx,
+	if wantCount := testdb.QueryVal[int](t, db,
 		`SELECT COUNT(*) FROM item_labels WHERE label_id = $1 AND item_type = 'SERIES' AND item_id = $2`,
 		existingWantID, seriesID,
-	).Scan(&wantCount); err != nil || wantCount != 1 {
-		t.Fatalf("expected pre-existing user item_labels mark to survive upgrade, count=%d err=%v", wantCount, err)
+	); wantCount != 1 {
+		t.Fatalf("expected pre-existing user item_labels mark to survive upgrade, count=%d", wantCount)
 	}
 
 	// Legacy trash label marks and policies must migrate onto the canonical trash label ID cleanly.
-	var trashMarks int
-	if err := db.QueryRow(ctx,
+	if trashMarks := testdb.QueryVal[int](t, db,
 		`SELECT COUNT(*) FROM item_labels WHERE label_id = $1 AND item_type = 'VOLUME' AND item_id = $2`,
 		domain.LabelMarkedForDeletionID, volumeID,
-	).Scan(&trashMarks); err != nil || trashMarks != 1 {
-		t.Fatalf("expected legacy trash mark on canonical ID %s, count=%d err=%v", domain.LabelMarkedForDeletionID, trashMarks, err)
+	); trashMarks != 1 {
+		t.Fatalf("expected legacy trash mark on canonical ID %s, count=%d", domain.LabelMarkedForDeletionID, trashMarks)
 	}
-	var trashPolicies int
-	if err := db.QueryRow(ctx,
+	if trashPolicies := testdb.QueryVal[int](t, db,
 		`SELECT COUNT(*) FROM user_label_policies WHERE user_id = $1 AND label_id = $2 AND effect = 'RESTRICT'`,
 		userEmptyID, domain.LabelMarkedForDeletionID,
-	).Scan(&trashPolicies); err != nil || trashPolicies != 1 {
-		t.Fatalf("expected legacy trash policy on canonical ID %s, count=%d err=%v", domain.LabelMarkedForDeletionID, trashPolicies, err)
+	); trashPolicies != 1 {
+		t.Fatalf("expected legacy trash policy on canonical ID %s, count=%d", domain.LabelMarkedForDeletionID, trashPolicies)
 	}
 
 	// Remove the policy so ON DELETE RESTRICT wouldn't block deletion, then prove DB trigger
@@ -446,12 +421,11 @@ func TestMigration0005_PersonalBuiltInBackfillAndTrashProtection(t *testing.T) {
 	}
 
 	// Verify canonical trash row and its staged mark are completely untouched.
-	var trashMarksAfter int
-	if err := db.QueryRow(ctx,
+	if trashMarksAfter := testdb.QueryVal[int](t, db,
 		`SELECT COUNT(*) FROM item_labels WHERE label_id = $1 AND item_type = 'VOLUME' AND item_id = $2`,
 		domain.LabelMarkedForDeletionID, volumeID,
-	).Scan(&trashMarksAfter); err != nil || trashMarksAfter != 1 {
-		t.Fatalf("expected trash mark to survive attempted delete/rename, count=%d err=%v", trashMarksAfter, err)
+	); trashMarksAfter != 1 {
+		t.Fatalf("expected trash mark to survive attempted delete/rename, count=%d", trashMarksAfter)
 	}
 }
 
@@ -551,12 +525,11 @@ func TestMigration0005_RejectsUnrelatedLabelAtReservedTrashID(t *testing.T) {
 			t.Fatalf("unrelated occupant changed after rollback: scope=%q owner=%v name=%q built_in=%v", gotScope, gotOwnerID, gotName, gotBuiltIn)
 		}
 
-		var cnt int
-		if err := db.QueryRow(ctx,
+		if cnt := testdb.QueryVal[int](t, db,
 			`SELECT COUNT(*) FROM item_labels WHERE label_id = $1 AND item_type = 'SERIES' AND item_id = $2`,
 			domain.LabelMarkedForDeletionID, seriesID,
-		).Scan(&cnt); err != nil || cnt != 1 {
-			t.Fatalf("unrelated USER item assignment lost: cnt=%d err=%v", cnt, err)
+		); cnt != 1 {
+			t.Fatalf("unrelated USER item assignment lost: cnt=%d", cnt)
 		}
 
 		if err := db.QueryRow(ctx,
@@ -569,20 +542,18 @@ func TestMigration0005_RejectsUnrelatedLabelAtReservedTrashID(t *testing.T) {
 			t.Fatalf("legacy trash changed after rollback: scope=%q owner=%v name=%q built_in=%v", gotScope, gotOwnerID, gotName, gotBuiltIn)
 		}
 
-		var gotEffect string
-		if err := db.QueryRow(ctx,
+		if gotEffect := testdb.QueryVal[string](t, db,
 			`SELECT effect FROM user_label_policies WHERE user_id = $1 AND label_id = $2`,
 			userID, legacyTrashID,
-		).Scan(&gotEffect); err != nil || gotEffect != "RESTRICT" {
-			t.Fatalf("legacy trash policy lost or altered: effect=%q err=%v", gotEffect, err)
+		); gotEffect != "RESTRICT" {
+			t.Fatalf("legacy trash policy lost or altered: effect=%q", gotEffect)
 		}
 
-		var builtInCount int
-		if err := db.QueryRow(ctx,
+		if builtInCount := testdb.QueryVal[int](t, db,
 			`SELECT COUNT(*) FROM labels WHERE owner_id = $1 AND built_in = TRUE`,
 			userID,
-		).Scan(&builtInCount); err != nil || builtInCount != 0 {
-			t.Fatalf("expected 0 backfilled built-ins after atomic rollback, got=%d err=%v", builtInCount, err)
+		); builtInCount != 0 {
+			t.Fatalf("expected 0 backfilled built-ins after atomic rollback, got=%d", builtInCount)
 		}
 	})
 
@@ -652,26 +623,24 @@ func TestMigration0005_RejectsUnrelatedLabelAtReservedTrashID(t *testing.T) {
 			t.Fatalf("unrelated SERVER occupant altered: name=%q built_in=%v err=%v", gotName, gotBuiltIn, err)
 		}
 
-		var gotOccupantEffect, gotTrashEffect string
-		if err := db.QueryRow(ctx,
+		if gotOccupantEffect := testdb.QueryVal[string](t, db,
 			`SELECT effect FROM user_label_policies WHERE user_id = $1 AND label_id = $2`,
 			userID, domain.LabelMarkedForDeletionID,
-		).Scan(&gotOccupantEffect); err != nil || gotOccupantEffect != "ALLOW" {
-			t.Fatalf("unrelated SERVER policy lost or altered: effect=%q err=%v", gotOccupantEffect, err)
+		); gotOccupantEffect != "ALLOW" {
+			t.Fatalf("unrelated SERVER policy lost or altered: effect=%q", gotOccupantEffect)
 		}
-		if err := db.QueryRow(ctx,
+		if gotTrashEffect := testdb.QueryVal[string](t, db,
 			`SELECT effect FROM user_label_policies WHERE user_id = $1 AND label_id = $2`,
 			userID, legacyTrashID,
-		).Scan(&gotTrashEffect); err != nil || gotTrashEffect != "RESTRICT" {
-			t.Fatalf("legacy trash policy lost or altered: effect=%q err=%v", gotTrashEffect, err)
+		); gotTrashEffect != "RESTRICT" {
+			t.Fatalf("legacy trash policy lost or altered: effect=%q", gotTrashEffect)
 		}
 
-		var cnt int
-		if err := db.QueryRow(ctx,
+		if cnt := testdb.QueryVal[int](t, db,
 			`SELECT COUNT(*) FROM item_labels WHERE label_id = $1 AND item_type = 'SERIES' AND item_id = $2`,
 			domain.LabelMarkedForDeletionID, seriesID,
-		).Scan(&cnt); err != nil || cnt != 1 {
-			t.Fatalf("unrelated SERVER assignment lost: cnt=%d err=%v", cnt, err)
+		); cnt != 1 {
+			t.Fatalf("unrelated SERVER assignment lost: cnt=%d", cnt)
 		}
 	})
 }

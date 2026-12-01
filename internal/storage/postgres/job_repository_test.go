@@ -13,7 +13,6 @@ import (
 	"github.com/inexcession/tobiten/internal/domain"
 	"github.com/inexcession/tobiten/internal/storage"
 	"github.com/inexcession/tobiten/internal/storage/postgres"
-	"github.com/inexcession/tobiten/internal/storage/postgres/migrations"
 	"github.com/inexcession/tobiten/internal/testdb"
 	"github.com/jackc/pgx/v5"
 )
@@ -24,15 +23,7 @@ func pgxTxRepeatableRead() pgx.TxOptions {
 
 func setupJobTestDB(t *testing.T) (*testdb.TestDB, *postgres.JobRepository, *postgres.UserRepository) {
 	t.Helper()
-	db := testdb.New(t)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-
-	if err := migrations.RunFS(ctx, db, migrations.CoreFS); err != nil {
-		t.Fatalf("setupJobTestDB: applying migrations: %v", err)
-	}
-
+	db := testdb.NewMigrated(t)
 	return db, postgres.NewJobRepository(db.Pool), postgres.NewUserRepository(db.Pool)
 }
 
@@ -342,11 +333,7 @@ func TestJobRepository_ConcurrentDuplicateEnqueue(t *testing.T) {
 		t.Fatalf("expected exactly 1 Enqueue call to report created=true, got %d", createdCount)
 	}
 
-	var rowCount int
-	if err := db.QueryRow(ctx, `SELECT COUNT(*) FROM jobs WHERE dedupe_key = $1`, dedupe).Scan(&rowCount); err != nil {
-		t.Fatalf("counting jobs: %v", err)
-	}
-	if rowCount != 1 {
+	if rowCount := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM jobs WHERE dedupe_key = $1`, dedupe); rowCount != 1 {
 		t.Fatalf("expected 1 persisted job row, got %d", rowCount)
 	}
 }

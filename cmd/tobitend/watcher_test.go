@@ -29,8 +29,7 @@ import (
 )
 
 func TestRunDaemon_WatchersStartAfterRecoveryAndStopBeforeStorageCleanup(t *testing.T) {
-	db := testdb.New(t)
-	migrateStartupDB(t, db)
+	db := testdb.NewMigrated(t)
 
 	originalRegistryBuilder := buildDaemonRegistry
 	originalNewWatcher := newDaemonWatcher
@@ -257,8 +256,7 @@ func (c contextCapturingRootLister) ListAllLibraryRoots(ctx context.Context) ([]
 }
 
 func TestRunDaemon_PollingWatcherTriggersDurableAutomaticScan(t *testing.T) {
-	db := testdb.New(t)
-	migrateStartupDB(t, db)
+	db := testdb.NewMigrated(t)
 
 	originalNewWatcher := newDaemonWatcher
 	originalLogger := slog.Default()
@@ -333,11 +331,7 @@ func TestRunDaemon_PollingWatcherTriggersDurableAutomaticScan(t *testing.T) {
 		}
 
 		// Verify newly added files were indexed into the catalogue.
-		var volumeCount int
-		if err := db.QueryRow(serveCtx, `SELECT COUNT(*) FROM volumes WHERE library_id = $1`, lib.ID).Scan(&volumeCount); err != nil {
-			return err
-		}
-		if volumeCount != 3 {
+		if volumeCount := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM volumes WHERE library_id = $1`, lib.ID); volumeCount != 3 {
 			return fmt.Errorf("indexed volumes = %d, want 3", volumeCount)
 		}
 		return nil
@@ -348,8 +342,7 @@ func TestRunDaemon_PollingWatcherTriggersDurableAutomaticScan(t *testing.T) {
 }
 
 func TestRunDaemon_PollingWatcherRetriesAfterRelocationAndRunningScan(t *testing.T) {
-	db := testdb.New(t)
-	migrateStartupDB(t, db)
+	db := testdb.NewMigrated(t)
 
 	originalNewWatcher := newDaemonWatcher
 	originalNewRelocator := newDaemonRelocator
@@ -524,11 +517,7 @@ func TestRunDaemon_PollingWatcherRetriesAfterRelocationAndRunningScan(t *testing
 			return fmt.Errorf("after relocation: CreatedBy = %v, want nil", *scanJobs[0].CreatedBy)
 		}
 
-		var volumeCount int
-		if err := db.QueryRow(serveCtx, `SELECT COUNT(*) FROM volumes WHERE library_id = $1`, lib.ID).Scan(&volumeCount); err != nil {
-			return err
-		}
-		if volumeCount != 2 {
+		if volumeCount := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM volumes WHERE library_id = $1`, lib.ID); volumeCount != 2 {
 			return fmt.Errorf("volumes after post-relocation scan = %d, want 2", volumeCount)
 		}
 
@@ -579,10 +568,7 @@ func TestRunDaemon_PollingWatcherRetriesAfterRelocationAndRunningScan(t *testing
 			return fmt.Errorf("unexpected follow-up SCAN job: %+v (manual=%s)", followUp, manualScanID)
 		}
 
-		if err := db.QueryRow(serveCtx, `SELECT COUNT(*) FROM volumes WHERE library_id = $1`, lib.ID).Scan(&volumeCount); err != nil {
-			return err
-		}
-		if volumeCount != 3 {
+		if volumeCount := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM volumes WHERE library_id = $1`, lib.ID); volumeCount != 3 {
 			return fmt.Errorf("volumes after follow-up scan = %d, want 3", volumeCount)
 		}
 		return nil
@@ -603,8 +589,7 @@ func TestRunDaemon_ConfiguredPollIntervalReachesProductionWatcher(t *testing.T) 
 			{name: "integer seconds", raw: "30", want: 30 * time.Second},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				db := testdb.New(t)
-				migrateStartupDB(t, db)
+				db := testdb.NewMigrated(t)
 				putSetting(t, db, scanner.PollIntervalSettingKey, tc.raw)
 
 				originalStartWatchers := startDaemonWatchers
@@ -639,8 +624,7 @@ func TestRunDaemon_ConfiguredPollIntervalReachesProductionWatcher(t *testing.T) 
 	t.Run("invalid and overflowing system_settings poll intervals fail startup", func(t *testing.T) {
 		for _, raw := range []string{"0s", "-5s", "0", "-1", "18446744074", "99999999999999999999", "not-a-duration"} {
 			t.Run("raw_"+raw, func(t *testing.T) {
-				db := testdb.New(t)
-				migrateStartupDB(t, db)
+				db := testdb.NewMigrated(t)
 				putSetting(t, db, scanner.PollIntervalSettingKey, raw)
 
 				originalLogger := slog.Default()
@@ -660,8 +644,7 @@ func TestRunDaemon_ConfiguredPollIntervalReachesProductionWatcher(t *testing.T) 
 }
 
 func TestRunDaemon_LocalFSNotifyWatcherTriggersScanReleasesWatchesAndStopsCleanly(t *testing.T) {
-	db := testdb.New(t)
-	migrateStartupDB(t, db)
+	db := testdb.NewMigrated(t)
 
 	originalNewWatcher := newDaemonWatcher
 	originalLogger := slog.Default()
@@ -781,11 +764,7 @@ func TestRunDaemon_LocalFSNotifyWatcherTriggersScanReleasesWatchesAndStopsCleanl
 			return fmt.Errorf("WatchedPaths %v missing newly created subdir %q", w.WatchedPaths(), newSeriesDir)
 		}
 
-		var volumeCount int
-		if err := db.QueryRow(serveCtx, `SELECT COUNT(*) FROM volumes WHERE library_id = $1`, lib.ID).Scan(&volumeCount); err != nil {
-			return err
-		}
-		if volumeCount != 2 {
+		if volumeCount := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM volumes WHERE library_id = $1`, lib.ID); volumeCount != 2 {
 			return fmt.Errorf("indexed volumes = %d, want 2", volumeCount)
 		}
 

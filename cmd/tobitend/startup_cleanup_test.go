@@ -274,8 +274,7 @@ func TestStopWithGrace_BoundsWaitAndLogsComponent(t *testing.T) {
 }
 
 func TestRunDaemon_ShutdownGraceExpiryLogsComponentAndLeavesJobRecoverable(t *testing.T) {
-	db := testdb.New(t)
-	migrateStartupDB(t, db)
+	db := testdb.NewMigrated(t)
 
 	originalGrace := daemonShutdownGrace
 	originalRegistryBuilder := buildDaemonRegistry
@@ -413,8 +412,7 @@ func TestRunDaemon_ShutdownGraceExpiryLogsComponentAndLeavesJobRecoverable(t *te
 
 func TestRunDaemon_WatcherAndCoverShutdownGraceExpiryLogsComponent(t *testing.T) {
 	t.Run("mount watcher", func(t *testing.T) {
-		db := testdb.New(t)
-		migrateStartupDB(t, db)
+		db := testdb.NewMigrated(t)
 
 		originalGrace := daemonShutdownGrace
 		originalNewWatcher := newDaemonWatcher
@@ -495,8 +493,7 @@ func TestRunDaemon_WatcherAndCoverShutdownGraceExpiryLogsComponent(t *testing.T)
 	})
 
 	t.Run("cover service", func(t *testing.T) {
-		db := testdb.New(t)
-		migrateStartupDB(t, db)
+		db := testdb.NewMigrated(t)
 
 		originalGrace := daemonShutdownGrace
 		originalBuild := buildDaemonServices

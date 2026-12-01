@@ -19,7 +19,6 @@ import (
 	"github.com/inexcession/tobiten/internal/metadata/comicinfo"
 	"github.com/inexcession/tobiten/internal/storage"
 	"github.com/inexcession/tobiten/internal/storage/postgres"
-	"github.com/inexcession/tobiten/internal/storage/postgres/migrations"
 	"github.com/inexcession/tobiten/internal/testdb"
 )
 
@@ -53,13 +52,7 @@ func setupIndexerTestDB(t *testing.T) (*testdb.TestDB, *postgres.Transactor) {
 		t.Fatalf("setupIndexerTestDB: initializing testdb server: %v", pkgDBErr)
 	}
 
-	db := testdb.New(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-
-	if err := migrations.RunFS(ctx, db, migrations.CoreFS); err != nil {
-		t.Fatalf("setupIndexerTestDB: applying migrations: %v", err)
-	}
+	db := testdb.NewMigrated(t)
 	return db, postgres.NewTransactor(db.Pool)
 }
 
@@ -402,11 +395,7 @@ func TestIndexer_StandaloneAndSeriesReuseAndDistinctRuns(t *testing.T) {
 	if standaloneRes.Series != nil || standaloneRes.SeriesCreated || len(standaloneMemberships) != 0 {
 		t.Fatalf("expected standalone with no series or memberships, got res=%+v memberships=%+v", standaloneRes, standaloneMemberships)
 	}
-	var seriesCount int
-	if err := db.QueryRow(ctx, `SELECT COUNT(*) FROM series WHERE library_id = $1`, lib1.ID).Scan(&seriesCount); err != nil {
-		t.Fatalf("count series: %v", err)
-	}
-	if seriesCount != 0 {
+	if seriesCount := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM series WHERE library_id = $1`, lib1.ID); seriesCount != 0 {
 		t.Fatalf("seriesCount = %d, want 0 after standalone", seriesCount)
 	}
 
@@ -532,11 +521,7 @@ func TestIndexer_VariantGroupingAndNonGroupingRules(t *testing.T) {
 		t.Fatalf("expected TargetVolumeID grouping onto %s, got %+v", sa1.Volume.ID, saGrouped)
 	}
 
-	var assetCount int
-	if err := db.QueryRow(ctx, `SELECT COUNT(*) FROM media_assets WHERE volume_id = $1`, v1a.Volume.ID).Scan(&assetCount); err != nil {
-		t.Fatalf("count v1a assets: %v", err)
-	}
-	if assetCount != 2 {
+	if assetCount := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM media_assets WHERE volume_id = $1`, v1a.Volume.ID); assetCount != 2 {
 		t.Fatalf("v1a assetCount = %d, want 2", assetCount)
 	}
 }
@@ -1054,11 +1039,7 @@ func TestIndexer_FailureInAnyStepRollsBackRowsAndEvents(t *testing.T) {
 			"volume_entities",
 			"domain_events",
 		} {
-			var count int
-			if err := db.QueryRow(ctx, "SELECT COUNT(*) FROM "+table).Scan(&count); err != nil {
-				t.Fatalf("count %s: %v", table, err)
-			}
-			if count != 0 {
+			if count := testdb.QueryVal[int](t, db, "SELECT COUNT(*) FROM "+table); count != 0 {
 				t.Fatalf("expected 0 rows in %s after rollback, got %d", table, count)
 			}
 		}
@@ -1139,11 +1120,7 @@ func TestIndexer_FailureInAnyStepRollsBackRowsAndEvents(t *testing.T) {
 			{"volume_entities", 1},
 			{"domain_events", 1},
 		} {
-			var got int
-			if err := db.QueryRow(ctx, "SELECT COUNT(*) FROM "+check.table).Scan(&got); err != nil {
-				t.Fatalf("count %s: %v", check.table, err)
-			}
-			if got != check.want {
+			if got := testdb.QueryVal[int](t, db, "SELECT COUNT(*) FROM "+check.table); got != check.want {
 				t.Fatalf("after duplicate-path rollback: %s count = %d, want %d", check.table, got, check.want)
 			}
 		}
@@ -1484,11 +1461,7 @@ func TestIndexer_ConcurrentVolumeMoveAwayDoesNotAttachToStaleMatch(t *testing.T)
 	}
 
 	// Verify v1 remains untouched in s2 with zero assets.
-	var v1Assets int
-	if err := db.QueryRow(ctx, `SELECT COUNT(*) FROM media_assets WHERE volume_id = $1`, v1.ID).Scan(&v1Assets); err != nil {
-		t.Fatalf("count v1 assets: %v", err)
-	}
-	if v1Assets != 0 {
+	if v1Assets := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM media_assets WHERE volume_id = $1`, v1.ID); v1Assets != 0 {
 		t.Fatalf("expected 0 assets on moved volume %s, got %d", v1.ID, v1Assets)
 	}
 	v1Memberships, err := postgres.NewSeriesMembershipRepository(db.Pool).ListMembershipsByVolume(ctx, v1.ID)
@@ -1731,14 +1704,10 @@ func TestIndexer_LongPoorlyCompressibleSeriesKeyAndHashCollisionIsolation(t *tes
 		}
 
 		// Verify Beta's asset never attached to Alpha and Alpha still owns only its original volume.
-		var alphaVolumes int
-		if err := db.QueryRow(ctx,
+		if alphaVolumes := testdb.QueryVal[int](t, db,
 			`SELECT count(*) FROM series_memberships WHERE series_id = $1`,
 			alphaRes.Series.ID,
-		).Scan(&alphaVolumes); err != nil {
-			t.Fatalf("count alpha memberships: %v", err)
-		}
-		if alphaVolumes != 1 {
+		); alphaVolumes != 1 {
 			t.Fatalf("alpha membership count = %d, want 1 (Beta must never attach to Alpha)", alphaVolumes)
 		}
 	})
@@ -1910,25 +1879,17 @@ func TestIndexer_ConcurrentNewNumberInExistingSeriesAttachesToOneVolume(t *testi
 		t.Fatalf("createdVol2 = %d, want 1", createdVol2)
 	}
 
-	var vol2Count int
-	if err := db.QueryRow(ctx,
+	if vol2Count := testdb.QueryVal[int](t, db,
 		`SELECT count(*) FROM volumes WHERE library_id = $1 AND kind = 'VOLUME' AND number = 2`,
 		lib.ID,
-	).Scan(&vol2Count); err != nil {
-		t.Fatalf("count volume #2: %v", err)
-	}
-	if vol2Count != 1 {
+	); vol2Count != 1 {
 		t.Fatalf("volume #2 row count = %d, want 1", vol2Count)
 	}
 
-	var assetCount int
-	if err := db.QueryRow(ctx,
+	if assetCount := testdb.QueryVal[int](t, db,
 		`SELECT count(*) FROM media_assets WHERE volume_id = $1`,
 		vol2ID,
-	).Scan(&assetCount); err != nil {
-		t.Fatalf("count volume #2 assets: %v", err)
-	}
-	if assetCount != workers {
+	); assetCount != workers {
 		t.Fatalf("volume #2 asset count = %d, want %d", assetCount, workers)
 	}
 }

@@ -345,11 +345,7 @@ func TestRun_TransactionRollback(t *testing.T) {
 	}
 
 	// Table test_users should exist from migration 1.
-	var count int
-	err = db.QueryRow(ctx, "SELECT count(*) FROM test_users").Scan(&count)
-	if err != nil {
-		t.Fatalf("table test_users should exist: %v", err)
-	}
+	_ = testdb.QueryVal[int](t, db, "SELECT count(*) FROM test_users")
 }
 
 func TestRun_MultipleFSSources(t *testing.T) {
@@ -378,12 +374,8 @@ func TestRun_MultipleFSSources(t *testing.T) {
 	// Verify all three tables exist.
 	tables := []string{"test_users", "test_profiles", "module_data"}
 	for _, tbl := range tables {
-		var exists bool
 		query := "SELECT EXISTS(SELECT 1 FROM information_schema.tables WHERE table_name = $1)"
-		if err := db.QueryRow(ctx, query, tbl).Scan(&exists); err != nil {
-			t.Fatalf("failed to check table %s existence: %v", tbl, err)
-		}
-		if !exists {
+		if !testdb.QueryVal[bool](t, db, query, tbl) {
 			t.Errorf("expected table %s to exist", tbl)
 		}
 	}

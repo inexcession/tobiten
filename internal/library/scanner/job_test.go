@@ -262,11 +262,7 @@ func TestScanModuleRunner_CatalogueProgressMissingAndPermanentFailures(t *testin
 	if gotMissing.State != domain.JobStateFailed || gotMissing.Attempts != 1 {
 		t.Fatalf("unknown library job = (%s, attempts=%d), want (FAILED, 1)", gotMissing.State, gotMissing.Attempts)
 	}
-	var failedEventCount int
-	if err := db.QueryRow(ctx, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1 AND kind = 'job.failed'`, missingLibJobID).Scan(&failedEventCount); err != nil {
-		t.Fatalf("count job.failed for unknown library: %v", err)
-	}
-	if failedEventCount != 1 {
+	if failedEventCount := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1 AND kind = 'job.failed'`, missingLibJobID); failedEventCount != 1 {
 		t.Fatalf("job.failed count = %d, want 1", failedEventCount)
 	}
 	if nextID, err := scanner.TriggerScan(ctx, jobService, "unknown-library-id", scanner.TriggerScanOptions{}); err != nil || nextID == missingLibJobID {
@@ -350,11 +346,7 @@ func TestScanModuleRunner_IncompleteWalkRetriesAndOfflineStops(t *testing.T) {
 		if gotAssets := listAssetsForRoot(ctx, t, transactor, root.ID); len(gotAssets) != 0 {
 			t.Fatalf("assets after unreadable root = %d, want 0", len(gotAssets))
 		}
-		var failedEvents int
-		if err := db.QueryRow(ctx, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1 AND kind = 'job.failed'`, jobID).Scan(&failedEvents); err != nil {
-			t.Fatalf("count job.failed: %v", err)
-		}
-		if failedEvents != 0 {
+		if failedEvents := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1 AND kind = 'job.failed'`, jobID); failedEvents != 0 {
 			t.Fatalf("job.failed count after retryable unreadable root = %d, want 0", failedEvents)
 		}
 
@@ -575,11 +567,7 @@ func TestScanModuleRunner_UnreadableSubtreeIndexesSiblingsProtectsAssetsAndSucce
 		t.Fatal("expected Healthy/v03.cbz indexed")
 	}
 
-	var unexpectedEvents int
-	if err := db.QueryRow(ctx, `SELECT COUNT(*) FROM domain_events WHERE kind IN ('asset.missing', 'asset.moved')`).Scan(&unexpectedEvents); err != nil {
-		t.Fatalf("count events: %v", err)
-	}
-	if unexpectedEvents != 0 {
+	if unexpectedEvents := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM domain_events WHERE kind IN ('asset.missing', 'asset.moved')`); unexpectedEvents != 0 {
 		t.Fatalf("unexpected asset.missing/asset.moved events = %d, want 0", unexpectedEvents)
 	}
 
@@ -717,15 +705,10 @@ func TestScanModuleRunner_UnreadableSubtreeWithZeroConfirmedAssetsInRootIndexesS
 		t.Fatalf("expected r2 NewInR2/added_r2.cbz indexed, got (%+v, %v)", gotNewR2, ok)
 	}
 
-	var missingR1, missingR2 int
-	if err := db.QueryRow(ctx, `SELECT COUNT(*) FROM domain_events WHERE kind = 'asset.missing' AND aggregate_id IN ($1, $2)`,
-		r1Before["Blocked/v01.cbz"].ID, r1Before["Outside/unobserved.cbz"].ID).Scan(&missingR1); err != nil {
-		t.Fatalf("count r1 missing events: %v", err)
-	}
-	if err := db.QueryRow(ctx, `SELECT COUNT(*) FROM domain_events WHERE kind = 'asset.missing' AND aggregate_id = $1`,
-		r2Before["Healthy/deleted_r2.cbz"].ID).Scan(&missingR2); err != nil {
-		t.Fatalf("count r2 missing events: %v", err)
-	}
+	missingR1 := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM domain_events WHERE kind = 'asset.missing' AND aggregate_id IN ($1, $2)`,
+		r1Before["Blocked/v01.cbz"].ID, r1Before["Outside/unobserved.cbz"].ID)
+	missingR2 := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM domain_events WHERE kind = 'asset.missing' AND aggregate_id = $1`,
+		r2Before["Healthy/deleted_r2.cbz"].ID)
 	if missingR1 != 0 || missingR2 != 1 {
 		t.Fatalf("asset.missing counts = (r1=%d, r2=%d), want (0, 1)", missingR1, missingR2)
 	}
@@ -842,11 +825,7 @@ func TestScanModuleRunner_NonLibraryNotFoundRetries(t *testing.T) {
 	if afterAttempt1.State != domain.JobStateQueued || afterAttempt1.Attempts != 1 {
 		t.Fatalf("job after non-library storage.ErrNotFound = (state=%s, attempts=%d), want (QUEUED, 1)", afterAttempt1.State, afterAttempt1.Attempts)
 	}
-	var failedEvents int
-	if err := db.QueryRow(ctx, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1 AND kind = 'job.failed'`, job2).Scan(&failedEvents); err != nil {
-		t.Fatalf("count job.failed: %v", err)
-	}
-	if failedEvents != 0 {
+	if failedEvents := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1 AND kind = 'job.failed'`, job2); failedEvents != 0 {
 		t.Fatalf("job.failed count after non-library ErrNotFound = %d, want 0", failedEvents)
 	}
 
@@ -1102,11 +1081,7 @@ func TestScanModuleRunner_CancelAtFileBoundary(t *testing.T) {
 			t.Fatalf("cancelled job = %+v, want CANCELLED attempts=1 finished_at!=nil", gotJob)
 		}
 
-		var cancelEventCount int
-		if err := db.QueryRow(ctx, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1 AND kind = 'job.cancelled'`, cancelJobID).Scan(&cancelEventCount); err != nil {
-			t.Fatalf("count job.cancelled: %v", err)
-		}
-		if cancelEventCount != 1 {
+		if cancelEventCount := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1 AND kind = 'job.cancelled'`, cancelJobID); cancelEventCount != 1 {
 			t.Fatalf("job.cancelled count = %d, want 1", cancelEventCount)
 		}
 
@@ -1144,11 +1119,7 @@ func TestScanModuleRunner_CancelAtFileBoundary(t *testing.T) {
 			t.Fatalf("expected Vanish/gone.cbz not marked missing on cancel, got %v", gone.MissingSince)
 		}
 
-		var badEvents int
-		if err := db.QueryRow(ctx, `SELECT COUNT(*) FROM domain_events WHERE kind IN ('asset.moved', 'asset.modified', 'asset.missing')`).Scan(&badEvents); err != nil {
-			t.Fatalf("count reconcile events: %v", err)
-		}
-		if badEvents != 0 {
+		if badEvents := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM domain_events WHERE kind IN ('asset.moved', 'asset.modified', 'asset.missing')`); badEvents != 0 {
 			t.Fatalf("reconcile event count = %d, want 0 after partial-walk cancel", badEvents)
 		}
 
@@ -1334,11 +1305,7 @@ func TestScanModuleRunner_CancelAtFileBoundary(t *testing.T) {
 			t.Fatalf("final-write cancelled job = %+v, want CANCELLED attempts=1 finished_at!=nil", got)
 		}
 
-		var cancelEvents int
-		if err := db.QueryRow(ctx, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1 AND kind = 'job.cancelled'`, cancelJobID).Scan(&cancelEvents); err != nil {
-			t.Fatalf("count job.cancelled: %v", err)
-		}
-		if cancelEvents != 1 {
+		if cancelEvents := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1 AND kind = 'job.cancelled'`, cancelJobID); cancelEvents != 1 {
 			t.Fatalf("job.cancelled count = %d, want 1", cancelEvents)
 		}
 
@@ -1503,11 +1470,7 @@ func TestScanModuleRunner_RestartRecoveryAndMaxAttemptsExhaustion(t *testing.T) 
 				t.Fatalf("asset %s marked missing unexpectedly: %v", a.RelPathDisplay, a.MissingSince)
 			}
 		}
-		var missingEvents int
-		if err := db.QueryRow(ctx, `SELECT COUNT(*) FROM domain_events WHERE kind = 'asset.missing'`).Scan(&missingEvents); err != nil {
-			t.Fatalf("count asset.missing: %v", err)
-		}
-		if missingEvents != 0 {
+		if missingEvents := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM domain_events WHERE kind = 'asset.missing'`); missingEvents != 0 {
 			t.Fatalf("asset.missing count = %d, want 0", missingEvents)
 		}
 	})
@@ -1582,11 +1545,7 @@ func TestScanModuleRunner_RestartRecoveryAndMaxAttemptsExhaustion(t *testing.T) 
 		if failedJob.State != domain.JobStateFailed || failedJob.Attempts != 2 || failedJob.FinishedAt == nil {
 			t.Fatalf("failedJob = %+v, want FAILED attempts=2 finished_at!=nil", failedJob)
 		}
-		var failedEvents int
-		if err := db.QueryRow(ctx, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1 AND kind = 'job.failed'`, jobID1).Scan(&failedEvents); err != nil {
-			t.Fatalf("count job.failed: %v", err)
-		}
-		if failedEvents != 1 {
+		if failedEvents := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1 AND kind = 'job.failed'`, jobID1); failedEvents != 1 {
 			t.Fatalf("job.failed count = %d, want 1", failedEvents)
 		}
 

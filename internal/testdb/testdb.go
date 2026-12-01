@@ -9,7 +9,38 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/inexcession/tobiten/internal/storage/postgres/migrations"
 )
+
+// RowQuerier is satisfied by *TestDB, *pgxpool.Pool, *pgx.Conn, pgx.Tx, and migrations.DB.
+type RowQuerier interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+// QueryVal executes a query expected to return a single row with a single column
+// and scans the result into T, failing the test with the query text on error.
+func QueryVal[T any](t testing.TB, db RowQuerier, query string, args ...any) T {
+	t.Helper()
+	var val T
+	if err := db.QueryRow(t.Context(), query, args...).Scan(&val); err != nil {
+		t.Fatalf("testdb.QueryVal(%q): %v", query, err)
+	}
+	return val
+}
+
+// NewMigrated provisions a fresh, isolated PostgreSQL 18 database and applies
+// all core migrations (migrations.CoreFS).
+func NewMigrated(t testing.TB) *TestDB {
+	t.Helper()
+	db := New(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	if err := migrations.RunFS(ctx, db, migrations.CoreFS); err != nil {
+		t.Fatalf("testdb.NewMigrated: applying core migrations: %v", err)
+	}
+	return db
+}
 
 // TestDB represents an isolated, fresh PostgreSQL 18 test database.
 type TestDB struct {

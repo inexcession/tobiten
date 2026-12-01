@@ -130,13 +130,10 @@ func (r *cancelOnThirdAssetRepo) CreateAsset(ctx context.Context, asset *domain.
 
 func tableCounts(ctx context.Context, t *testing.T, db *testdb.TestDB, tables ...string) map[string]int {
 	t.Helper()
+	_ = ctx
 	out := make(map[string]int, len(tables))
 	for _, table := range tables {
-		var n int
-		if err := db.QueryRow(ctx, "SELECT COUNT(*) FROM "+table).Scan(&n); err != nil {
-			t.Fatalf("count %s: %v", table, err)
-		}
-		out[table] = n
+		out[table] = testdb.QueryVal[int](t, db, "SELECT COUNT(*) FROM "+table)
 	}
 	return out
 }
@@ -250,16 +247,9 @@ func TestScanner_MultiRootIndexingUnchangedRescanAndChangedFile(t *testing.T) {
 		t.Fatalf("expected 2 assets per root, got %d and %d", len(assetsA), len(assetsB))
 	}
 
-	var seriesCount, volumeCount, personCount int
-	if err := db.QueryRow(ctx, `SELECT COUNT(*) FROM series WHERE library_id = $1`, lib.ID).Scan(&seriesCount); err != nil {
-		t.Fatalf("count series: %v", err)
-	}
-	if err := db.QueryRow(ctx, `SELECT COUNT(*) FROM volumes WHERE library_id = $1`, lib.ID).Scan(&volumeCount); err != nil {
-		t.Fatalf("count volumes: %v", err)
-	}
-	if err := db.QueryRow(ctx, `SELECT COUNT(*) FROM people`).Scan(&personCount); err != nil {
-		t.Fatalf("count people: %v", err)
-	}
+	seriesCount := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM series WHERE library_id = $1`, lib.ID)
+	volumeCount := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM volumes WHERE library_id = $1`, lib.ID)
+	personCount := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM people`)
 	if seriesCount != 2 || volumeCount != 4 || personCount != 1 {
 		t.Fatalf("unexpected catalogue counts series=%d volumes=%d people=%d (want 2, 4, 1)", seriesCount, volumeCount, personCount)
 	}
@@ -269,10 +259,7 @@ func TestScanner_MultiRootIndexingUnchangedRescanAndChangedFile(t *testing.T) {
 		"asset_digests", "people", "credits", "entities", "volume_entities", "domain_events",
 	}
 	beforeRescanCounts := tableCounts(ctx, t, db, trackedTables...)
-	var maxUpdatedBefore time.Time
-	if err := db.QueryRow(ctx, `SELECT MAX(updated_at) FROM media_assets`).Scan(&maxUpdatedBefore); err != nil {
-		t.Fatalf("max updated_at: %v", err)
-	}
+	maxUpdatedBefore := testdb.QueryVal[time.Time](t, db, `SELECT MAX(updated_at) FROM media_assets`)
 
 	// Second scan on unchanged tree: must open zero archives and write zero rows.
 	var openCalls atomic.Int32
@@ -298,10 +285,7 @@ func TestScanner_MultiRootIndexingUnchangedRescanAndChangedFile(t *testing.T) {
 			t.Fatalf("table %s row count changed on unchanged rescan: %d -> %d", table, beforeRescanCounts[table], afterRescanCounts[table])
 		}
 	}
-	var maxUpdatedAfter time.Time
-	if err := db.QueryRow(ctx, `SELECT MAX(updated_at) FROM media_assets`).Scan(&maxUpdatedAfter); err != nil {
-		t.Fatalf("max updated_at after: %v", err)
-	}
+	maxUpdatedAfter := testdb.QueryVal[time.Time](t, db, `SELECT MAX(updated_at) FROM media_assets`)
 	if !maxUpdatedAfter.Equal(maxUpdatedBefore) {
 		t.Fatalf("media_assets.updated_at changed on unchanged rescan: %v -> %v", maxUpdatedBefore, maxUpdatedAfter)
 	}
@@ -382,17 +366,13 @@ func TestScanner_MultiRootIndexingUnchangedRescanAndChangedFile(t *testing.T) {
 		t.Fatalf("unexpected digest rotation counts total=%d current=%d extModCurrent=%d", digestTotal, digestCurrent, extModCurrent)
 	}
 
-	var evKind string
-	if err := db.QueryRow(ctx, `
+	if evKind := testdb.QueryVal[string](t, db, `
 		SELECT kind
 		FROM domain_events
 		WHERE aggregate_id = $1
 		ORDER BY created_at DESC, id DESC
 		LIMIT 1`, ch.Existing.ID,
-	).Scan(&evKind); err != nil {
-		t.Fatalf("query latest event for modified asset: %v", err)
-	}
-	if evKind != string(domain.EventAssetModified) {
+	); evKind != string(domain.EventAssetModified) {
 		t.Fatalf("latest event kind = %q, want %q", evKind, domain.EventAssetModified)
 	}
 
@@ -661,16 +641,12 @@ func TestScanner_MetadataFirstVsFolderFirstAndStandalones(t *testing.T) {
 	}
 
 	for _, libID := range []string{metaLib.ID, folderLib.ID} {
-		var standaloneCount int
-		if err := db.QueryRow(ctx, `
+		if standaloneCount := testdb.QueryVal[int](t, db, `
 			SELECT COUNT(*)
 			FROM volumes v
 			WHERE v.library_id = $1
 			  AND NOT EXISTS (SELECT 1 FROM series_memberships sm WHERE sm.volume_id = v.id)
-		`, libID).Scan(&standaloneCount); err != nil {
-			t.Fatalf("count standalone volumes for %s: %v", libID, err)
-		}
-		if standaloneCount != 1 {
+		`, libID); standaloneCount != 1 {
 			t.Fatalf("library %s expected 1 standalone volume, got %d", libID, standaloneCount)
 		}
 	}
@@ -753,13 +729,8 @@ func TestScanner_FailuresSkippedAndWalkCompleteness(t *testing.T) {
 		}
 
 		// Verify fail.cbz left zero orphan volumes/events and alpha/omega committed.
-		var volCount, eventCount int
-		if err := db.QueryRow(ctx, `SELECT COUNT(*) FROM volumes WHERE library_id = $1`, lib.ID).Scan(&volCount); err != nil {
-			t.Fatalf("count volumes: %v", err)
-		}
-		if err := db.QueryRow(ctx, `SELECT COUNT(*) FROM domain_events`).Scan(&eventCount); err != nil {
-			t.Fatalf("count events: %v", err)
-		}
+		volCount := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM volumes WHERE library_id = $1`, lib.ID)
+		eventCount := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM domain_events`)
 		if volCount != 2 || eventCount != 2 {
 			t.Fatalf("expected 2 volumes and 2 events after rollback of fail.cbz, got %d and %d", volCount, eventCount)
 		}

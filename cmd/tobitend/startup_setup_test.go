@@ -55,8 +55,7 @@ func setupHTTP(t *testing.T, handler http.Handler, path, body string, status int
 }
 
 func TestDaemonInteractiveSetupAndRestart(t *testing.T) {
-	db := testdb.New(t)
-	migrateStartupDB(t, db)
+	db := testdb.NewMigrated(t)
 	putSetting(t, db, "server.base_url", "https://books.example.test/books%20shelf")
 	t.Setenv("TOBITEN_STORAGE_MODE", "postgres")
 	t.Setenv("TOBITEN_DATABASE_URL", db.URL)

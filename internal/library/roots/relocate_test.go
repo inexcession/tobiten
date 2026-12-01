@@ -308,11 +308,7 @@ func assertRelocateFixturePreserved(ctx context.Context, t *testing.T, db *testd
 	if len(gotAvail.Digests) != 1 || !gotAvail.Digests[0].IsCurrent {
 		t.Fatalf("expected current digest preserved on avail asset, got %+v", gotAvail.Digests)
 	}
-	var digestCount int
-	if err := db.QueryRow(ctx, `SELECT COUNT(*) FROM asset_digests WHERE asset_id = $1`, f.avail.ID).Scan(&digestCount); err != nil {
-		t.Fatalf("counting asset_digests: %v", err)
-	}
-	if digestCount != 2 {
+	if digestCount := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM asset_digests WHERE asset_id = $1`, f.avail.ID); digestCount != 2 {
 		t.Fatalf("expected 2 asset_digests rows (current+historical) preserved, got %d", digestCount)
 	}
 	gotMiss, ok := byID[f.missing.ID]
@@ -324,11 +320,8 @@ func assertRelocateFixturePreserved(ctx context.Context, t *testing.T, db *testd
 		t.Fatalf("retired asset state altered: %+v", gotRet)
 	}
 
-	var prog float64
-	if err := db.QueryRow(ctx, `SELECT total_progression FROM reading_progress WHERE user_id = $1 AND volume_id = $2`,
-		f.userID, f.avail.VolumeID).Scan(&prog); err != nil {
-		t.Fatalf("reading_progress lost: %v", err)
-	}
+	prog := testdb.QueryVal[float64](t, db, `SELECT total_progression FROM reading_progress WHERE user_id = $1 AND volume_id = $2`,
+		f.userID, f.avail.VolumeID)
 	if prog < 0.39 || prog > 0.41 {
 		t.Fatalf("reading_progress = %v, want 0.4", prog)
 	}

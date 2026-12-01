@@ -10,7 +10,6 @@ import (
 
 	"github.com/inexcession/tobiten/internal/domain"
 	"github.com/inexcession/tobiten/internal/storage/postgres"
-	"github.com/inexcession/tobiten/internal/storage/postgres/migrations"
 	"github.com/inexcession/tobiten/internal/testdb"
 )
 
@@ -425,10 +424,7 @@ type seededCatalogue struct {
 func setupSeededCatalogue(t *testing.T) *seededCatalogue {
 	t.Helper()
 	ctx := context.Background()
-	tdb := testdb.New(t)
-	if err := migrations.RunFS(ctx, tdb.Pool, migrations.CoreFS); err != nil {
-		t.Fatalf("RunFS(CoreFS): %v", err)
-	}
+	tdb := testdb.NewMigrated(t)
 
 	userRepo := postgres.NewUserRepository(tdb.Pool)
 	labelRepo := postgres.NewLabelRepository(tdb.Pool)
@@ -776,13 +772,9 @@ func (c *seededCatalogue) queryIDs(ctx context.Context, t *testing.T, sql string
 	return ids
 }
 
-func (c *seededCatalogue) queryCount(ctx context.Context, t *testing.T, sql string, args ...any) int64 {
+func (c *seededCatalogue) queryCount(_ context.Context, t *testing.T, sql string, args ...any) int64 {
 	t.Helper()
-	var count int64
-	if err := c.tdb.QueryRow(ctx, sql, args...).Scan(&count); err != nil {
-		t.Fatalf("queryCount failed:\nSQL: %s\nerr: %v", sql, err)
-	}
-	return count
+	return testdb.QueryVal[int64](t, c.tdb, sql, args...)
 }
 
 func (c *seededCatalogue) domainReferenceVisible(

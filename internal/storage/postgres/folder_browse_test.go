@@ -18,7 +18,6 @@ import (
 	"github.com/inexcession/tobiten/internal/domain"
 	"github.com/inexcession/tobiten/internal/storage"
 	"github.com/inexcession/tobiten/internal/storage/postgres"
-	"github.com/inexcession/tobiten/internal/storage/postgres/migrations"
 	"github.com/inexcession/tobiten/internal/testdb"
 )
 
@@ -36,10 +35,7 @@ type folderBrowseFixture struct {
 func setupFolderBrowseFixture(t *testing.T, rootPaths ...string) *folderBrowseFixture {
 	t.Helper()
 	ctx := context.Background()
-	tdb := testdb.New(t)
-	if err := migrations.RunFS(ctx, tdb.Pool, migrations.CoreFS); err != nil {
-		t.Fatalf("RunFS(CoreFS): %v", err)
-	}
+	tdb := testdb.NewMigrated(t)
 
 	userRepo := postgres.NewUserRepository(tdb.Pool)
 	adminRole, ok := domain.BuiltInRoleByName(domain.RoleAdminName)

@@ -8,16 +8,12 @@ import (
 	"github.com/inexcession/tobiten/internal/domain"
 	"github.com/inexcession/tobiten/internal/storage"
 	"github.com/inexcession/tobiten/internal/storage/postgres"
-	"github.com/inexcession/tobiten/internal/storage/postgres/migrations"
 	"github.com/inexcession/tobiten/internal/testdb"
 )
 
 func setupLabelRepos(t *testing.T) (*postgres.LabelRepository, *postgres.UserRepository) {
 	t.Helper()
-	tdb := testdb.New(t)
-	if err := migrations.RunFS(context.Background(), tdb.Pool, migrations.CoreFS); err != nil {
-		t.Fatalf("RunFS(CoreFS) failed: %v", err)
-	}
+	tdb := testdb.NewMigrated(t)
 	return postgres.NewLabelRepository(tdb.Pool), postgres.NewUserRepository(tdb.Pool)
 }
 

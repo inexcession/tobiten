@@ -283,11 +283,7 @@ func holdSameKeyLockInSeparateDB(t *testing.T) (int32, func()) {
 		defer cancel()
 		_ = conn.Close(closeCtx)
 	})
-	var owned bool
-	if err := conn.QueryRow(t.Context(), "SELECT pg_try_advisory_lock($1)", daemonLockID).Scan(&owned); err != nil {
-		t.Fatalf("acquire same-key lock in second fixture db: %v", err)
-	}
-	if !owned {
+	if owned := testdb.QueryVal[bool](t, conn, "SELECT pg_try_advisory_lock($1)", daemonLockID); !owned {
 		t.Fatal("failed to acquire same-key lock in second fixture db")
 	}
 	otherPID := int32(conn.PgConn().PID())
@@ -297,14 +293,14 @@ func holdSameKeyLockInSeparateDB(t *testing.T) (int32, func()) {
 		if len(pids) != 1 || pids[0] != otherPID {
 			t.Fatalf("same-key lock in second fixture db lost or changed: got %v, want [%d]", pids, otherPID)
 		}
-		var stillOwned bool
-		if err := conn.QueryRow(
-			t.Context(),
+		if stillOwned := testdb.QueryVal[bool](
+			t,
+			conn,
 			checkDaemonOwnershipSQL,
 			int64(uint32(daemonLockID>>32)),
 			int64(uint32(daemonLockID&0xffffffff)),
-		).Scan(&stillOwned); err != nil || !stillOwned {
-			t.Fatalf("same-key connection/lock in second fixture db failed: stillOwned=%t err=%v", stillOwned, err)
+		); !stillOwned {
+			t.Fatalf("same-key connection/lock in second fixture db failed: stillOwned=%t", stillOwned)
 		}
 	}
 	verifyHeld()
@@ -344,11 +340,7 @@ func TestTwoActualDaemonsOwnershipConflictLossAndSuccessor(t *testing.T) {
 	ownerLockPID := ownerPIDs[0]
 
 	// Verify migrations ran under MigrationLockID without blocking on daemonLockID.
-	var userCount int
-	if err := db.QueryRow(t.Context(), "SELECT COUNT(*) FROM users WHERE username = 'alice'").Scan(&userCount); err != nil {
-		t.Fatalf("query provisioned admin: %v", err)
-	}
-	if userCount != 1 {
+	if userCount := testdb.QueryVal[int](t, db, "SELECT COUNT(*) FROM users WHERE username = 'alice'"); userCount != 1 {
 		t.Fatalf("provisioned admin count = %d, want 1", userCount)
 	}
 

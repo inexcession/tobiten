@@ -18,6 +18,7 @@ import (
 	"github.com/inexcession/tobiten/internal/domain"
 	"github.com/inexcession/tobiten/internal/storage"
 	"github.com/inexcession/tobiten/internal/storage/postgres"
+	"github.com/inexcession/tobiten/internal/testdb"
 )
 
 func TestPeopleCreditsEntities_AllRolesAndKindsRoundTripViaTx(t *testing.T) {
@@ -547,11 +548,7 @@ func TestPeopleAndEntities_ConcurrentFindOrCreate(t *testing.T) {
 			t.Fatalf("concurrent FindOrCreatePersonByName returned different IDs: %q vs %q", ids[0], ids[1])
 		}
 
-		var count int
-		if err := db.QueryRow(ctx, `SELECT count(*) FROM people WHERE import_key = $1`, domain.NormalizeImportName("Stan Lee")).Scan(&count); err != nil {
-			t.Fatalf("counting people: %v", err)
-		}
-		if count != 1 {
+		if count := testdb.QueryVal[int](t, db, `SELECT count(*) FROM people WHERE import_key = $1`, domain.NormalizeImportName("Stan Lee")); count != 1 {
 			t.Fatalf("expected 1 person row for concurrent import, got %d", count)
 		}
 	})
@@ -572,14 +569,10 @@ func TestPeopleAndEntities_ConcurrentFindOrCreate(t *testing.T) {
 			t.Fatalf("concurrent FindOrCreateEntityByName returned different IDs: %q vs %q", ids[0], ids[1])
 		}
 
-		var count int
-		if err := db.QueryRow(ctx,
+		if count := testdb.QueryVal[int](t, db,
 			`SELECT count(*) FROM entities WHERE kind = 'TEAM' AND import_key = $1`,
 			domain.NormalizeImportName("X-Men"),
-		).Scan(&count); err != nil {
-			t.Fatalf("counting entities: %v", err)
-		}
-		if count != 1 {
+		); count != 1 {
 			t.Fatalf("expected 1 entity row for concurrent import, got %d", count)
 		}
 	})
@@ -1045,21 +1038,11 @@ func TestPeopleCreditsEntities_IdempotentSyncAndCRUD(t *testing.T) {
 
 	readXmins := func() (pXmin, eXmin, vcXmin, scXmin, veXmin string) {
 		t.Helper()
-		if err := db.QueryRow(ctx, `SELECT xmin::text FROM people WHERE id = $1`, person.ID).Scan(&pXmin); err != nil {
-			t.Fatalf("read people xmin: %v", err)
-		}
-		if err := db.QueryRow(ctx, `SELECT xmin::text FROM entities WHERE id = $1`, entity.ID).Scan(&eXmin); err != nil {
-			t.Fatalf("read entities xmin: %v", err)
-		}
-		if err := db.QueryRow(ctx, `SELECT xmin::text FROM credits WHERE id = $1`, credit.ID).Scan(&vcXmin); err != nil {
-			t.Fatalf("read volume credit xmin: %v", err)
-		}
-		if err := db.QueryRow(ctx, `SELECT xmin::text FROM credits WHERE series_id = $1`, series.ID).Scan(&scXmin); err != nil {
-			t.Fatalf("read series credit xmin: %v", err)
-		}
-		if err := db.QueryRow(ctx, `SELECT xmin::text FROM volume_entities WHERE volume_id = $1 AND entity_id = $2`, vol.ID, entity.ID).Scan(&veXmin); err != nil {
-			t.Fatalf("read volume_entities xmin: %v", err)
-		}
+		pXmin = testdb.QueryVal[string](t, db, `SELECT xmin::text FROM people WHERE id = $1`, person.ID)
+		eXmin = testdb.QueryVal[string](t, db, `SELECT xmin::text FROM entities WHERE id = $1`, entity.ID)
+		vcXmin = testdb.QueryVal[string](t, db, `SELECT xmin::text FROM credits WHERE id = $1`, credit.ID)
+		scXmin = testdb.QueryVal[string](t, db, `SELECT xmin::text FROM credits WHERE series_id = $1`, series.ID)
+		veXmin = testdb.QueryVal[string](t, db, `SELECT xmin::text FROM volume_entities WHERE volume_id = $1 AND entity_id = $2`, vol.ID, entity.ID)
 		return
 	}
 

@@ -14,6 +14,7 @@ import (
 	"github.com/inexcession/tobiten/internal/domain"
 	"github.com/inexcession/tobiten/internal/storage"
 	"github.com/inexcession/tobiten/internal/storage/postgres"
+	"github.com/inexcession/tobiten/internal/testdb"
 )
 
 func seedTestPrincipalScope(ctx context.Context, t *testing.T, tx storage.Tx, username string) storage.CatalogueReadScope {
@@ -531,11 +532,7 @@ func TestSeriesMembershipRepository_CrossLibraryAndCoverVolumeRejections(t *test
 		t.Fatalf("expected PostgreSQL trigger error, got %v", crossErr)
 	}
 
-	var eventCount int
-	if err := db.QueryRow(ctx, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1`, volA.ID).Scan(&eventCount); err != nil {
-		t.Fatalf("querying rolled-back event: %v", err)
-	}
-	if eventCount != 0 {
+	if eventCount := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1`, volA.ID); eventCount != 0 {
 		t.Fatalf("expected rolled-back outbox event count 0, got %d", eventCount)
 	}
 
@@ -1123,11 +1120,7 @@ func TestSeriesMembershipRepository_TransactionAtomicityAcrossRepositories(t *te
 	if len(rbMemberships) != 0 {
 		t.Fatalf("expected 0 memberships after rollback, got %+v", rbMemberships)
 	}
-	var rbEventCount int
-	if err := db.QueryRow(ctx, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1`, rolledBackVolID).Scan(&rbEventCount); err != nil {
-		t.Fatalf("count rolled-back events: %v", err)
-	}
-	if rbEventCount != 0 {
+	if rbEventCount := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1`, rolledBackVolID); rbEventCount != 0 {
 		t.Fatalf("expected 0 events after rollback, got %d", rbEventCount)
 	}
 }

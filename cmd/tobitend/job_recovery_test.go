@@ -34,8 +34,7 @@ func registerTestJobKindsModule(reg module.Registry) {
 }
 
 func TestRunDaemonRecoversInterruptedJobsUnderOwnershipBeforeServing(t *testing.T) {
-	db := testdb.New(t)
-	migrateStartupDB(t, db)
+	db := testdb.NewMigrated(t)
 
 	originalRegistryBuilder := buildDaemonRegistry
 	originalLogger := slog.Default()
@@ -161,11 +160,7 @@ func TestRunDaemonRecoversInterruptedJobsUnderOwnershipBeforeServing(t *testing.
 		}
 
 		// No RUNNING rows may survive recovery before serving/claims begin.
-		var runningCount int
-		if err := db.QueryRow(serveCtx, `SELECT COUNT(*) FROM jobs WHERE state = 'RUNNING'`).Scan(&runningCount); err != nil {
-			return err
-		}
-		if runningCount != 0 {
+		if runningCount := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM jobs WHERE state = 'RUNNING'`); runningCount != 0 {
 			return fmt.Errorf("runningCount = %d, want 0", runningCount)
 		}
 
@@ -228,8 +223,7 @@ func TestRunDaemonFailsStartupAndPreservesUnresolvedJobs(t *testing.T) {
 	})
 
 	t.Run("unavailable job kind fails startup and preserves RUNNING job", func(t *testing.T) {
-		db := testdb.New(t)
-		migrateStartupDB(t, db)
+		db := testdb.NewMigrated(t)
 		ctx := t.Context()
 		repo := postgres.NewJobRepository(db.Pool)
 		t0 := time.Date(2026, 11, 16, 14, 15, 0, 0, time.UTC)
@@ -277,8 +271,7 @@ func TestRunDaemonFailsStartupAndPreservesUnresolvedJobs(t *testing.T) {
 	})
 
 	t.Run("missing required reconciler hook fails startup and preserves RUNNING job", func(t *testing.T) {
-		db := testdb.New(t)
-		migrateStartupDB(t, db)
+		db := testdb.NewMigrated(t)
 		ctx := t.Context()
 		repo := postgres.NewJobRepository(db.Pool)
 		t0 := time.Date(2026, 11, 16, 14, 20, 0, 0, time.UTC)
@@ -494,11 +487,7 @@ func TestJobRecoveryHelperProcess(t *testing.T) {
 		}
 
 		// Verify 0 RUNNING rows survive recovery BEFORE any normal claim.
-		var runningCount int
-		if err := d.pool.QueryRow(ctx, `SELECT COUNT(*) FROM jobs WHERE state = 'RUNNING'`).Scan(&runningCount); err != nil {
-			t.Fatalf("count running jobs: %v", err)
-		}
-		if runningCount != 0 {
+		if runningCount := testdb.QueryVal[int](t, d.pool, `SELECT COUNT(*) FROM jobs WHERE state = 'RUNNING'`); runningCount != 0 {
 			t.Fatalf("runningCount after recovery = %d, want 0", runningCount)
 		}
 
@@ -523,8 +512,7 @@ func TestJobRecoveryHelperProcess(t *testing.T) {
 }
 
 func TestDaemonProcessInterruptionCheckpointResumeAndRestart(t *testing.T) {
-	db := testdb.New(t)
-	migrateStartupDB(t, db)
+	db := testdb.NewMigrated(t)
 
 	repo := postgres.NewJobRepository(db.Pool)
 	t0 := time.Now().UTC()

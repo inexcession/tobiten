@@ -20,20 +20,12 @@ import (
 	"github.com/inexcession/tobiten/internal/domain"
 	"github.com/inexcession/tobiten/internal/storage"
 	"github.com/inexcession/tobiten/internal/storage/postgres"
-	"github.com/inexcession/tobiten/internal/storage/postgres/migrations"
 	"github.com/inexcession/tobiten/internal/testdb"
 )
 
 func setupCatalogueWriteTestDB(t *testing.T) (*testdb.TestDB, *postgres.Transactor) {
 	t.Helper()
-	db := testdb.New(t)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-
-	if err := migrations.RunFS(ctx, db, migrations.CoreFS); err != nil {
-		t.Fatalf("setupCatalogueWriteTestDB: applying migrations: %v", err)
-	}
+	db := testdb.NewMigrated(t)
 	return db, postgres.NewTransactor(db.Pool)
 }
 
@@ -947,13 +939,8 @@ func TestCatalogueWriteRepository_CrossLibraryAssetRootRejectedAtCommit(t *testi
 		t.Fatal("expected cross-library CreateAsset transaction to fail at commit")
 	}
 
-	var assetCount, eventCount int
-	if err := db.QueryRow(ctx, `SELECT COUNT(*) FROM media_assets WHERE id = $1`, badAssetID).Scan(&assetCount); err != nil {
-		t.Fatalf("count bad asset: %v", err)
-	}
-	if err := db.QueryRow(ctx, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1`, badAssetID).Scan(&eventCount); err != nil {
-		t.Fatalf("count bad events: %v", err)
-	}
+	assetCount := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM media_assets WHERE id = $1`, badAssetID)
+	eventCount := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1`, badAssetID)
 	if assetCount != 0 || eventCount != 0 {
 		t.Fatalf("expected rollback on trigger failure, got assets=%d events=%d", assetCount, eventCount)
 	}
@@ -1205,11 +1192,7 @@ func TestCatalogueWriteRepository_RollbackLeavesNeitherRowsNorEvents(t *testing.
 		{"SELECT COUNT(*) FROM asset_digests WHERE asset_id = $1", assetID, "asset_digests"},
 		{"SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1", assetID, "domain_events"},
 	} {
-		var count int
-		if err := db.QueryRow(ctx, check.query, check.arg).Scan(&count); err != nil {
-			t.Fatalf("count %s: %v", check.label, err)
-		}
-		if count != 0 {
+		if count := testdb.QueryVal[int](t, db, check.query, check.arg); count != 0 {
 			t.Fatalf("expected 0 %s rows after rollback, got %d", check.label, count)
 		}
 	}
@@ -1665,12 +1648,7 @@ func TestCatalogueWriteRepository_PreserveLargeNumericExternalIDs(t *testing.T) 
 		t.Fatalf("UpdateVolume in-place comicvine = %T(%v), want json.Number(%s)", gotVol.ExternalIDs["comicvine"], gotVol.ExternalIDs["comicvine"], largeVolumeID)
 	}
 
-	var rawVolComicvine string
-	if err := db.QueryRow(ctx, `SELECT external_ids->>'comicvine' FROM volumes WHERE id = $1`, volID).
-		Scan(&rawVolComicvine); err != nil {
-		t.Fatalf("querying volume external_ids: %v", err)
-	}
-	if rawVolComicvine != largeVolumeID {
+	if rawVolComicvine := testdb.QueryVal[string](t, db, `SELECT external_ids->>'comicvine' FROM volumes WHERE id = $1`, volID); rawVolComicvine != largeVolumeID {
 		t.Fatalf("persisted volume external_ids.comicvine = %q, want %q", rawVolComicvine, largeVolumeID)
 	}
 
@@ -2007,13 +1985,8 @@ func TestCatalogueWriteRepository_RepeatableReadResolverKeyUniqueness(t *testing
 		defer func() { _ = tx2.Rollback(ctx) }()
 
 		// Establish both REPEATABLE READ snapshots before either writes.
-		var c1, c2 int
-		if err := tx1.QueryRow(ctx, `SELECT count(*) FROM series WHERE library_id = $1`, libID).Scan(&c1); err != nil {
-			t.Fatalf("snapshot tx1: %v", err)
-		}
-		if err := tx2.QueryRow(ctx, `SELECT count(*) FROM series WHERE library_id = $1`, libID).Scan(&c2); err != nil {
-			t.Fatalf("snapshot tx2: %v", err)
-		}
+		_ = testdb.QueryVal[int](t, tx1, `SELECT count(*) FROM series WHERE library_id = $1`, libID)
+		_ = testdb.QueryVal[int](t, tx2, `SELECT count(*) FROM series WHERE library_id = $1`, libID)
 
 		s1 := domain.Series{
 			LibraryID:   libID,
@@ -2041,11 +2014,7 @@ func TestCatalogueWriteRepository_RepeatableReadResolverKeyUniqueness(t *testing
 			t.Fatalf("tx2 CreateSeries err = %v, want storage.ErrAlreadyExists", err)
 		}
 
-		var count int
-		if err := db.QueryRow(ctx, `SELECT count(*) FROM series WHERE library_id = $1 AND resolver_key = $2`, libID, key).Scan(&count); err != nil {
-			t.Fatalf("count committed rows: %v", err)
-		}
-		if count != 1 {
+		if count := testdb.QueryVal[int](t, db, `SELECT count(*) FROM series WHERE library_id = $1 AND resolver_key = $2`, libID, key); count != 1 {
 			t.Fatalf("committed series count = %d, want 1", count)
 		}
 	})
@@ -2066,13 +2035,8 @@ func TestCatalogueWriteRepository_RepeatableReadResolverKeyUniqueness(t *testing
 		defer func() { _ = tx2.Rollback(ctx) }()
 
 		// Establish both REPEATABLE READ snapshots before either transaction writes.
-		var c1, c2 int
-		if err := tx1.QueryRow(ctx, `SELECT count(*) FROM series WHERE library_id = $1`, libID).Scan(&c1); err != nil {
-			t.Fatalf("snapshot tx1: %v", err)
-		}
-		if err := tx2.QueryRow(ctx, `SELECT count(*) FROM series WHERE library_id = $1`, libID).Scan(&c2); err != nil {
-			t.Fatalf("snapshot tx2: %v", err)
-		}
+		_ = testdb.QueryVal[int](t, tx1, `SELECT count(*) FROM series WHERE library_id = $1`, libID)
+		_ = testdb.QueryVal[int](t, tx2, `SELECT count(*) FROM series WHERE library_id = $1`, libID)
 
 		s1 := domain.Series{
 			LibraryID:   libID,
@@ -2103,11 +2067,7 @@ func TestCatalogueWriteRepository_RepeatableReadResolverKeyUniqueness(t *testing
 			t.Fatalf("tx2 FindOrCreateSeriesByResolverKey = (created=%v, err=%v), want ErrTransactionIsolation or SQLSTATE 40001", created2, err)
 		}
 
-		var count int
-		if err := db.QueryRow(ctx, `SELECT count(*) FROM series WHERE library_id = $1 AND resolver_key = $2`, libID, key).Scan(&count); err != nil {
-			t.Fatalf("count committed rows: %v", err)
-		}
-		if count != 1 {
+		if count := testdb.QueryVal[int](t, db, `SELECT count(*) FROM series WHERE library_id = $1 AND resolver_key = $2`, libID, key); count != 1 {
 			t.Fatalf("committed series count = %d, want 1", count)
 		}
 	})

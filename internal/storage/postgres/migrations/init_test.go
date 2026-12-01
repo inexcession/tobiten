@@ -12,21 +12,9 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
-func apply0001Init(t *testing.T) migrations.DB {
-	t.Helper()
-	db := testdb.New(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-
-	if err := migrations.RunFS(ctx, db, migrations.CoreFS); err != nil {
-		t.Fatalf("failed to apply core migration: %v", err)
-	}
-	return db
-}
-
 func TestMigration0001_Applies(t *testing.T) {
 	t.Parallel()
-	db := apply0001Init(t)
+	db := testdb.NewMigrated(t)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -60,15 +48,10 @@ func TestMigration0001_Applies(t *testing.T) {
 	}
 
 	for _, table := range expectedTables {
-		var exists bool
-		err := db.QueryRow(ctx,
+		if !testdb.QueryVal[bool](t, db,
 			"SELECT EXISTS(SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = $1)",
 			table,
-		).Scan(&exists)
-		if err != nil {
-			t.Fatalf("checking table existence for %q: %v", table, err)
-		}
-		if !exists {
+		) {
 			t.Errorf("expected table %q to exist in database", table)
 		}
 	}
@@ -182,7 +165,7 @@ func TestMigration0001_Applies(t *testing.T) {
 
 func TestMigration0001_PATEmptyScopesCheck(t *testing.T) {
 	t.Parallel()
-	db := apply0001Init(t)
+	db := testdb.NewMigrated(t)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -226,7 +209,7 @@ func TestMigration0001_PATEmptyScopesCheck(t *testing.T) {
 
 func TestMigration0001_OneEffectPerLabelKey(t *testing.T) {
 	t.Parallel()
-	db := apply0001Init(t)
+	db := testdb.NewMigrated(t)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -263,7 +246,7 @@ func TestMigration0001_OneEffectPerLabelKey(t *testing.T) {
 
 func TestMigration0001_ServerOnlyPolicyTrigger(t *testing.T) {
 	t.Parallel()
-	db := apply0001Init(t)
+	db := testdb.NewMigrated(t)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -323,7 +306,7 @@ func TestMigration0001_ServerOnlyPolicyTrigger(t *testing.T) {
 
 func TestMigration0001_PublishedSequencePublishedAtPairing(t *testing.T) {
 	t.Parallel()
-	db := apply0001Init(t)
+	db := testdb.NewMigrated(t)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -369,7 +352,7 @@ func TestMigration0001_PublishedSequencePublishedAtPairing(t *testing.T) {
 
 func TestMigration0001_JobsStateCheck(t *testing.T) {
 	t.Parallel()
-	db := apply0001Init(t)
+	db := testdb.NewMigrated(t)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -399,7 +382,7 @@ func TestMigration0001_JobsStateCheck(t *testing.T) {
 
 func TestMigration0002_Sessions(t *testing.T) {
 	t.Parallel()
-	db := apply0001Init(t)
+	db := testdb.NewMigrated(t)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -453,18 +436,14 @@ func TestMigration0002_Sessions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("delete credential: %v", err)
 	}
-	var count int
-	if err := db.QueryRow(ctx, `SELECT count(*) FROM sessions WHERE id = 's1'`).Scan(&count); err != nil {
-		t.Fatalf("count sessions: %v", err)
-	}
-	if count != 0 {
+	if count := testdb.QueryVal[int](t, db, `SELECT count(*) FROM sessions WHERE id = 's1'`); count != 0 {
 		t.Fatalf("expected session s1 to be cascade-deleted when credential c1 deleted, count=%d", count)
 	}
 }
 
 func TestMigration0003_SessionCredentialInvalidationTrigger(t *testing.T) {
 	t.Parallel()
-	db := apply0001Init(t)
+	db := testdb.NewMigrated(t)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -497,11 +476,7 @@ func TestMigration0003_SessionCredentialInvalidationTrigger(t *testing.T) {
 	if _, err := db.Exec(ctx, `UPDATE credentials SET last_used_at = now() WHERE id = 'c1'`); err != nil {
 		t.Fatalf("update last_used_at: %v", err)
 	}
-	var rev1, rev2 *time.Time
-	if err := db.QueryRow(ctx, `SELECT revoked_at FROM sessions WHERE id = 's1'`).Scan(&rev1); err != nil {
-		t.Fatalf("query s1 revoked_at: %v", err)
-	}
-	if rev1 != nil {
+	if rev1 := testdb.QueryVal[*time.Time](t, db, `SELECT revoked_at FROM sessions WHERE id = 's1'`); rev1 != nil {
 		t.Fatalf("expected last_used_at update not to revoke s1, got %v", rev1)
 	}
 
@@ -509,12 +484,8 @@ func TestMigration0003_SessionCredentialInvalidationTrigger(t *testing.T) {
 	if _, err := db.Exec(ctx, `UPDATE credentials SET secret_hash = 'hash-new' WHERE id = 'c1'`); err != nil {
 		t.Fatalf("update secret_hash: %v", err)
 	}
-	if err := db.QueryRow(ctx, `SELECT revoked_at FROM sessions WHERE id = 's1'`).Scan(&rev1); err != nil {
-		t.Fatalf("query s1 after hash rotation: %v", err)
-	}
-	if err := db.QueryRow(ctx, `SELECT revoked_at FROM sessions WHERE id = 's2'`).Scan(&rev2); err != nil {
-		t.Fatalf("query s2 after c1 hash rotation: %v", err)
-	}
+	rev1 := testdb.QueryVal[*time.Time](t, db, `SELECT revoked_at FROM sessions WHERE id = 's1'`)
+	rev2 := testdb.QueryVal[*time.Time](t, db, `SELECT revoked_at FROM sessions WHERE id = 's2'`)
 	if rev1 == nil || rev2 != nil {
 		t.Fatalf("expected s1 revoked (%v) and s2 untouched (%v)", rev1, rev2)
 	}
@@ -523,11 +494,7 @@ func TestMigration0003_SessionCredentialInvalidationTrigger(t *testing.T) {
 	if _, err := db.Exec(ctx, `UPDATE credentials SET secret_hash = 'hash-orig' WHERE id = 'c1'`); err != nil {
 		t.Fatalf("restore secret_hash: %v", err)
 	}
-	var rev1Restored *time.Time
-	if err := db.QueryRow(ctx, `SELECT revoked_at FROM sessions WHERE id = 's1'`).Scan(&rev1Restored); err != nil {
-		t.Fatalf("query s1 after hash restore: %v", err)
-	}
-	if rev1Restored == nil {
+	if rev1Restored := testdb.QueryVal[*time.Time](t, db, `SELECT revoked_at FROM sessions WHERE id = 's1'`); rev1Restored == nil {
 		t.Fatal("expected s1 to remain permanently revoked after old secret_hash restoration")
 	}
 
@@ -535,10 +502,7 @@ func TestMigration0003_SessionCredentialInvalidationTrigger(t *testing.T) {
 	if _, err := db.Exec(ctx, `UPDATE credentials SET revoked_at = now() WHERE id = 'c2'`); err != nil {
 		t.Fatalf("revoke c2: %v", err)
 	}
-	if err := db.QueryRow(ctx, `SELECT revoked_at FROM sessions WHERE id = 's2'`).Scan(&rev2); err != nil {
-		t.Fatalf("query s2 after revoke: %v", err)
-	}
-	if rev2 == nil {
+	if rev2 = testdb.QueryVal[*time.Time](t, db, `SELECT revoked_at FROM sessions WHERE id = 's2'`); rev2 == nil {
 		t.Fatal("expected s2 to be persistently revoked when c2 revoked")
 	}
 }

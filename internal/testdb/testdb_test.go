@@ -2,10 +2,14 @@ package testdb_test
 
 import (
 	"context"
+	"fmt"
 	"os"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/inexcession/tobiten/internal/storage/postgres/migrations"
 	"github.com/inexcession/tobiten/internal/testdb"
 )
 
@@ -120,16 +124,12 @@ func TestFreshDatabaseIsolation(t *testing.T) {
 	}
 
 	// Verify table does not exist in db2.
-	var exists bool
-	err = db2.QueryRow(ctx, `
+	exists := testdb.QueryVal[bool](t, db2, `
 		SELECT EXISTS (
 			SELECT FROM information_schema.tables 
 			WHERE table_name = 'db1_only_table'
 		);
-	`).Scan(&exists)
-	if err != nil {
-		t.Fatalf("failed to inspect db2 tables: %v", err)
-	}
+	`)
 	if exists {
 		t.Fatal("expected db1_only_table to NOT exist in isolated db2, but it was found")
 	}
@@ -142,14 +142,103 @@ func TestNewPackageDB(t *testing.T) {
 	}
 	defer cleanup()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	var one int
-	if err := pkgDB.QueryRow(ctx, "SELECT 1").Scan(&one); err != nil {
-		t.Fatalf("failed to query package DB: %v", err)
-	}
+	one := testdb.QueryVal[int](t, pkgDB, "SELECT 1")
 	if one != 1 {
 		t.Fatalf("expected 1, got %d", one)
+	}
+}
+
+type fatalCaptureTB struct {
+	testing.TB
+	ctx     context.Context
+	helped  bool
+	message string
+}
+
+func (tb *fatalCaptureTB) Helper() {
+	tb.helped = true
+}
+
+func (tb *fatalCaptureTB) Context() context.Context {
+	return tb.ctx
+}
+
+func (tb *fatalCaptureTB) Fatalf(format string, args ...any) {
+	tb.message = fmt.Sprintf(format, args...)
+	runtime.Goexit()
+}
+
+func TestQueryVal(t *testing.T) {
+	db := testdb.New(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	gotSum := testdb.QueryVal[int](t, db, "SELECT $1::int + $2::int", 19, 23)
+	if gotSum != 42 {
+		t.Fatalf("expected sum 42, got %d", gotSum)
+	}
+
+	gotText := testdb.QueryVal[string](t, db.Pool, "SELECT $1::text", "tobiten")
+	if gotText != "tobiten" {
+		t.Fatalf("expected %q, got %q", "tobiten", gotText)
+	}
+
+	tx, err := db.Begin(ctx)
+	if err != nil {
+		t.Fatalf("Begin failed: %v", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	gotInTx := testdb.QueryVal[bool](t, tx, "SELECT TRUE")
+	if !gotInTx {
+		t.Fatal("expected TRUE inside transaction")
+	}
+
+	const failingQuery = "SELECT missing_column FROM nonexistent_table_for_queryval_test"
+	recorder := &fatalCaptureTB{TB: t, ctx: ctx}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = testdb.QueryVal[int](recorder, db, failingQuery)
+	}()
+	<-done
+
+	if !recorder.helped {
+		t.Error("expected QueryVal to call t.Helper()")
+	}
+	if !strings.Contains(recorder.message, failingQuery) {
+		t.Fatalf("expected failure message to identify failing query %q, got %q", failingQuery, recorder.message)
+	}
+}
+
+func TestNewMigrated(t *testing.T) {
+	db := testdb.NewMigrated(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	coreMigs, err := migrations.Collect(migrations.CoreFS)
+	if err != nil {
+		t.Fatalf("Collect(CoreFS) failed: %v", err)
+	}
+	applied, err := migrations.Applied(ctx, db)
+	if err != nil {
+		t.Fatalf("Applied failed: %v", err)
+	}
+	if len(applied) != len(coreMigs) {
+		t.Fatalf("expected %d applied migrations, got %d", len(coreMigs), len(applied))
+	}
+
+	migCount := testdb.QueryVal[int](t, db, "SELECT COUNT(*) FROM schema_migrations")
+	if migCount != len(coreMigs) {
+		t.Fatalf("expected %d rows in schema_migrations, got %d", len(coreMigs), migCount)
+	}
+	usersExists := testdb.QueryVal[bool](t, db, `
+		SELECT EXISTS (
+			SELECT FROM information_schema.tables
+			WHERE table_schema = 'public' AND table_name = 'users'
+		)
+	`)
+	if !usersExists {
+		t.Fatal("expected migrated database to contain users table")
 	}
 }

@@ -406,11 +406,7 @@ func TestDaemonSessionCredentialLifecycleRoleSyncAndLoginThrottle(t *testing.T) 
 		if _, err := db.Exec(ctx, `DELETE FROM credentials WHERE id = $1`, p2.CredentialID); err != nil {
 			t.Fatalf("delete credential: %v", err)
 		}
-		var sessCount int
-		if err := db.QueryRow(ctx, `SELECT count(*) FROM sessions WHERE credential_id = $1`, p2.CredentialID).Scan(&sessCount); err != nil {
-			t.Fatalf("count sessions: %v", err)
-		}
-		if sessCount != 0 {
+		if sessCount := testdb.QueryVal[int](t, db, `SELECT count(*) FROM sessions WHERE credential_id = $1`, p2.CredentialID); sessCount != 0 {
 			t.Fatalf("expected sessions row cascade-deleted, got count=%d", sessCount)
 		}
 		getPrincipal(http.StatusUnauthorized)
@@ -440,11 +436,7 @@ func TestDaemonSessionCredentialLifecycleRoleSyncAndLoginThrottle(t *testing.T) 
 		if _, err := db.Exec(ctx, `UPDATE credentials SET secret_hash = secret_hash || '-rotated' WHERE id = $1`, p3.CredentialID); err != nil {
 			t.Fatalf("rotate secret_hash: %v", err)
 		}
-		var revokedCount int
-		if err := db.QueryRow(ctx, `SELECT count(*) FROM sessions WHERE credential_id = $1 AND revoked_at IS NOT NULL`, p3.CredentialID).Scan(&revokedCount); err != nil {
-			t.Fatalf("query revoked session after hash rotation: %v", err)
-		}
-		if revokedCount != 1 {
+		if revokedCount := testdb.QueryVal[int](t, db, `SELECT count(*) FROM sessions WHERE credential_id = $1 AND revoked_at IS NOT NULL`, p3.CredentialID); revokedCount != 1 {
 			t.Fatalf("expected 1 persistently revoked session after secret_hash rotation, got %d", revokedCount)
 		}
 		getPrincipal(http.StatusUnauthorized)
@@ -453,11 +445,7 @@ func TestDaemonSessionCredentialLifecycleRoleSyncAndLoginThrottle(t *testing.T) 
 		if _, err := db.Exec(ctx, `UPDATE credentials SET secret_hash = $2 WHERE id = $1`, p3.CredentialID, secondHash); err != nil {
 			t.Fatalf("restore secret_hash: %v", err)
 		}
-		var activeAfterRestore int
-		if err := db.QueryRow(ctx, `SELECT count(*) FROM sessions WHERE credential_id = $1 AND revoked_at IS NULL`, p3.CredentialID).Scan(&activeAfterRestore); err != nil {
-			t.Fatalf("query active sessions after restore: %v", err)
-		}
-		if activeAfterRestore != 0 {
+		if activeAfterRestore := testdb.QueryVal[int](t, db, `SELECT count(*) FROM sessions WHERE credential_id = $1 AND revoked_at IS NULL`, p3.CredentialID); activeAfterRestore != 0 {
 			t.Fatalf("expected 0 active sessions after hash restore, got %d", activeAfterRestore)
 		}
 		getPrincipal(http.StatusUnauthorized)
@@ -473,11 +461,7 @@ func TestDaemonSessionCredentialLifecycleRoleSyncAndLoginThrottle(t *testing.T) 
 		if err := userRepo.RevokeCredential(ctx, p3.CredentialID, time.Now().UTC()); err != nil {
 			t.Fatalf("RevokeCredential: %v", err)
 		}
-		var activeAfterRevoke int
-		if err := db.QueryRow(ctx, `SELECT count(*) FROM sessions WHERE credential_id = $1 AND revoked_at IS NULL`, p3.CredentialID).Scan(&activeAfterRevoke); err != nil {
-			t.Fatalf("query active sessions after revoke: %v", err)
-		}
-		if activeAfterRevoke != 0 {
+		if activeAfterRevoke := testdb.QueryVal[int](t, db, `SELECT count(*) FROM sessions WHERE credential_id = $1 AND revoked_at IS NULL`, p3.CredentialID); activeAfterRevoke != 0 {
 			t.Fatalf("expected 0 active sessions after RevokeCredential, got %d", activeAfterRevoke)
 		}
 		getPrincipal(http.StatusUnauthorized)

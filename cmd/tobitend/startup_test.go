@@ -24,7 +24,6 @@ import (
 	"github.com/inexcession/tobiten/internal/library/scanner"
 	"github.com/inexcession/tobiten/internal/storage/embedded"
 	"github.com/inexcession/tobiten/internal/storage/postgres"
-	"github.com/inexcession/tobiten/internal/storage/postgres/migrations"
 	"github.com/inexcession/tobiten/internal/testdb"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -42,13 +41,6 @@ func hostedConfig(t *testing.T, databaseURL string) *config.Config {
 		t.Fatal(err)
 	}
 	return cfg
-}
-
-func migrateStartupDB(t *testing.T, db *testdb.TestDB) {
-	t.Helper()
-	if err := migrations.RunFS(t.Context(), db, migrations.CoreFS); err != nil {
-		t.Fatal(err)
-	}
 }
 
 func putSetting(t *testing.T, db *testdb.TestDB, key, value string) {
@@ -149,8 +141,7 @@ func TestDaemonEnvironmentAdminProvisioning(t *testing.T) {
 }
 
 func TestStartupSettingsBeforeProvisioningAndServing(t *testing.T) {
-	db := testdb.New(t)
-	migrateStartupDB(t, db)
+	db := testdb.NewMigrated(t)
 	putSetting(t, db, "server.base_url", "https://books.example.test/sub")
 	putSetting(t, db, "log.level", "debug")
 	putSetting(t, db, "log.format", "text")
@@ -175,8 +166,7 @@ func TestStartupSettingsBeforeProvisioningAndServing(t *testing.T) {
 }
 
 func TestStartupIdentityConflictNoAdminAndCleanup(t *testing.T) {
-	db := testdb.New(t)
-	migrateStartupDB(t, db)
+	db := testdb.NewMigrated(t)
 	putSetting(t, db, "storage.data_dir", t.TempDir())
 	called := false
 	err := runDaemon(t.Context(), hostedConfig(t, db.URL), func(context.Context, *config.Config, *slog.Logger, *app.Services) error { called = true; return nil })
@@ -273,11 +263,7 @@ func TestMonitorOwnershipDetectsLockUnlock(t *testing.T) {
 			t.Error(err)
 		}
 	}()
-	var unlocked bool
-	if err := d.owner.QueryRow(t.Context(), "SELECT pg_advisory_unlock($1)", daemonLockID).Scan(&unlocked); err != nil {
-		t.Fatal(err)
-	}
-	if !unlocked {
+	if unlocked := testdb.QueryVal[bool](t, d.owner, "SELECT pg_advisory_unlock($1)", daemonLockID); !unlocked {
 		t.Fatal("expected daemon advisory lock to be held and unlockable")
 	}
 	ctx, cancel := context.WithCancelCause(t.Context())
@@ -320,10 +306,7 @@ func TestLocalDaemonProvisioningAndRestart(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer conn.Close(ctx)
-			var id string
-			if err := conn.QueryRow(ctx, "SELECT id FROM users WHERE username='local-user'").Scan(&id); err != nil {
-				t.Fatal(err)
-			}
+			id := testdb.QueryVal[string](t, conn, "SELECT id FROM users WHERE username='local-user'")
 			if firstID == "" {
 				firstID = id
 			} else if firstID != id {
@@ -392,8 +375,7 @@ func TestLocalStartupConflictCleansUp(t *testing.T) {
 }
 
 func TestDaemonReservedCoversPathAndRelocatorWiring(t *testing.T) {
-	db := testdb.New(t)
-	migrateStartupDB(t, db)
+	db := testdb.NewMigrated(t)
 	dsPtr, _ := captureDaemonAssembly(t)
 
 	originalLogger := slog.Default()
@@ -584,8 +566,7 @@ func TestDaemonReservedCoversPathAndRelocatorWiring(t *testing.T) {
 }
 
 func TestDaemonStartupRelocatorSurvivesAliasResolutionFailure(t *testing.T) {
-	db := testdb.New(t)
-	migrateStartupDB(t, db)
+	db := testdb.NewMigrated(t)
 	dsPtr, _ := captureDaemonAssembly(t)
 
 	originalLogger := slog.Default()

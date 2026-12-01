@@ -10,20 +10,12 @@ import (
 	"github.com/inexcession/tobiten/internal/domain"
 	"github.com/inexcession/tobiten/internal/storage"
 	"github.com/inexcession/tobiten/internal/storage/postgres"
-	"github.com/inexcession/tobiten/internal/storage/postgres/migrations"
 	"github.com/inexcession/tobiten/internal/testdb"
 )
 
 func setupTestDB(t *testing.T) (*testdb.TestDB, storage.UserRepository) {
 	t.Helper()
-	db := testdb.New(t)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-
-	if err := migrations.RunFS(ctx, db, migrations.CoreFS); err != nil {
-		t.Fatalf("setupTestDB: applying migrations: %v", err)
-	}
+	db := testdb.NewMigrated(t)
 
 	repo := postgres.NewUserRepository(db.Pool)
 	return db, repo

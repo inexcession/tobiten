@@ -37,8 +37,7 @@ func waitEventSubscriberPosition(ctx context.Context, t *testing.T, repo storage
 }
 
 func TestRunDaemonEventDeliveryPipelineAndLifecycleSuppression(t *testing.T) {
-	db := testdb.New(t)
-	migrateStartupDB(t, db)
+	db := testdb.NewMigrated(t)
 
 	originalRegistryBuilder := buildDaemonRegistry
 	originalLogger := slog.Default()
@@ -121,18 +120,13 @@ func TestRunDaemonEventDeliveryPipelineAndLifecycleSuppression(t *testing.T) {
 		t.Fatalf("seen aggregate IDs = %v, want [pre-1 pre-2 live-ack-3 live-skip-4]", gotIDs)
 	}
 
-	var jobEventCount int
-	if err := db.QueryRow(ctx, `SELECT COUNT(*) FROM domain_events WHERE kind LIKE 'job.%'`).Scan(&jobEventCount); err != nil {
-		t.Fatalf("counting job.* domain_events: %v", err)
-	}
-	if jobEventCount != 0 {
+	if jobEventCount := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM domain_events WHERE kind LIKE 'job.%'`); jobEventCount != 0 {
 		t.Fatalf("expected 0 job.* events from EVENT_DELIVERY execution, got %d", jobEventCount)
 	}
 }
 
 func TestRunDaemonRegularJobPositiveControlAndEventDeliverySuppression(t *testing.T) {
-	db := testdb.New(t)
-	migrateStartupDB(t, db)
+	db := testdb.NewMigrated(t)
 
 	originalRegistryBuilder := buildDaemonRegistry
 	originalConfigHook := configureDaemonJobRunner
@@ -210,13 +204,8 @@ func TestRunDaemonRegularJobPositiveControlAndEventDeliverySuppression(t *testin
 		t.Fatalf("delivered kinds = %v, want [job.started job.finished]", gotKinds)
 	}
 
-	var totalEvents, nonScanEvents int
-	if err := db.QueryRow(ctx, `SELECT COUNT(*) FROM domain_events`).Scan(&totalEvents); err != nil {
-		t.Fatalf("counting total domain_events: %v", err)
-	}
-	if err := db.QueryRow(ctx, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id <> $1`, scanJobID).Scan(&nonScanEvents); err != nil {
-		t.Fatalf("counting non-scan domain_events: %v", err)
-	}
+	totalEvents := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM domain_events`)
+	nonScanEvents := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id <> $1`, scanJobID)
 	if totalEvents != 2 || nonScanEvents != 0 {
 		t.Fatalf("totalEvents=%d nonScanEvents=%d, want total=2 nonScan=0", totalEvents, nonScanEvents)
 	}

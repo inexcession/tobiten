@@ -9,18 +9,12 @@ import (
 
 	"github.com/inexcession/tobiten/internal/domain"
 	"github.com/inexcession/tobiten/internal/storage"
-	"github.com/inexcession/tobiten/internal/storage/postgres/migrations"
 	"github.com/inexcession/tobiten/internal/testdb"
 )
 
 func setupSessionRepoTestDB(t *testing.T) (*UserRepository, *SessionRepository) {
 	t.Helper()
-	db := testdb.New(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	if err := migrations.RunFS(ctx, db.Pool, migrations.CoreFS); err != nil {
-		t.Fatalf("RunFS: %v", err)
-	}
+	db := testdb.NewMigrated(t)
 	return NewUserRepository(db.Pool), NewSessionRepository(db.Pool)
 }
 

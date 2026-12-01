@@ -17,7 +17,6 @@ import (
 	"github.com/inexcession/tobiten/internal/library/roots"
 	"github.com/inexcession/tobiten/internal/storage"
 	"github.com/inexcession/tobiten/internal/storage/postgres"
-	"github.com/inexcession/tobiten/internal/storage/postgres/migrations"
 	"github.com/inexcession/tobiten/internal/testdb"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -25,14 +24,7 @@ import (
 
 func setupConfigServiceTestDB(t *testing.T, opts roots.ConfigServiceOptions) (*testdb.TestDB, *postgres.Transactor, *roots.ConfigService, *domain.Principal) {
 	t.Helper()
-	db := testdb.New(t)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-
-	if err := migrations.RunFS(ctx, db, migrations.CoreFS); err != nil {
-		t.Fatalf("applying migrations: %v", err)
-	}
+	db := testdb.NewMigrated(t)
 
 	transactor := postgres.NewTransactor(db.Pool)
 	svc, err := roots.NewConfigService(transactor, opts)
@@ -1165,10 +1157,7 @@ func TestConfigService_IsolationContract(t *testing.T) {
 			t.Fatalf("BeginTx(ReadCommitted): %v", err)
 		}
 		defer func() { _ = callerTx.Rollback(context.Background()) }()
-		var initialCount int
-		if err := callerTx.QueryRow(subCtx, "SELECT COUNT(*) FROM library_roots").Scan(&initialCount); err != nil {
-			t.Fatalf("initial query on callerTx: %v", err)
-		}
+		_ = testdb.QueryVal[int](t, callerTx, "SELECT COUNT(*) FROM library_roots")
 		callerSvc, err := roots.NewConfigService(postgres.NewTransactor(callerTx), roots.ConfigServiceOptions{})
 		if err != nil {
 			t.Fatalf("NewConfigService(callerTx): %v", err)
@@ -1868,9 +1857,8 @@ func TestConfigService_RemoveRoot_GuardsAssetsAndDeletesEmpty(t *testing.T) {
 			if _, err := libRepo.GetLibraryRootByID(ctx, keepRoot.ID); err != nil {
 				t.Fatalf("keepRoot must be preserved after 409 (%s): %v", tc.name, err)
 			}
-			var count int
-			if err := db.QueryRow(ctx, `SELECT COUNT(*) FROM media_assets WHERE id = $1`, assetID).Scan(&count); err != nil || count != 1 {
-				t.Fatalf("asset must be preserved after 409 (%s): count=%d err=%v", tc.name, count, err)
+			if count := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM media_assets WHERE id = $1`, assetID); count != 1 {
+				t.Fatalf("asset must be preserved after 409 (%s): count=%d", tc.name, count)
 			}
 		})
 	}

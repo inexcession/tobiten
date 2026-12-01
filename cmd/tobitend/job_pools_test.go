@@ -44,8 +44,7 @@ func (m *testJobRegistrarModule) RegisterJobs(r *jobs.Runner) error {
 }
 
 func TestRunDaemonBoundedWorkerPoolsNoStarvationAndJoinBeforeCleanup(t *testing.T) {
-	db := testdb.New(t)
-	migrateStartupDB(t, db)
+	db := testdb.NewMigrated(t)
 	putSetting(t, db, "jobs.pool.repack", "1")
 	putSetting(t, db, "jobs.pool.scan", "2")
 
@@ -214,13 +213,8 @@ func TestRunDaemonBoundedWorkerPoolsNoStarvationAndJoinBeforeCleanup(t *testing.
 			if got := maxActiveScan.Load(); got != scanCap {
 				return fmt.Errorf("maxActiveScan = %d, want %d", got, scanCap)
 			}
-			var runningScanCount, queuedScanCount int
-			if err := db.QueryRow(serveCtx, `SELECT COUNT(*) FROM jobs WHERE kind = 'SCAN' AND state = 'RUNNING'`).Scan(&runningScanCount); err != nil {
-				return err
-			}
-			if err := db.QueryRow(serveCtx, `SELECT COUNT(*) FROM jobs WHERE kind = 'SCAN' AND state = 'QUEUED'`).Scan(&queuedScanCount); err != nil {
-				return err
-			}
+			runningScanCount := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM jobs WHERE kind = 'SCAN' AND state = 'RUNNING'`)
+			queuedScanCount := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM jobs WHERE kind = 'SCAN' AND state = 'QUEUED'`)
 			if runningScanCount != scanCap || queuedScanCount != 1 {
 				return fmt.Errorf("while saturated: SCAN running=%d queued=%d, want running=%d queued=1", runningScanCount, queuedScanCount, scanCap)
 			}
@@ -371,8 +365,7 @@ func TestRunDaemonPoolConfigValidation(t *testing.T) {
 	t.Cleanup(func() { slog.SetDefault(originalLogger) })
 
 	t.Run("invalid jobs.pool setting fails startup before serving", func(t *testing.T) {
-		db := testdb.New(t)
-		migrateStartupDB(t, db)
+		db := testdb.NewMigrated(t)
 		putSetting(t, db, "jobs.pool.scan", "0")
 
 		served := false
@@ -389,8 +382,7 @@ func TestRunDaemonPoolConfigValidation(t *testing.T) {
 	})
 
 	t.Run("jobs.default_pool_size configures unregistered default", func(t *testing.T) {
-		db := testdb.New(t)
-		migrateStartupDB(t, db)
+		db := testdb.NewMigrated(t)
 		putSetting(t, db, "jobs.default_pool_size", "3")
 
 		originalRegistryBuilder := buildDaemonRegistry
@@ -429,8 +421,7 @@ func TestRunDaemonPoolConfigValidation(t *testing.T) {
 	})
 
 	t.Run("custom mixed-case kind preserves identity under lowercase override", func(t *testing.T) {
-		db := testdb.New(t)
-		migrateStartupDB(t, db)
+		db := testdb.NewMigrated(t)
 		putSetting(t, db, "jobs.pool.custom.thumbnail", "3")
 
 		originalRegistryBuilder := buildDaemonRegistry
@@ -538,8 +529,7 @@ func TestRunDaemonPoolConfigValidation(t *testing.T) {
 			{name: "conflicting default pool size aliases", k1: "jobs.default_pool_size", v1: "2", k2: "JOBS.DEFAULT_POOL_SIZE", v2: "4"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				db := testdb.New(t)
-				migrateStartupDB(t, db)
+				db := testdb.NewMigrated(t)
 				putSetting(t, db, tc.k1, tc.v1)
 				putSetting(t, db, tc.k2, tc.v2)
 

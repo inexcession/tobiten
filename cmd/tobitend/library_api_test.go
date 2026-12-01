@@ -31,18 +31,13 @@ import (
 	"github.com/inexcession/tobiten/internal/library/scanner"
 	"github.com/inexcession/tobiten/internal/storage"
 	"github.com/inexcession/tobiten/internal/storage/postgres"
-	"github.com/inexcession/tobiten/internal/storage/postgres/migrations"
 	"github.com/inexcession/tobiten/internal/testdb"
 )
 
 func TestDaemonLibraryAndCatalogueReadAPI(t *testing.T) {
-	db := testdb.New(t)
+	db := testdb.NewMigrated(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-
-	if err := migrations.RunFS(ctx, db, migrations.CoreFS); err != nil {
-		t.Fatalf("migrations.RunFS: %v", err)
-	}
 
 	cfg, err := config.Load(nil, config.WithoutEnvFile(), config.WithEnviron([]string{
 		"TOBITEN_STORAGE_MODE=postgres",
@@ -606,10 +601,6 @@ func startLibraryTestServer(t *testing.T, db *testdb.TestDB, env []string) (*htt
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
-	if err := migrations.RunFS(ctx, db, migrations.CoreFS); err != nil {
-		t.Fatalf("migrations.RunFS: %v", err)
-	}
-
 	baseEnv := []string{
 		"TOBITEN_STORAGE_MODE=postgres",
 		"TOBITEN_DATABASE_URL=" + db.URL,
@@ -659,18 +650,14 @@ func startLibraryTestServer(t *testing.T, db *testdb.TestDB, env []string) (*htt
 
 func countLibraryAndRootRows(ctx context.Context, t *testing.T, db *testdb.TestDB) (int, int) {
 	t.Helper()
-	var libs, roots int
-	if err := db.QueryRow(ctx, `SELECT COUNT(*) FROM libraries`).Scan(&libs); err != nil {
-		t.Fatalf("count libraries: %v", err)
-	}
-	if err := db.QueryRow(ctx, `SELECT COUNT(*) FROM library_roots`).Scan(&roots); err != nil {
-		t.Fatalf("count library_roots: %v", err)
-	}
+	_ = ctx
+	libs := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM libraries`)
+	roots := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM library_roots`)
 	return libs, roots
 }
 
 func TestDaemonLibraryProvisioningRoutes(t *testing.T) {
-	db := testdb.New(t)
+	db := testdb.NewMigrated(t)
 	ts, userRepo := startLibraryTestServer(t, db, nil)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -951,7 +938,7 @@ func TestDaemonLibraryProvisioningRoutes(t *testing.T) {
 }
 
 func TestDaemonLibraryProvisioningDefaultModeFromEnv(t *testing.T) {
-	db := testdb.New(t)
+	db := testdb.NewMigrated(t)
 	ts, userRepo := startLibraryTestServer(t, db, []string{"TOBITEN_LIBRARY_MODE=managed"})
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -1014,7 +1001,7 @@ func TestDaemonLibraryProvisioningDefaultModeFromEnv(t *testing.T) {
 }
 
 func TestDaemonLibraryRootRemovalGuardRoute(t *testing.T) {
-	db := testdb.New(t)
+	db := testdb.NewMigrated(t)
 	ts, userRepo := startLibraryTestServer(t, db, nil)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -1181,18 +1168,17 @@ func TestDaemonLibraryRootRemovalGuardRoute(t *testing.T) {
 		}
 	}
 
-	var assetCount, volCount, serCount, progCount int
-	if err := db.QueryRow(ctx, `SELECT COUNT(*) FROM media_assets WHERE library_root_id IN ('r-main-1', 'r-main-2')`).Scan(&assetCount); err != nil || assetCount != 7 {
-		t.Fatalf("media_assets preserved = (%d, %v), want 7", assetCount, err)
+	if assetCount := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM media_assets WHERE library_root_id IN ('r-main-1', 'r-main-2')`); assetCount != 7 {
+		t.Fatalf("media_assets preserved = %d, want 7", assetCount)
 	}
-	if err := db.QueryRow(ctx, `SELECT COUNT(*) FROM volumes WHERE library_id = 'lib-main'`).Scan(&volCount); err != nil || volCount != 5 {
-		t.Fatalf("volumes preserved = (%d, %v), want 5", volCount, err)
+	if volCount := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM volumes WHERE library_id = 'lib-main'`); volCount != 5 {
+		t.Fatalf("volumes preserved = %d, want 5", volCount)
 	}
-	if err := db.QueryRow(ctx, `SELECT COUNT(*) FROM series WHERE library_id = 'lib-main'`).Scan(&serCount); err != nil || serCount != 4 {
-		t.Fatalf("series preserved = (%d, %v), want 4", serCount, err)
+	if serCount := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM series WHERE library_id = 'lib-main'`); serCount != 4 {
+		t.Fatalf("series preserved = %d, want 4", serCount)
 	}
-	if err := db.QueryRow(ctx, `SELECT COUNT(*) FROM reading_progress WHERE user_id = $1 AND volume_id = 'vol-clean'`, reader.ID).Scan(&progCount); err != nil || progCount != 1 {
-		t.Fatalf("reading_progress preserved = (%d, %v), want 1", progCount, err)
+	if progCount := testdb.QueryVal[int](t, db, `SELECT COUNT(*) FROM reading_progress WHERE user_id = $1 AND volume_id = 'vol-clean'`, reader.ID); progCount != 1 {
+		t.Fatalf("reading_progress preserved = %d, want 1", progCount)
 	}
 
 	// 5. Removing an empty root via valid cookie + CSRF on subpath route succeeds with 204.
@@ -1240,13 +1226,9 @@ func TestDaemonLibraryRootRemovalGuardRoute(t *testing.T) {
 }
 
 func TestDaemonThumbnailRoutes(t *testing.T) {
-	db := testdb.New(t)
+	db := testdb.NewMigrated(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-
-	if err := migrations.RunFS(ctx, db, migrations.CoreFS); err != nil {
-		t.Fatalf("migrations.RunFS: %v", err)
-	}
 
 	coversDir := filepath.Join(t.TempDir(), "covers")
 	rootDir := filepath.Join(t.TempDir(), "library")

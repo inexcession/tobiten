@@ -11,11 +11,6 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-func applyCatalogueMigrations(t *testing.T) migrations.DB {
-	t.Helper()
-	return apply0001Init(t)
-}
-
 func seedBasicLibrary(ctx context.Context, t *testing.T, db migrations.DB, libID, name, rootID string, rootPath string) {
 	t.Helper()
 	if _, err := db.Exec(ctx, `INSERT INTO libraries (id, name) VALUES ($1, $2)`, libID, name); err != nil {
@@ -34,7 +29,7 @@ func seedBasicLibrary(ctx context.Context, t *testing.T, db migrations.DB, libID
 
 func TestMigration0004_AppliesAndTablesExist(t *testing.T) {
 	t.Parallel()
-	db := applyCatalogueMigrations(t)
+	db := testdb.NewMigrated(t)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -62,15 +57,10 @@ func TestMigration0004_AppliesAndTablesExist(t *testing.T) {
 		"reading_progress",
 	}
 	for _, table := range expectedTables {
-		var exists bool
-		err := db.QueryRow(ctx,
+		if !testdb.QueryVal[bool](t, db,
 			"SELECT EXISTS(SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = $1)",
 			table,
-		).Scan(&exists)
-		if err != nil {
-			t.Fatalf("checking table existence for %q: %v", table, err)
-		}
-		if !exists {
+		) {
 			t.Errorf("expected table %q to exist in database", table)
 		}
 	}
@@ -83,7 +73,7 @@ func TestMigration0004_AppliesAndTablesExist(t *testing.T) {
 
 func TestMigration0004_LibrariesAndRootsChecks(t *testing.T) {
 	t.Parallel()
-	db := applyCatalogueMigrations(t)
+	db := testdb.NewMigrated(t)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -157,7 +147,7 @@ func TestMigration0004_LibrariesAndRootsChecks(t *testing.T) {
 
 func TestMigration0004_OnePrimaryMembership(t *testing.T) {
 	t.Parallel()
-	db := applyCatalogueMigrations(t)
+	db := testdb.NewMigrated(t)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -299,7 +289,7 @@ func TestMigration0004_OnePrimaryMembership(t *testing.T) {
 
 func TestMigration0004_SameLibraryMembership(t *testing.T) {
 	t.Parallel()
-	db := applyCatalogueMigrations(t)
+	db := testdb.NewMigrated(t)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -395,7 +385,7 @@ func TestMigration0004_SameLibraryMembership(t *testing.T) {
 
 func TestMigration0004_SeriesManualCoverLinks(t *testing.T) {
 	t.Parallel()
-	db := applyCatalogueMigrations(t)
+	db := testdb.NewMigrated(t)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -500,18 +490,14 @@ func TestMigration0004_SeriesManualCoverLinks(t *testing.T) {
 	if _, err := db.Exec(ctx, `DELETE FROM volumes WHERE id = 'v1'`); err != nil {
 		t.Fatalf("deleting cover volume v1 failed: %v", err)
 	}
-	var coverVol *string
-	if err := db.QueryRow(ctx, `SELECT cover_volume_id FROM series WHERE id = 's1'`).Scan(&coverVol); err != nil {
-		t.Fatalf("querying s1 cover_volume_id: %v", err)
-	}
-	if coverVol != nil {
+	if coverVol := testdb.QueryVal[*string](t, db, `SELECT cover_volume_id FROM series WHERE id = 's1'`); coverVol != nil {
 		t.Fatalf("expected cover_volume_id to be NULL after volume delete, got %q", *coverVol)
 	}
 }
 
 func TestMigration0004_PreferredAssetOwnership(t *testing.T) {
 	t.Parallel()
-	db := applyCatalogueMigrations(t)
+	db := testdb.NewMigrated(t)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -592,18 +578,14 @@ func TestMigration0004_PreferredAssetOwnership(t *testing.T) {
 	if _, err := db.Exec(ctx, `DELETE FROM media_assets WHERE id = 'a1'`); err != nil {
 		t.Fatalf("deleting preferred asset a1 failed: %v", err)
 	}
-	var pref *string
-	if err := db.QueryRow(ctx, `SELECT preferred_asset_id FROM volumes WHERE id = 'v1'`).Scan(&pref); err != nil {
-		t.Fatalf("querying v1 preferred_asset_id: %v", err)
-	}
-	if pref != nil {
+	if pref := testdb.QueryVal[*string](t, db, `SELECT preferred_asset_id FROM volumes WHERE id = 'v1'`); pref != nil {
 		t.Fatalf("expected preferred_asset_id to be NULL after asset delete, got %q", *pref)
 	}
 }
 
 func TestMigration0004_AssetRootOwnership(t *testing.T) {
 	t.Parallel()
-	db := applyCatalogueMigrations(t)
+	db := testdb.NewMigrated(t)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -690,7 +672,7 @@ func TestMigration0004_AssetRootOwnership(t *testing.T) {
 
 func TestMigration0004_ChapterRangePairing(t *testing.T) {
 	t.Parallel()
-	db := applyCatalogueMigrations(t)
+	db := testdb.NewMigrated(t)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -741,7 +723,7 @@ func TestMigration0004_ChapterRangePairing(t *testing.T) {
 
 func TestMigration0004_RetiredOnlyIfMissing(t *testing.T) {
 	t.Parallel()
-	db := applyCatalogueMigrations(t)
+	db := testdb.NewMigrated(t)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -792,7 +774,7 @@ func TestMigration0004_RetiredOnlyIfMissing(t *testing.T) {
 
 func TestMigration0004_CreditsAndDigestsConstraints(t *testing.T) {
 	t.Parallel()
-	db := applyCatalogueMigrations(t)
+	db := testdb.NewMigrated(t)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -844,7 +826,7 @@ func TestMigration0004_CreditsAndDigestsConstraints(t *testing.T) {
 
 func TestMigration0004_ConcurrentCrossTableRaces(t *testing.T) {
 	t.Parallel()
-	db := applyCatalogueMigrations(t)
+	db := testdb.NewMigrated(t)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -877,15 +859,12 @@ func TestMigration0004_ConcurrentCrossTableRaces(t *testing.T) {
 			t.Fatal("expected at least one concurrent transaction to fail, but both committed")
 		}
 
-		var mismatchCount int
-		if err := db.QueryRow(ctx, `
+		mismatchCount := testdb.QueryVal[int](t, db, `
 			SELECT COUNT(*)
 			FROM series_memberships m
 			JOIN volumes v ON v.id = m.volume_id
 			JOIN series s ON s.id = m.series_id
-			WHERE m.volume_id = 'r1-v' AND v.library_id <> s.library_id`).Scan(&mismatchCount); err != nil {
-			t.Fatalf("querying mismatch: %v", err)
-		}
+			WHERE m.volume_id = 'r1-v' AND v.library_id <> s.library_id`)
 		if mismatchCount != 0 {
 			t.Fatalf("found %d cross-library memberships after concurrent race", mismatchCount)
 		}
@@ -962,8 +941,7 @@ func TestMigration0004_ConcurrentCrossTableRaces(t *testing.T) {
 			t.Fatal("expected at least one concurrent transaction to fail, but both committed")
 		}
 
-		var orphaned int
-		if err := db.QueryRow(ctx, `
+		orphaned := testdb.QueryVal[int](t, db, `
 			SELECT COUNT(*)
 			FROM series s
 			WHERE s.id = 'r3-s'
@@ -971,9 +949,7 @@ func TestMigration0004_ConcurrentCrossTableRaces(t *testing.T) {
 			  AND NOT EXISTS (
 			      SELECT 1 FROM series_memberships m
 			      WHERE m.series_id = s.id AND m.volume_id = s.cover_volume_id
-			  )`).Scan(&orphaned); err != nil {
-			t.Fatalf("querying orphaned cover_volume_id: %v", err)
-		}
+			  )`)
 		if orphaned != 0 {
 			t.Fatalf("found orphaned cover_volume_id after concurrent race")
 		}
@@ -1006,14 +982,11 @@ func TestMigration0004_ConcurrentCrossTableRaces(t *testing.T) {
 			t.Fatal("expected at least one concurrent transaction to fail, but both committed")
 		}
 
-		var mismatched int
-		if err := db.QueryRow(ctx, `
+		mismatched := testdb.QueryVal[int](t, db, `
 			SELECT COUNT(*)
 			FROM volumes v
 			JOIN media_assets a ON a.id = v.preferred_asset_id
-			WHERE v.id = 'r4-v1' AND a.volume_id <> v.id`).Scan(&mismatched); err != nil {
-			t.Fatalf("querying preferred_asset mismatch: %v", err)
-		}
+			WHERE v.id = 'r4-v1' AND a.volume_id <> v.id`)
 		if mismatched != 0 {
 			t.Fatalf("found mismatched preferred_asset_id after concurrent race")
 		}
@@ -1048,15 +1021,12 @@ func TestMigration0004_ConcurrentCrossTableRaces(t *testing.T) {
 			t.Fatal("expected at least one concurrent transaction to fail, but both committed")
 		}
 
-		var mismatched int
-		if err := db.QueryRow(ctx, `
+		mismatched := testdb.QueryVal[int](t, db, `
 			SELECT COUNT(*)
 			FROM media_assets a
 			JOIN volumes v ON v.id = a.volume_id
 			JOIN library_roots r ON r.id = a.library_root_id
-			WHERE a.id = 'r5-a' AND v.library_id <> r.library_id`).Scan(&mismatched); err != nil {
-			t.Fatalf("querying asset/root mismatch: %v", err)
-		}
+			WHERE a.id = 'r5-a' AND v.library_id <> r.library_id`)
 		if mismatched != 0 {
 			t.Fatalf("found mismatched asset/root library after concurrent race")
 		}
@@ -1112,7 +1082,7 @@ func TestMigration0004_ConcurrentCrossTableRaces(t *testing.T) {
 
 func TestMigration0004_RepeatableReadIsolationRaces(t *testing.T) {
 	t.Parallel()
-	db := applyCatalogueMigrations(t)
+	db := testdb.NewMigrated(t)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -1615,10 +1585,8 @@ func beginPairWithIso(ctx context.Context, t *testing.T, db migrations.DB, iso p
 
 func pinRepeatableReadSnapshot(ctx context.Context, t *testing.T, tx pgx.Tx) {
 	t.Helper()
-	var n int
-	if err := tx.QueryRow(ctx, `SELECT 1`).Scan(&n); err != nil {
-		t.Fatalf("pinning repeatable read snapshot: %v", err)
-	}
+	_ = ctx
+	_ = testdb.QueryVal[int](t, tx, `SELECT 1`)
 }
 
 func beginPair(ctx context.Context, t *testing.T, db migrations.DB) (pgx.Tx, pgx.Tx) {
