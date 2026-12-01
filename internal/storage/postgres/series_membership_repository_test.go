@@ -85,6 +85,32 @@ func membershipFloatPtr(v float64) *float64 {
 	return &v
 }
 
+func mem(
+	volID, seriesID string,
+	isPrimary bool,
+	kind domain.MembershipKind,
+	pos *float64,
+	source domain.MembershipSource,
+	locks ...string,
+) domain.SeriesMembership {
+	var locked domain.FieldLocks
+	if len(locks) > 0 {
+		locked = make(domain.FieldLocks, len(locks))
+		for _, k := range locks {
+			locked[k] = true
+		}
+	}
+	return domain.SeriesMembership{
+		VolumeID:     volID,
+		SeriesID:     seriesID,
+		IsPrimary:    isPrimary,
+		Kind:         kind,
+		Position:     pos,
+		Source:       source,
+		LockedFields: locked,
+	}
+}
+
 func assertMembershipsMatch(t *testing.T, got, want []domain.SeriesMembership) {
 	t.Helper()
 	if len(got) != len(want) {
@@ -159,22 +185,8 @@ func TestSeriesMembershipRepository_StandaloneZeroMembershipAndDetachment(t *tes
 	err = transactor.WithTx(ctx, func(tx storage.Tx) error {
 		sm := tx.SeriesMemberships()
 		return sm.SetVolumeMemberships(ctx, vol.ID, []domain.SeriesMembership{
-			{
-				VolumeID:  vol.ID,
-				SeriesID:  s1.ID,
-				IsPrimary: true,
-				Kind:      domain.MembershipKindSeries,
-				Position:  membershipFloatPtr(1),
-				Source:    domain.MembershipSourceResolver,
-			},
-			{
-				VolumeID:  vol.ID,
-				SeriesID:  s2.ID,
-				IsPrimary: false,
-				Kind:      domain.MembershipKindSubSeries,
-				Position:  membershipFloatPtr(2),
-				Source:    domain.MembershipSourceMetadata,
-			},
+			mem(vol.ID, s1.ID, true, domain.MembershipKindSeries, membershipFloatPtr(1), domain.MembershipSourceResolver),
+			mem(vol.ID, s2.ID, false, domain.MembershipKindSubSeries, membershipFloatPtr(2), domain.MembershipSourceMetadata),
 		})
 	})
 	if err != nil {
@@ -246,39 +258,10 @@ func TestSeriesMembershipRepository_OnePrimaryAndMultiSecondaryRoundTrip(t *test
 		vol = seedMembershipVolume(ctx, t, tx, lib.ID, domain.VolumeKindVolume, 8)
 
 		desired := []domain.SeriesMembership{
-			{
-				VolumeID:  vol.ID,
-				SeriesID:  sSub.ID,
-				IsPrimary: false,
-				Kind:      domain.MembershipKindSubSeries,
-				Position:  membershipFloatPtr(2),
-				Source:    domain.MembershipSourceMetadata,
-			},
-			{
-				VolumeID:  vol.ID,
-				SeriesID:  sMain.ID,
-				IsPrimary: true,
-				Kind:      domain.MembershipKindSeries,
-				Position:  membershipFloatPtr(8),
-				Source:    domain.MembershipSourceResolver,
-			},
-			{
-				VolumeID:     vol.ID,
-				SeriesID:     sUniv.ID,
-				IsPrimary:    false,
-				Kind:         domain.MembershipKindUniverse,
-				Position:     membershipFloatPtr(14.5),
-				Source:       domain.MembershipSourceManual,
-				LockedFields: domain.FieldLocks{"position": true},
-			},
-			{
-				VolumeID:  vol.ID,
-				SeriesID:  sOther.ID,
-				IsPrimary: false,
-				Kind:      domain.MembershipKindOther,
-				Position:  nil,
-				Source:    domain.MembershipSourceResolver,
-			},
+			mem(vol.ID, sSub.ID, false, domain.MembershipKindSubSeries, membershipFloatPtr(2), domain.MembershipSourceMetadata),
+			mem(vol.ID, sMain.ID, true, domain.MembershipKindSeries, membershipFloatPtr(8), domain.MembershipSourceResolver),
+			mem(vol.ID, sUniv.ID, false, domain.MembershipKindUniverse, membershipFloatPtr(14.5), domain.MembershipSourceManual, "position"),
+			mem(vol.ID, sOther.ID, false, domain.MembershipKindOther, nil, domain.MembershipSourceResolver),
 		}
 		return tx.SeriesMemberships().SetVolumeMemberships(ctx, vol.ID, desired)
 	})
@@ -361,31 +344,9 @@ func TestSeriesMembershipRepository_OnePrimaryAndMultiSecondaryRoundTrip(t *test
 	// Replace set: swap primary to sNewPri, demote sMain to secondary, keep sUniv, drop sSub & sOther.
 	err = transactor.WithTx(ctx, func(tx storage.Tx) error {
 		return tx.SeriesMemberships().SetVolumeMemberships(ctx, vol.ID, []domain.SeriesMembership{
-			{
-				VolumeID:  vol.ID,
-				SeriesID:  sNewPri.ID,
-				IsPrimary: true,
-				Kind:      domain.MembershipKindSeries,
-				Position:  membershipFloatPtr(3),
-				Source:    domain.MembershipSourceManual,
-			},
-			{
-				VolumeID:  vol.ID,
-				SeriesID:  sMain.ID,
-				IsPrimary: false,
-				Kind:      domain.MembershipKindSubSeries,
-				Position:  membershipFloatPtr(8),
-				Source:    domain.MembershipSourceResolver,
-			},
-			{
-				VolumeID:     vol.ID,
-				SeriesID:     sUniv.ID,
-				IsPrimary:    false,
-				Kind:         domain.MembershipKindUniverse,
-				Position:     membershipFloatPtr(14.5),
-				Source:       domain.MembershipSourceManual,
-				LockedFields: domain.FieldLocks{"position": true},
-			},
+			mem(vol.ID, sNewPri.ID, true, domain.MembershipKindSeries, membershipFloatPtr(3), domain.MembershipSourceManual),
+			mem(vol.ID, sMain.ID, false, domain.MembershipKindSubSeries, membershipFloatPtr(8), domain.MembershipSourceResolver),
+			mem(vol.ID, sUniv.ID, false, domain.MembershipKindUniverse, membershipFloatPtr(14.5), domain.MembershipSourceManual, "position"),
 		})
 	})
 	if err != nil {
@@ -426,32 +387,9 @@ func TestSeriesMembershipRepository_AtomicPrimaryPromotion(t *testing.T) {
 		vol = seedMembershipVolume(ctx, t, tx, lib.ID, domain.VolumeKindIssue, 1)
 
 		return tx.SeriesMemberships().SetVolumeMemberships(ctx, vol.ID, []domain.SeriesMembership{
-			{
-				VolumeID:     vol.ID,
-				SeriesID:     s1.ID,
-				IsPrimary:    true,
-				Kind:         domain.MembershipKindSeries,
-				Position:     membershipFloatPtr(1),
-				Source:       domain.MembershipSourceResolver,
-				LockedFields: domain.FieldLocks{"position": true},
-			},
-			{
-				VolumeID:     vol.ID,
-				SeriesID:     s2.ID,
-				IsPrimary:    false,
-				Kind:         domain.MembershipKindSubSeries,
-				Position:     membershipFloatPtr(42),
-				Source:       domain.MembershipSourceMetadata,
-				LockedFields: domain.FieldLocks{"kind": true},
-			},
-			{
-				VolumeID:  vol.ID,
-				SeriesID:  s3.ID,
-				IsPrimary: false,
-				Kind:      domain.MembershipKindUniverse,
-				Position:  membershipFloatPtr(7),
-				Source:    domain.MembershipSourceManual,
-			},
+			mem(vol.ID, s1.ID, true, domain.MembershipKindSeries, membershipFloatPtr(1), domain.MembershipSourceResolver, "position"),
+			mem(vol.ID, s2.ID, false, domain.MembershipKindSubSeries, membershipFloatPtr(42), domain.MembershipSourceMetadata, "kind"),
+			mem(vol.ID, s3.ID, false, domain.MembershipKindUniverse, membershipFloatPtr(7), domain.MembershipSourceManual),
 		})
 	})
 	if err != nil {
@@ -556,22 +494,8 @@ func TestSeriesMembershipRepository_CrossLibraryAndCoverVolumeRejections(t *test
 		volA = seedMembershipVolume(ctx, t, tx, libA.ID, domain.VolumeKindVolume, 1)
 
 		return tx.SeriesMemberships().SetVolumeMemberships(ctx, volA.ID, []domain.SeriesMembership{
-			{
-				VolumeID:  volA.ID,
-				SeriesID:  sA1.ID,
-				IsPrimary: true,
-				Kind:      domain.MembershipKindSeries,
-				Position:  membershipFloatPtr(1),
-				Source:    domain.MembershipSourceResolver,
-			},
-			{
-				VolumeID:  volA.ID,
-				SeriesID:  sA2.ID,
-				IsPrimary: false,
-				Kind:      domain.MembershipKindSubSeries,
-				Position:  membershipFloatPtr(1),
-				Source:    domain.MembershipSourceMetadata,
-			},
+			mem(volA.ID, sA1.ID, true, domain.MembershipKindSeries, membershipFloatPtr(1), domain.MembershipSourceResolver),
+			mem(volA.ID, sA2.ID, false, domain.MembershipKindSubSeries, membershipFloatPtr(1), domain.MembershipSourceMetadata),
 		})
 	})
 	if err != nil {
@@ -581,20 +505,8 @@ func TestSeriesMembershipRepository_CrossLibraryAndCoverVolumeRejections(t *test
 	// 1. Cross-library SetVolumeMemberships + Outbox event must reject at commit and roll back completely.
 	crossErr := transactor.WithTx(ctx, func(tx storage.Tx) error {
 		if err := tx.SeriesMemberships().SetVolumeMemberships(ctx, volA.ID, []domain.SeriesMembership{
-			{
-				VolumeID:  volA.ID,
-				SeriesID:  sA1.ID,
-				IsPrimary: true,
-				Kind:      domain.MembershipKindSeries,
-				Source:    domain.MembershipSourceResolver,
-			},
-			{
-				VolumeID:  volA.ID,
-				SeriesID:  sB.ID,
-				IsPrimary: false,
-				Kind:      domain.MembershipKindSubSeries,
-				Source:    domain.MembershipSourceMetadata,
-			},
+			mem(volA.ID, sA1.ID, true, domain.MembershipKindSeries, nil, domain.MembershipSourceResolver),
+			mem(volA.ID, sB.ID, false, domain.MembershipKindSubSeries, nil, domain.MembershipSourceMetadata),
 		}); err != nil {
 			return err
 		}
@@ -630,13 +542,7 @@ func TestSeriesMembershipRepository_CrossLibraryAndCoverVolumeRejections(t *test
 	// Cross-library SyncResolverMemberships is also rejected at commit.
 	crossSyncErr := transactor.WithTx(ctx, func(tx storage.Tx) error {
 		return tx.SeriesMemberships().SyncResolverMemberships(ctx, volA.ID, []domain.SeriesMembership{
-			{
-				VolumeID:  volA.ID,
-				SeriesID:  sB.ID,
-				IsPrimary: true,
-				Kind:      domain.MembershipKindSeries,
-				Source:    domain.MembershipSourceResolver,
-			},
+			mem(volA.ID, sB.ID, true, domain.MembershipKindSeries, nil, domain.MembershipSourceResolver),
 		})
 	})
 	if crossSyncErr == nil {
@@ -646,13 +552,7 @@ func TestSeriesMembershipRepository_CrossLibraryAndCoverVolumeRejections(t *test
 	// Nonexistent series_id maps FK violation to storage.ErrNotFound.
 	missingSeriesErr := transactor.WithTx(ctx, func(tx storage.Tx) error {
 		return tx.SeriesMemberships().SetVolumeMemberships(ctx, volA.ID, []domain.SeriesMembership{
-			{
-				VolumeID:  volA.ID,
-				SeriesID:  domain.MustNewID(),
-				IsPrimary: true,
-				Kind:      domain.MembershipKindSeries,
-				Source:    domain.MembershipSourceResolver,
-			},
+			mem(volA.ID, domain.MustNewID(), true, domain.MembershipKindSeries, nil, domain.MembershipSourceResolver),
 		})
 	})
 	if !errors.Is(missingSeriesErr, storage.ErrNotFound) {
@@ -685,13 +585,7 @@ func TestSeriesMembershipRepository_CrossLibraryAndCoverVolumeRejections(t *test
 	// Dropping sA1 via SetVolumeMemberships or SyncResolverMemberships must also reject at commit.
 	dropCoverErr := transactor.WithTx(ctx, func(tx storage.Tx) error {
 		return tx.SeriesMemberships().SetVolumeMemberships(ctx, volA.ID, []domain.SeriesMembership{
-			{
-				VolumeID:  volA.ID,
-				SeriesID:  sA2.ID,
-				IsPrimary: true,
-				Kind:      domain.MembershipKindSeries,
-				Source:    domain.MembershipSourceResolver,
-			},
+			mem(volA.ID, sA2.ID, true, domain.MembershipKindSeries, nil, domain.MembershipSourceResolver),
 		})
 	})
 	if dropCoverErr == nil {
@@ -764,8 +658,8 @@ func TestSeriesMembershipRepository_SyncResolverMembershipsPreservesManualAndLoc
 		if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
 			vol = seedMembershipVolume(ctx, t, tx, lib.ID, domain.VolumeKindVolume, 1)
 			return tx.SeriesMemberships().SyncResolverMemberships(ctx, vol.ID, []domain.SeriesMembership{
-				{VolumeID: vol.ID, SeriesID: s1.ID, IsPrimary: true, Kind: domain.MembershipKindSeries, Position: membershipFloatPtr(1), Source: domain.MembershipSourceResolver},
-				{VolumeID: vol.ID, SeriesID: s2.ID, IsPrimary: false, Kind: domain.MembershipKindSubSeries, Position: membershipFloatPtr(2), Source: domain.MembershipSourceMetadata},
+				mem(vol.ID, s1.ID, true, domain.MembershipKindSeries, membershipFloatPtr(1), domain.MembershipSourceResolver),
+				mem(vol.ID, s2.ID, false, domain.MembershipKindSubSeries, membershipFloatPtr(2), domain.MembershipSourceMetadata),
 			})
 		}); err != nil {
 			t.Fatalf("initial sync: %v", err)
@@ -774,8 +668,8 @@ func TestSeriesMembershipRepository_SyncResolverMembershipsPreservesManualAndLoc
 		// Replace with new primary s3 and secondary s4.
 		if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
 			return tx.SeriesMemberships().SyncResolverMemberships(ctx, vol.ID, []domain.SeriesMembership{
-				{VolumeID: vol.ID, SeriesID: s3.ID, IsPrimary: true, Kind: domain.MembershipKindSeries, Position: membershipFloatPtr(5), Source: domain.MembershipSourceResolver},
-				{VolumeID: vol.ID, SeriesID: s4.ID, IsPrimary: false, Kind: domain.MembershipKindUniverse, Position: membershipFloatPtr(9), Source: domain.MembershipSourceMetadata},
+				mem(vol.ID, s3.ID, true, domain.MembershipKindSeries, membershipFloatPtr(5), domain.MembershipSourceResolver),
+				mem(vol.ID, s4.ID, false, domain.MembershipKindUniverse, membershipFloatPtr(9), domain.MembershipSourceMetadata),
 			})
 		}); err != nil {
 			t.Fatalf("replace sync: %v", err)
@@ -786,8 +680,8 @@ func TestSeriesMembershipRepository_SyncResolverMembershipsPreservesManualAndLoc
 			t.Fatalf("ListMembershipsByVolume: %v", err)
 		}
 		assertMembershipsMatch(t, got, []domain.SeriesMembership{
-			{VolumeID: vol.ID, SeriesID: s3.ID, IsPrimary: true, Kind: domain.MembershipKindSeries, Position: membershipFloatPtr(5), Source: domain.MembershipSourceResolver},
-			{VolumeID: vol.ID, SeriesID: s4.ID, IsPrimary: false, Kind: domain.MembershipKindUniverse, Position: membershipFloatPtr(9), Source: domain.MembershipSourceMetadata},
+			mem(vol.ID, s3.ID, true, domain.MembershipKindSeries, membershipFloatPtr(5), domain.MembershipSourceResolver),
+			mem(vol.ID, s4.ID, false, domain.MembershipKindUniverse, membershipFloatPtr(9), domain.MembershipSourceMetadata),
 		})
 
 		// Standalone sync detaches unprotected memberships.
@@ -807,20 +701,13 @@ func TestSeriesMembershipRepository_SyncResolverMembershipsPreservesManualAndLoc
 
 	t.Run("MANUAL primary survives divergent primary and standalone sync while unlocked secondaries sync", func(t *testing.T) {
 		var vol domain.Volume
-		manualPrimary := domain.SeriesMembership{
-			VolumeID:  "",
-			SeriesID:  s1.ID,
-			IsPrimary: true,
-			Kind:      domain.MembershipKindSeries,
-			Position:  membershipFloatPtr(10),
-			Source:    domain.MembershipSourceManual,
-		}
+		manualPrimary := mem("", s1.ID, true, domain.MembershipKindSeries, membershipFloatPtr(10), domain.MembershipSourceManual)
 		if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
 			vol = seedMembershipVolume(ctx, t, tx, lib.ID, domain.VolumeKindVolume, 10)
 			manualPrimary.VolumeID = vol.ID
 			return tx.SeriesMemberships().SetVolumeMemberships(ctx, vol.ID, []domain.SeriesMembership{
 				manualPrimary,
-				{VolumeID: vol.ID, SeriesID: s2.ID, IsPrimary: false, Kind: domain.MembershipKindSubSeries, Position: membershipFloatPtr(1), Source: domain.MembershipSourceMetadata},
+				mem(vol.ID, s2.ID, false, domain.MembershipKindSubSeries, membershipFloatPtr(1), domain.MembershipSourceMetadata),
 			})
 		}); err != nil {
 			t.Fatalf("seed manual primary: %v", err)
@@ -829,8 +716,8 @@ func TestSeriesMembershipRepository_SyncResolverMembershipsPreservesManualAndLoc
 		// Automatic sync proposes s3 as primary (must be ignored) and s4 as secondary (must apply, dropping unlocked s2).
 		if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
 			return tx.SeriesMemberships().SyncResolverMemberships(ctx, vol.ID, []domain.SeriesMembership{
-				{VolumeID: vol.ID, SeriesID: s3.ID, IsPrimary: true, Kind: domain.MembershipKindSeries, Position: membershipFloatPtr(99), Source: domain.MembershipSourceResolver},
-				{VolumeID: vol.ID, SeriesID: s4.ID, IsPrimary: false, Kind: domain.MembershipKindUniverse, Position: membershipFloatPtr(4), Source: domain.MembershipSourceMetadata},
+				mem(vol.ID, s3.ID, true, domain.MembershipKindSeries, membershipFloatPtr(99), domain.MembershipSourceResolver),
+				mem(vol.ID, s4.ID, false, domain.MembershipKindUniverse, membershipFloatPtr(4), domain.MembershipSourceMetadata),
 			})
 		}); err != nil {
 			t.Fatalf("sync with divergent primary: %v", err)
@@ -842,7 +729,7 @@ func TestSeriesMembershipRepository_SyncResolverMembershipsPreservesManualAndLoc
 		}
 		assertMembershipsMatch(t, got, []domain.SeriesMembership{
 			manualPrimary,
-			{VolumeID: vol.ID, SeriesID: s4.ID, IsPrimary: false, Kind: domain.MembershipKindUniverse, Position: membershipFloatPtr(4), Source: domain.MembershipSourceMetadata},
+			mem(vol.ID, s4.ID, false, domain.MembershipKindUniverse, membershipFloatPtr(4), domain.MembershipSourceMetadata),
 		})
 
 		// Standalone automatic sync still keeps MANUAL primary intact and drops unlocked s4.
@@ -863,16 +750,9 @@ func TestSeriesMembershipRepository_SyncResolverMembershipsPreservesManualAndLoc
 		var manualSec domain.SeriesMembership
 		if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
 			vol = seedMembershipVolume(ctx, t, tx, lib.ID, domain.VolumeKindVolume, 2)
-			manualSec = domain.SeriesMembership{
-				VolumeID:  vol.ID,
-				SeriesID:  s2.ID,
-				IsPrimary: false,
-				Kind:      domain.MembershipKindSubSeries,
-				Position:  membershipFloatPtr(77),
-				Source:    domain.MembershipSourceManual,
-			}
+			manualSec = mem(vol.ID, s2.ID, false, domain.MembershipKindSubSeries, membershipFloatPtr(77), domain.MembershipSourceManual)
 			return tx.SeriesMemberships().SetVolumeMemberships(ctx, vol.ID, []domain.SeriesMembership{
-				{VolumeID: vol.ID, SeriesID: s1.ID, IsPrimary: true, Kind: domain.MembershipKindSeries, Position: membershipFloatPtr(2), Source: domain.MembershipSourceResolver},
+				mem(vol.ID, s1.ID, true, domain.MembershipKindSeries, membershipFloatPtr(2), domain.MembershipSourceResolver),
 				manualSec,
 			})
 		}); err != nil {
@@ -882,7 +762,7 @@ func TestSeriesMembershipRepository_SyncResolverMembershipsPreservesManualAndLoc
 		// Replace unprotected primary s1 with s3 -> s2 MANUAL secondary survives.
 		if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
 			return tx.SeriesMemberships().SyncResolverMemberships(ctx, vol.ID, []domain.SeriesMembership{
-				{VolumeID: vol.ID, SeriesID: s3.ID, IsPrimary: true, Kind: domain.MembershipKindSeries, Position: membershipFloatPtr(3), Source: domain.MembershipSourceResolver},
+				mem(vol.ID, s3.ID, true, domain.MembershipKindSeries, membershipFloatPtr(3), domain.MembershipSourceResolver),
 			})
 		}); err != nil {
 			t.Fatalf("sync replacing primary: %v", err)
@@ -892,14 +772,14 @@ func TestSeriesMembershipRepository_SyncResolverMembershipsPreservesManualAndLoc
 			t.Fatalf("ListMembershipsByVolume: %v", err)
 		}
 		assertMembershipsMatch(t, got, []domain.SeriesMembership{
-			{VolumeID: vol.ID, SeriesID: s3.ID, IsPrimary: true, Kind: domain.MembershipKindSeries, Position: membershipFloatPtr(3), Source: domain.MembershipSourceResolver},
+			mem(vol.ID, s3.ID, true, domain.MembershipKindSeries, membershipFloatPtr(3), domain.MembershipSourceResolver),
 			manualSec,
 		})
 
 		// Proposing MANUAL secondary s2 as primary must not overwrite MANUAL secondary; s3 stays primary.
 		if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
 			return tx.SeriesMemberships().SyncResolverMemberships(ctx, vol.ID, []domain.SeriesMembership{
-				{VolumeID: vol.ID, SeriesID: s2.ID, IsPrimary: true, Kind: domain.MembershipKindSeries, Position: membershipFloatPtr(1), Source: domain.MembershipSourceResolver},
+				mem(vol.ID, s2.ID, true, domain.MembershipKindSeries, membershipFloatPtr(1), domain.MembershipSourceResolver),
 			})
 		}); err != nil {
 			t.Fatalf("sync colliding with manual secondary: %v", err)
@@ -909,7 +789,7 @@ func TestSeriesMembershipRepository_SyncResolverMembershipsPreservesManualAndLoc
 			t.Fatalf("ListMembershipsByVolume(collision): %v", err)
 		}
 		assertMembershipsMatch(t, gotCollision, []domain.SeriesMembership{
-			{VolumeID: vol.ID, SeriesID: s3.ID, IsPrimary: true, Kind: domain.MembershipKindSeries, Position: membershipFloatPtr(3), Source: domain.MembershipSourceResolver},
+			mem(vol.ID, s3.ID, true, domain.MembershipKindSeries, membershipFloatPtr(3), domain.MembershipSourceResolver),
 			manualSec,
 		})
 
@@ -924,7 +804,7 @@ func TestSeriesMembershipRepository_SyncResolverMembershipsPreservesManualAndLoc
 			t.Fatalf("ListMembershipsByVolume(standalone): %v", err)
 		}
 		assertMembershipsMatch(t, gotStandalone, []domain.SeriesMembership{
-			{VolumeID: vol.ID, SeriesID: s3.ID, IsPrimary: true, Kind: domain.MembershipKindSeries, Position: membershipFloatPtr(3), Source: domain.MembershipSourceResolver},
+			mem(vol.ID, s3.ID, true, domain.MembershipKindSeries, membershipFloatPtr(3), domain.MembershipSourceResolver),
 			manualSec,
 		})
 	})
@@ -934,24 +814,8 @@ func TestSeriesMembershipRepository_SyncResolverMembershipsPreservesManualAndLoc
 		if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
 			vol = seedMembershipVolume(ctx, t, tx, lib.ID, domain.VolumeKindVolume, 5)
 			return tx.SeriesMemberships().SetVolumeMemberships(ctx, vol.ID, []domain.SeriesMembership{
-				{
-					VolumeID:     vol.ID,
-					SeriesID:     s1.ID,
-					IsPrimary:    true,
-					Kind:         domain.MembershipKindSeries,
-					Position:     membershipFloatPtr(5),
-					Source:       domain.MembershipSourceResolver,
-					LockedFields: domain.FieldLocks{"position": true},
-				},
-				{
-					VolumeID:     vol.ID,
-					SeriesID:     s2.ID,
-					IsPrimary:    false,
-					Kind:         domain.MembershipKindSubSeries,
-					Position:     membershipFloatPtr(12),
-					Source:       domain.MembershipSourceMetadata,
-					LockedFields: domain.FieldLocks{"is_primary": true},
-				},
+				mem(vol.ID, s1.ID, true, domain.MembershipKindSeries, membershipFloatPtr(5), domain.MembershipSourceResolver, "position"),
+				mem(vol.ID, s2.ID, false, domain.MembershipKindSubSeries, membershipFloatPtr(12), domain.MembershipSourceMetadata, "is_primary"),
 			})
 		}); err != nil {
 			t.Fatalf("seed locked memberships: %v", err)
@@ -960,14 +824,7 @@ func TestSeriesMembershipRepository_SyncResolverMembershipsPreservesManualAndLoc
 		// 1. Same series s1 in desired: locked position (5) survives while unlocked fields update; s2 survives absent from desired.
 		if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
 			return tx.SeriesMemberships().SyncResolverMemberships(ctx, vol.ID, []domain.SeriesMembership{
-				{
-					VolumeID:  vol.ID,
-					SeriesID:  s1.ID,
-					IsPrimary: true,
-					Kind:      domain.MembershipKindOther,
-					Position:  membershipFloatPtr(999),
-					Source:    domain.MembershipSourceMetadata,
-				},
+				mem(vol.ID, s1.ID, true, domain.MembershipKindOther, membershipFloatPtr(999), domain.MembershipSourceMetadata),
 			})
 		}); err != nil {
 			t.Fatalf("sync same series with locked position: %v", err)
@@ -977,24 +834,8 @@ func TestSeriesMembershipRepository_SyncResolverMembershipsPreservesManualAndLoc
 			t.Fatalf("ListMembershipsByVolume: %v", err)
 		}
 		assertMembershipsMatch(t, got, []domain.SeriesMembership{
-			{
-				VolumeID:     vol.ID,
-				SeriesID:     s1.ID,
-				IsPrimary:    true,
-				Kind:         domain.MembershipKindOther,
-				Position:     membershipFloatPtr(5),
-				Source:       domain.MembershipSourceMetadata,
-				LockedFields: domain.FieldLocks{"position": true},
-			},
-			{
-				VolumeID:     vol.ID,
-				SeriesID:     s2.ID,
-				IsPrimary:    false,
-				Kind:         domain.MembershipKindSubSeries,
-				Position:     membershipFloatPtr(12),
-				Source:       domain.MembershipSourceMetadata,
-				LockedFields: domain.FieldLocks{"is_primary": true},
-			},
+			mem(vol.ID, s1.ID, true, domain.MembershipKindOther, membershipFloatPtr(5), domain.MembershipSourceMetadata, "position"),
+			mem(vol.ID, s2.ID, false, domain.MembershipKindSubSeries, membershipFloatPtr(12), domain.MembershipSourceMetadata, "is_primary"),
 		})
 
 		// 2. Standalone sync when no eligible replacement primary exists preserves position-locked s1 as primary.
@@ -1012,14 +853,7 @@ func TestSeriesMembershipRepository_SyncResolverMembershipsPreservesManualAndLoc
 		// 3. Replacement primary s3 WITHOUT s1 in desired: s3 becomes primary and s1 is retained as secondary with locked position.
 		if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
 			return tx.SeriesMemberships().SyncResolverMemberships(ctx, vol.ID, []domain.SeriesMembership{
-				{
-					VolumeID:  vol.ID,
-					SeriesID:  s3.ID,
-					IsPrimary: true,
-					Kind:      domain.MembershipKindSeries,
-					Position:  membershipFloatPtr(1),
-					Source:    domain.MembershipSourceResolver,
-				},
+				mem(vol.ID, s3.ID, true, domain.MembershipKindSeries, membershipFloatPtr(1), domain.MembershipSourceResolver),
 			})
 		}); err != nil {
 			t.Fatalf("sync replacing position-locked primary without s1 in desired: %v", err)
@@ -1029,32 +863,9 @@ func TestSeriesMembershipRepository_SyncResolverMembershipsPreservesManualAndLoc
 			t.Fatalf("ListMembershipsByVolume(replaced without s1): %v", err)
 		}
 		assertMembershipsMatch(t, gotReplacedWithoutS1, []domain.SeriesMembership{
-			{
-				VolumeID:  vol.ID,
-				SeriesID:  s3.ID,
-				IsPrimary: true,
-				Kind:      domain.MembershipKindSeries,
-				Position:  membershipFloatPtr(1),
-				Source:    domain.MembershipSourceResolver,
-			},
-			{
-				VolumeID:     vol.ID,
-				SeriesID:     s1.ID,
-				IsPrimary:    false,
-				Kind:         domain.MembershipKindOther,
-				Position:     membershipFloatPtr(5),
-				Source:       domain.MembershipSourceMetadata,
-				LockedFields: domain.FieldLocks{"position": true},
-			},
-			{
-				VolumeID:     vol.ID,
-				SeriesID:     s2.ID,
-				IsPrimary:    false,
-				Kind:         domain.MembershipKindSubSeries,
-				Position:     membershipFloatPtr(12),
-				Source:       domain.MembershipSourceMetadata,
-				LockedFields: domain.FieldLocks{"is_primary": true},
-			},
+			mem(vol.ID, s3.ID, true, domain.MembershipKindSeries, membershipFloatPtr(1), domain.MembershipSourceResolver),
+			mem(vol.ID, s1.ID, false, domain.MembershipKindOther, membershipFloatPtr(5), domain.MembershipSourceMetadata, "position"),
+			mem(vol.ID, s2.ID, false, domain.MembershipKindSubSeries, membershipFloatPtr(12), domain.MembershipSourceMetadata, "is_primary"),
 		})
 
 		// 4. Reset primary to position-locked s1, then replace primary with s3 WITH s1 in desired as secondary.
@@ -1065,22 +876,8 @@ func TestSeriesMembershipRepository_SyncResolverMembershipsPreservesManualAndLoc
 		}
 		if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
 			return tx.SeriesMemberships().SyncResolverMemberships(ctx, vol.ID, []domain.SeriesMembership{
-				{
-					VolumeID:  vol.ID,
-					SeriesID:  s3.ID,
-					IsPrimary: true,
-					Kind:      domain.MembershipKindSeries,
-					Position:  membershipFloatPtr(7),
-					Source:    domain.MembershipSourceResolver,
-				},
-				{
-					VolumeID:  vol.ID,
-					SeriesID:  s1.ID,
-					IsPrimary: false,
-					Kind:      domain.MembershipKindSeries,
-					Position:  membershipFloatPtr(777),
-					Source:    domain.MembershipSourceResolver,
-				},
+				mem(vol.ID, s3.ID, true, domain.MembershipKindSeries, membershipFloatPtr(7), domain.MembershipSourceResolver),
+				mem(vol.ID, s1.ID, false, domain.MembershipKindSeries, membershipFloatPtr(777), domain.MembershipSourceResolver),
 			})
 		}); err != nil {
 			t.Fatalf("sync replacing position-locked primary with s1 in desired: %v", err)
@@ -1090,32 +887,9 @@ func TestSeriesMembershipRepository_SyncResolverMembershipsPreservesManualAndLoc
 			t.Fatalf("ListMembershipsByVolume(replaced with s1): %v", err)
 		}
 		assertMembershipsMatch(t, gotReplacedWithS1, []domain.SeriesMembership{
-			{
-				VolumeID:  vol.ID,
-				SeriesID:  s3.ID,
-				IsPrimary: true,
-				Kind:      domain.MembershipKindSeries,
-				Position:  membershipFloatPtr(7),
-				Source:    domain.MembershipSourceResolver,
-			},
-			{
-				VolumeID:     vol.ID,
-				SeriesID:     s1.ID,
-				IsPrimary:    false,
-				Kind:         domain.MembershipKindSeries,
-				Position:     membershipFloatPtr(5),
-				Source:       domain.MembershipSourceResolver,
-				LockedFields: domain.FieldLocks{"position": true},
-			},
-			{
-				VolumeID:     vol.ID,
-				SeriesID:     s2.ID,
-				IsPrimary:    false,
-				Kind:         domain.MembershipKindSubSeries,
-				Position:     membershipFloatPtr(12),
-				Source:       domain.MembershipSourceMetadata,
-				LockedFields: domain.FieldLocks{"is_primary": true},
-			},
+			mem(vol.ID, s3.ID, true, domain.MembershipKindSeries, membershipFloatPtr(7), domain.MembershipSourceResolver),
+			mem(vol.ID, s1.ID, false, domain.MembershipKindSeries, membershipFloatPtr(5), domain.MembershipSourceResolver, "position"),
+			mem(vol.ID, s2.ID, false, domain.MembershipKindSubSeries, membershipFloatPtr(12), domain.MembershipSourceMetadata, "is_primary"),
 		})
 
 		// 5. Primary with is_primary lock cannot be replaced by divergent automatic sync.
@@ -1126,14 +900,7 @@ func TestSeriesMembershipRepository_SyncResolverMembershipsPreservesManualAndLoc
 		}
 		if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
 			return tx.SeriesMemberships().SyncResolverMemberships(ctx, vol.ID, []domain.SeriesMembership{
-				{
-					VolumeID:  vol.ID,
-					SeriesID:  s4.ID,
-					IsPrimary: true,
-					Kind:      domain.MembershipKindSeries,
-					Position:  membershipFloatPtr(1),
-					Source:    domain.MembershipSourceResolver,
-				},
+				mem(vol.ID, s4.ID, true, domain.MembershipKindSeries, membershipFloatPtr(1), domain.MembershipSourceResolver),
 			})
 		}); err != nil {
 			t.Fatalf("sync over is_primary-locked primary s2: %v", err)
@@ -1152,13 +919,7 @@ func TestSeriesMembershipRepository_SyncResolverMembershipsPreservesManualAndLoc
 		// 6. Reject MANUAL source and non-empty LockedFields in automatic sync input.
 		err = transactor.WithTx(ctx, func(tx storage.Tx) error {
 			return tx.SeriesMemberships().SyncResolverMemberships(ctx, vol.ID, []domain.SeriesMembership{
-				{
-					VolumeID:  vol.ID,
-					SeriesID:  s1.ID,
-					IsPrimary: true,
-					Kind:      domain.MembershipKindSeries,
-					Source:    domain.MembershipSourceManual,
-				},
+				mem(vol.ID, s1.ID, true, domain.MembershipKindSeries, nil, domain.MembershipSourceManual),
 			})
 		})
 		if !errors.Is(err, domain.ErrInvalidMembershipSource) {
@@ -1167,14 +928,7 @@ func TestSeriesMembershipRepository_SyncResolverMembershipsPreservesManualAndLoc
 
 		err = transactor.WithTx(ctx, func(tx storage.Tx) error {
 			return tx.SeriesMemberships().SyncResolverMemberships(ctx, vol.ID, []domain.SeriesMembership{
-				{
-					VolumeID:     vol.ID,
-					SeriesID:     s4.ID,
-					IsPrimary:    true,
-					Kind:         domain.MembershipKindSeries,
-					Source:       domain.MembershipSourceResolver,
-					LockedFields: domain.FieldLocks{"is_primary": true},
-				},
+				mem(vol.ID, s4.ID, true, domain.MembershipKindSeries, nil, domain.MembershipSourceResolver, "is_primary"),
 			})
 		})
 		if !errors.Is(err, storage.ErrAutomaticSyncLockedFields) {
@@ -1187,14 +941,7 @@ func TestSeriesMembershipRepository_SyncResolverMembershipsPreservesManualAndLoc
 		if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
 			vol = seedMembershipVolume(ctx, t, tx, lib.ID, domain.VolumeKindVolume, 6)
 			return tx.SeriesMemberships().SyncResolverMemberships(ctx, vol.ID, []domain.SeriesMembership{
-				{
-					VolumeID:  vol.ID,
-					SeriesID:  s1.ID,
-					IsPrimary: true,
-					Kind:      domain.MembershipKindSeries,
-					Position:  membershipFloatPtr(6),
-					Source:    domain.MembershipSourceResolver,
-				},
+				mem(vol.ID, s1.ID, true, domain.MembershipKindSeries, membershipFloatPtr(6), domain.MembershipSourceResolver),
 			})
 		}); err != nil {
 			t.Fatalf("initial sync: %v", err)
@@ -1202,15 +949,7 @@ func TestSeriesMembershipRepository_SyncResolverMembershipsPreservesManualAndLoc
 
 		// Attempt to sneak a lock onto the existing unlocked row or a new row must fail and leave DB clean.
 		for _, cand := range []domain.SeriesMembership{
-			{
-				VolumeID:     vol.ID,
-				SeriesID:     s1.ID,
-				IsPrimary:    true,
-				Kind:         domain.MembershipKindSeries,
-				Position:     membershipFloatPtr(6),
-				Source:       domain.MembershipSourceResolver,
-				LockedFields: domain.FieldLocks{"is_primary": true},
-			},
+			mem(vol.ID, s1.ID, true, domain.MembershipKindSeries, membershipFloatPtr(6), domain.MembershipSourceResolver, "is_primary"),
 			{
 				VolumeID:     vol.ID,
 				SeriesID:     s2.ID,
@@ -1249,23 +988,8 @@ func TestSeriesMembershipRepository_SyncResolverMembershipsPreservesManualAndLoc
 		if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
 			vol = seedMembershipVolume(ctx, t, tx, lib.ID, domain.VolumeKindVolume, 4)
 			return tx.SeriesMemberships().SetVolumeMemberships(ctx, vol.ID, []domain.SeriesMembership{
-				{
-					VolumeID:  vol.ID,
-					SeriesID:  s1.ID,
-					IsPrimary: true,
-					Kind:      domain.MembershipKindSeries,
-					Position:  membershipFloatPtr(4),
-					Source:    domain.MembershipSourceResolver,
-				},
-				{
-					VolumeID:     vol.ID,
-					SeriesID:     s2.ID,
-					IsPrimary:    false,
-					Kind:         domain.MembershipKindSubSeries,
-					Position:     membershipFloatPtr(88),
-					Source:       domain.MembershipSourceMetadata,
-					LockedFields: domain.FieldLocks{"position": true},
-				},
+				mem(vol.ID, s1.ID, true, domain.MembershipKindSeries, membershipFloatPtr(4), domain.MembershipSourceResolver),
+				mem(vol.ID, s2.ID, false, domain.MembershipKindSubSeries, membershipFloatPtr(88), domain.MembershipSourceMetadata, "position"),
 			})
 		}); err != nil {
 			t.Fatalf("seed: %v", err)
@@ -1273,14 +997,7 @@ func TestSeriesMembershipRepository_SyncResolverMembershipsPreservesManualAndLoc
 
 		if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
 			return tx.SeriesMemberships().SyncResolverMemberships(ctx, vol.ID, []domain.SeriesMembership{
-				{
-					VolumeID:  vol.ID,
-					SeriesID:  s2.ID,
-					IsPrimary: true,
-					Kind:      domain.MembershipKindSeries,
-					Position:  membershipFloatPtr(999),
-					Source:    domain.MembershipSourceResolver,
-				},
+				mem(vol.ID, s2.ID, true, domain.MembershipKindSeries, membershipFloatPtr(999), domain.MembershipSourceResolver),
 			})
 		}); err != nil {
 			t.Fatalf("sync promoting locked-position secondary: %v", err)
@@ -1291,15 +1008,7 @@ func TestSeriesMembershipRepository_SyncResolverMembershipsPreservesManualAndLoc
 			t.Fatalf("ListMembershipsByVolume: %v", err)
 		}
 		assertMembershipsMatch(t, got, []domain.SeriesMembership{
-			{
-				VolumeID:     vol.ID,
-				SeriesID:     s2.ID,
-				IsPrimary:    true,
-				Kind:         domain.MembershipKindSeries,
-				Position:     membershipFloatPtr(88),
-				Source:       domain.MembershipSourceResolver,
-				LockedFields: domain.FieldLocks{"position": true},
-			},
+			mem(vol.ID, s2.ID, true, domain.MembershipKindSeries, membershipFloatPtr(88), domain.MembershipSourceResolver, "position"),
 		})
 	})
 }
@@ -1337,8 +1046,8 @@ func TestSeriesMembershipRepository_TransactionAtomicityAcrossRepositories(t *te
 			return err
 		}
 		if err := tx.SeriesMemberships().SetVolumeMemberships(ctx, vol.ID, []domain.SeriesMembership{
-			{VolumeID: vol.ID, SeriesID: s1.ID, IsPrimary: true, Kind: domain.MembershipKindSeries, Position: membershipFloatPtr(1), Source: domain.MembershipSourceResolver},
-			{VolumeID: vol.ID, SeriesID: s2.ID, IsPrimary: false, Kind: domain.MembershipKindSubSeries, Position: membershipFloatPtr(2), Source: domain.MembershipSourceMetadata},
+			mem(vol.ID, s1.ID, true, domain.MembershipKindSeries, membershipFloatPtr(1), domain.MembershipSourceResolver),
+			mem(vol.ID, s2.ID, false, domain.MembershipKindSubSeries, membershipFloatPtr(2), domain.MembershipSourceMetadata),
 		}); err != nil {
 			return err
 		}
@@ -1380,7 +1089,7 @@ func TestSeriesMembershipRepository_TransactionAtomicityAcrossRepositories(t *te
 			return err
 		}
 		if err := tx.SeriesMemberships().SetVolumeMemberships(ctx, vol.ID, []domain.SeriesMembership{
-			{VolumeID: vol.ID, SeriesID: s1.ID, IsPrimary: true, Kind: domain.MembershipKindSeries, Position: membershipFloatPtr(1), Source: domain.MembershipSourceResolver},
+			mem(vol.ID, s1.ID, true, domain.MembershipKindSeries, membershipFloatPtr(1), domain.MembershipSourceResolver),
 		}); err != nil {
 			return err
 		}

@@ -76,6 +76,93 @@ func mustRelPath(t *testing.T, raw []byte) domain.PathIdentity {
 	return p
 }
 
+type assetOption func(*domain.MediaAsset)
+
+func withAssetSize(size int64) assetOption {
+	return func(a *domain.MediaAsset) {
+		a.FileSize = size
+	}
+}
+
+func withAssetMtime(mtime time.Time) assetOption {
+	return func(a *domain.MediaAsset) {
+		t := mtime
+		a.FileMtime = &t
+	}
+}
+
+func withAssetPageCount(pages int) assetOption {
+	return func(a *domain.MediaAsset) {
+		a.PageCount = pages
+	}
+}
+
+func withAssetMissing(since time.Time) assetOption {
+	return func(a *domain.MediaAsset) {
+		t := since
+		a.MissingSince = &t
+	}
+}
+
+func withAssetRetired(at time.Time) assetOption {
+	return func(a *domain.MediaAsset) {
+		t := at
+		a.RetiredAt = &t
+	}
+}
+
+func withAssetCodecs(codecs ...string) assetOption {
+	return func(a *domain.MediaAsset) {
+		a.Diagnostics.ImageCodecs = append([]string(nil), codecs...)
+	}
+}
+
+func withAssetTimestamps(ts time.Time) assetOption {
+	return func(a *domain.MediaAsset) {
+		a.CreatedAt = ts
+		a.UpdatedAt = ts
+	}
+}
+
+func withAssetDigest(kind domain.DigestKind, value string, reason domain.DigestReason, recordedAt ...time.Time) assetOption {
+	return func(a *domain.MediaAsset) {
+		d := domain.AssetDigest{
+			Kind:      kind,
+			Value:     value,
+			IsCurrent: true,
+			Reason:    reason,
+		}
+		if len(recordedAt) > 0 {
+			d.RecordedAt = recordedAt[0]
+		}
+		a.Digests = append(a.Digests, d)
+	}
+}
+
+func seedAsset(
+	ctx context.Context,
+	t *testing.T,
+	cw storage.CatalogueWriteRepository,
+	volumeID, rootID, relPath string,
+	opts ...assetOption,
+) domain.MediaAsset {
+	t.Helper()
+	a := domain.MediaAsset{
+		VolumeID:      volumeID,
+		LibraryRootID: rootID,
+		RelPathBytes:  []byte(relPath),
+		FileSize:      100,
+		Format:        domain.MediaFormatCBZ,
+	}
+	for _, opt := range opts {
+		opt(&a)
+	}
+	if err := cw.CreateAsset(ctx, &a); err != nil {
+		t.Fatalf("CreateAsset(%q): %v", relPath, err)
+	}
+	return a
+}
+
 func TestCatalogueWriteRepository_CreateSeriesVolumeAssetAndOutboxViaTx(t *testing.T) {
 	t.Parallel()
 	db, transactor := setupCatalogueWriteTestDB(t)
@@ -392,32 +479,11 @@ func TestCatalogueWriteRepository_RecordDigestRotationAndOneCurrentPerKind(t *te
 		if err := cw.CreateVolume(ctx, &vol); err != nil {
 			return err
 		}
-		asset := domain.MediaAsset{
-			VolumeID:      vol.ID,
-			LibraryRootID: root.ID,
-			RelPathBytes:  []byte("Issue 01.cbz"),
-			FileSize:      1024,
-			Format:        domain.MediaFormatCBZ,
-			Digests: []domain.AssetDigest{
-				{
-					Kind:       domain.DigestKindXXH364Partial,
-					Value:      "aaaa1111bbbb2222",
-					IsCurrent:  true,
-					Reason:     domain.DigestReasonScan,
-					RecordedAt: t0,
-				},
-				{
-					Kind:       domain.DigestKindXXH3128Full,
-					Value:      "full0000111122223333444455556666",
-					IsCurrent:  true,
-					Reason:     domain.DigestReasonDedupe,
-					RecordedAt: t0,
-				},
-			},
-		}
-		if err := cw.CreateAsset(ctx, &asset); err != nil {
-			return err
-		}
+		asset := seedAsset(ctx, t, cw, vol.ID, root.ID, "Issue 01.cbz",
+			withAssetSize(1024),
+			withAssetDigest(domain.DigestKindXXH364Partial, "aaaa1111bbbb2222", domain.DigestReasonScan, t0),
+			withAssetDigest(domain.DigestKindXXH3128Full, "full0000111122223333444455556666", domain.DigestReasonDedupe, t0),
+		)
 		assetID = asset.ID
 
 		// Rotate partial digest -> WRITE_BACK, then EXTERNAL_MODIFY.
@@ -561,24 +627,10 @@ func TestCatalogueWriteRepository_FindAssetsByDigestLibraryScoped(t *testing.T) 
 			}
 		}
 
-		a1 := domain.MediaAsset{
-			VolumeID:      vA1.ID,
-			LibraryRootID: rootA.ID,
-			RelPathBytes:  []byte("book1.cbz"),
-			FileSize:      100,
-			Format:        domain.MediaFormatCBZ,
-			Digests: []domain.AssetDigest{{
-				Kind:       domain.DigestKindXXH364Partial,
-				Value:      "shared-old-digest",
-				IsCurrent:  true,
-				Reason:     domain.DigestReasonScan,
-				RecordedAt: t0,
-			}},
-			CreatedAt: t0,
-		}
-		if err := cw.CreateAsset(ctx, &a1); err != nil {
-			return err
-		}
+		a1 := seedAsset(ctx, t, cw, vA1.ID, rootA.ID, "book1.cbz",
+			withAssetDigest(domain.DigestKindXXH364Partial, "shared-old-digest", domain.DigestReasonScan, t0),
+			withAssetTimestamps(t0),
+		)
 		assetA1 = a1.ID
 
 		// Rotate a1 so "shared-old-digest" becomes historical on a1.
@@ -593,45 +645,17 @@ func TestCatalogueWriteRepository_FindAssetsByDigestLibraryScoped(t *testing.T) 
 		}
 
 		// Second asset in libA currently holding "shared-old-digest".
-		a2 := domain.MediaAsset{
-			VolumeID:      vA2.ID,
-			LibraryRootID: rootA.ID,
-			RelPathBytes:  []byte("book1-copy.cbz"),
-			FileSize:      100,
-			Format:        domain.MediaFormatCBZ,
-			Digests: []domain.AssetDigest{{
-				Kind:       domain.DigestKindXXH364Partial,
-				Value:      "shared-old-digest",
-				IsCurrent:  true,
-				Reason:     domain.DigestReasonScan,
-				RecordedAt: t0.Add(2 * time.Minute),
-			}},
-			CreatedAt: t0.Add(2 * time.Minute),
-		}
-		if err := cw.CreateAsset(ctx, &a2); err != nil {
-			return err
-		}
+		a2 := seedAsset(ctx, t, cw, vA2.ID, rootA.ID, "book1-copy.cbz",
+			withAssetDigest(domain.DigestKindXXH364Partial, "shared-old-digest", domain.DigestReasonScan, t0.Add(2*time.Minute)),
+			withAssetTimestamps(t0.Add(2*time.Minute)),
+		)
 		assetA2 = a2.ID
 
 		// Asset in libB also holding "shared-old-digest".
-		b1 := domain.MediaAsset{
-			VolumeID:      vB1.ID,
-			LibraryRootID: rootB.ID,
-			RelPathBytes:  []byte("other.cbz"),
-			FileSize:      100,
-			Format:        domain.MediaFormatCBZ,
-			Digests: []domain.AssetDigest{{
-				Kind:       domain.DigestKindXXH364Partial,
-				Value:      "shared-old-digest",
-				IsCurrent:  true,
-				Reason:     domain.DigestReasonScan,
-				RecordedAt: t0,
-			}},
-			CreatedAt: t0,
-		}
-		if err := cw.CreateAsset(ctx, &b1); err != nil {
-			return err
-		}
+		b1 := seedAsset(ctx, t, cw, vB1.ID, rootB.ID, "other.cbz",
+			withAssetDigest(domain.DigestKindXXH364Partial, "shared-old-digest", domain.DigestReasonScan, t0),
+			withAssetTimestamps(t0),
+		)
 		assetB1 = b1.ID
 		return nil
 	})
@@ -718,25 +742,11 @@ func TestCatalogueWriteRepository_UpdateAssetLocationKeepsIDAndReadingProgress(t
 		}
 		volID = vol.ID
 
-		asset := domain.MediaAsset{
-			VolumeID:      vol.ID,
-			LibraryRootID: root1ID,
-			RelPathBytes:  []byte("OldFolder/v01.cbz"),
-			FileSize:      512,
-			Format:        domain.MediaFormatCBZ,
-			Diagnostics: domain.AssetDiagnostics{
-				ImageCodecs: []string{"jxl"},
-			},
-			Digests: []domain.AssetDigest{{
-				Kind:      domain.DigestKindXXH364Partial,
-				Value:     "1122334455667788",
-				IsCurrent: true,
-				Reason:    domain.DigestReasonScan,
-			}},
-		}
-		if err := cw.CreateAsset(ctx, &asset); err != nil {
-			return err
-		}
+		asset := seedAsset(ctx, t, cw, vol.ID, root1ID, "OldFolder/v01.cbz",
+			withAssetSize(512),
+			withAssetCodecs("jxl"),
+			withAssetDigest(domain.DigestKindXXH364Partial, "1122334455667788", domain.DigestReasonScan),
+		)
 		assetID = asset.ID
 		return nil
 	})
@@ -842,26 +852,8 @@ func TestCatalogueWriteRepository_DuplicateRootPathMapsToErrAlreadyExists(t *tes
 		}
 		volID = vol.ID
 
-		a1 := domain.MediaAsset{
-			VolumeID:      volID,
-			LibraryRootID: rootID,
-			RelPathBytes:  []byte("Series/v01.cbz"),
-			FileSize:      100,
-			Format:        domain.MediaFormatCBZ,
-		}
-		if err := cw.CreateAsset(ctx, &a1); err != nil {
-			return err
-		}
-		a2 := domain.MediaAsset{
-			VolumeID:      volID,
-			LibraryRootID: rootID,
-			RelPathBytes:  []byte("Series/v02.cbz"),
-			FileSize:      100,
-			Format:        domain.MediaFormatCBZ,
-		}
-		if err := cw.CreateAsset(ctx, &a2); err != nil {
-			return err
-		}
+		seedAsset(ctx, t, cw, volID, rootID, "Series/v01.cbz")
+		a2 := seedAsset(ctx, t, cw, volID, rootID, "Series/v02.cbz")
 		asset2ID = a2.ID
 		return nil
 	}); err != nil {
@@ -913,14 +905,8 @@ func TestCatalogueWriteRepository_CrossLibraryAssetRootRejectedAtCommit(t *testi
 		if err := cw.CreateVolume(ctx, &volA); err != nil {
 			return err
 		}
-		assetA = domain.MediaAsset{
-			VolumeID:      volA.ID,
-			LibraryRootID: rootA.ID,
-			RelPathBytes:  []byte("valid.cbz"),
-			FileSize:      100,
-			Format:        domain.MediaFormatCBZ,
-		}
-		return cw.CreateAsset(ctx, &assetA)
+		assetA = seedAsset(ctx, t, cw, volA.ID, rootA.ID, "valid.cbz")
+		return nil
 	}); err != nil {
 		t.Fatalf("setup failed: %v", err)
 	}
@@ -1065,58 +1051,26 @@ func TestCatalogueWriteRepository_ListAssetsByRoot(t *testing.T) {
 		availID = avail.ID
 
 		// 2. Missing asset (within grace).
-		missing := domain.MediaAsset{
-			VolumeID:      vol.ID,
-			LibraryRootID: root1ID,
-			RelPathBytes:  []byte("Series/missing.cbz"),
-			FileSize:      2222,
-			FileMtime:     &mtimeMiss,
-			Format:        domain.MediaFormatCBZ,
-			MissingSince:  &missingAt,
-			Digests: []domain.AssetDigest{{
-				Kind:       domain.DigestKindXXH364Partial,
-				Value:      "missing-hex",
-				IsCurrent:  true,
-				Reason:     domain.DigestReasonScan,
-				RecordedAt: t0,
-			}},
-		}
-		if err := cw.CreateAsset(ctx, &missing); err != nil {
-			return err
-		}
+		missing := seedAsset(ctx, t, cw, vol.ID, root1ID, "Series/missing.cbz",
+			withAssetSize(2222),
+			withAssetMtime(mtimeMiss),
+			withAssetMissing(missingAt),
+			withAssetDigest(domain.DigestKindXXH364Partial, "missing-hex", domain.DigestReasonScan, t0),
+		)
 		missingID = missing.ID
 
 		// 3. Retired asset (after grace).
-		retired := domain.MediaAsset{
-			VolumeID:      vol.ID,
-			LibraryRootID: root1ID,
-			RelPathBytes:  []byte("Series/retired.cbz"),
-			FileSize:      3333,
-			Format:        domain.MediaFormatCBZ,
-			MissingSince:  &missingAt,
-			RetiredAt:     &retiredAt,
-			Digests: []domain.AssetDigest{{
-				Kind:       domain.DigestKindXXH364Partial,
-				Value:      "retired-hex",
-				IsCurrent:  true,
-				Reason:     domain.DigestReasonScan,
-				RecordedAt: t0,
-			}},
-		}
-		if err := cw.CreateAsset(ctx, &retired); err != nil {
-			return err
-		}
+		retired := seedAsset(ctx, t, cw, vol.ID, root1ID, "Series/retired.cbz",
+			withAssetSize(3333),
+			withAssetMissing(missingAt),
+			withAssetRetired(retiredAt),
+			withAssetDigest(domain.DigestKindXXH364Partial, "retired-hex", domain.DigestReasonScan, t0),
+		)
 		retiredID = retired.ID
 
 		// 4. Asset on root2 (must be excluded when listing root1).
-		other := domain.MediaAsset{
-			VolumeID:      vol.ID,
-			LibraryRootID: root2.ID,
-			RelPathBytes:  []byte("other.cbz"),
-			FileSize:      4444,
-			Format:        domain.MediaFormatCBZ,
-		}
-		return cw.CreateAsset(ctx, &other)
+		seedAsset(ctx, t, cw, vol.ID, root2.ID, "other.cbz", withAssetSize(4444))
+		return nil
 	})
 	if err != nil {
 		t.Fatalf("WithTx setup: %v", err)
@@ -1287,22 +1241,10 @@ func TestCatalogueWriteRepository_UpdateAssetAndConcurrentDigestRotation(t *test
 		if err := cw.CreateVolume(ctx, &vol); err != nil {
 			return err
 		}
-		asset := domain.MediaAsset{
-			VolumeID:      vol.ID,
-			LibraryRootID: root.ID,
-			RelPathBytes:  []byte("conc.cbz"),
-			FileSize:      500,
-			Format:        domain.MediaFormatCBZ,
-			Digests: []domain.AssetDigest{{
-				Kind:      domain.DigestKindXXH364Partial,
-				Value:     "initial-hex",
-				IsCurrent: true,
-				Reason:    domain.DigestReasonScan,
-			}},
-		}
-		if err := cw.CreateAsset(ctx, &asset); err != nil {
-			return err
-		}
+		asset := seedAsset(ctx, t, cw, vol.ID, root.ID, "conc.cbz",
+			withAssetSize(500),
+			withAssetDigest(domain.DigestKindXXH364Partial, "initial-hex", domain.DigestReasonScan),
+		)
 		assetID = asset.ID
 		return nil
 	}); err != nil {
@@ -1425,34 +1367,11 @@ func TestCatalogueWriteRepository_AssetAndDigestReadsUseOneSnapshot(t *testing.T
 		}
 		volID = vol.ID
 
-		asset := domain.MediaAsset{
-			VolumeID:      volID,
-			LibraryRootID: rootID,
-			RelPathBytes:  []byte("step-0.cbz"),
-			FileSize:      100,
-			Format:        domain.MediaFormatCBZ,
-			Digests: []domain.AssetDigest{
-				{
-					Kind:       domain.DigestKindXXH364Partial,
-					Value:      "partial-0",
-					IsCurrent:  true,
-					Reason:     domain.DigestReasonScan,
-					RecordedAt: t0,
-				},
-				{
-					Kind:       domain.DigestKindXXH3128Full,
-					Value:      stableFullDigest,
-					IsCurrent:  true,
-					Reason:     domain.DigestReasonDedupe,
-					RecordedAt: t0,
-				},
-			},
-			CreatedAt: t0,
-			UpdatedAt: t0,
-		}
-		if err := cw.CreateAsset(ctx, &asset); err != nil {
-			return err
-		}
+		asset := seedAsset(ctx, t, cw, volID, rootID, "step-0.cbz",
+			withAssetDigest(domain.DigestKindXXH364Partial, "partial-0", domain.DigestReasonScan, t0),
+			withAssetDigest(domain.DigestKindXXH3128Full, stableFullDigest, domain.DigestReasonDedupe, t0),
+			withAssetTimestamps(t0),
+		)
 		assetID = asset.ID
 		return nil
 	}); err != nil {
@@ -2205,10 +2124,10 @@ func TestCatalogueWriteRepository_ListAssetsByLibraryAndUpdateContentAndDeferred
 	t1 := t0.Add(time.Minute)
 
 	var (
-		libA, libB           domain.Library
-		rootA1, rootA2       domain.LibraryRoot
-		volA1, volA2, volB1  domain.Volume
-		assetA1, assetA2, b1 domain.MediaAsset
+		libA, libB          domain.Library
+		rootA1, rootA2      domain.LibraryRoot
+		volA1, volA2, volB1 domain.Volume
+		assetA1, assetA2    domain.MediaAsset
 	)
 	if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
 		libA, rootA1 = seedTestLibraryAndRoot(ctx, t, tx, "Lib A Multi", []byte("/srv/a1"))
@@ -2233,27 +2152,12 @@ func TestCatalogueWriteRepository_ListAssetsByLibraryAndUpdateContentAndDeferred
 			}
 		}
 
-		assetA1 = domain.MediaAsset{
-			VolumeID:      volA1.ID,
-			LibraryRootID: rootA1.ID,
-			RelPathBytes:  []byte("alpha.cbz"),
-			FileSize:      100,
-			FileMtime:     &t0,
-			Format:        domain.MediaFormatCBZ,
-			PageCount:     10,
-			Digests: []domain.AssetDigest{{
-				Kind:       domain.DigestKindXXH364Partial,
-				Value:      "hist-a1",
-				IsCurrent:  true,
-				Reason:     domain.DigestReasonScan,
-				RecordedAt: t0,
-			}},
-			CreatedAt: t0,
-			UpdatedAt: t0,
-		}
-		if err := cw.CreateAsset(ctx, &assetA1); err != nil {
-			return err
-		}
+		assetA1 = seedAsset(ctx, t, cw, volA1.ID, rootA1.ID, "alpha.cbz",
+			withAssetMtime(t0),
+			withAssetPageCount(10),
+			withAssetDigest(domain.DigestKindXXH364Partial, "hist-a1", domain.DigestReasonScan, t0),
+			withAssetTimestamps(t0),
+		)
 		if err := cw.RecordAssetDigest(ctx, &domain.AssetDigest{
 			AssetID:    assetA1.ID,
 			Kind:       domain.DigestKindXXH364Partial,
@@ -2264,45 +2168,20 @@ func TestCatalogueWriteRepository_ListAssetsByLibraryAndUpdateContentAndDeferred
 			return err
 		}
 
-		assetA2 = domain.MediaAsset{
-			VolumeID:      volA2.ID,
-			LibraryRootID: rootA2.ID,
-			RelPathBytes:  []byte("beta.cbz"),
-			FileSize:      200,
-			FileMtime:     &t0,
-			Format:        domain.MediaFormatCBZ,
-			PageCount:     20,
-			Digests: []domain.AssetDigest{{
-				Kind:       domain.DigestKindXXH364Partial,
-				Value:      "curr-a2",
-				IsCurrent:  true,
-				Reason:     domain.DigestReasonScan,
-				RecordedAt: t0,
-			}},
-			CreatedAt: t1,
-			UpdatedAt: t1,
-		}
-		if err := cw.CreateAsset(ctx, &assetA2); err != nil {
-			return err
-		}
+		assetA2 = seedAsset(ctx, t, cw, volA2.ID, rootA2.ID, "beta.cbz",
+			withAssetSize(200),
+			withAssetMtime(t0),
+			withAssetPageCount(20),
+			withAssetDigest(domain.DigestKindXXH364Partial, "curr-a2", domain.DigestReasonScan, t0),
+			withAssetTimestamps(t1),
+		)
 
-		b1 = domain.MediaAsset{
-			VolumeID:      volB1.ID,
-			LibraryRootID: rootB.ID,
-			RelPathBytes:  []byte("other.cbz"),
-			FileSize:      300,
-			Format:        domain.MediaFormatCBZ,
-			Digests: []domain.AssetDigest{{
-				Kind:       domain.DigestKindXXH364Partial,
-				Value:      "curr-b1",
-				IsCurrent:  true,
-				Reason:     domain.DigestReasonScan,
-				RecordedAt: t0,
-			}},
-			CreatedAt: t0,
-			UpdatedAt: t0,
-		}
-		return cw.CreateAsset(ctx, &b1)
+		seedAsset(ctx, t, cw, volB1.ID, rootB.ID, "other.cbz",
+			withAssetSize(300),
+			withAssetDigest(domain.DigestKindXXH364Partial, "curr-b1", domain.DigestReasonScan, t0),
+			withAssetTimestamps(t0),
+		)
+		return nil
 	}); err != nil {
 		t.Fatalf("seed failed: %v", err)
 	}
@@ -2382,18 +2261,10 @@ func TestCatalogueWriteRepository_ListAssetsByLibraryAndUpdateContentAndDeferred
 		if err := cw.CreateVolume(ctx, &volA3); err != nil {
 			return err
 		}
-		a3 := domain.MediaAsset{
-			VolumeID:      volA3.ID,
-			LibraryRootID: rootA1.ID,
-			RelPathBytes:  []byte("gamma.cbz"),
-			FileSize:      250,
-			Format:        domain.MediaFormatCBZ,
-			CreatedAt:     t1,
-			UpdatedAt:     t1,
-		}
-		if err := cw.CreateAsset(ctx, &a3); err != nil {
-			return err
-		}
+		a3 := seedAsset(ctx, t, cw, volA3.ID, rootA1.ID, "gamma.cbz",
+			withAssetSize(250),
+			withAssetTimestamps(t1),
+		)
 		assetA3ID = a3.ID
 		return nil
 	}); err != nil {
