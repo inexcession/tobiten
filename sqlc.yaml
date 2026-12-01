@@ -8,7 +8,7 @@ sql:
         package: "postgres"
         out: "internal/storage/postgres"
         sql_package: "pgx/v5"
-        emit_interface: true
+        emit_interface: false
         overrides:
           - db_type: "timestamptz"
             go_type:
