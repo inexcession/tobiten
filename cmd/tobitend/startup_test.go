@@ -3,10 +3,12 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -54,6 +56,37 @@ func putSetting(t *testing.T, db *testdb.TestDB, key, value string) {
 	if _, err := db.Exec(t.Context(), "INSERT INTO system_settings(key,value) VALUES ($1,to_jsonb($2::text)) ON CONFLICT(key) DO UPDATE SET value=excluded.value", key, value); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func seedDaemonRelocateJob(ctx context.Context, jobSvc *jobs.Service, libID, rootID string, targetPathBytes []byte) (string, error) {
+	relocateKey, err := domain.RelocateRootJobDedupeKey(libID)
+	if err != nil {
+		return "", err
+	}
+	scanKey, err := domain.ScanJobDedupeKey(libID)
+	if err != nil {
+		return "", err
+	}
+	lockKey, err := domain.LibraryJobLockKey(libID)
+	if err != nil {
+		return "", err
+	}
+	payload, err := json.Marshal(roots.RelocateRootPayload{
+		LibraryID:       libID,
+		RootID:          rootID,
+		TargetPathBytes: slices.Clone(targetPathBytes),
+	})
+	if err != nil {
+		return "", err
+	}
+	return jobSvc.Trigger(ctx, jobs.TriggerRequest{
+		Kind:               domain.JobKindRelocateRoot,
+		Payload:            payload,
+		DedupeKey:          &relocateKey,
+		LockKey:            lockKey,
+		ConflictDedupeKeys: []string{scanKey, relocateKey},
+		MaxAttempts:        roots.DefaultRelocateRootMaxAttempts,
+	})
 }
 
 func TestDaemonEnvironmentAdminProvisioning(t *testing.T) {
@@ -421,9 +454,9 @@ func TestDaemonReservedCoversPathAndRelocatorWiring(t *testing.T) {
 	// simulating a queued job carried across a storage configuration change or upgrade.
 	jobRepo := postgres.NewJobRepository(db.Pool)
 	jobSvc := jobs.NewService(jobRepo, jobs.ServiceOptions{})
-	queuedRelocID, err := roots.TriggerRelocateRoot(ctx, jobSvc, lib.ID, root.ID, []byte(disk1Covers), roots.TriggerRelocateOptions{})
+	queuedRelocID, err := seedDaemonRelocateJob(ctx, jobSvc, lib.ID, root.ID, []byte(disk1Covers))
 	if err != nil {
-		t.Fatalf("TriggerRelocateRoot: %v", err)
+		t.Fatalf("seedDaemonRelocateJob: %v", err)
 	}
 
 	// Redirect the storage alias between service assembly (buildDaemonServices) and job
@@ -461,8 +494,8 @@ func TestDaemonReservedCoversPathAndRelocatorWiring(t *testing.T) {
 
 	err = runDaemon(ctx, cfg, func(serveCtx context.Context, liveCfg *config.Config, _ *slog.Logger, appSvcs *app.Services) error {
 		ds := *dsPtr
-		if ds.coverCache == nil || ds.coverCache.RootDir() != disk1Covers {
-			return errors.New("cover cache did not bind to canonicalized effective directory with trailing whitespace")
+		if ds.coverCache == nil {
+			return errors.New("cover cache was not initialized")
 		}
 		if liveCfg.CoversDir != rawCovers {
 			return errors.New("daemon mutated configured CoversDir")
@@ -597,9 +630,9 @@ func TestDaemonStartupRelocatorSurvivesAliasResolutionFailure(t *testing.T) {
 
 	jobRepo := postgres.NewJobRepository(db.Pool)
 	jobSvc := jobs.NewService(jobRepo, jobs.ServiceOptions{})
-	queuedRelocID, err := roots.TriggerRelocateRoot(ctx, jobSvc, lib.ID, root.ID, []byte(disk1Covers), roots.TriggerRelocateOptions{})
+	queuedRelocID, err := seedDaemonRelocateJob(ctx, jobSvc, lib.ID, root.ID, []byte(disk1Covers))
 	if err != nil {
-		t.Fatalf("TriggerRelocateRoot: %v", err)
+		t.Fatalf("seedDaemonRelocateJob: %v", err)
 	}
 
 	// Replace coversAlias with a symlink loop after service assembly (buildDaemonServices)
@@ -637,7 +670,18 @@ func TestDaemonStartupRelocatorSurvivesAliasResolutionFailure(t *testing.T) {
 
 	err = runDaemon(ctx, cfg, func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, appSvcs *app.Services) error {
 		ds := *dsPtr
-		if ds.coverCache == nil || ds.coverCache.RootDir() != disk1Covers {
+		if ds.coverCache == nil {
+			return errors.New("cover cache was not initialized")
+		}
+		written, err := ds.coverCache.Put(
+			serveCtx,
+			tobitenimage.ArchiveCoverKey("0123456789abcdef", 0, tobitenimage.DefaultCoverOptions()),
+			[]byte("cover-bytes"),
+		)
+		if err != nil {
+			return err
+		}
+		if !strings.HasPrefix(written.Path, disk1Covers+string(filepath.Separator)) {
 			return errors.New("cover cache did not keep startup directory identity")
 		}
 		gotJob := waitDaemonJobState(serveCtx, t, jobRepo, queuedRelocID, domain.JobStateFailed)

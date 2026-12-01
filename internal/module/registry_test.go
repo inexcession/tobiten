@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io/fs"
 	"net/http"
+	"slices"
 	"testing"
 	"testing/fstest"
 
@@ -472,10 +473,10 @@ func TestRegistry_ImagePipelines(t *testing.T) {
 			t.Fatalf("Register(%q): %v", pl.Name(), err)
 		}
 	}
-	if !imgReg.SupportsDecode(tobitenimage.CodecJPEG) || !imgReg.SupportsDecode(tobitenimage.CodecPNG) || !imgReg.SupportsDecode(tobitenimage.CodecWebP) {
+	if !slices.Equal(imgReg.DecodeFormats(), []tobitenimage.Codec{tobitenimage.CodecJPEG, tobitenimage.CodecPNG, tobitenimage.CodecWebP}) {
 		t.Fatalf("unexpected DecodeFormats(): %v", imgReg.DecodeFormats())
 	}
-	if !imgReg.SupportsEncode(tobitenimage.CodecJPEG) {
+	if !slices.Equal(imgReg.EncodeFormats(), []tobitenimage.Codec{tobitenimage.CodecJPEG}) {
 		t.Fatalf("unexpected EncodeFormats(): %v", imgReg.EncodeFormats())
 	}
 

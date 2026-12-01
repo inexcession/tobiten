@@ -63,20 +63,6 @@ func CoverImageDigest(data []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// CoverImageDigestReader computes the canonical lowercase hex
-// IMAGE_XXH3_128_FULL digest by streaming image bytes from r (ADR-0015 §2).
-func CoverImageDigestReader(r io.Reader) (string, error) {
-	if r == nil {
-		return "", fmt.Errorf("%w: nil image reader", ErrCorrupt)
-	}
-	h := xxh3.New128()
-	if _, err := io.Copy(h, r); err != nil {
-		return "", fmt.Errorf("image: hash image bytes: %w", err)
-	}
-	sum := h.Sum128().Bytes()
-	return hex.EncodeToString(sum[:]), nil
-}
-
 // CoverSource identifies a source namespace and content digest in CoverCache.
 type CoverSource struct {
 	Kind   SourceKeyKind
@@ -325,20 +311,6 @@ func NewCoverCache(rootDir string) (*CoverCache, error) {
 		rootDir: cleaned,
 		ops:     defaultFSOps(),
 	}, nil
-}
-
-// RootDir returns the cleaned root directory path of the cover cache.
-func (c *CoverCache) RootDir() string {
-	return c.rootDir
-}
-
-// PathFor returns the deterministic two-level sharded file path for key under RootDir.
-func (c *CoverCache) PathFor(key CoverKey) (string, error) {
-	norm, err := key.Normalize()
-	if err != nil {
-		return "", err
-	}
-	return c.entryPath(norm), nil
 }
 
 func (c *CoverCache) entryPath(norm CoverKey) string {

@@ -611,9 +611,7 @@ func (s *ConfigService) RelocateRoot(
 			return err
 		}
 
-		reqJob, err := buildRelocateTriggerRequest(root.LibraryID, root.ID, canonTarget, TriggerRelocateOptions{
-			CreatedBy: createdBy,
-		})
+		reqJob, err := buildRelocateTriggerRequest(root.LibraryID, root.ID, canonTarget, createdBy)
 		if err != nil {
 			return err
 		}

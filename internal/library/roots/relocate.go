@@ -60,11 +60,6 @@ var (
 	ErrTargetIdentityChanged = errors.New("roots: relocation target identity changed before activation")
 )
 
-// JobTrigger enqueues durable background jobs (implemented by *jobs.Service).
-type JobTrigger interface {
-	Trigger(ctx context.Context, req jobs.TriggerRequest) (string, error)
-}
-
 // RelocateRootPayload is the JSON payload persisted on durable RELOCATE_ROOT jobs (ADR-0017, ADR-0019 §7).
 type RelocateRootPayload struct {
 	LibraryID       string `json:"library_id"`
@@ -81,38 +76,11 @@ type RelocateRootCheckpoint struct {
 	ActivatedPathBytes []byte `json:"activated_path_bytes,omitempty"`
 }
 
-// TriggerRelocateOptions configures a durable RELOCATE_ROOT job trigger.
-type TriggerRelocateOptions struct {
-	CreatedBy   *string
-	MaxAttempts int
-	RunAfter    time.Time
-}
-
-// TriggerRelocateRoot enqueues a durable RELOCATE_ROOT job for libraryID/rootID via trigger,
-// returning app.ErrConflict if an active SCAN or RELOCATE_ROOT job already reserves libraryID.
-func TriggerRelocateRoot(
-	ctx context.Context,
-	trigger JobTrigger,
-	libraryID string,
-	rootID string,
-	targetPathBytes []byte,
-	opts TriggerRelocateOptions,
-) (string, error) {
-	if trigger == nil {
-		return "", fmt.Errorf("%w: job trigger is unavailable", app.ErrServiceBusy)
-	}
-	req, err := buildRelocateTriggerRequest(libraryID, rootID, targetPathBytes, opts)
-	if err != nil {
-		return "", err
-	}
-	return trigger.Trigger(ctx, req)
-}
-
 func buildRelocateTriggerRequest(
 	libraryID string,
 	rootID string,
 	targetPathBytes []byte,
-	opts TriggerRelocateOptions,
+	createdBy *string,
 ) (jobs.TriggerRequest, error) {
 	if strings.TrimSpace(rootID) == "" {
 		return jobs.TriggerRequest{}, fmt.Errorf("%w: %w", app.ErrInvalidInput, domain.ErrEmptyLibraryRootID)
@@ -141,10 +109,6 @@ func buildRelocateTriggerRequest(
 	if err != nil {
 		return jobs.TriggerRequest{}, fmt.Errorf("marshaling relocate root payload: %w", err)
 	}
-	maxAttempts := opts.MaxAttempts
-	if maxAttempts == 0 {
-		maxAttempts = DefaultRelocateRootMaxAttempts
-	}
 
 	return jobs.TriggerRequest{
 		Kind:               domain.JobKindRelocateRoot,
@@ -152,9 +116,8 @@ func buildRelocateTriggerRequest(
 		DedupeKey:          &relocateKey,
 		LockKey:            lockKey,
 		ConflictDedupeKeys: []string{scanKey, relocateKey},
-		MaxAttempts:        maxAttempts,
-		CreatedBy:          opts.CreatedBy,
-		RunAfter:           opts.RunAfter,
+		MaxAttempts:        DefaultRelocateRootMaxAttempts,
+		CreatedBy:          createdBy,
 	}, nil
 }
 
@@ -183,7 +146,6 @@ func reconcileRelocateRootCheckpoint(job domain.Job) (domain.JobReconcileOutcome
 
 // RelocatorOptions configures read-only target verification and atomic activation for RELOCATE_ROOT.
 type RelocatorOptions struct {
-	Now             func() time.Time
 	Open            func(ctx context.Context, rawPath []byte) (scanner.ReadAtCloser, error)
 	Stat            func(rawPath []byte) (os.FileInfo, error)
 	Lstat           func(rawPath []byte) (os.FileInfo, error)
@@ -191,7 +153,6 @@ type RelocatorOptions struct {
 	OnBeforeVerify  func(ctx context.Context, job domain.Job) error
 	OnAfterVerify   func(ctx context.Context, job domain.Job) error
 	OnAfterActivate func(ctx context.Context, job domain.Job) error
-	OnRootsChanged  func()
 	ReservedPaths   [][]byte
 }
 
@@ -204,7 +165,6 @@ type statReadAtCloser interface {
 // an activation checkpoint (ADR-0017 §7, ADR-0019 §7).
 type Relocator struct {
 	tx              storage.Transactor
-	now             func() time.Time
 	open            func(ctx context.Context, rawPath []byte) (scanner.ReadAtCloser, error)
 	stat            func(rawPath []byte) (os.FileInfo, error)
 	lstat           func(rawPath []byte) (os.FileInfo, error)
@@ -221,10 +181,6 @@ type Relocator struct {
 func NewRelocator(tx storage.Transactor, opts RelocatorOptions) (*Relocator, error) {
 	if tx == nil {
 		return nil, errors.New("roots: transactor is required")
-	}
-	nowFn := opts.Now
-	if nowFn == nil {
-		nowFn = time.Now
 	}
 	openFn := opts.Open
 	if openFn == nil {
@@ -260,7 +216,6 @@ func NewRelocator(tx storage.Transactor, opts RelocatorOptions) (*Relocator, err
 
 	rel := &Relocator{
 		tx:              tx,
-		now:             nowFn,
 		open:            openFn,
 		stat:            statFn,
 		lstat:           lstatFn,
@@ -272,9 +227,6 @@ func NewRelocator(tx storage.Transactor, opts RelocatorOptions) (*Relocator, err
 	}
 	if len(reservedPaths) > 0 {
 		rel.reservedPaths.Store(&reservedPaths)
-	}
-	if opts.OnRootsChanged != nil {
-		rel.SetOnRootsChanged(opts.OnRootsChanged)
 	}
 	return rel, nil
 }
@@ -914,7 +866,7 @@ func (r *Relocator) commitRelocateActivation(
 	if err != nil {
 		return fmt.Errorf("marshaling relocate activation checkpoint: %w", err)
 	}
-	_, err = jobRepo.SaveCheckpoint(ctx, job.ID, job.Attempts, cpBytes, r.now().UTC())
+	_, err = jobRepo.SaveCheckpoint(ctx, job.ID, job.Attempts, cpBytes, time.Now().UTC())
 	return err
 }
 

@@ -473,9 +473,14 @@ func TestCoverCache_RekeyPreservesExistingDestinationRendition(t *testing.T) {
 	if _, err := cache.Put(ctx, blockedOldKey, blockedOldBytes); err != nil {
 		t.Fatalf("Put(blockedOld): %v", err)
 	}
-	blockedDestPath, err := cache.PathFor(tobitenimage.ArchiveCoverKey(blockedNewDigest, 0, opts400))
+	blockedDestKey := tobitenimage.ArchiveCoverKey(blockedNewDigest, 0, opts400)
+	blockedDestEntry, err := cache.Put(ctx, blockedDestKey, []byte("seed"))
 	if err != nil {
-		t.Fatalf("PathFor(blockedDest): %v", err)
+		t.Fatalf("Put(blockedDest): %v", err)
+	}
+	blockedDestPath := blockedDestEntry.Path
+	if err := os.Remove(blockedDestPath); err != nil {
+		t.Fatalf("Remove(blockedDestPath): %v", err)
 	}
 	if err := os.MkdirAll(blockedDestPath, 0o755); err != nil {
 		t.Fatalf("MkdirAll(blockedDestPath): %v", err)
@@ -610,9 +615,13 @@ func TestCoverCache_IgnoresAndRemovesLeftoverTempFiles(t *testing.T) {
 	}
 
 	key := tobitenimage.ArchiveCoverKey("5566778899aabbcc", 0, tobitenimage.DefaultCoverOptions())
-	finalPath, err := cache.PathFor(key)
+	seedEntry, err := cache.Put(ctx, key, []byte("seed"))
 	if err != nil {
-		t.Fatalf("PathFor: %v", err)
+		t.Fatalf("Put(seed): %v", err)
+	}
+	finalPath := seedEntry.Path
+	if err := os.Remove(finalPath); err != nil {
+		t.Fatalf("Remove(seed): %v", err)
 	}
 	shardDir := filepath.Dir(finalPath)
 	if err := os.MkdirAll(shardDir, 0o755); err != nil {
@@ -754,7 +763,7 @@ func TestCoverCache_HitAfterSourceFileMovedOrRenamed(t *testing.T) {
 		t.Fatalf("CoverImageDigest changed across move: %q -> %q", imgDigestBefore, imgDigestAfter)
 	}
 	if imgDigestAfter != tobitenimage.CoverImageDigest(pngBytes) {
-		t.Fatalf("CoverImageDigestReader = %q, want CoverImageDigest = %q", imgDigestAfter, tobitenimage.CoverImageDigest(pngBytes))
+		t.Fatalf("hashImageFile = %q, want CoverImageDigest = %q", imgDigestAfter, tobitenimage.CoverImageDigest(pngBytes))
 	}
 	if _, err := cache.Get(ctx, tobitenimage.CoverImageKey(imgDigestAfter, tobitenimage.DefaultCoverOptions())); err != nil {
 		t.Fatalf("Get after sidecar move: %v", err)
@@ -775,15 +784,15 @@ func TestCoverCache_ValidationAndErrors(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewCoverCache(trailingSpaceDir): %v", err)
 	}
-	if trailingCache.RootDir() != trailingSpaceDir {
-		t.Fatalf("RootDir() = %q, want %q", trailingCache.RootDir(), trailingSpaceDir)
-	}
 	written, err := trailingCache.Put(ctx, tobitenimage.ArchiveCoverKey("0123456789abcdef", 0, tobitenimage.DefaultCoverOptions()), []byte("cover-bytes"))
 	if err != nil {
 		t.Fatalf("Put(trailingSpaceDir): %v", err)
 	}
 	if !strings.HasPrefix(written.Path, trailingSpaceDir+string(filepath.Separator)) {
 		t.Fatalf("written path %q escaped %q", written.Path, trailingSpaceDir)
+	}
+	if gotRoot := filepath.Dir(filepath.Dir(filepath.Dir(written.Path))); gotRoot != trailingSpaceDir {
+		t.Fatalf("cache root dir = %q, want %q", gotRoot, trailingSpaceDir)
 	}
 	fileAsDir := filepath.Join(t.TempDir(), "not-a-dir")
 	if err := os.WriteFile(fileAsDir, []byte("x"), 0o600); err != nil {
@@ -810,8 +819,8 @@ func TestCoverCache_ValidationAndErrors(t *testing.T) {
 		{SourceKind: tobitenimage.SourceKeyArchiveXXH364Partial, Digest: "0123456789abcdef", PageIndex: 0, Rendition: tobitenimage.RenderOptions{MaxWidth: 400, OutputFormat: "bad-fmt"}},
 	}
 	for i, k := range invalidKeys {
-		if _, err := cache.PathFor(k); err == nil {
-			t.Errorf("invalid key %d (%+v) unexpectedly succeeded", i, k)
+		if _, err := cache.Get(ctx, k); err == nil {
+			t.Errorf("Get with invalid key %d (%+v) unexpectedly succeeded", i, k)
 		}
 		if _, err := cache.Put(ctx, k, []byte("x")); err == nil {
 			t.Errorf("Put with invalid key %d unexpectedly succeeded", i)
@@ -824,9 +833,6 @@ func TestCoverCache_ValidationAndErrors(t *testing.T) {
 	}
 	if _, err := cache.Rekey(ctx, tobitenimage.ArchiveSource("0123456789abcdef"), tobitenimage.CoverImageSource("0123456789abcdef")); !errors.Is(err, tobitenimage.ErrInvalidCacheKey) {
 		t.Errorf("cross-kind Rekey err = %v, want ErrInvalidCacheKey", err)
-	}
-	if _, err := tobitenimage.CoverImageDigestReader(nil); !errors.Is(err, tobitenimage.ErrCorrupt) {
-		t.Errorf("CoverImageDigestReader(nil) err = %v, want ErrCorrupt", err)
 	}
 
 	canceled, cancel := context.WithCancel(ctx)
@@ -1026,16 +1032,11 @@ func fingerprintFile(t *testing.T, path string) string {
 
 func hashImageFile(t *testing.T, path string) string {
 	t.Helper()
-	f, err := os.Open(path)
+	data, err := os.ReadFile(path)
 	if err != nil {
-		t.Fatalf("Open(%s): %v", path, err)
+		t.Fatalf("ReadFile(%s): %v", path, err)
 	}
-	defer f.Close()
-	d, err := tobitenimage.CoverImageDigestReader(f)
-	if err != nil {
-		t.Fatalf("CoverImageDigestReader(%s): %v", path, err)
-	}
-	return d
+	return tobitenimage.CoverImageDigest(data)
 }
 
 func makeTestPNGBytes(t *testing.T, w, h int, c color.RGBA) []byte {

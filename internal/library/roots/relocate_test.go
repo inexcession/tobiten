@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -88,6 +89,53 @@ func newRootsRunner(t *testing.T, jobRepo storage.JobRepository, rel *roots.Relo
 		t.Fatalf("runner.Recover: %v", err)
 	}
 	return runner
+}
+
+func seedRelocateJob(
+	ctx context.Context,
+	t *testing.T,
+	jobSvc *jobs.Service,
+	libraryID string,
+	rootID string,
+	targetPathBytes []byte,
+	maxAttempts int,
+) string {
+	t.Helper()
+	relocateKey, err := domain.RelocateRootJobDedupeKey(libraryID)
+	if err != nil {
+		t.Fatalf("RelocateRootJobDedupeKey: %v", err)
+	}
+	scanKey, err := domain.ScanJobDedupeKey(libraryID)
+	if err != nil {
+		t.Fatalf("ScanJobDedupeKey: %v", err)
+	}
+	lockKey, err := domain.LibraryJobLockKey(libraryID)
+	if err != nil {
+		t.Fatalf("LibraryJobLockKey: %v", err)
+	}
+	payload, err := json.Marshal(roots.RelocateRootPayload{
+		LibraryID:       libraryID,
+		RootID:          rootID,
+		TargetPathBytes: slices.Clone(targetPathBytes),
+	})
+	if err != nil {
+		t.Fatalf("Marshal(RelocateRootPayload): %v", err)
+	}
+	if maxAttempts == 0 {
+		maxAttempts = roots.DefaultRelocateRootMaxAttempts
+	}
+	jobID, err := jobSvc.Trigger(ctx, jobs.TriggerRequest{
+		Kind:               domain.JobKindRelocateRoot,
+		Payload:            payload,
+		DedupeKey:          &relocateKey,
+		LockKey:            lockKey,
+		ConflictDedupeKeys: []string{scanKey, relocateKey},
+		MaxAttempts:        maxAttempts,
+	})
+	if err != nil {
+		t.Fatalf("jobSvc.Trigger(RELOCATE_ROOT): %v", err)
+	}
+	return jobID
 }
 
 type seededRelocateFixture struct {
@@ -437,10 +485,12 @@ func TestRelocateRoot_VerificationAndOverlapFailures(t *testing.T) {
 	runAndExpectFail := func(t *testing.T, fix seededRelocateFixture, newRoot string, relOpts roots.RelocatorOptions, wantErr error) {
 		t.Helper()
 		jobRepo := postgres.NewJobRepository(db.Pool)
-		jobSvc := jobs.NewService(jobRepo, jobs.ServiceOptions{})
-		jobID, err := roots.TriggerRelocateRoot(ctx, jobSvc, fix.lib.ID, fix.root.ID, []byte(newRoot), roots.TriggerRelocateOptions{})
+		jobID, err := svc.RelocateRoot(ctx, admin, app.RelocateRootRequest{
+			RootID: fix.root.ID,
+			Path:   []byte(newRoot),
+		})
 		if err != nil {
-			t.Fatalf("TriggerRelocateRoot: %v", err)
+			t.Fatalf("RelocateRoot: %v", err)
 		}
 		rel, err := roots.NewRelocator(transactor, relOpts)
 		if err != nil {
@@ -678,10 +728,12 @@ func TestRelocateRoot_VerificationAndOverlapFailures(t *testing.T) {
 		missDst := filepath.Join(newRoot, "Reloc/v02-missing.cbz")
 
 		jobRepo := postgres.NewJobRepository(db.Pool)
-		jobSvc := jobs.NewService(jobRepo, jobs.ServiceOptions{})
-		jobID, err := roots.TriggerRelocateRoot(ctx, jobSvc, fix.lib.ID, fix.root.ID, []byte(newRoot), roots.TriggerRelocateOptions{})
+		jobID, err := svc.RelocateRoot(ctx, admin, app.RelocateRootRequest{
+			RootID: fix.root.ID,
+			Path:   []byte(newRoot),
+		})
 		if err != nil {
-			t.Fatalf("TriggerRelocateRoot: %v", err)
+			t.Fatalf("RelocateRoot: %v", err)
 		}
 		rel, err := roots.NewRelocator(transactor, roots.RelocatorOptions{
 			OnAfterVerify: func(_ context.Context, _ domain.Job) error {
@@ -1078,12 +1130,7 @@ func TestRelocateRoot_CommitAckAndInFlightOutcomeSettlement(t *testing.T) {
 		fix := seedRelocateFixture(ctx, t, db, transactor, svc, admin, domain.LibraryModeVirtual, oldRoot, "")
 		writeRelocateTestFile(t, filepath.Join(newRoot, "Reloc/v01.cbz"), fix.availData)
 
-		jobID, err := roots.TriggerRelocateRoot(ctx, jobSvc, fix.lib.ID, fix.root.ID, []byte(newRoot), roots.TriggerRelocateOptions{
-			MaxAttempts: 1,
-		})
-		if err != nil {
-			t.Fatalf("TriggerRelocateRoot: %v", err)
-		}
+		jobID := seedRelocateJob(ctx, t, jobSvc, fix.lib.ID, fix.root.ID, []byte(newRoot), 1)
 
 		faultTx := &lostCommitAckTransactor{inner: transactor}
 		faultTx.injectOnce.Store(true)
@@ -1125,12 +1172,7 @@ func TestRelocateRoot_CommitAckAndInFlightOutcomeSettlement(t *testing.T) {
 		fix := seedRelocateFixture(ctx, t, db, transactor, svc, admin, domain.LibraryModeVirtual, oldRoot, "")
 		writeRelocateTestFile(t, filepath.Join(newRoot, "Reloc/v01.cbz"), fix.availData)
 
-		jobID, err := roots.TriggerRelocateRoot(ctx, jobSvc, fix.lib.ID, fix.root.ID, []byte(newRoot), roots.TriggerRelocateOptions{
-			MaxAttempts: maxAttempts,
-		})
-		if err != nil {
-			t.Fatalf("TriggerRelocateRoot: %v", err)
-		}
+		jobID := seedRelocateJob(ctx, t, jobSvc, fix.lib.ID, fix.root.ID, []byte(newRoot), maxAttempts)
 
 		faultTx := &inFlightActivationTransactor{
 			inner:           transactor,
@@ -1434,10 +1476,12 @@ func TestRelocateRoot_VerificationAndRecheckDoNotBlockOtherLibraryConfig(t *test
 	writeRelocateTestFile(t, availNewA, fixA.availData)
 
 	jobRepo := postgres.NewJobRepository(db.Pool)
-	jobSvc := jobs.NewService(jobRepo, jobs.ServiceOptions{})
-	jobID, err := roots.TriggerRelocateRoot(ctx, jobSvc, fixA.lib.ID, fixA.root.ID, []byte(newA), roots.TriggerRelocateOptions{})
+	jobID, err := svc.RelocateRoot(ctx, admin, app.RelocateRootRequest{
+		RootID: fixA.root.ID,
+		Path:   []byte(newA),
+	})
 	if err != nil {
-		t.Fatalf("TriggerRelocateRoot: %v", err)
+		t.Fatalf("RelocateRoot: %v", err)
 	}
 
 	inOpenVerify := make(chan struct{})
@@ -1586,10 +1630,7 @@ func TestRelocateRoot_ReservedPathsRejectedDuringVerificationAndActivation(t *te
 			fix := seedRelocateFixture(ctx, t, db, transactor, svc, admin, domain.LibraryModeVirtual, oldRoot, "")
 			writeRelocateTestFile(t, filepath.Join(tc.target, "Reloc/v01.cbz"), fix.availData)
 
-			jobID, err := roots.TriggerRelocateRoot(ctx, jobSvc, fix.lib.ID, fix.root.ID, []byte(tc.target), roots.TriggerRelocateOptions{})
-			if err != nil {
-				t.Fatalf("TriggerRelocateRoot: %v", err)
-			}
+			jobID := seedRelocateJob(ctx, t, jobSvc, fix.lib.ID, fix.root.ID, []byte(tc.target), 0)
 			rel, err := roots.NewRelocator(transactor, roots.RelocatorOptions{
 				ReservedPaths: reserved,
 			})
@@ -1626,10 +1667,7 @@ func TestRelocateRoot_ReservedPathsRejectedDuringVerificationAndActivation(t *te
 			t.Fatalf("Symlink(okTarget): %v", err)
 		}
 
-		jobID, err := roots.TriggerRelocateRoot(ctx, jobSvc, fix.lib.ID, fix.root.ID, []byte(targetLink), roots.TriggerRelocateOptions{})
-		if err != nil {
-			t.Fatalf("TriggerRelocateRoot: %v", err)
-		}
+		jobID := seedRelocateJob(ctx, t, jobSvc, fix.lib.ID, fix.root.ID, []byte(targetLink), 0)
 		rel, err := roots.NewRelocator(transactor, roots.RelocatorOptions{
 			ReservedPaths: reserved,
 			OnAfterVerify: func(_ context.Context, _ domain.Job) error {
@@ -1669,9 +1707,12 @@ func TestRelocateRoot_ReservedPathsRejectedDuringVerificationAndActivation(t *te
 			}
 		}
 
-		jobID, err := roots.TriggerRelocateRoot(ctx, jobSvc, fix.lib.ID, fix.root.ID, []byte(newSibling), roots.TriggerRelocateOptions{})
+		jobID, err := svc.RelocateRoot(ctx, admin, app.RelocateRootRequest{
+			RootID: fix.root.ID,
+			Path:   []byte(newSibling),
+		})
 		if err != nil {
-			t.Fatalf("TriggerRelocateRoot: %v", err)
+			t.Fatalf("RelocateRoot: %v", err)
 		}
 		rel, err := roots.NewRelocator(transactor, roots.RelocatorOptions{
 			ReservedPaths: reserved,
@@ -1714,7 +1755,6 @@ func TestRelocateRoot_RejectsEscapingRelativeAssetPathWithoutCallingOpen(t *test
 	}
 
 	jobRepo := postgres.NewJobRepository(db.Pool)
-	jobSvc := jobs.NewService(jobRepo, jobs.ServiceOptions{})
 	sc, err := scanner.NewScanner(transactor, scanner.Options{})
 	if err != nil {
 		t.Fatalf("NewScanner: %v", err)
@@ -1763,9 +1803,12 @@ func TestRelocateRoot_RejectsEscapingRelativeAssetPathWithoutCallingOpen(t *test
 				t.Fatalf("corrupt media_assets.rel_path_bytes: %v", err)
 			}
 
-			jobID, err := roots.TriggerRelocateRoot(ctx, jobSvc, lib.ID, root.ID, []byte(newRoot), roots.TriggerRelocateOptions{})
+			jobID, err := svc.RelocateRoot(ctx, admin, app.RelocateRootRequest{
+				RootID: root.ID,
+				Path:   []byte(newRoot),
+			})
 			if err != nil {
-				t.Fatalf("TriggerRelocateRoot: %v", err)
+				t.Fatalf("RelocateRoot: %v", err)
 			}
 
 			var openCalls atomic.Int32
@@ -1853,10 +1896,7 @@ func TestRelocator_FailingLstatOnOtherLibraryAndNoFSHooksInsideConfigTx(t *testi
 		// Pre-queued lexically overlapping target fails permanently with ErrPathOverlap.
 		overlapTarget := filepath.Join(otherRoot, "sub")
 		writeRelocateTestFile(t, filepath.Join(overlapTarget, "Reloc/v01.cbz"), fix.availData)
-		badJobID, err := roots.TriggerRelocateRoot(ctx, jobSvc, fix.lib.ID, fix.root.ID, []byte(overlapTarget), roots.TriggerRelocateOptions{})
-		if err != nil {
-			t.Fatalf("TriggerRelocateRoot(overlap): %v", err)
-		}
+		badJobID := seedRelocateJob(ctx, t, jobSvc, fix.lib.ID, fix.root.ID, []byte(overlapTarget), 0)
 		if claimed, err := runner.ClaimAndRunNext(ctx, domain.JobKindRelocateRoot); err != nil || !claimed {
 			t.Fatalf("ClaimAndRunNext(overlap) = (%v, %v)", claimed, err)
 		}
@@ -1870,9 +1910,12 @@ func TestRelocator_FailingLstatOnOtherLibraryAndNoFSHooksInsideConfigTx(t *testi
 		assertRelocateFixturePreserved(ctx, t, db, fix, []byte(oldRoot))
 
 		// Non-overlapping target succeeds even while Lstat fails for otherRoot.
-		goodJobID, err := roots.TriggerRelocateRoot(ctx, jobSvc, fix.lib.ID, fix.root.ID, []byte(goodTarget), roots.TriggerRelocateOptions{})
+		goodJobID, err := svc.RelocateRoot(ctx, admin, app.RelocateRootRequest{
+			RootID: fix.root.ID,
+			Path:   []byte(goodTarget),
+		})
 		if err != nil {
-			t.Fatalf("TriggerRelocateRoot(good): %v", err)
+			t.Fatalf("RelocateRoot(good): %v", err)
 		}
 		if claimed, err := runner.ClaimAndRunNext(ctx, domain.JobKindRelocateRoot); err != nil || !claimed {
 			t.Fatalf("ClaimAndRunNext(good) = (%v, %v)", claimed, err)
@@ -1893,9 +1936,12 @@ func TestRelocator_FailingLstatOnOtherLibraryAndNoFSHooksInsideConfigTx(t *testi
 		fix := seedRelocateFixture(ctx, t, db, transactor, svc, admin, domain.LibraryModeVirtual, oldRoot, "")
 		writeRelocateTestFile(t, filepath.Join(newRoot, "Reloc/v01.cbz"), fix.availData)
 
-		jobID, err := roots.TriggerRelocateRoot(ctx, jobSvc, fix.lib.ID, fix.root.ID, []byte(newRoot), roots.TriggerRelocateOptions{})
+		jobID, err := svc.RelocateRoot(ctx, admin, app.RelocateRootRequest{
+			RootID: fix.root.ID,
+			Path:   []byte(newRoot),
+		})
 		if err != nil {
-			t.Fatalf("TriggerRelocateRoot: %v", err)
+			t.Fatalf("RelocateRoot: %v", err)
 		}
 
 		obsTx := &observedTransactor{inner: transactor}
@@ -1974,7 +2020,6 @@ func TestRelocator_ConcurrentReadableAliasBeforeActivationLock(t *testing.T) {
 		t.Fatalf("CanonicalPath: %v", err)
 	}
 	jobRepo := postgres.NewJobRepository(db.Pool)
-	jobSvc := jobs.NewService(jobRepo, jobs.ServiceOptions{})
 
 	t.Run("readable alias inserted after pre-lock recheck fails activation permanently", func(t *testing.T) {
 		caseDir := filepath.Join(canonBase, "act-alias-"+domain.MustNewID())
@@ -1987,9 +2032,12 @@ func TestRelocator_ConcurrentReadableAliasBeforeActivationLock(t *testing.T) {
 			t.Fatalf("Symlink(aliasSlot): %v", err)
 		}
 
-		jobID, err := roots.TriggerRelocateRoot(ctx, jobSvc, fix.lib.ID, fix.root.ID, []byte(newRoot), roots.TriggerRelocateOptions{})
+		jobID, err := svc.RelocateRoot(ctx, admin, app.RelocateRootRequest{
+			RootID: fix.root.ID,
+			Path:   []byte(newRoot),
+		})
 		if err != nil {
-			t.Fatalf("TriggerRelocateRoot: %v", err)
+			t.Fatalf("RelocateRoot: %v", err)
 		}
 
 		raceTx := &afterPreReadTransactor{
@@ -2059,9 +2107,12 @@ func TestRelocator_ConcurrentReadableAliasBeforeActivationLock(t *testing.T) {
 		fix := seedRelocateFixture(ctx, t, db, transactor, svc, admin, domain.LibraryModeVirtual, oldRoot, "")
 		writeRelocateTestFile(t, filepath.Join(newRoot, "Reloc/v01.cbz"), fix.availData)
 
-		jobID, err := roots.TriggerRelocateRoot(ctx, jobSvc, fix.lib.ID, fix.root.ID, []byte(newRoot), roots.TriggerRelocateOptions{})
+		jobID, err := svc.RelocateRoot(ctx, admin, app.RelocateRootRequest{
+			RootID: fix.root.ID,
+			Path:   []byte(newRoot),
+		})
 		if err != nil {
-			t.Fatalf("TriggerRelocateRoot: %v", err)
+			t.Fatalf("RelocateRoot: %v", err)
 		}
 
 		raceTx := &afterPreReadTransactor{

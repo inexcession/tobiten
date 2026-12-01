@@ -456,20 +456,27 @@ func TestRunDaemon_PollingWatcherRetriesAfterRelocationAndRunningScan(t *testing
 	dsPtr, _ := captureDaemonAssembly(t)
 	jobRepo := postgres.NewJobRepository(db.Pool)
 
-	err := runDaemon(ctx, hostedConfig(t, db.URL), func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, _ *app.Services) error {
+	err := runDaemon(ctx, hostedConfig(t, db.URL), func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, appSvcs *app.Services) error {
 		defer releaseRelocFn()
 		defer releaseHeldScanFn()
 
 		ds := *dsPtr
 		kindScan := domain.JobKindScan
+		admin := &domain.Principal{
+			User:        domain.User{Username: "sys"},
+			Permissions: []domain.Permission{domain.PermissionLibraryAdmin},
+		}
 
 		// Let the background watcher establish its initial baseline.
 		time.Sleep(50 * time.Millisecond)
 
 		// Phase 1: Active RELOCATE_ROOT rejects SCAN; watcher retains pending change and retries once relocation ends.
-		relocJobID, err := roots.TriggerRelocateRoot(serveCtx, ds.jobs, root.LibraryID, root.ID, []byte(relocTarget), roots.TriggerRelocateOptions{})
+		relocJobID, err := appSvcs.LibraryConfig.RelocateRoot(serveCtx, admin, app.RelocateRootRequest{
+			RootID: root.ID,
+			Path:   []byte(relocTarget),
+		})
 		if err != nil {
-			return fmt.Errorf("TriggerRelocateRoot: %w", err)
+			return fmt.Errorf("RelocateRoot: %w", err)
 		}
 		select {
 		case <-relocStarted:

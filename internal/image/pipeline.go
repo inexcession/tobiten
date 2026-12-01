@@ -12,7 +12,6 @@ import (
 	"fmt"
 	"io"
 	"math/bits"
-	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -367,36 +366,6 @@ func (r *Registry) collectFormats(get func(ImagePipeline) []Codec) []Codec {
 	return out
 }
 
-// SupportsDecode reports whether at least one registered pipeline advertises
-// decoding support for codec.
-func (r *Registry) SupportsDecode(codec Codec) bool {
-	target := NormalizeCodec(string(codec))
-	if target == "" {
-		return false
-	}
-	return slices.Contains(r.DecodeFormats(), target)
-}
-
-// SupportsEncode reports whether at least one registered pipeline advertises
-// encoding support for codec.
-func (r *Registry) SupportsEncode(codec Codec) bool {
-	target := NormalizeCodec(string(codec))
-	if target == "" {
-		return false
-	}
-	return slices.Contains(r.EncodeFormats(), target)
-}
-
-// SupportsPlaceholder reports whether at least one registered pipeline
-// advertises placeholder fallback support for codec.
-func (r *Registry) SupportsPlaceholder(codec Codec) bool {
-	target := NormalizeCodec(string(codec))
-	if target == "" {
-		return false
-	}
-	return slices.Contains(r.PlaceholderFormats(), target)
-}
-
 func pipelineSupports(codecs []Codec, target Codec) bool {
 	for _, c := range codecs {
 		if NormalizeCodec(string(c)) == target {
@@ -584,12 +553,6 @@ func readUpTo(r io.Reader, limit int) ([]byte, bool, error) {
 	return buf, false, nil
 }
 
-// SniffReader reads the minimum leading bytes needed to detect the image
-// codec and returns a replay io.Reader covering the full stream from byte 0.
-func SniffReader(r io.Reader) (Codec, io.Reader, error) {
-	return SniffReaderBounded(r, 0)
-}
-
 type replayReader struct {
 	codec Codec
 	buf   []byte
@@ -610,8 +573,9 @@ func (rr *replayReader) Read(p []byte) (int, error) {
 	return rr.rest.Read(p)
 }
 
-// SniffReaderBounded behaves like SniffReader while enforcing maxBytes (when
-// positive) as an upper bound on header bytes read during sniffing.
+// SniffReaderBounded reads the minimum leading bytes needed to detect the image
+// codec and returns a replay io.Reader covering the full stream from byte 0,
+// while enforcing maxBytes (when positive) as an upper bound on header bytes read.
 func SniffReaderBounded(r io.Reader, maxBytes int64) (Codec, io.Reader, error) {
 	if r == nil {
 		return "", nil, fmt.Errorf("%w: nil image reader", ErrCorrupt)

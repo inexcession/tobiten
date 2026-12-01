@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"math"
+	"slices"
 	"testing"
 
 	tobitenimage "github.com/inexcession/tobiten/internal/image"
@@ -111,14 +112,20 @@ func TestRegistry_RegisterValidationAndAdvertisement(t *testing.T) {
 		t.Fatalf("EncodeFormats() = %v, want %v", gotEnc, wantEnc)
 	}
 
-	if !reg.SupportsDecode("jpg") || !reg.SupportsDecode("PNG") || !reg.SupportsDecode("image/webp") {
-		t.Error("expected SupportsDecode to match normalized JPEG/PNG/WebP")
+	if sel, err := reg.Select("jpg", "jpeg"); err != nil || sel != p1 {
+		t.Errorf("Select(jpg, jpeg) = (%v, %v), want %v", sel, err, p1)
 	}
-	if reg.SupportsDecode(tobitenimage.CodecJXL) || reg.SupportsDecode(tobitenimage.CodecAVIF) {
-		t.Error("expected Tier 1 registry not to advertise JXL/AVIF decode")
+	if sel, err := reg.Select("PNG", "jpeg"); err != nil || sel != p1 {
+		t.Errorf("Select(PNG, jpeg) = (%v, %v), want %v", sel, err, p1)
 	}
-	if !reg.SupportsEncode("jpeg") || reg.SupportsEncode(tobitenimage.CodecWebP) {
-		t.Error("expected SupportsEncode to advertise JPEG only")
+	if sel, err := reg.Select("image/webp", "jpeg"); err != nil || sel != p1 {
+		t.Errorf("Select(image/webp, jpeg) = (%v, %v), want %v", sel, err, p1)
+	}
+	if _, err := reg.Select(tobitenimage.CodecJXL, tobitenimage.CodecJPEG); !errors.Is(err, tobitenimage.ErrUnsupportedFormat) {
+		t.Errorf("Select(jxl, jpeg) err = %v, want ErrUnsupportedFormat", err)
+	}
+	if _, err := reg.Select(tobitenimage.CodecJPEG, tobitenimage.CodecWebP); !errors.Is(err, tobitenimage.ErrUnsupportedEncodeFormat) {
+		t.Errorf("Select(jpeg, webp) err = %v, want ErrUnsupportedEncodeFormat", err)
 	}
 }
 
@@ -170,7 +177,7 @@ func TestRegistry_PriorityAndSelection(t *testing.T) {
 	if sel, err := reg.Select(tobitenimage.CodecJPEG, tobitenimage.CodecJPEG); err != nil || sel.Name() != "jpeg-only" {
 		t.Fatalf("Select(jpeg, jpeg) = (%v, %v), want jpeg-only", sel, err)
 	}
-	if !reg.SupportsPlaceholder(tobitenimage.CodecJXL) || !reg.SupportsPlaceholder(tobitenimage.CodecAVIF) || reg.SupportsPlaceholder(tobitenimage.CodecPNG) {
+	if !slices.Equal(reg.PlaceholderFormats(), []tobitenimage.Codec{tobitenimage.CodecJXL, tobitenimage.CodecAVIF}) {
 		t.Fatalf("unexpected PlaceholderFormats(): %v", reg.PlaceholderFormats())
 	}
 
@@ -252,7 +259,7 @@ func TestRegistry_RenderCoverRouting(t *testing.T) {
 		t.Fatalf("unexpected jxl result: %+v (seenCodec=%q)", res, seenCodec)
 	}
 	if !bytes.Equal(seenBytes, jxlInput) {
-		t.Fatal("SniffReader replay modified input bytes")
+		t.Fatal("SniffReaderBounded replay modified input bytes")
 	}
 
 	avifInput := []byte("\x00\x00\x00\x10ftypavif\x00\x00\x00\x00")
@@ -366,12 +373,12 @@ func TestSniffHeaderAndReader(t *testing.T) {
 			if got := tobitenimage.SniffHeader(tc.data); got != tc.want {
 				t.Errorf("SniffHeader = %q, want %q", got, tc.want)
 			}
-			got, replay, err := tobitenimage.SniffReader(bytes.NewReader(tc.data))
+			got, replay, err := tobitenimage.SniffReaderBounded(bytes.NewReader(tc.data), 0)
 			if err != nil {
-				t.Fatalf("SniffReader err = %v", err)
+				t.Fatalf("SniffReaderBounded err = %v", err)
 			}
 			if got != tc.want {
-				t.Errorf("SniffReader codec = %q, want %q", got, tc.want)
+				t.Errorf("SniffReaderBounded codec = %q, want %q", got, tc.want)
 			}
 			all, err := io.ReadAll(replay)
 			if err != nil {

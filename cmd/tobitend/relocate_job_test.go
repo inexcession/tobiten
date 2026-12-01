@@ -822,9 +822,9 @@ func TestRunDaemonRelocateRoot_HTTPAuthVisibilityAndConflict(t *testing.T) {
 		waitDaemonJobState(serveCtx, t, jobRepo, scanBResp.JobID, domain.JobStateSucceeded)
 
 		// 7. Creatorless RELOCATE_ROOT (created_by = NULL) is visible only to jobs:read_all (ADR-0017 §2).
-		autoRelocID, err := roots.TriggerRelocateRoot(serveCtx, ds.jobs, libB.ID, rootBRec.ID, []byte(newRootB), roots.TriggerRelocateOptions{})
+		autoRelocID, err := seedDaemonRelocateJob(serveCtx, ds.jobs, libB.ID, rootBRec.ID, []byte(newRootB))
 		if err != nil {
-			return fmt.Errorf("TriggerRelocateRoot(creatorless): %w", err)
+			return fmt.Errorf("seedDaemonRelocateJob(creatorless): %w", err)
 		}
 		waitDaemonJobState(serveCtx, t, jobRepo, autoRelocID, domain.JobStateSucceeded)
 

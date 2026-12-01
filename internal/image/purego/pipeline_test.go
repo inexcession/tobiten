@@ -322,14 +322,8 @@ func TestRegistryAdvertisesPureGoFormats(t *testing.T) {
 	if len(gotEnc) != 1 || gotEnc[0] != tobitenimage.CodecJPEG {
 		t.Fatalf("EncodeFormats() = %v, want [jpeg]", gotEnc)
 	}
-	if !reg.SupportsDecode(tobitenimage.CodecJPEG) || !reg.SupportsDecode(tobitenimage.CodecPNG) || !reg.SupportsDecode(tobitenimage.CodecWebP) {
-		t.Fatal("expected JPEG, PNG, and WebP decode support to be advertised")
-	}
-	if reg.SupportsDecode(tobitenimage.CodecJXL) || reg.SupportsDecode(tobitenimage.CodecAVIF) {
-		t.Fatal("Tier 1 must not advertise JXL or AVIF decode support")
-	}
-	if !reg.SupportsEncode(tobitenimage.CodecJPEG) {
-		t.Fatal("expected JPEG encode support to be advertised")
+	if _, err := reg.Select(tobitenimage.CodecJPEG, tobitenimage.CodecWebP); !errors.Is(err, tobitenimage.ErrUnsupportedEncodeFormat) {
+		t.Fatalf("Select(jpeg, webp) err = %v, want ErrUnsupportedEncodeFormat", err)
 	}
 }
 

@@ -42,11 +42,14 @@ func TestRunDaemon_OwnsCoverPoolWithConfiguredWaitTimeout(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewCoverCache seed: %v", err)
 	}
-	samplePath, err := seedCache.PathFor(tobitenimage.ArchiveCoverKey("5566778899aabbcc", 0, tobitenimage.DefaultCoverOptions()))
+	seedEntry, err := seedCache.Put(context.Background(), tobitenimage.ArchiveCoverKey("5566778899aabbcc", 0, tobitenimage.DefaultCoverOptions()), []byte("seed"))
 	if err != nil {
-		t.Fatalf("PathFor seed: %v", err)
+		t.Fatalf("Put seed: %v", err)
 	}
-	shardDir := filepath.Dir(samplePath)
+	if err := os.Remove(seedEntry.Path); err != nil {
+		t.Fatalf("Remove seed: %v", err)
+	}
+	shardDir := filepath.Dir(seedEntry.Path)
 	if err := os.MkdirAll(shardDir, 0o755); err != nil {
 		t.Fatalf("mkdir leaf shard: %v", err)
 	}
