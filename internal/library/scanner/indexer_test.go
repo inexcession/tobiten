@@ -63,6 +63,39 @@ func setupIndexerTestDB(t *testing.T) (*testdb.TestDB, *postgres.Transactor) {
 	return db, postgres.NewTransactor(db.Pool)
 }
 
+func seedLibrary(
+	t *testing.T,
+	transactor storage.Transactor,
+	name string,
+	chain []domain.ResolverName,
+	rootBytes ...[]byte,
+) (domain.Library, []domain.LibraryRoot) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	var (
+		lib   domain.Library
+		roots []domain.LibraryRoot
+	)
+	if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
+		lib, roots = seedLibraryAndRoots(ctx, t, tx, name, chain, rootBytes...)
+		return nil
+	}); err != nil {
+		t.Fatalf("seedLibrary(%q): %v", name, err)
+	}
+	return lib, roots
+}
+
+func mustScanner(t *testing.T, tx storage.Transactor, opts scanner.Options) *scanner.Scanner {
+	t.Helper()
+	sc, err := scanner.NewScanner(tx, opts)
+	if err != nil {
+		t.Fatalf("NewScanner: %v", err)
+	}
+	return sc
+}
+
 func seedLibraryAndRoots(
 	ctx context.Context,
 	t *testing.T,
@@ -116,18 +149,8 @@ func TestIndexer_SingleCallCommitsCatalogueAndOutboxEvent(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	var (
-		lib  domain.Library
-		root domain.LibraryRoot
-	)
-	if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-		var roots []domain.LibraryRoot
-		lib, roots = seedLibraryAndRoots(ctx, t, tx, "Manga", nil, []byte("/srv/manga"))
-		root = roots[0]
-		return nil
-	}); err != nil {
-		t.Fatalf("seed failed: %v", err)
-	}
+	lib, roots := seedLibrary(t, transactor, "Manga", nil, []byte("/srv/manga"))
+	root := roots[0]
 
 	fixedNow := time.Date(2026, 11, 21, 12, 0, 0, 0, time.UTC)
 	mtime := fixedNow.Add(-1 * time.Hour)
@@ -305,21 +328,9 @@ func TestIndexer_StandaloneAndSeriesReuseAndDistinctRuns(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	var (
-		lib1  domain.Library
-		lib2  domain.Library
-		roots []domain.LibraryRoot
-		root2 domain.LibraryRoot
-	)
-	if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-		lib1, roots = seedLibraryAndRoots(ctx, t, tx, "Lib 1", nil, []byte("/srv/lib1-a"), []byte("/srv/lib1-b"))
-		var r2 []domain.LibraryRoot
-		lib2, r2 = seedLibraryAndRoots(ctx, t, tx, "Lib 2", nil, []byte("/srv/lib2"))
-		root2 = r2[0]
-		return nil
-	}); err != nil {
-		t.Fatalf("seed failed: %v", err)
-	}
+	lib1, roots := seedLibrary(t, transactor, "Lib 1", nil, []byte("/srv/lib1-a"), []byte("/srv/lib1-b"))
+	lib2, r2 := seedLibrary(t, transactor, "Lib 2", nil, []byte("/srv/lib2"))
+	root2 := r2[0]
 
 	idx, err := scanner.NewIndexer(transactor, scanner.IndexerOptions{})
 	if err != nil {
@@ -444,16 +455,7 @@ func TestIndexer_VariantGroupingAndNonGroupingRules(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	var (
-		lib   domain.Library
-		roots []domain.LibraryRoot
-	)
-	if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-		lib, roots = seedLibraryAndRoots(ctx, t, tx, "Variants", nil, []byte("/srv/v-a"), []byte("/srv/v-b"))
-		return nil
-	}); err != nil {
-		t.Fatalf("seed failed: %v", err)
-	}
+	lib, roots := seedLibrary(t, transactor, "Variants", nil, []byte("/srv/v-a"), []byte("/srv/v-b"))
 
 	idx, err := scanner.NewIndexer(transactor, scanner.IndexerOptions{})
 	if err != nil {
@@ -663,26 +665,16 @@ func TestIndexer_MetadataFirstVsFolderFirstChains(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	var (
-		metaLib, folderLib   domain.Library
-		metaRoot, folderRoot domain.LibraryRoot
+	metaLib, r1 := seedLibrary(t, transactor, "MetaFirst",
+		[]domain.ResolverName{domain.ResolverMetadata, domain.ResolverFolder, domain.ResolverFilename},
+		[]byte("/srv/meta-first"),
 	)
-	if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-		var r1, r2 []domain.LibraryRoot
-		metaLib, r1 = seedLibraryAndRoots(ctx, t, tx, "MetaFirst",
-			[]domain.ResolverName{domain.ResolverMetadata, domain.ResolverFolder, domain.ResolverFilename},
-			[]byte("/srv/meta-first"),
-		)
-		folderLib, r2 = seedLibraryAndRoots(ctx, t, tx, "FolderFirst",
-			[]domain.ResolverName{domain.ResolverFolder, domain.ResolverMetadata, domain.ResolverFilename},
-			[]byte("/srv/folder-first"),
-		)
-		metaRoot = r1[0]
-		folderRoot = r2[0]
-		return nil
-	}); err != nil {
-		t.Fatalf("seed failed: %v", err)
-	}
+	folderLib, r2 := seedLibrary(t, transactor, "FolderFirst",
+		[]domain.ResolverName{domain.ResolverFolder, domain.ResolverMetadata, domain.ResolverFilename},
+		[]byte("/srv/folder-first"),
+	)
+	metaRoot := r1[0]
+	folderRoot := r2[0]
 
 	idx, err := scanner.NewIndexer(transactor, scanner.IndexerOptions{})
 	if err != nil {
@@ -1122,21 +1114,10 @@ func TestIndexer_InvalidUTF8PathStoresDiagnosticAndEmitsAdminEvent(t *testing.T)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	var (
-		lib  domain.Library
-		root domain.LibraryRoot
-	)
-	if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-		var roots []domain.LibraryRoot
-		lib, roots = seedLibraryAndRoots(ctx, t, tx, "RawBytes Lib",
-			[]domain.ResolverName{domain.ResolverFolder, domain.ResolverFilename},
-			[]byte("/srv/raw"),
-		)
-		root = roots[0]
-		return nil
-	}); err != nil {
-		t.Fatalf("seed failed: %v", err)
-	}
+	lib, roots := seedLibrary(t, transactor, "RawBytes Lib",
+		[]domain.ResolverName{domain.ResolverFolder, domain.ResolverFilename},
+		[]byte("/srv/raw"))
+	root := roots[0]
 
 	fixedNow := time.Date(2026, 11, 21, 13, 0, 0, 0, time.UTC)
 	idx, err := scanner.NewIndexer(transactor, scanner.IndexerOptions{
@@ -1215,18 +1196,8 @@ func TestIndexer_FailureInAnyStepRollsBackRowsAndEvents(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	var (
-		lib  domain.Library
-		root domain.LibraryRoot
-	)
-	if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-		var roots []domain.LibraryRoot
-		lib, roots = seedLibraryAndRoots(ctx, t, tx, "Rollback Lib", nil, []byte("/srv/rb"))
-		root = roots[0]
-		return nil
-	}); err != nil {
-		t.Fatalf("seed failed: %v", err)
-	}
+	lib, roots := seedLibrary(t, transactor, "Rollback Lib", nil, []byte("/srv/rb"))
+	root := roots[0]
 
 	assertZeroCatalogueRows := func(t *testing.T) {
 		t.Helper()
@@ -1889,18 +1860,8 @@ func TestIndexer_LongPoorlyCompressibleSeriesKeyAndHashCollisionIsolation(t *tes
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	var (
-		lib  domain.Library
-		root domain.LibraryRoot
-	)
-	if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-		var roots []domain.LibraryRoot
-		lib, roots = seedLibraryAndRoots(ctx, t, tx, "Long Key Lib", nil, []byte("/srv/long"))
-		root = roots[0]
-		return nil
-	}); err != nil {
-		t.Fatalf("seed failed: %v", err)
-	}
+	lib, roots := seedLibrary(t, transactor, "Long Key Lib", nil, []byte("/srv/long"))
+	root := roots[0]
 
 	idx, err := scanner.NewIndexer(transactor, scanner.IndexerOptions{})
 	if err != nil {
@@ -2042,18 +2003,8 @@ func TestIndexer_ConcurrentNewNumberInExistingSeriesAttachesToOneVolume(t *testi
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
-	var (
-		lib  domain.Library
-		root domain.LibraryRoot
-	)
-	if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-		var roots []domain.LibraryRoot
-		lib, roots = seedLibraryAndRoots(ctx, t, tx, "Variant Race Lib", nil, []byte("/srv/variant-race"))
-		root = roots[0]
-		return nil
-	}); err != nil {
-		t.Fatalf("seed failed: %v", err)
-	}
+	lib, roots := seedLibrary(t, transactor, "Variant Race Lib", nil, []byte("/srv/variant-race"))
+	root := roots[0]
 
 	idx, err := scanner.NewIndexer(transactor, scanner.IndexerOptions{})
 	if err != nil {
@@ -2300,18 +2251,8 @@ func TestIndexer_ConcurrentExistingVolumesSeriesMetadataRefreshNoDeadlock(t *tes
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
-	var (
-		lib  domain.Library
-		root domain.LibraryRoot
-	)
-	if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-		var roots []domain.LibraryRoot
-		lib, roots = seedLibraryAndRoots(ctx, t, tx, "Metadata Lock Cycle Lib", nil, []byte("/srv/lock-cycle"))
-		root = roots[0]
-		return nil
-	}); err != nil {
-		t.Fatalf("seed failed: %v", err)
-	}
+	lib, roots := seedLibrary(t, transactor, "Metadata Lock Cycle Lib", nil, []byte("/srv/lock-cycle"))
+	root := roots[0]
 
 	baseIdx, err := scanner.NewIndexer(transactor, scanner.IndexerOptions{})
 	if err != nil {

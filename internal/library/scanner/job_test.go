@@ -36,10 +36,7 @@ func TestScanModuleMetadataAndTriggerDedupe(t *testing.T) {
 	if _, err := scanner.NewModule(nil, scanner.ModuleOptions{}); err == nil {
 		t.Fatal("NewModule(nil) expected error")
 	}
-	sc, err := scanner.NewScanner(transactor, scanner.Options{})
-	if err != nil {
-		t.Fatalf("NewScanner: %v", err)
-	}
+	sc := mustScanner(t, transactor, scanner.Options{})
 	if _, err := scanner.NewModule(sc, scanner.ModuleOptions{Workers: -1}); !errors.Is(err, scanner.ErrInvalidWorkerCount) {
 		t.Fatalf("NewModule(Workers=-1) err = %v, want ErrInvalidWorkerCount", err)
 	}
@@ -123,21 +120,10 @@ func TestScanModuleRunner_CatalogueProgressMissingAndPermanentFailures(t *testin
 	writeDiskFile(t, file1, cbz1)
 	writeDiskFile(t, file2, cbz2)
 
-	var lib domain.Library
-	var root domain.LibraryRoot
-	if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-		var roots []domain.LibraryRoot
-		lib, roots = seedLibraryAndRoots(ctx, t, tx, "Runner Scan Lib", nil, []byte(rootDir))
-		root = roots[0]
-		return nil
-	}); err != nil {
-		t.Fatalf("seedLibraryAndRoots: %v", err)
-	}
+	lib, roots := seedLibrary(t, transactor, "Runner Scan Lib", nil, []byte(rootDir))
+	root := roots[0]
 
-	sc, err := scanner.NewScanner(transactor, scanner.Options{})
-	if err != nil {
-		t.Fatalf("NewScanner: %v", err)
-	}
+	sc := mustScanner(t, transactor, scanner.Options{})
 	mod, err := scanner.NewModule(sc, scanner.ModuleOptions{Workers: 2})
 	if err != nil {
 		t.Fatalf("NewModule: %v", err)
@@ -303,21 +289,13 @@ func TestScanModuleRunner_IncompleteWalkRetriesAndOfflineStops(t *testing.T) {
 			zipEntry{name: "001.jpg", data: []byte("page-2"), method: zip.Store},
 		))
 
-		var lib domain.Library
-		var root domain.LibraryRoot
-		if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-			var roots []domain.LibraryRoot
-			lib, roots = seedLibraryAndRoots(ctx, t, tx, "Incomplete Walk Lib", nil, []byte(rootDir))
-			root = roots[0]
-			return nil
-		}); err != nil {
-			t.Fatalf("seedLibraryAndRoots: %v", err)
-		}
+		lib, roots := seedLibrary(t, transactor, "Incomplete Walk Lib", nil, []byte(rootDir))
+		root := roots[0]
 
 		var blockRoot atomic.Bool
 		blockRoot.Store(true)
 		var rootReads atomic.Int32
-		sc, err := scanner.NewScanner(transactor, scanner.Options{
+		sc := mustScanner(t, transactor, scanner.Options{
 			ReadDir: func(rawDir []byte) ([]os.DirEntry, error) {
 				if blockRoot.Load() && string(rawDir) == rootDir && rootReads.Add(1) >= 2 {
 					return nil, os.ErrPermission
@@ -325,9 +303,6 @@ func TestScanModuleRunner_IncompleteWalkRetriesAndOfflineStops(t *testing.T) {
 				return os.ReadDir(string(rawDir))
 			},
 		})
-		if err != nil {
-			t.Fatalf("NewScanner: %v", err)
-		}
 		mod, err := scanner.NewModule(sc, scanner.ModuleOptions{Workers: 2})
 		if err != nil {
 			t.Fatalf("NewModule: %v", err)
@@ -410,21 +385,13 @@ func TestScanModuleRunner_IncompleteWalkRetriesAndOfflineStops(t *testing.T) {
 			zipEntry{name: "001.jpg", data: []byte("page-1"), method: zip.Store},
 		))
 
-		var lib domain.Library
-		var root domain.LibraryRoot
-		if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-			var roots []domain.LibraryRoot
-			lib, roots = seedLibraryAndRoots(ctx, t, tx, "Cancelled Walk Retry Lib", nil, []byte(rootDir))
-			root = roots[0]
-			return nil
-		}); err != nil {
-			t.Fatalf("seedLibraryAndRoots: %v", err)
-		}
+		lib, roots := seedLibrary(t, transactor, "Cancelled Walk Retry Lib", nil, []byte(rootDir))
+		root := roots[0]
 
 		attemptCtx, cancelAttempt := context.WithCancel(ctx)
 		var cancelOnce atomic.Bool
 		cancelOnce.Store(true)
-		sc, err := scanner.NewScanner(transactor, scanner.Options{
+		sc := mustScanner(t, transactor, scanner.Options{
 			Open: func(openCtx context.Context, rawPath []byte) (scanner.ReadAtCloser, error) {
 				if cancelOnce.CompareAndSwap(true, false) {
 					cancelAttempt()
@@ -433,9 +400,6 @@ func TestScanModuleRunner_IncompleteWalkRetriesAndOfflineStops(t *testing.T) {
 				return os.Open(string(rawPath))
 			},
 		})
-		if err != nil {
-			t.Fatalf("NewScanner: %v", err)
-		}
 		mod, err := scanner.NewModule(sc, scanner.ModuleOptions{Workers: 1})
 		if err != nil {
 			t.Fatalf("NewModule: %v", err)
@@ -504,18 +468,9 @@ func TestScanModuleRunner_IncompleteWalkRetriesAndOfflineStops(t *testing.T) {
 		defer cancel()
 
 		missingRoot := filepath.Join(t.TempDir(), "unmounted-share")
-		var lib domain.Library
-		if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-			lib, _ = seedLibraryAndRoots(ctx, t, tx, "Offline Stop Lib", nil, []byte(missingRoot))
-			return nil
-		}); err != nil {
-			t.Fatalf("seedLibraryAndRoots: %v", err)
-		}
+		lib, _ := seedLibrary(t, transactor, "Offline Stop Lib", nil, []byte(missingRoot))
 
-		sc, err := scanner.NewScanner(transactor, scanner.Options{})
-		if err != nil {
-			t.Fatalf("NewScanner: %v", err)
-		}
+		sc := mustScanner(t, transactor, scanner.Options{})
 		mod, err := scanner.NewModule(sc, scanner.ModuleOptions{Workers: 1})
 		if err != nil {
 			t.Fatalf("NewModule: %v", err)
@@ -577,20 +532,12 @@ func TestScanModuleRunner_UnreadableSubtreeIndexesSiblingsProtectsAssetsAndSucce
 	writeDiskFile(t, filepath.Join(blockedDir, "v01.cbz"), blockedCBZ)
 	writeDiskFile(t, filepath.Join(rootDir, "Healthy/v02.cbz"), healthy1CBZ)
 
-	var lib domain.Library
-	var root domain.LibraryRoot
-	if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-		var roots []domain.LibraryRoot
-		lib, roots = seedLibraryAndRoots(ctx, t, tx, "Scoped Subdir Job Lib", nil, []byte(rootDir))
-		root = roots[0]
-		return nil
-	}); err != nil {
-		t.Fatalf("seedLibraryAndRoots: %v", err)
-	}
+	lib, roots := seedLibrary(t, transactor, "Scoped Subdir Job Lib", nil, []byte(rootDir))
+	root := roots[0]
 
 	var blockSubdir atomic.Bool
 	logHandler := &scanLogHandler{}
-	sc, err := scanner.NewScanner(transactor, scanner.Options{
+	sc := mustScanner(t, transactor, scanner.Options{
 		Logger: slog.New(logHandler),
 		ReadDir: func(rawDir []byte) ([]os.DirEntry, error) {
 			if blockSubdir.Load() && string(rawDir) == blockedDir {
@@ -599,9 +546,6 @@ func TestScanModuleRunner_UnreadableSubtreeIndexesSiblingsProtectsAssetsAndSucce
 			return os.ReadDir(string(rawDir))
 		},
 	})
-	if err != nil {
-		t.Fatalf("NewScanner: %v", err)
-	}
 	mod, err := scanner.NewModule(sc, scanner.ModuleOptions{Workers: 2})
 	if err != nil {
 		t.Fatalf("NewModule: %v", err)
@@ -724,24 +668,14 @@ func TestScanModuleRunner_UnreadableSubtreeWithZeroConfirmedAssetsInRootIndexesS
 	writeDiskFile(t, filepath.Join(root2Dir, "Healthy/stay.cbz"), makeBook("R2Stay", "1", "r2-stay"))
 	writeDiskFile(t, deletedR2Path, makeBook("R2Deleted", "1", "r2-deleted"))
 
-	var (
-		lib    domain.Library
-		r1, r2 domain.LibraryRoot
-	)
-	if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-		var roots []domain.LibraryRoot
-		lib, roots = seedLibraryAndRoots(ctx, t, tx, "Combined ZeroConfirm Subtree Lib", nil, []byte(root1Dir), []byte(root2Dir))
-		r1, r2 = roots[0], roots[1]
-		return nil
-	}); err != nil {
-		t.Fatalf("seedLibraryAndRoots: %v", err)
-	}
+	lib, roots := seedLibrary(t, transactor, "Combined ZeroConfirm Subtree Lib", nil, []byte(root1Dir), []byte(root2Dir))
+	r1, r2 := roots[0], roots[1]
 
 	var blockSubdir atomic.Bool
 	var staleReCheck atomic.Bool
 	var r2Reads atomic.Int32
 	logHandler := &scanLogHandler{}
-	sc, err := scanner.NewScanner(transactor, scanner.Options{
+	sc := mustScanner(t, transactor, scanner.Options{
 		Logger: slog.New(logHandler),
 		ReadDir: func(rawDir []byte) ([]os.DirEntry, error) {
 			if blockSubdir.Load() && string(rawDir) == blockedDir {
@@ -753,9 +687,6 @@ func TestScanModuleRunner_UnreadableSubtreeWithZeroConfirmedAssetsInRootIndexesS
 			return os.ReadDir(string(rawDir))
 		},
 	})
-	if err != nil {
-		t.Fatalf("NewScanner: %v", err)
-	}
 	mod, err := scanner.NewModule(sc, scanner.ModuleOptions{Workers: 2})
 	if err != nil {
 		t.Fatalf("NewModule: %v", err)
@@ -912,20 +843,12 @@ func TestScanModuleRunner_NonLibraryNotFoundRetries(t *testing.T) {
 		zipEntry{name: "001.jpg", data: []byte("vanish-2"), method: zip.Store},
 	))
 
-	var lib domain.Library
-	var root domain.LibraryRoot
-	if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-		var roots []domain.LibraryRoot
-		lib, roots = seedLibraryAndRoots(ctx, t, tx, "Non-Library ErrNotFound Retry Lib", nil, []byte(rootDir))
-		root = roots[0]
-		return nil
-	}); err != nil {
-		t.Fatalf("seedLibraryAndRoots: %v", err)
-	}
+	lib, roots := seedLibrary(t, transactor, "Non-Library ErrNotFound Retry Lib", nil, []byte(rootDir))
+	root := roots[0]
 
 	var vanishAssetID atomic.Value
 	var simulateConcurrentDelete atomic.Bool
-	sc, err := scanner.NewScanner(transactor, scanner.Options{
+	sc := mustScanner(t, transactor, scanner.Options{
 		Open: func(openCtx context.Context, rawPath []byte) (scanner.ReadAtCloser, error) {
 			if string(rawPath) == keepFile && simulateConcurrentDelete.CompareAndSwap(true, false) {
 				id, _ := vanishAssetID.Load().(string)
@@ -936,9 +859,6 @@ func TestScanModuleRunner_NonLibraryNotFoundRetries(t *testing.T) {
 			return os.Open(string(rawPath))
 		},
 	})
-	if err != nil {
-		t.Fatalf("NewScanner: %v", err)
-	}
 	mod, err := scanner.NewModule(sc, scanner.ModuleOptions{Workers: 1})
 	if err != nil {
 		t.Fatalf("NewModule: %v", err)
@@ -1147,16 +1067,8 @@ func TestScanModuleRunner_CancelAtFileBoundary(t *testing.T) {
 			zipEntry{name: "001.jpg", data: []byte("vanish-1"), method: zip.Store},
 		))
 
-		var lib domain.Library
-		var root domain.LibraryRoot
-		if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-			var roots []domain.LibraryRoot
-			lib, roots = seedLibraryAndRoots(ctx, t, tx, "Cancel Walk Lib", nil, []byte(rootDir))
-			root = roots[0]
-			return nil
-		}); err != nil {
-			t.Fatalf("seedLibraryAndRoots: %v", err)
-		}
+		lib, roots := seedLibrary(t, transactor, "Cancel Walk Lib", nil, []byte(rootDir))
+		root := roots[0]
 
 		var blockActive atomic.Bool
 		enteredBlock := make(chan struct{}, 1)
@@ -1164,7 +1076,7 @@ func TestScanModuleRunner_CancelAtFileBoundary(t *testing.T) {
 		var openMu sync.Mutex
 		openedOnCancelScan := make(map[string]int)
 
-		sc, err := scanner.NewScanner(transactor, scanner.Options{
+		sc := mustScanner(t, transactor, scanner.Options{
 			Open: func(openCtx context.Context, rawPath []byte) (scanner.ReadAtCloser, error) {
 				p := string(rawPath)
 				if blockActive.Load() {
@@ -1186,9 +1098,6 @@ func TestScanModuleRunner_CancelAtFileBoundary(t *testing.T) {
 				return os.Open(p)
 			},
 		})
-		if err != nil {
-			t.Fatalf("NewScanner: %v", err)
-		}
 		mod, err := scanner.NewModule(sc, scanner.ModuleOptions{Workers: 1})
 		if err != nil {
 			t.Fatalf("NewModule: %v", err)
@@ -1387,16 +1296,8 @@ func TestScanModuleRunner_CancelAtFileBoundary(t *testing.T) {
 			zipEntry{name: "001.jpg", data: []byte("vanish-1"), method: zip.Store},
 		))
 
-		var lib domain.Library
-		var root domain.LibraryRoot
-		if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-			var roots []domain.LibraryRoot
-			lib, roots = seedLibraryAndRoots(ctx, t, tx, "Cancel Write Lib", nil, []byte(rootDir))
-			root = roots[0]
-			return nil
-		}); err != nil {
-			t.Fatalf("seedLibraryAndRoots: %v", err)
-		}
+		lib, roots := seedLibrary(t, transactor, "Cancel Write Lib", nil, []byte(rootDir))
+		root := roots[0]
 
 		jobRepo := postgres.NewJobRepository(db.Pool)
 		jobService := jobs.NewService(jobRepo, jobs.ServiceOptions{})
@@ -1418,10 +1319,7 @@ func TestScanModuleRunner_CancelAtFileBoundary(t *testing.T) {
 			},
 		}
 
-		sc, err := scanner.NewScanner(hookTx, scanner.Options{})
-		if err != nil {
-			t.Fatalf("NewScanner: %v", err)
-		}
+		sc := mustScanner(t, hookTx, scanner.Options{})
 		mod, err := scanner.NewModule(sc, scanner.ModuleOptions{Workers: 1})
 		if err != nil {
 			t.Fatalf("NewModule: %v", err)
@@ -1506,16 +1404,8 @@ func TestScanModuleRunner_CancelAtFileBoundary(t *testing.T) {
 			zipEntry{name: "001.jpg", data: []byte("solo-1"), method: zip.Store},
 		))
 
-		var lib domain.Library
-		var root domain.LibraryRoot
-		if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-			var roots []domain.LibraryRoot
-			lib, roots = seedLibraryAndRoots(ctx, t, tx, "Final Write Cancel Lib", nil, []byte(rootDir))
-			root = roots[0]
-			return nil
-		}); err != nil {
-			t.Fatalf("seedLibraryAndRoots: %v", err)
-		}
+		lib, roots := seedLibrary(t, transactor, "Final Write Cancel Lib", nil, []byte(rootDir))
+		root := roots[0]
 
 		jobRepo := postgres.NewJobRepository(db.Pool)
 		jobService := jobs.NewService(jobRepo, jobs.ServiceOptions{})
@@ -1540,7 +1430,7 @@ func TestScanModuleRunner_CancelAtFileBoundary(t *testing.T) {
 		var openMu sync.Mutex
 		openedOnFollowUp := make(map[string]int)
 		var trackOpens atomic.Bool
-		sc, err := scanner.NewScanner(hookTx, scanner.Options{
+		sc := mustScanner(t, hookTx, scanner.Options{
 			Open: func(_ context.Context, rawPath []byte) (scanner.ReadAtCloser, error) {
 				p := string(rawPath)
 				if trackOpens.Load() {
@@ -1551,9 +1441,6 @@ func TestScanModuleRunner_CancelAtFileBoundary(t *testing.T) {
 				return os.Open(p)
 			},
 		})
-		if err != nil {
-			t.Fatalf("NewScanner: %v", err)
-		}
 		mod, err := scanner.NewModule(sc, scanner.ModuleOptions{Workers: 1})
 		if err != nil {
 			t.Fatalf("NewModule: %v", err)
@@ -1646,16 +1533,8 @@ func TestScanModuleRunner_RestartRecoveryAndMaxAttemptsExhaustion(t *testing.T) 
 			zipEntry{name: "001.jpg", data: []byte("existing-1"), method: zip.Store},
 		))
 
-		var lib domain.Library
-		var root domain.LibraryRoot
-		if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-			var roots []domain.LibraryRoot
-			lib, roots = seedLibraryAndRoots(ctx, t, tx, "Restart Recover Lib", nil, []byte(rootDir))
-			root = roots[0]
-			return nil
-		}); err != nil {
-			t.Fatalf("seedLibraryAndRoots: %v", err)
-		}
+		lib, roots := seedLibrary(t, transactor, "Restart Recover Lib", nil, []byte(rootDir))
+		root := roots[0]
 
 		jobRepo := postgres.NewJobRepository(db.Pool)
 		jobService := jobs.NewService(jobRepo, jobs.ServiceOptions{})
@@ -1680,10 +1559,7 @@ func TestScanModuleRunner_RestartRecoveryAndMaxAttemptsExhaustion(t *testing.T) 
 		}
 
 		// Baseline scan commits Existing/v01.cbz.
-		scBase, err := scanner.NewScanner(transactor, scanner.Options{})
-		if err != nil {
-			t.Fatalf("NewScanner baseline: %v", err)
-		}
+		scBase := mustScanner(t, transactor, scanner.Options{})
 		runnerBase := setupRunner(scBase)
 		if _, err := runnerBase.Recover(ctx); err != nil {
 			t.Fatalf("Recover baseline: %v", err)
@@ -1713,10 +1589,7 @@ func TestScanModuleRunner_RestartRecoveryAndMaxAttemptsExhaustion(t *testing.T) 
 				}
 			},
 		}
-		sc1, err := scanner.NewScanner(hookTx, scanner.Options{})
-		if err != nil {
-			t.Fatalf("NewScanner #1: %v", err)
-		}
+		sc1 := mustScanner(t, hookTx, scanner.Options{})
 		runner1 := setupRunner(sc1)
 		if _, err := runner1.Recover(ctx); err != nil {
 			t.Fatalf("Recover #1: %v", err)
@@ -1741,7 +1614,7 @@ func TestScanModuleRunner_RestartRecoveryAndMaxAttemptsExhaustion(t *testing.T) 
 		// Recovery boot: track every file opened during the rerun.
 		var openMu sync.Mutex
 		openedOnRerun := make(map[string]int)
-		sc2, err := scanner.NewScanner(transactor, scanner.Options{
+		sc2 := mustScanner(t, transactor, scanner.Options{
 			Open: func(_ context.Context, rawPath []byte) (scanner.ReadAtCloser, error) {
 				p := string(rawPath)
 				openMu.Lock()
@@ -1750,9 +1623,6 @@ func TestScanModuleRunner_RestartRecoveryAndMaxAttemptsExhaustion(t *testing.T) 
 				return os.Open(p)
 			},
 		})
-		if err != nil {
-			t.Fatalf("NewScanner #2: %v", err)
-		}
 		runner2 := setupRunner(sc2)
 		report, err := runner2.Recover(ctx)
 		if err != nil {
@@ -1816,16 +1686,8 @@ func TestScanModuleRunner_RestartRecoveryAndMaxAttemptsExhaustion(t *testing.T) 
 			zipEntry{name: "001.jpg", data: []byte("saga-2"), method: zip.Store},
 		))
 
-		var lib domain.Library
-		var root domain.LibraryRoot
-		if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-			var roots []domain.LibraryRoot
-			lib, roots = seedLibraryAndRoots(ctx, t, tx, "Exhaust Interruption Lib", nil, []byte(rootDir))
-			root = roots[0]
-			return nil
-		}); err != nil {
-			t.Fatalf("seedLibraryAndRoots: %v", err)
-		}
+		lib, roots := seedLibrary(t, transactor, "Exhaust Interruption Lib", nil, []byte(rootDir))
+		root := roots[0]
 
 		jobRepo := postgres.NewJobRepository(db.Pool)
 		jobService := jobs.NewService(jobRepo, jobs.ServiceOptions{})
@@ -1858,7 +1720,7 @@ func TestScanModuleRunner_RestartRecoveryAndMaxAttemptsExhaustion(t *testing.T) 
 		// attempt 2 is interrupted mid-walk on v02.cbz.
 		for attempt := 1; attempt <= 2; attempt++ {
 			attemptCtx, cancelAttempt := context.WithCancel(ctx)
-			scInterrupt, scErr := scanner.NewScanner(transactor, scanner.Options{
+			scInterrupt := mustScanner(t, transactor, scanner.Options{
 				Open: func(openCtx context.Context, rawPath []byte) (scanner.ReadAtCloser, error) {
 					if filepath.Base(string(rawPath)) == "v02.cbz" {
 						cancelAttempt()
@@ -1867,9 +1729,6 @@ func TestScanModuleRunner_RestartRecoveryAndMaxAttemptsExhaustion(t *testing.T) 
 					return os.Open(string(rawPath))
 				},
 			})
-			if scErr != nil {
-				t.Fatalf("NewScanner attempt %d: %v", attempt, scErr)
-			}
 			r := setupRunner(scInterrupt)
 			if _, err := r.Recover(ctx); err != nil {
 				t.Fatalf("Recover attempt %d: %v", attempt, err)
@@ -1880,10 +1739,7 @@ func TestScanModuleRunner_RestartRecoveryAndMaxAttemptsExhaustion(t *testing.T) 
 		}
 
 		// Recovery #3 sees attempts == max_attempts (2) and fails the job cleanly.
-		scClean, err := scanner.NewScanner(transactor, scanner.Options{})
-		if err != nil {
-			t.Fatalf("NewScanner clean: %v", err)
-		}
+		scClean := mustScanner(t, transactor, scanner.Options{})
 		runnerFinal := setupRunner(scClean)
 		report, err := runnerFinal.Recover(ctx)
 		if err != nil {
@@ -1971,10 +1827,7 @@ func (b statBytesReadAtCloser) Stat() (os.FileInfo, error) { return b.info, nil 
 func TestNewThrottledCancelProbe(t *testing.T) {
 	t.Parallel()
 
-	sc, err := scanner.NewScanner(&hookAfterAssetCommitTransactor{}, scanner.Options{})
-	if err != nil {
-		t.Fatalf("NewScanner: %v", err)
-	}
+	sc := mustScanner(t, &hookAfterAssetCommitTransactor{}, scanner.Options{})
 	if _, err := scanner.NewModule(sc, scanner.ModuleOptions{CancelCheckInterval: -time.Millisecond}); !errors.Is(err, scanner.ErrInvalidCancelCheckInterval) {
 		t.Fatalf("NewModule(negative CancelCheckInterval) err = %v, want ErrInvalidCancelCheckInterval", err)
 	}
@@ -2095,15 +1948,9 @@ func TestScanModuleRunner_ThrottledCancelProbeBoundedQueriesAndStopWithinInterva
 			})
 		}
 
-		var lib domain.Library
-		if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-			lib, _ = seedLibraryAndRoots(ctx, t, tx, "Thousand Walk Lib", nil, []byte(rootDir))
-			return nil
-		}); err != nil {
-			t.Fatalf("seedLibraryAndRoots: %v", err)
-		}
+		lib, _ := seedLibrary(t, transactor, "Thousand Walk Lib", nil, []byte(rootDir))
 
-		sc, err := scanner.NewScanner(transactor, scanner.Options{
+		sc := mustScanner(t, transactor, scanner.Options{
 			ReadDir: func(rawDir []byte) ([]os.DirEntry, error) {
 				if string(rawDir) == rootDir {
 					return entries, nil
@@ -2111,9 +1958,6 @@ func TestScanModuleRunner_ThrottledCancelProbeBoundedQueriesAndStopWithinInterva
 				return os.ReadDir(string(rawDir))
 			},
 		})
-		if err != nil {
-			t.Fatalf("NewScanner: %v", err)
-		}
 		mod, err := scanner.NewModule(sc, scanner.ModuleOptions{Workers: 2})
 		if err != nil {
 			t.Fatalf("NewModule: %v", err)
@@ -2188,13 +2032,7 @@ func TestScanModuleRunner_ThrottledCancelProbeBoundedQueriesAndStopWithinInterva
 			}
 		}
 
-		var lib domain.Library
-		if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-			lib, _ = seedLibraryAndRoots(ctx, t, tx, "Thousand Cancel Lib", nil, []byte(rootDir))
-			return nil
-		}); err != nil {
-			t.Fatalf("seedLibraryAndRoots: %v", err)
-		}
+		lib, _ := seedLibrary(t, transactor, "Thousand Cancel Lib", nil, []byte(rootDir))
 
 		var openCalls atomic.Int32
 		enteredMidWalk := make(chan struct{})
@@ -2205,7 +2043,7 @@ func TestScanModuleRunner_ThrottledCancelProbeBoundedQueriesAndStopWithinInterva
 		}
 		t.Cleanup(releaseFn)
 
-		sc, err := scanner.NewScanner(transactor, scanner.Options{
+		sc := mustScanner(t, transactor, scanner.Options{
 			Open: func(openCtx context.Context, _ []byte) (scanner.ReadAtCloser, error) {
 				n := openCalls.Add(1)
 				if n == 25 {
@@ -2228,9 +2066,6 @@ func TestScanModuleRunner_ThrottledCancelProbeBoundedQueriesAndStopWithinInterva
 				}, nil
 			},
 		})
-		if err != nil {
-			t.Fatalf("NewScanner: %v", err)
-		}
 		mod, err := scanner.NewModule(sc, scanner.ModuleOptions{Workers: 1})
 		if err != nil {
 			t.Fatalf("NewModule: %v", err)

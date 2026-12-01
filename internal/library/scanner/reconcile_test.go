@@ -164,23 +164,10 @@ func TestReconcile_RenameWithinRoot_BothSortOrders(t *testing.T) {
 			)
 			writeDiskFile(t, filepath.Join(rootDir, tc.oldPath), cbzBytes)
 
-			var (
-				lib  domain.Library
-				root domain.LibraryRoot
-			)
-			if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-				var roots []domain.LibraryRoot
-				lib, roots = seedLibraryAndRoots(ctx, t, tx, "Rename Lib", nil, []byte(rootDir))
-				root = roots[0]
-				return nil
-			}); err != nil {
-				t.Fatalf("seed failed: %v", err)
-			}
+			lib, roots := seedLibrary(t, transactor, "Rename Lib", nil, []byte(rootDir))
+			root := roots[0]
 
-			sc, err := scanner.NewScanner(transactor, scanner.Options{})
-			if err != nil {
-				t.Fatalf("NewScanner: %v", err)
-			}
+			sc := mustScanner(t, transactor, scanner.Options{})
 			res1, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{})
 			if err != nil || !res1.Complete || res1.IndexedCount != 1 {
 				t.Fatalf("initial scan = (%+v, %v)", res1, err)
@@ -256,21 +243,9 @@ func TestReconcile_MoveAcrossRootsAndDirectoryRename(t *testing.T) {
 	writeDiskFile(t, filepath.Join(rootA, "OldDir/v2.cbz"), cbzDir2)
 	writeDiskFile(t, filepath.Join(rootA, "OldDir/v3.cbz"), cbzDir3)
 
-	var (
-		lib   domain.Library
-		roots []domain.LibraryRoot
-	)
-	if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-		lib, roots = seedLibraryAndRoots(ctx, t, tx, "Cross-Root Lib", nil, []byte(rootA), []byte(rootB))
-		return nil
-	}); err != nil {
-		t.Fatalf("seed failed: %v", err)
-	}
+	lib, roots := seedLibrary(t, transactor, "Cross-Root Lib", nil, []byte(rootA), []byte(rootB))
 
-	sc, err := scanner.NewScanner(transactor, scanner.Options{})
-	if err != nil {
-		t.Fatalf("NewScanner: %v", err)
-	}
+	sc := mustScanner(t, transactor, scanner.Options{})
 	res1, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{})
 	if err != nil || !res1.Complete || res1.IndexedCount != 5 {
 		t.Fatalf("initial scan = (%+v, %v)", res1, err)
@@ -360,23 +335,10 @@ func TestReconcile_MoveViaHistoricalDigest(t *testing.T) {
 	oldFile := filepath.Join(rootDir, "v01.cbz")
 	writeDiskFile(t, oldFile, cbzV1)
 
-	var (
-		lib  domain.Library
-		root domain.LibraryRoot
-	)
-	if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-		var roots []domain.LibraryRoot
-		lib, roots = seedLibraryAndRoots(ctx, t, tx, "Historical Move Lib", nil, []byte(rootDir))
-		root = roots[0]
-		return nil
-	}); err != nil {
-		t.Fatalf("seed failed: %v", err)
-	}
+	lib, roots := seedLibrary(t, transactor, "Historical Move Lib", nil, []byte(rootDir))
+	root := roots[0]
 
-	sc, err := scanner.NewScanner(transactor, scanner.Options{})
-	if err != nil {
-		t.Fatalf("NewScanner: %v", err)
-	}
+	sc := mustScanner(t, transactor, scanner.Options{})
 	if res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{}); err != nil || !res.Complete || res.IndexedCount != 1 {
 		t.Fatalf("scan 1 = (%+v, %v)", res, err)
 	}
@@ -490,23 +452,10 @@ func TestReconcile_PathExchangeAndRenameChain(t *testing.T) {
 		writeDiskFile(t, pathA, bytesA)
 		writeDiskFile(t, pathB, bytesB)
 
-		var (
-			lib  domain.Library
-			root domain.LibraryRoot
-		)
-		if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-			var roots []domain.LibraryRoot
-			lib, roots = seedLibraryAndRoots(ctx, t, tx, "Swap Same Root", nil, []byte(rootDir))
-			root = roots[0]
-			return nil
-		}); err != nil {
-			t.Fatalf("seed failed: %v", err)
-		}
+		lib, roots := seedLibrary(t, transactor, "Swap Same Root", nil, []byte(rootDir))
+		root := roots[0]
 
-		sc, err := scanner.NewScanner(transactor, scanner.Options{})
-		if err != nil {
-			t.Fatalf("NewScanner: %v", err)
-		}
+		sc := mustScanner(t, transactor, scanner.Options{})
 		if res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{}); err != nil || !res.Complete || res.IndexedCount != 2 {
 			t.Fatalf("initial scan = (%+v, %v)", res, err)
 		}
@@ -588,21 +537,9 @@ func TestReconcile_PathExchangeAndRenameChain(t *testing.T) {
 		writeDiskFile(t, filepath.Join(rootA, "c1.cbz"), bytesC1)
 		writeDiskFile(t, filepath.Join(rootA, "c2.cbz"), bytesC2)
 
-		var (
-			lib   domain.Library
-			roots []domain.LibraryRoot
-		)
-		if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-			lib, roots = seedLibraryAndRoots(ctx, t, tx, "Chain Swap Lib", nil, []byte(rootA), []byte(rootB))
-			return nil
-		}); err != nil {
-			t.Fatalf("seed failed: %v", err)
-		}
+		lib, roots := seedLibrary(t, transactor, "Chain Swap Lib", nil, []byte(rootA), []byte(rootB))
 
-		sc, err := scanner.NewScanner(transactor, scanner.Options{})
-		if err != nil {
-			t.Fatalf("NewScanner: %v", err)
-		}
+		sc := mustScanner(t, transactor, scanner.Options{})
 		if res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{}); err != nil || !res.Complete || res.IndexedCount != 4 {
 			t.Fatalf("initial scan = (%+v, %v)", res, err)
 		}
@@ -681,23 +618,10 @@ func TestReconcile_PathExchangeAndRenameChain(t *testing.T) {
 		writeDiskFile(t, pathDel2, bytesDel2)
 		writeDiskFile(t, filepath.Join(lockedDir, "hidden.cbz"), bytesLocked2)
 
-		var (
-			lib    domain.Library
-			r1, r2 domain.LibraryRoot
-		)
-		if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-			var roots []domain.LibraryRoot
-			lib, roots = seedLibraryAndRoots(ctx, t, tx, "Guarded Swap Lib", nil, []byte(root1Dir), []byte(root2Dir))
-			r1, r2 = roots[0], roots[1]
-			return nil
-		}); err != nil {
-			t.Fatalf("seed failed: %v", err)
-		}
+		lib, roots := seedLibrary(t, transactor, "Guarded Swap Lib", nil, []byte(root1Dir), []byte(root2Dir))
+		r1, r2 := roots[0], roots[1]
 
-		sc, err := scanner.NewScanner(transactor, scanner.Options{})
-		if err != nil {
-			t.Fatalf("NewScanner: %v", err)
-		}
+		sc := mustScanner(t, transactor, scanner.Options{})
 		if res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{}); err != nil || !res.Complete || res.IndexedCount != 6 {
 			t.Fatalf("initial scan = (%+v, %v)", res, err)
 		}
@@ -813,23 +737,10 @@ func TestReconcile_PathExchangeAndRenameChain(t *testing.T) {
 		writeDiskFile(t, pathDel2, bytesDel2)
 		writeDiskFile(t, filepath.Join(lockedDir, "hidden.cbz"), bytesLocked2)
 
-		var (
-			lib    domain.Library
-			r1, r2 domain.LibraryRoot
-		)
-		if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-			var roots []domain.LibraryRoot
-			lib, roots = seedLibraryAndRoots(ctx, t, tx, "Guarded Chain Replacement Lib", nil, []byte(root1Dir), []byte(root2Dir))
-			r1, r2 = roots[0], roots[1]
-			return nil
-		}); err != nil {
-			t.Fatalf("seed failed: %v", err)
-		}
+		lib, roots := seedLibrary(t, transactor, "Guarded Chain Replacement Lib", nil, []byte(root1Dir), []byte(root2Dir))
+		r1, r2 := roots[0], roots[1]
 
-		sc, err := scanner.NewScanner(transactor, scanner.Options{})
-		if err != nil {
-			t.Fatalf("NewScanner: %v", err)
-		}
+		sc := mustScanner(t, transactor, scanner.Options{})
 		if res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{}); err != nil || !res.Complete || res.IndexedCount != 6 {
 			t.Fatalf("initial scan = (%+v, %v)", res, err)
 		}
@@ -945,23 +856,10 @@ func TestReconcile_ExternalModifyPreservesLockedFieldsAndTouchRefreshesMtime(t *
 	writeDiskFile(t, modFile, cbzOrig)
 	writeDiskFile(t, touchFile, cbzTouch)
 
-	var (
-		lib  domain.Library
-		root domain.LibraryRoot
-	)
-	if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-		var roots []domain.LibraryRoot
-		lib, roots = seedLibraryAndRoots(ctx, t, tx, "Modify Lib", nil, []byte(rootDir))
-		root = roots[0]
-		return nil
-	}); err != nil {
-		t.Fatalf("seed failed: %v", err)
-	}
+	lib, roots := seedLibrary(t, transactor, "Modify Lib", nil, []byte(rootDir))
+	root := roots[0]
 
-	sc, err := scanner.NewScanner(transactor, scanner.Options{})
-	if err != nil {
-		t.Fatalf("NewScanner: %v", err)
-	}
+	sc := mustScanner(t, transactor, scanner.Options{})
 	if res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{}); err != nil || !res.Complete || res.IndexedCount != 2 {
 		t.Fatalf("initial scan = (%+v, %v)", res, err)
 	}
@@ -1160,24 +1058,11 @@ func TestReconcile_CopyWhileOriginalRemains_AndCrossLibraryReappearance(t *testi
 	writeDiskFile(t, filepath.Join(rootA, "orig.cbz"), cbzBytes)
 	writeDiskFile(t, filepath.Join(rootB, "initial.cbz"), buildDeterministicZip(t, "", zipEntry{name: "001.jpg", data: []byte("b-only"), method: zip.Store}))
 
-	var (
-		libA, libB     domain.Library
-		rootAR, rootBR domain.LibraryRoot
-	)
-	if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-		var rA, rB []domain.LibraryRoot
-		libA, rA = seedLibraryAndRoots(ctx, t, tx, "Copy Lib A", nil, []byte(rootA))
-		libB, rB = seedLibraryAndRoots(ctx, t, tx, "Copy Lib B", nil, []byte(rootB))
-		rootAR, rootBR = rA[0], rB[0]
-		return nil
-	}); err != nil {
-		t.Fatalf("seed failed: %v", err)
-	}
+	libA, rA := seedLibrary(t, transactor, "Copy Lib A", nil, []byte(rootA))
+	libB, rB := seedLibrary(t, transactor, "Copy Lib B", nil, []byte(rootB))
+	rootAR, rootBR := rA[0], rB[0]
 
-	sc, err := scanner.NewScanner(transactor, scanner.Options{})
-	if err != nil {
-		t.Fatalf("NewScanner: %v", err)
-	}
+	sc := mustScanner(t, transactor, scanner.Options{})
 	if res, err := sc.ScanLibrary(ctx, libA.ID, scanner.ScanOptions{}); err != nil || !res.Complete || res.IndexedCount != 1 {
 		t.Fatalf("initial scan A = (%+v, %v)", res, err)
 	}
@@ -1242,23 +1127,10 @@ func TestReconcile_IncompleteWalkReconcilesNothing(t *testing.T) {
 	writeDiskFile(t, filepath.Join(rootDir, "swap1.cbz"), bSwap1)
 	writeDiskFile(t, filepath.Join(rootDir, "swap2.cbz"), bSwap2)
 
-	var (
-		lib  domain.Library
-		root domain.LibraryRoot
-	)
-	if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-		var roots []domain.LibraryRoot
-		lib, roots = seedLibraryAndRoots(ctx, t, tx, "Incomplete Walk Lib", nil, []byte(rootDir))
-		root = roots[0]
-		return nil
-	}); err != nil {
-		t.Fatalf("seed failed: %v", err)
-	}
+	lib, roots := seedLibrary(t, transactor, "Incomplete Walk Lib", nil, []byte(rootDir))
+	root := roots[0]
 
-	sc, err := scanner.NewScanner(transactor, scanner.Options{})
-	if err != nil {
-		t.Fatalf("NewScanner: %v", err)
-	}
+	sc := mustScanner(t, transactor, scanner.Options{})
 	if res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{}); err != nil || !res.Complete || res.IndexedCount != 5 {
 		t.Fatalf("initial scan = (%+v, %v)", res, err)
 	}
@@ -1332,18 +1204,9 @@ func TestReconcile_OfflineLibraryStopsBeforeWalkAndNeverDuplicatesOfflineAsset(t
 	writeDiskFile(t, filepath.Join(root1, "book1.cbz"), book1Bytes)
 	writeDiskFile(t, filepath.Join(root2, "book2.cbz"), book2Bytes)
 
-	var lib domain.Library
-	if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-		lib, _ = seedLibraryAndRoots(ctx, t, tx, "Offline D10 Lib", nil, []byte(root1), []byte(root2))
-		return nil
-	}); err != nil {
-		t.Fatalf("seed failed: %v", err)
-	}
+	lib, _ := seedLibrary(t, transactor, "Offline D10 Lib", nil, []byte(root1), []byte(root2))
 
-	sc, err := scanner.NewScanner(transactor, scanner.Options{})
-	if err != nil {
-		t.Fatalf("NewScanner: %v", err)
-	}
+	sc := mustScanner(t, transactor, scanner.Options{})
 	if res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{}); err != nil || !res.Complete || res.IndexedCount != 2 {
 		t.Fatalf("initial scan = (%+v, %v)", res, err)
 	}
@@ -1395,18 +1258,8 @@ func TestReconcile_InvalidUTF8MoveDiagnostic(t *testing.T) {
 		fakeRoot := []byte("/synthetic/utf8-move-root")
 		now := time.Unix(1700000000, 0).UTC()
 
-		var (
-			lib  domain.Library
-			root domain.LibraryRoot
-		)
-		if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-			var roots []domain.LibraryRoot
-			lib, roots = seedLibraryAndRoots(ctx, t, tx, "UTF8 Move Synth", nil, fakeRoot)
-			root = roots[0]
-			return nil
-		}); err != nil {
-			t.Fatalf("seed failed: %v", err)
-		}
+		lib, roots := seedLibrary(t, transactor, "UTF8 Move Synth", nil, fakeRoot)
+		root := roots[0]
 
 		// Controlled synthetic directory state: stage 0 = valid, stage 1 = invalid1, stage 2 = invalid2, stage 3 = valid2.
 		currentDirName := "valid"
@@ -1439,10 +1292,7 @@ func TestReconcile_InvalidUTF8MoveDiagnostic(t *testing.T) {
 			},
 		}
 
-		sc, err := scanner.NewScanner(transactor, scanner.Options{})
-		if err != nil {
-			t.Fatalf("NewScanner: %v", err)
-		}
+		sc := mustScanner(t, transactor, scanner.Options{})
 
 		// 1. Initial valid UTF-8 index.
 		if res, err := sc.ScanLibrary(ctx, lib.ID, scanHooks); err != nil || !res.Complete || res.IndexedCount != 1 {
@@ -1513,18 +1363,9 @@ func TestReconcile_InvalidUTF8MoveDiagnostic(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		var lib domain.Library
-		if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-			lib, _ = seedLibraryAndRoots(ctx, t, tx, "UTF8 Move Disk", nil, root)
-			return nil
-		}); err != nil {
-			t.Fatalf("seed failed: %v", err)
-		}
+		lib, _ := seedLibrary(t, transactor, "UTF8 Move Disk", nil, root)
 
-		sc, err := scanner.NewScanner(transactor, scanner.Options{})
-		if err != nil {
-			t.Fatalf("NewScanner: %v", err)
-		}
+		sc := mustScanner(t, transactor, scanner.Options{})
 		if res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{}); err != nil || !res.Complete || res.IndexedCount != 1 {
 			t.Fatalf("initial disk scan = (%+v, %v)", res, err)
 		}
@@ -1564,23 +1405,10 @@ func TestReconcile_MovePlusVacatedNewFileAndOverwriteOntoUnmovedPath(t *testing.
 		pathB := filepath.Join(rootDir, "b.cbz")
 		writeDiskFile(t, pathA, bytesD1)
 
-		var (
-			lib  domain.Library
-			root domain.LibraryRoot
-		)
-		if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-			var roots []domain.LibraryRoot
-			lib, roots = seedLibraryAndRoots(ctx, t, tx, "Vacated Path Lib", nil, []byte(rootDir))
-			root = roots[0]
-			return nil
-		}); err != nil {
-			t.Fatalf("seed failed: %v", err)
-		}
+		lib, roots := seedLibrary(t, transactor, "Vacated Path Lib", nil, []byte(rootDir))
+		root := roots[0]
 
-		sc, err := scanner.NewScanner(transactor, scanner.Options{})
-		if err != nil {
-			t.Fatalf("NewScanner: %v", err)
-		}
+		sc := mustScanner(t, transactor, scanner.Options{})
 		if res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{}); err != nil || !res.Complete || res.IndexedCount != 1 {
 			t.Fatalf("initial scan = (%+v, %v)", res, err)
 		}
@@ -1623,23 +1451,10 @@ func TestReconcile_MovePlusVacatedNewFileAndOverwriteOntoUnmovedPath(t *testing.
 		writeDiskFile(t, pathA, bytesD1)
 		writeDiskFile(t, pathB, bytesD2)
 
-		var (
-			lib  domain.Library
-			root domain.LibraryRoot
-		)
-		if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-			var roots []domain.LibraryRoot
-			lib, roots = seedLibraryAndRoots(ctx, t, tx, "Overwrite Lib", nil, []byte(rootDir))
-			root = roots[0]
-			return nil
-		}); err != nil {
-			t.Fatalf("seed failed: %v", err)
-		}
+		lib, roots := seedLibrary(t, transactor, "Overwrite Lib", nil, []byte(rootDir))
+		root := roots[0]
 
-		sc, err := scanner.NewScanner(transactor, scanner.Options{})
-		if err != nil {
-			t.Fatalf("NewScanner: %v", err)
-		}
+		sc := mustScanner(t, transactor, scanner.Options{})
 		if res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{}); err != nil || !res.Complete || res.IndexedCount != 2 {
 			t.Fatalf("initial scan = (%+v, %v)", res, err)
 		}
@@ -1700,21 +1515,9 @@ func TestReconcile_IncompleteWalkDefersNewDigestAdditionsAcrossRoots(t *testing.
 	writeDiskFile(t, filepath.Join(root2, "visible.cbz"), cbzVisibleInRoot2)
 	writeDiskFile(t, filepath.Join(root2, "locked_dir/hidden.cbz"), cbzLockedInRoot2)
 
-	var (
-		lib   domain.Library
-		roots []domain.LibraryRoot
-	)
-	if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-		lib, roots = seedLibraryAndRoots(ctx, t, tx, "Defer New Across Roots Lib", nil, []byte(root1), []byte(root2))
-		return nil
-	}); err != nil {
-		t.Fatalf("seed failed: %v", err)
-	}
+	lib, roots := seedLibrary(t, transactor, "Defer New Across Roots Lib", nil, []byte(root1), []byte(root2))
 
-	sc, err := scanner.NewScanner(transactor, scanner.Options{})
-	if err != nil {
-		t.Fatalf("NewScanner: %v", err)
-	}
+	sc := mustScanner(t, transactor, scanner.Options{})
 
 	var root2Reads atomic.Int32
 	res1, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{
@@ -1842,23 +1645,10 @@ func TestReconcile_RootSnapshotInvalidatedBeforeWrite(t *testing.T) {
 		writeDiskFile(t, filepath.Join(oldRootDir, "book.cbz"), cbzBytes)
 		writeDiskFile(t, filepath.Join(relocatedDir, "other.cbz"), cbzBytes)
 
-		var (
-			lib  domain.Library
-			root domain.LibraryRoot
-		)
-		if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-			var roots []domain.LibraryRoot
-			lib, roots = seedLibraryAndRoots(ctx, t, tx, "Root Relocate Reconcile Lib", nil, []byte(oldRootDir))
-			root = roots[0]
-			return nil
-		}); err != nil {
-			t.Fatalf("seed failed: %v", err)
-		}
+		lib, roots := seedLibrary(t, transactor, "Root Relocate Reconcile Lib", nil, []byte(oldRootDir))
+		root := roots[0]
 
-		sc, err := scanner.NewScanner(transactor, scanner.Options{})
-		if err != nil {
-			t.Fatalf("NewScanner: %v", err)
-		}
+		sc := mustScanner(t, transactor, scanner.Options{})
 		if res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{}); err != nil || !res.Complete || res.IndexedCount != 1 {
 			t.Fatalf("initial scan = (%+v, %v)", res, err)
 		}
@@ -1876,10 +1666,7 @@ func TestReconcile_RootSnapshotInvalidatedBeforeWrite(t *testing.T) {
 				})
 			},
 		}
-		scHook, err := scanner.NewScanner(hookTx, scanner.Options{})
-		if err != nil {
-			t.Fatalf("NewScanner(hook): %v", err)
-		}
+		scHook := mustScanner(t, hookTx, scanner.Options{})
 
 		res2, err := scHook.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{})
 		if !errors.Is(err, scanner.ErrStalePreCheck) {
@@ -1908,23 +1695,10 @@ func TestReconcile_RootSnapshotInvalidatedBeforeWrite(t *testing.T) {
 		cbzBytes := buildDeterministicZip(t, "", zipEntry{name: "001.jpg", data: []byte("offline-verdict-test"), method: zip.Store})
 		writeDiskFile(t, filepath.Join(rootDir, "book.cbz"), cbzBytes)
 
-		var (
-			lib  domain.Library
-			root domain.LibraryRoot
-		)
-		if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-			var roots []domain.LibraryRoot
-			lib, roots = seedLibraryAndRoots(ctx, t, tx, "Offline Verdict Reconcile Lib", nil, []byte(rootDir))
-			root = roots[0]
-			return nil
-		}); err != nil {
-			t.Fatalf("seed failed: %v", err)
-		}
+		lib, roots := seedLibrary(t, transactor, "Offline Verdict Reconcile Lib", nil, []byte(rootDir))
+		root := roots[0]
 
-		sc, err := scanner.NewScanner(transactor, scanner.Options{})
-		if err != nil {
-			t.Fatalf("NewScanner: %v", err)
-		}
+		sc := mustScanner(t, transactor, scanner.Options{})
 		if res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{}); err != nil || !res.Complete || res.IndexedCount != 1 {
 			t.Fatalf("initial scan = (%+v, %v)", res, err)
 		}
@@ -1941,10 +1715,7 @@ func TestReconcile_RootSnapshotInvalidatedBeforeWrite(t *testing.T) {
 				})
 			},
 		}
-		scHook, err := scanner.NewScanner(hookTx, scanner.Options{})
-		if err != nil {
-			t.Fatalf("NewScanner(hook): %v", err)
-		}
+		scHook := mustScanner(t, hookTx, scanner.Options{})
 
 		res2, err := scHook.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{})
 		if !errors.Is(err, scanner.ErrStalePreCheck) {
@@ -1969,23 +1740,10 @@ func TestReconcile_RootSnapshotInvalidatedBeforeWrite(t *testing.T) {
 		cbzBytes := buildDeterministicZip(t, "", zipEntry{name: "001.jpg", data: []byte("empty-diff-offline"), method: zip.Store})
 		writeDiskFile(t, filepath.Join(rootDir, "book.cbz"), cbzBytes)
 
-		var (
-			lib  domain.Library
-			root domain.LibraryRoot
-		)
-		if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-			var roots []domain.LibraryRoot
-			lib, roots = seedLibraryAndRoots(ctx, t, tx, "Empty Diff Offline Lib", nil, []byte(rootDir))
-			root = roots[0]
-			return nil
-		}); err != nil {
-			t.Fatalf("seed failed: %v", err)
-		}
+		lib, roots := seedLibrary(t, transactor, "Empty Diff Offline Lib", nil, []byte(rootDir))
+		root := roots[0]
 
-		sc, err := scanner.NewScanner(transactor, scanner.Options{})
-		if err != nil {
-			t.Fatalf("NewScanner: %v", err)
-		}
+		sc := mustScanner(t, transactor, scanner.Options{})
 		if res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{}); err != nil || !res.Complete || res.IndexedCount != 1 {
 			t.Fatalf("initial scan = (%+v, %v)", res, err)
 		}
@@ -1999,10 +1757,7 @@ func TestReconcile_RootSnapshotInvalidatedBeforeWrite(t *testing.T) {
 				})
 			},
 		}
-		scHook, err := scanner.NewScanner(hookTx, scanner.Options{})
-		if err != nil {
-			t.Fatalf("NewScanner(hook): %v", err)
-		}
+		scHook := mustScanner(t, hookTx, scanner.Options{})
 
 		res2, err := scHook.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{})
 		if !errors.Is(err, scanner.ErrStalePreCheck) {
@@ -2032,23 +1787,10 @@ func TestReconcile_RootSnapshotInvalidatedBeforeWrite(t *testing.T) {
 		writeDiskFile(t, filepath.Join(root1Dir, "a.cbz"), cbzMove)
 		writeDiskFile(t, filepath.Join(root2Dir, "r2.cbz"), cbzRoot2)
 
-		var (
-			lib  domain.Library
-			root domain.LibraryRoot
-		)
-		if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-			var seeded []domain.LibraryRoot
-			lib, seeded = seedLibraryAndRoots(ctx, t, tx, "Sync AddRoot Blocks Lib", nil, []byte(root1Dir))
-			root = seeded[0]
-			return nil
-		}); err != nil {
-			t.Fatalf("seed failed: %v", err)
-		}
+		lib, seededRoots := seedLibrary(t, transactor, "Sync AddRoot Blocks Lib", nil, []byte(root1Dir))
+		root := seededRoots[0]
 
-		sc, err := scanner.NewScanner(transactor, scanner.Options{})
-		if err != nil {
-			t.Fatalf("NewScanner: %v", err)
-		}
+		sc := mustScanner(t, transactor, scanner.Options{})
 		if res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{}); err != nil || !res.Complete || res.IndexedCount != 1 {
 			t.Fatalf("initial scan = (%+v, %v)", res, err)
 		}
@@ -2094,10 +1836,7 @@ func TestReconcile_RootSnapshotInvalidatedBeforeWrite(t *testing.T) {
 				}
 			},
 		}
-		scHook, err := scanner.NewScanner(hookTx, scanner.Options{})
-		if err != nil {
-			t.Fatalf("NewScanner(hook): %v", err)
-		}
+		scHook := mustScanner(t, hookTx, scanner.Options{})
 
 		var (
 			scanRes scanner.ScanResult
@@ -2175,23 +1914,10 @@ func TestReconcile_RootSnapshotInvalidatedBeforeWrite(t *testing.T) {
 		writeDiskFile(t, filepath.Join(root1Dir, "a.cbz"), cbzMove)
 		writeDiskFile(t, filepath.Join(root2Dir, "r2.cbz"), cbzRoot2)
 
-		var (
-			lib  domain.Library
-			root domain.LibraryRoot
-		)
-		if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-			var seeded []domain.LibraryRoot
-			lib, seeded = seedLibraryAndRoots(ctx, t, tx, "Sync AddRoot Before Write Lib", nil, []byte(root1Dir))
-			root = seeded[0]
-			return nil
-		}); err != nil {
-			t.Fatalf("seed failed: %v", err)
-		}
+		lib, seededRoots := seedLibrary(t, transactor, "Sync AddRoot Before Write Lib", nil, []byte(root1Dir))
+		root := seededRoots[0]
 
-		sc, err := scanner.NewScanner(transactor, scanner.Options{})
-		if err != nil {
-			t.Fatalf("NewScanner: %v", err)
-		}
+		sc := mustScanner(t, transactor, scanner.Options{})
 		if res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{}); err != nil || !res.Complete || res.IndexedCount != 1 {
 			t.Fatalf("initial scan = (%+v, %v)", res, err)
 		}
@@ -2249,10 +1975,7 @@ func TestReconcile_RootSnapshotInvalidatedBeforeWrite(t *testing.T) {
 				}
 			},
 		}
-		scHook, err := scanner.NewScanner(hookTx, scanner.Options{})
-		if err != nil {
-			t.Fatalf("NewScanner(hook): %v", err)
-		}
+		scHook := mustScanner(t, hookTx, scanner.Options{})
 
 		var (
 			scanRes scanner.ScanResult
@@ -2341,23 +2064,10 @@ func TestReconcile_OverlappingMoveAndModifySerializesWithoutDeadlockAndSurfacesS
 		cbzBytes := buildDeterministicZip(t, "", zipEntry{name: "001.jpg", data: []byte("overlap-base"), method: zip.Store})
 		writeDiskFile(t, filepath.Join(rootDir, "a.cbz"), cbzBytes)
 
-		var (
-			lib  domain.Library
-			root domain.LibraryRoot
-		)
-		if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-			var roots []domain.LibraryRoot
-			lib, roots = seedLibraryAndRoots(ctx, t, tx, "Overlap Move/Mod 1", nil, []byte(rootDir))
-			root = roots[0]
-			return nil
-		}); err != nil {
-			t.Fatalf("seed failed: %v", err)
-		}
+		lib, roots := seedLibrary(t, transactor, "Overlap Move/Mod 1", nil, []byte(rootDir))
+		root := roots[0]
 
-		sc, err := scanner.NewScanner(transactor, scanner.Options{})
-		if err != nil {
-			t.Fatalf("NewScanner: %v", err)
-		}
+		sc := mustScanner(t, transactor, scanner.Options{})
 		if res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{}); err != nil || !res.Complete || res.IndexedCount != 1 {
 			t.Fatalf("initial scan = (%+v, %v)", res, err)
 		}
@@ -2437,10 +2147,7 @@ func TestReconcile_OverlappingMoveAndModifySerializesWithoutDeadlockAndSurfacesS
 				}
 			},
 		}
-		scHook, err := scanner.NewScanner(hookTx, scanner.Options{})
-		if err != nil {
-			t.Fatalf("NewScanner(hook): %v", err)
-		}
+		scHook := mustScanner(t, hookTx, scanner.Options{})
 
 		var (
 			scanRes scanner.ScanResult
@@ -2497,23 +2204,10 @@ func TestReconcile_OverlappingMoveAndModifySerializesWithoutDeadlockAndSurfacesS
 		cbzBytes := buildDeterministicZip(t, "", zipEntry{name: "001.jpg", data: []byte("overlap-order-2"), method: zip.Store})
 		writeDiskFile(t, filepath.Join(rootDir, "a.cbz"), cbzBytes)
 
-		var (
-			lib  domain.Library
-			root domain.LibraryRoot
-		)
-		if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-			var roots []domain.LibraryRoot
-			lib, roots = seedLibraryAndRoots(ctx, t, tx, "Overlap Move/Mod 2", nil, []byte(rootDir))
-			root = roots[0]
-			return nil
-		}); err != nil {
-			t.Fatalf("seed failed: %v", err)
-		}
+		lib, roots := seedLibrary(t, transactor, "Overlap Move/Mod 2", nil, []byte(rootDir))
+		root := roots[0]
 
-		sc, err := scanner.NewScanner(transactor, scanner.Options{})
-		if err != nil {
-			t.Fatalf("NewScanner: %v", err)
-		}
+		sc := mustScanner(t, transactor, scanner.Options{})
 		if res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{}); err != nil || !res.Complete || res.IndexedCount != 1 {
 			t.Fatalf("initial scan = (%+v, %v)", res, err)
 		}
@@ -2554,10 +2248,7 @@ func TestReconcile_OverlappingMoveAndModifySerializesWithoutDeadlockAndSurfacesS
 				}
 			},
 		}
-		scHook, err := scanner.NewScanner(hookTx, scanner.Options{})
-		if err != nil {
-			t.Fatalf("NewScanner(hook): %v", err)
-		}
+		scHook := mustScanner(t, hookTx, scanner.Options{})
 
 		go func() {
 			defer close(scanDone)
@@ -2652,23 +2343,10 @@ func TestReconcile_RestoredHistoricalVersionCopiedPreservesOriginalAsset(t *test
 	pathB := filepath.Join(rootDir, "b.cbz")
 	writeDiskFile(t, pathA, cbzV1)
 
-	var (
-		lib  domain.Library
-		root domain.LibraryRoot
-	)
-	if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-		var roots []domain.LibraryRoot
-		lib, roots = seedLibraryAndRoots(ctx, t, tx, "Restored Historical Copy Lib", nil, []byte(rootDir))
-		root = roots[0]
-		return nil
-	}); err != nil {
-		t.Fatalf("seed failed: %v", err)
-	}
+	lib, roots := seedLibrary(t, transactor, "Restored Historical Copy Lib", nil, []byte(rootDir))
+	root := roots[0]
 
-	sc, err := scanner.NewScanner(transactor, scanner.Options{})
-	if err != nil {
-		t.Fatalf("NewScanner: %v", err)
-	}
+	sc := mustScanner(t, transactor, scanner.Options{})
 	if res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{}); err != nil || !res.Complete || res.IndexedCount != 1 {
 		t.Fatalf("scan 1 = (%+v, %v)", res, err)
 	}
@@ -2801,23 +2479,10 @@ func TestReconcile_ConcurrentTargetedIndexFileAndMoveNoDeadlock(t *testing.T) {
 		cbzBase := buildDeterministicZip(t, "", zipEntry{name: "001.jpg", data: []byte("target-idx-move-1"), method: zip.Store})
 		writeDiskFile(t, filepath.Join(rootDir, "a.cbz"), cbzBase)
 
-		var (
-			lib  domain.Library
-			root domain.LibraryRoot
-		)
-		if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-			var seeded []domain.LibraryRoot
-			lib, seeded = seedLibraryAndRoots(ctx, t, tx, "Target Index Then Move Lib", nil, []byte(rootDir))
-			root = seeded[0]
-			return nil
-		}); err != nil {
-			t.Fatalf("seed failed: %v", err)
-		}
+		lib, roots := seedLibrary(t, transactor, "Target Index Then Move Lib", nil, []byte(rootDir))
+		root := roots[0]
 
-		sc, err := scanner.NewScanner(transactor, scanner.Options{})
-		if err != nil {
-			t.Fatalf("NewScanner: %v", err)
-		}
+		sc := mustScanner(t, transactor, scanner.Options{})
 		if res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{}); err != nil || !res.Complete || res.IndexedCount != 1 {
 			t.Fatalf("initial scan = (%+v, %v)", res, err)
 		}
@@ -2924,23 +2589,10 @@ func TestReconcile_ConcurrentTargetedIndexFileAndMoveNoDeadlock(t *testing.T) {
 		cbzBase := buildDeterministicZip(t, "", zipEntry{name: "001.jpg", data: []byte("target-idx-move-2"), method: zip.Store})
 		writeDiskFile(t, filepath.Join(rootDir, "a.cbz"), cbzBase)
 
-		var (
-			lib  domain.Library
-			root domain.LibraryRoot
-		)
-		if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-			var seeded []domain.LibraryRoot
-			lib, seeded = seedLibraryAndRoots(ctx, t, tx, "Move Then Target Index Lib", nil, []byte(rootDir))
-			root = seeded[0]
-			return nil
-		}); err != nil {
-			t.Fatalf("seed failed: %v", err)
-		}
+		lib, roots := seedLibrary(t, transactor, "Move Then Target Index Lib", nil, []byte(rootDir))
+		root := roots[0]
 
-		sc, err := scanner.NewScanner(transactor, scanner.Options{})
-		if err != nil {
-			t.Fatalf("NewScanner: %v", err)
-		}
+		sc := mustScanner(t, transactor, scanner.Options{})
 		if res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{}); err != nil || !res.Complete || res.IndexedCount != 1 {
 			t.Fatalf("initial scan = (%+v, %v)", res, err)
 		}
@@ -2983,10 +2635,7 @@ func TestReconcile_ConcurrentTargetedIndexFileAndMoveNoDeadlock(t *testing.T) {
 				}
 			},
 		}
-		scHook, err := scanner.NewScanner(hookTx, scanner.Options{})
-		if err != nil {
-			t.Fatalf("NewScanner(hook): %v", err)
-		}
+		scHook := mustScanner(t, hookTx, scanner.Options{})
 		go func() {
 			defer close(scanDone)
 			scanRes, scanErr = scHook.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{})

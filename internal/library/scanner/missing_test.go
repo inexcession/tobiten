@@ -161,23 +161,12 @@ func TestMissing_SoftDeleteRetainsCatalogueAndExcludesAvailableReads(t *testing.
 	)
 	writeDiskFile(t, filePath, cbzBytes)
 
-	var lib domain.Library
-	var root domain.LibraryRoot
-	if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-		var roots []domain.LibraryRoot
-		lib, roots = seedLibraryAndRoots(ctx, t, tx, "SoftDelete Lib", nil, []byte(rootDir))
-		root = roots[0]
-		return nil
-	}); err != nil {
-		t.Fatalf("seed failed: %v", err)
-	}
+	lib, roots := seedLibrary(t, transactor, "SoftDelete Lib", nil, []byte(rootDir))
+	root := roots[0]
 
 	t0 := time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC)
 	clock := newFakeClock(t0)
-	sc, err := scanner.NewScanner(transactor, scanner.Options{Now: clock.Now})
-	if err != nil {
-		t.Fatalf("NewScanner: %v", err)
-	}
+	sc := mustScanner(t, transactor, scanner.Options{Now: clock.Now})
 
 	if res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{}); err != nil || !res.Complete || res.IndexedCount != 1 {
 		t.Fatalf("initial scan: res=%+v err=%v", res, err)
@@ -331,23 +320,12 @@ func TestMissing_OfflineOrIncompleteWalkMarksNothingMissing(t *testing.T) {
 		zipEntry{name: "001.jpg", data: []byte("p2"), method: zip.Store},
 	))
 
-	var lib domain.Library
-	var r1, r2 domain.LibraryRoot
-	if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-		var roots []domain.LibraryRoot
-		lib, roots = seedLibraryAndRoots(ctx, t, tx, "Safety Lib", nil, []byte(root1Dir), []byte(root2Dir))
-		r1, r2 = roots[0], roots[1]
-		return nil
-	}); err != nil {
-		t.Fatalf("seed failed: %v", err)
-	}
+	lib, roots := seedLibrary(t, transactor, "Safety Lib", nil, []byte(root1Dir), []byte(root2Dir))
+	r1, r2 := roots[0], roots[1]
 
 	t0 := time.Date(2026, 5, 2, 10, 0, 0, 0, time.UTC)
 	clock := newFakeClock(t0)
-	sc, err := scanner.NewScanner(transactor, scanner.Options{Now: clock.Now})
-	if err != nil {
-		t.Fatalf("NewScanner: %v", err)
-	}
+	sc := mustScanner(t, transactor, scanner.Options{Now: clock.Now})
 	if res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{}); err != nil || !res.Complete || res.IndexedCount != 3 {
 		t.Fatalf("initial scan: res=%+v err=%v", res, err)
 	}
@@ -432,10 +410,7 @@ func TestMissing_OfflineOrIncompleteWalkMarksNothingMissing(t *testing.T) {
 			return hookErr
 		},
 	}
-	scHook, err := scanner.NewScanner(hookTx, scanner.Options{Now: clock.Now})
-	if err != nil {
-		t.Fatalf("NewScanner(hook): %v", err)
-	}
+	scHook := mustScanner(t, hookTx, scanner.Options{Now: clock.Now})
 	resStale, err := scHook.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{})
 	if !errors.Is(err, scanner.ErrStalePreCheck) {
 		t.Fatalf("expected ErrStalePreCheck, got res=%+v err=%v", resStale, err)
@@ -499,23 +474,12 @@ func TestMissing_RevivalWithinGraceCurrentAndHistoricalBothPaths(t *testing.T) {
 				zipEntry{name: "001.jpg", data: []byte("keep-sibling"), method: zip.Store},
 			))
 
-			var lib domain.Library
-			var r1, r2 domain.LibraryRoot
-			if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-				var roots []domain.LibraryRoot
-				lib, roots = seedLibraryAndRoots(ctx, t, tx, "Revive Lib", nil, []byte(root1Dir), []byte(root2Dir))
-				r1, r2 = roots[0], roots[1]
-				return nil
-			}); err != nil {
-				t.Fatalf("seed failed: %v", err)
-			}
+			lib, roots := seedLibrary(t, transactor, "Revive Lib", nil, []byte(root1Dir), []byte(root2Dir))
+			r1, r2 := roots[0], roots[1]
 
 			t0 := time.Date(2026, 5, 10, 9, 0, 0, 0, time.UTC)
 			clock := newFakeClock(t0)
-			sc, err := scanner.NewScanner(transactor, scanner.Options{Now: clock.Now})
-			if err != nil {
-				t.Fatalf("NewScanner: %v", err)
-			}
+			sc := mustScanner(t, transactor, scanner.Options{Now: clock.Now})
 
 			if res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{}); err != nil || res.IndexedCount != 2 {
 				t.Fatalf("initial scan: res=%+v err=%v", res, err)
@@ -648,23 +612,12 @@ func TestMissing_ConfigurableGracePeriodAndRetirement(t *testing.T) {
 			zipEntry{name: "001.jpg", data: []byte("keep"), method: zip.Store},
 		))
 
-		var lib domain.Library
-		var root domain.LibraryRoot
-		if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-			var roots []domain.LibraryRoot
-			lib, roots = seedLibraryAndRoots(ctx, t, tx, "Default Grace Lib", nil, []byte(rootDir))
-			root = roots[0]
-			return nil
-		}); err != nil {
-			t.Fatalf("seed failed: %v", err)
-		}
+		lib, roots := seedLibrary(t, transactor, "Default Grace Lib", nil, []byte(rootDir))
+		root := roots[0]
 
 		t0 := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
 		clock := newFakeClock(t0)
-		sc, err := scanner.NewScanner(transactor, scanner.Options{Now: clock.Now})
-		if err != nil {
-			t.Fatalf("NewScanner: %v", err)
-		}
+		sc := mustScanner(t, transactor, scanner.Options{Now: clock.Now})
 		if res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{}); err != nil || res.IndexedCount != 2 {
 			t.Fatalf("initial scan: res=%+v err=%v", res, err)
 		}
@@ -743,24 +696,13 @@ func TestMissing_ConfigurableGracePeriodAndRetirement(t *testing.T) {
 			zipEntry{name: "001.jpg", data: []byte("keep-grace"), method: zip.Store},
 		))
 
-		var lib domain.Library
-		var root domain.LibraryRoot
-		if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-			var roots []domain.LibraryRoot
-			lib, roots = seedLibraryAndRoots(ctx, t, tx, "Configured Grace Lib", nil, []byte(rootDir))
-			root = roots[0]
-			return nil
-		}); err != nil {
-			t.Fatalf("seed failed: %v", err)
-		}
+		lib, roots := seedLibrary(t, transactor, "Configured Grace Lib", nil, []byte(rootDir))
+		root := roots[0]
 
 		setMissingGraceDaysSetting(ctx, t, transactor, `3`)
 		t0 := time.Date(2026, 6, 10, 0, 0, 0, 0, time.UTC)
 		clock := newFakeClock(t0)
-		sc, err := scanner.NewScanner(transactor, scanner.Options{Now: clock.Now})
-		if err != nil {
-			t.Fatalf("NewScanner: %v", err)
-		}
+		sc := mustScanner(t, transactor, scanner.Options{Now: clock.Now})
 
 		if res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{}); err != nil || res.IndexedCount != 2 {
 			t.Fatalf("initial scan: res=%+v err=%v", res, err)
@@ -873,23 +815,12 @@ func TestMissing_RevivalAfterGraceClearsMissingAndRetired(t *testing.T) {
 				zipEntry{name: "001.jpg", data: []byte("keep-postgrace"), method: zip.Store},
 			))
 
-			var lib domain.Library
-			var root domain.LibraryRoot
-			if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-				var roots []domain.LibraryRoot
-				lib, roots = seedLibraryAndRoots(ctx, t, tx, "PostGrace Lib", nil, []byte(rootDir))
-				root = roots[0]
-				return nil
-			}); err != nil {
-				t.Fatalf("seed failed: %v", err)
-			}
+			lib, roots := seedLibrary(t, transactor, "PostGrace Lib", nil, []byte(rootDir))
+			root := roots[0]
 
 			t0 := time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC)
 			clock := newFakeClock(t0)
-			sc, err := scanner.NewScanner(transactor, scanner.Options{Now: clock.Now})
-			if err != nil {
-				t.Fatalf("NewScanner: %v", err)
-			}
+			sc := mustScanner(t, transactor, scanner.Options{Now: clock.Now})
 			if res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{}); err != nil || res.IndexedCount != 2 {
 				t.Fatalf("initial scan: res=%+v err=%v", res, err)
 			}
@@ -988,23 +919,12 @@ func TestMissing_DifferentFileAtMissingOrRetiredPathRecordsModification(t *testi
 				zipEntry{name: "001.jpg", data: []byte("keep-replace"), method: zip.Store},
 			))
 
-			var lib domain.Library
-			var root domain.LibraryRoot
-			if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-				var roots []domain.LibraryRoot
-				lib, roots = seedLibraryAndRoots(ctx, t, tx, "ReplaceAtMissing Lib", nil, []byte(rootDir))
-				root = roots[0]
-				return nil
-			}); err != nil {
-				t.Fatalf("seed failed: %v", err)
-			}
+			lib, roots := seedLibrary(t, transactor, "ReplaceAtMissing Lib", nil, []byte(rootDir))
+			root := roots[0]
 
 			t0 := time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC)
 			clock := newFakeClock(t0)
-			sc, err := scanner.NewScanner(transactor, scanner.Options{Now: clock.Now})
-			if err != nil {
-				t.Fatalf("NewScanner: %v", err)
-			}
+			sc := mustScanner(t, transactor, scanner.Options{Now: clock.Now})
 			if res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{}); err != nil || res.IndexedCount != 2 {
 				t.Fatalf("initial scan: res=%+v err=%v", res, err)
 			}
@@ -1105,23 +1025,12 @@ func TestMissing_SwapActiveOntoRevivedMissingPath(t *testing.T) {
 	writeDiskFile(t, pathA, bytesA)
 	writeDiskFile(t, pathM, bytesM)
 
-	var lib domain.Library
-	var root domain.LibraryRoot
-	if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-		var roots []domain.LibraryRoot
-		lib, roots = seedLibraryAndRoots(ctx, t, tx, "MissingSwap Lib", nil, []byte(rootDir))
-		root = roots[0]
-		return nil
-	}); err != nil {
-		t.Fatalf("seed failed: %v", err)
-	}
+	lib, roots := seedLibrary(t, transactor, "MissingSwap Lib", nil, []byte(rootDir))
+	root := roots[0]
 
 	t0 := time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)
 	clock := newFakeClock(t0)
-	sc, err := scanner.NewScanner(transactor, scanner.Options{Now: clock.Now})
-	if err != nil {
-		t.Fatalf("NewScanner: %v", err)
-	}
+	sc := mustScanner(t, transactor, scanner.Options{Now: clock.Now})
 	if res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{}); err != nil || res.IndexedCount != 2 {
 		t.Fatalf("initial scan: res=%+v err=%v", res, err)
 	}
@@ -1189,25 +1098,12 @@ func TestMissing_SkippedOriginalPathDoesNotReviveOntoCopyThenRestoresAtOwnPath(t
 		zipEntry{name: "001.jpg", data: []byte("keep-skip"), method: zip.Store},
 	))
 
-	var (
-		lib  domain.Library
-		root domain.LibraryRoot
-	)
-	if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-		var roots []domain.LibraryRoot
-		lib, roots = seedLibraryAndRoots(ctx, t, tx, "Skipped Revival Lib", nil, []byte(rootDir))
-		root = roots[0]
-		return nil
-	}); err != nil {
-		t.Fatalf("seed failed: %v", err)
-	}
+	lib, roots := seedLibrary(t, transactor, "Skipped Revival Lib", nil, []byte(rootDir))
+	root := roots[0]
 
 	t0 := time.Date(2026, 9, 10, 0, 0, 0, 0, time.UTC)
 	clock := newFakeClock(t0)
-	sc, err := scanner.NewScanner(transactor, scanner.Options{Now: clock.Now})
-	if err != nil {
-		t.Fatalf("NewScanner: %v", err)
-	}
+	sc := mustScanner(t, transactor, scanner.Options{Now: clock.Now})
 	if res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{}); err != nil || !res.Complete || res.IndexedCount != 2 {
 		t.Fatalf("initial scan: res=%+v err=%v", res, err)
 	}
@@ -1305,23 +1201,12 @@ func TestMissing_StaleAbsenceRejectedAfterNewerOnlinePreCheck(t *testing.T) {
 				zipEntry{name: "001.jpg", data: []byte("keep-race"), method: zip.Store},
 			))
 
-			var lib domain.Library
-			var root domain.LibraryRoot
-			if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-				var roots []domain.LibraryRoot
-				lib, roots = seedLibraryAndRoots(ctx, t, tx, "Stale Absence Race Lib", nil, []byte(rootDir))
-				root = roots[0]
-				return nil
-			}); err != nil {
-				t.Fatalf("seed failed: %v", err)
-			}
+			lib, roots := seedLibrary(t, transactor, "Stale Absence Race Lib", nil, []byte(rootDir))
+			root := roots[0]
 
 			t0 := time.Date(2026, 9, 15, 0, 0, 0, 0, time.UTC)
 			clock := newFakeClock(t0)
-			scB, err := scanner.NewScanner(transactor, scanner.Options{Now: clock.Now})
-			if err != nil {
-				t.Fatalf("NewScanner(scB): %v", err)
-			}
+			scB := mustScanner(t, transactor, scanner.Options{Now: clock.Now})
 			if res, err := scB.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{}); err != nil || !res.Complete || res.IndexedCount != 2 {
 				t.Fatalf("initial scan: res=%+v err=%v", res, err)
 			}
@@ -1351,10 +1236,7 @@ func TestMissing_StaleAbsenceRejectedAfterNewerOnlinePreCheck(t *testing.T) {
 					return ctx.Err()
 				},
 			}
-			scA, err := scanner.NewScanner(hookTx, scanner.Options{Now: clock.Now})
-			if err != nil {
-				t.Fatalf("NewScanner(scA): %v", err)
-			}
+			scA := mustScanner(t, hookTx, scanner.Options{Now: clock.Now})
 
 			var (
 				resA scanner.ScanResult
@@ -1453,23 +1335,10 @@ func TestMissing_EmptyRootAfterPreCheckReturnsStalePreCheckAndMarksNothingMissin
 				zipEntry{name: "001.jpg", data: []byte("b2"), method: zip.Store},
 			))
 
-			var (
-				lib  domain.Library
-				root domain.LibraryRoot
-			)
-			if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-				var roots []domain.LibraryRoot
-				lib, roots = seedLibraryAndRoots(ctx, t, tx, "EmptyAfterPreCheck Lib", nil, []byte(rootDir))
-				root = roots[0]
-				return nil
-			}); err != nil {
-				t.Fatalf("seed failed: %v", err)
-			}
+			lib, roots := seedLibrary(t, transactor, "EmptyAfterPreCheck Lib", nil, []byte(rootDir))
+			root := roots[0]
 
-			sc, err := scanner.NewScanner(transactor, scanner.Options{})
-			if err != nil {
-				t.Fatalf("NewScanner: %v", err)
-			}
+			sc := mustScanner(t, transactor, scanner.Options{})
 			if res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{}); err != nil || !res.Complete || res.IndexedCount != 2 {
 				t.Fatalf("initial scan = (%+v, %v)", res, err)
 			}
@@ -1532,23 +1401,10 @@ func TestMissing_BrokenDirectorySymlinkWithKnownAssetsMarksNothingMissing(t *tes
 	))
 	mustSymlink(t, extDir, filepath.Join(rootDir, "series_link"))
 
-	var (
-		lib  domain.Library
-		root domain.LibraryRoot
-	)
-	if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-		var roots []domain.LibraryRoot
-		lib, roots = seedLibraryAndRoots(ctx, t, tx, "BrokenDirLink Lib", nil, []byte(rootDir))
-		root = roots[0]
-		return nil
-	}); err != nil {
-		t.Fatalf("seed failed: %v", err)
-	}
+	lib, roots := seedLibrary(t, transactor, "BrokenDirLink Lib", nil, []byte(rootDir))
+	root := roots[0]
 
-	sc, err := scanner.NewScanner(transactor, scanner.Options{})
-	if err != nil {
-		t.Fatalf("NewScanner: %v", err)
-	}
+	sc := mustScanner(t, transactor, scanner.Options{})
 	if res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{}); err != nil || !res.Complete || res.IndexedCount != 2 {
 		t.Fatalf("initial scan = (%+v, %v)", res, err)
 	}
@@ -1596,23 +1452,10 @@ func TestMissing_RootWithZeroConfirmedKnownAssetsMarksIncompleteAndNothingMissin
 		zipEntry{name: "001.jpg", data: []byte("nested-book"), method: zip.Store},
 	))
 
-	var (
-		lib  domain.Library
-		root domain.LibraryRoot
-	)
-	if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-		var roots []domain.LibraryRoot
-		lib, roots = seedLibraryAndRoots(ctx, t, tx, "ZeroConfirmed Lib", nil, []byte(rootDir))
-		root = roots[0]
-		return nil
-	}); err != nil {
-		t.Fatalf("seed failed: %v", err)
-	}
+	lib, roots := seedLibrary(t, transactor, "ZeroConfirmed Lib", nil, []byte(rootDir))
+	root := roots[0]
 
-	sc, err := scanner.NewScanner(transactor, scanner.Options{})
-	if err != nil {
-		t.Fatalf("NewScanner: %v", err)
-	}
+	sc := mustScanner(t, transactor, scanner.Options{})
 	if res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{}); err != nil || !res.Complete || res.IndexedCount != 1 {
 		t.Fatalf("initial scan = (%+v, %v)", res, err)
 	}
@@ -1676,23 +1519,10 @@ func TestMissing_MarkerPresentWithZeroConfirmedKnownAssetsMarksIncompleteAndNoth
 				zipEntry{name: "001.jpg", data: []byte("m2"), method: zip.Store},
 			))
 
-			var (
-				lib  domain.Library
-				root domain.LibraryRoot
-			)
-			if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-				var roots []domain.LibraryRoot
-				lib, roots = seedLibraryAndRoots(ctx, t, tx, "MarkerZeroConfirm Lib", nil, []byte(rootDir))
-				root = roots[0]
-				return nil
-			}); err != nil {
-				t.Fatalf("seed failed: %v", err)
-			}
+			lib, roots := seedLibrary(t, transactor, "MarkerZeroConfirm Lib", nil, []byte(rootDir))
+			root := roots[0]
 
-			sc, err := scanner.NewScanner(transactor, scanner.Options{})
-			if err != nil {
-				t.Fatalf("NewScanner: %v", err)
-			}
+			sc := mustScanner(t, transactor, scanner.Options{})
 			if res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{}); err != nil || !res.Complete || res.IndexedCount != 2 {
 				t.Fatalf("initial scan = (%+v, %v)", res, err)
 			}
@@ -1760,23 +1590,10 @@ func TestMissing_CrossRootMatchDoesNotAuthorizeUnobservedSourceRootRemovals(t *t
 		writeDiskFile(t, pathB, bytesB)
 		writeDiskFile(t, filepath.Join(root2Dir, "keep2.cbz"), bytesKeep2)
 
-		var (
-			lib    domain.Library
-			r1, r2 domain.LibraryRoot
-		)
-		if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-			var roots []domain.LibraryRoot
-			lib, roots = seedLibraryAndRoots(ctx, t, tx, "CrossRootUnobserved Lib", nil, []byte(root1Dir), []byte(root2Dir))
-			r1, r2 = roots[0], roots[1]
-			return nil
-		}); err != nil {
-			t.Fatalf("seed failed: %v", err)
-		}
+		lib, roots := seedLibrary(t, transactor, "CrossRootUnobserved Lib", nil, []byte(root1Dir), []byte(root2Dir))
+		r1, r2 := roots[0], roots[1]
 
-		sc, err := scanner.NewScanner(transactor, scanner.Options{})
-		if err != nil {
-			t.Fatalf("NewScanner: %v", err)
-		}
+		sc := mustScanner(t, transactor, scanner.Options{})
 		if res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{}); err != nil || !res.Complete || res.IndexedCount != 3 {
 			t.Fatalf("initial scan = (%+v, %v)", res, err)
 		}
@@ -1866,23 +1683,10 @@ func TestMissing_CrossRootMatchDoesNotAuthorizeUnobservedSourceRootRemovals(t *t
 		writeDiskFile(t, deleted2Path, bytesDeleted2)
 		writeDiskFile(t, filepath.Join(lockedDir, "hidden.cbz"), bytesLocked2)
 
-		var (
-			lib    domain.Library
-			r1, r2 domain.LibraryRoot
-		)
-		if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-			var roots []domain.LibraryRoot
-			lib, roots = seedLibraryAndRoots(ctx, t, tx, "PartialCrossRootUnobserved Lib", nil, []byte(root1Dir), []byte(root2Dir))
-			r1, r2 = roots[0], roots[1]
-			return nil
-		}); err != nil {
-			t.Fatalf("seed failed: %v", err)
-		}
+		lib, roots := seedLibrary(t, transactor, "PartialCrossRootUnobserved Lib", nil, []byte(root1Dir), []byte(root2Dir))
+		r1, r2 := roots[0], roots[1]
 
-		sc, err := scanner.NewScanner(transactor, scanner.Options{})
-		if err != nil {
-			t.Fatalf("NewScanner: %v", err)
-		}
+		sc := mustScanner(t, transactor, scanner.Options{})
 		if res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{}); err != nil || !res.Complete || res.IndexedCount != 5 {
 			t.Fatalf("initial scan = (%+v, %v)", res, err)
 		}
@@ -2001,23 +1805,10 @@ func TestMissing_CrossRootMatchDoesNotAuthorizeUnobservedSourceRootRemovals(t *t
 		writeDiskFile(t, pathA, bytesA)
 		writeDiskFile(t, pathB, bytesB)
 
-		var (
-			lib  domain.Library
-			root domain.LibraryRoot
-		)
-		if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-			var roots []domain.LibraryRoot
-			lib, roots = seedLibraryAndRoots(ctx, t, tx, "SameRootRenameDelete Lib", nil, []byte(rootDir))
-			root = roots[0]
-			return nil
-		}); err != nil {
-			t.Fatalf("seed failed: %v", err)
-		}
+		lib, roots := seedLibrary(t, transactor, "SameRootRenameDelete Lib", nil, []byte(rootDir))
+		root := roots[0]
 
-		sc, err := scanner.NewScanner(transactor, scanner.Options{})
-		if err != nil {
-			t.Fatalf("NewScanner: %v", err)
-		}
+		sc := mustScanner(t, transactor, scanner.Options{})
 		if res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{}); err != nil || !res.Complete || res.IndexedCount != 2 {
 			t.Fatalf("initial scan = (%+v, %v)", res, err)
 		}
@@ -2073,23 +1864,10 @@ func TestMissing_SkippedBrokenFileLinkDoesNotAuthorizeUnseenSiblingRemoval(t *te
 		zipEntry{name: "001.jpg", data: []byte("sibling-file"), method: zip.Store},
 	))
 
-	var (
-		lib  domain.Library
-		root domain.LibraryRoot
-	)
-	if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-		var roots []domain.LibraryRoot
-		lib, roots = seedLibraryAndRoots(ctx, t, tx, "SkippedBrokenFileLink Lib", nil, []byte(rootDir))
-		root = roots[0]
-		return nil
-	}); err != nil {
-		t.Fatalf("seed failed: %v", err)
-	}
+	lib, roots := seedLibrary(t, transactor, "SkippedBrokenFileLink Lib", nil, []byte(rootDir))
+	root := roots[0]
 
-	sc, err := scanner.NewScanner(transactor, scanner.Options{})
-	if err != nil {
-		t.Fatalf("NewScanner: %v", err)
-	}
+	sc := mustScanner(t, transactor, scanner.Options{})
 	if res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{}); err != nil || !res.Complete || res.IndexedCount != 2 {
 		t.Fatalf("initial scan = (%+v, %v)", res, err)
 	}
@@ -2165,25 +1943,12 @@ func TestMissing_SameRootRestoreAuthorizesSiblingRemoval(t *testing.T) {
 			writeDiskFile(t, pathA, v1Bytes)
 			writeDiskFile(t, pathB, siblingBytes)
 
-			var (
-				lib  domain.Library
-				root domain.LibraryRoot
-			)
-			if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-				var roots []domain.LibraryRoot
-				lib, roots = seedLibraryAndRoots(ctx, t, tx, "RestoreAuthorizes Lib", nil, []byte(rootDir))
-				root = roots[0]
-				return nil
-			}); err != nil {
-				t.Fatalf("seed failed: %v", err)
-			}
+			lib, roots := seedLibrary(t, transactor, "RestoreAuthorizes Lib", nil, []byte(rootDir))
+			root := roots[0]
 
 			t0 := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
 			clock := newFakeClock(t0)
-			sc, err := scanner.NewScanner(transactor, scanner.Options{Now: clock.Now})
-			if err != nil {
-				t.Fatalf("NewScanner: %v", err)
-			}
+			sc := mustScanner(t, transactor, scanner.Options{Now: clock.Now})
 			if res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{}); err != nil || !res.Complete || res.IndexedCount != 2 {
 				t.Fatalf("initial scan = (%+v, %v)", res, err)
 			}
@@ -2283,23 +2048,10 @@ func TestMissing_BrokenDirectorySymlinkScopesSubtreeAndReconcilesSiblings(t *tes
 	writeDiskFile(t, filepath.Join(extDir, "vol01.cbz"), linkedBytes)
 	mustSymlink(t, extDir, filepath.Join(rootDir, "series_link"))
 
-	var (
-		lib  domain.Library
-		root domain.LibraryRoot
-	)
-	if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-		var roots []domain.LibraryRoot
-		lib, roots = seedLibraryAndRoots(ctx, t, tx, "ScopedBrokenDirLink Lib", nil, []byte(rootDir))
-		root = roots[0]
-		return nil
-	}); err != nil {
-		t.Fatalf("seedLibraryAndRoots: %v", err)
-	}
+	lib, roots := seedLibrary(t, transactor, "ScopedBrokenDirLink Lib", nil, []byte(rootDir))
+	root := roots[0]
 
-	sc, err := scanner.NewScanner(transactor, scanner.Options{})
-	if err != nil {
-		t.Fatalf("NewScanner: %v", err)
-	}
+	sc := mustScanner(t, transactor, scanner.Options{})
 	if res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{}); err != nil || !res.Complete || res.IndexedCount != 3 {
 		t.Fatalf("initial scan = (%+v, %v)", res, err)
 	}
@@ -2377,25 +2129,12 @@ func TestMissing_BrokenDirectorySymlinkProtectsMissingAndExpiredAssets(t *testin
 	writeDiskFile(t, linkedTargetFile, linkedBytes)
 	mustSymlink(t, extDir, filepath.Join(rootDir, "series_link"))
 
-	var (
-		lib  domain.Library
-		root domain.LibraryRoot
-	)
-	if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-		var roots []domain.LibraryRoot
-		lib, roots = seedLibraryAndRoots(ctx, t, tx, "BrokenLinkMissing Lib", nil, []byte(rootDir))
-		root = roots[0]
-		return nil
-	}); err != nil {
-		t.Fatalf("seedLibraryAndRoots: %v", err)
-	}
+	lib, roots := seedLibrary(t, transactor, "BrokenLinkMissing Lib", nil, []byte(rootDir))
+	root := roots[0]
 
 	t0 := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
 	clock := newFakeClock(t0)
-	sc, err := scanner.NewScanner(transactor, scanner.Options{Now: clock.Now})
-	if err != nil {
-		t.Fatalf("NewScanner: %v", err)
-	}
+	sc := mustScanner(t, transactor, scanner.Options{Now: clock.Now})
 	if res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{}); err != nil || !res.Complete || res.IndexedCount != 2 {
 		t.Fatalf("initial scan = (%+v, %v)", res, err)
 	}
@@ -2471,23 +2210,10 @@ func TestMissing_LoopingDirectorySymlinkProtectsActiveAssetAndKeepsCopySeparate(
 	seriesLink := filepath.Join(rootDir, "series_link")
 	mustSymlink(t, extDir, seriesLink)
 
-	var (
-		lib  domain.Library
-		root domain.LibraryRoot
-	)
-	if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-		var roots []domain.LibraryRoot
-		lib, roots = seedLibraryAndRoots(ctx, t, tx, "LoopDirLink Lib", nil, []byte(rootDir))
-		root = roots[0]
-		return nil
-	}); err != nil {
-		t.Fatalf("seedLibraryAndRoots: %v", err)
-	}
+	lib, roots := seedLibrary(t, transactor, "LoopDirLink Lib", nil, []byte(rootDir))
+	root := roots[0]
 
-	sc, err := scanner.NewScanner(transactor, scanner.Options{})
-	if err != nil {
-		t.Fatalf("NewScanner: %v", err)
-	}
+	sc := mustScanner(t, transactor, scanner.Options{})
 	if res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{}); err != nil || !res.Complete || res.IndexedCount != 2 {
 		t.Fatalf("initial scan = (%+v, %v)", res, err)
 	}

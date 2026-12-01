@@ -216,25 +216,13 @@ func TestScanner_MultiRootIndexingUnchangedRescanAndChangedFile(t *testing.T) {
 	writeDiskFile(t, filepath.Join(rootB, "More/Vol02.cbz"), cbzSeries2)
 	writeDiskFile(t, filepath.Join(rootB, "FileSeries v03.cbz"), cbzFilename)
 
-	var (
-		lib   domain.Library
-		roots []domain.LibraryRoot
-	)
-	if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-		lib, roots = seedLibraryAndRoots(ctx, t, tx, "Multi-Root Library", domain.DefaultResolverChain(), []byte(rootA), []byte(rootB))
-		return nil
-	}); err != nil {
-		t.Fatalf("seed failed: %v", err)
-	}
+	lib, roots := seedLibrary(t, transactor, "Multi-Root Library", domain.DefaultResolverChain(), []byte(rootA), []byte(rootB))
 
 	snapA := snapshotTree(t, rootA)
 	snapB := snapshotTree(t, rootB)
 
 	witness := &singleWriterWitnessTransactor{inner: transactor}
-	sc, err := scanner.NewScanner(witness, scanner.Options{})
-	if err != nil {
-		t.Fatalf("NewScanner: %v", err)
-	}
+	sc := mustScanner(t, witness, scanner.Options{})
 
 	res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{Workers: 4})
 	if err != nil {
@@ -441,28 +429,14 @@ func TestScanner_NFCAndNFDInSeparateRoots(t *testing.T) {
 	writeDiskFile(t, filepath.Join(nfcRoot, nfcRel), cbzA)
 	writeDiskFile(t, filepath.Join(nfdRoot, nfdRel), cbzB)
 
-	var (
-		lib   domain.Library
-		roots []domain.LibraryRoot
-	)
-	if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-		lib, roots = seedLibraryAndRoots(
-			ctx, t, tx, "NFC-NFD Lib",
-			[]domain.ResolverName{domain.ResolverFolder, domain.ResolverMetadata, domain.ResolverFilename},
-			[]byte(nfcRoot), []byte(nfdRoot),
-		)
-		return nil
-	}); err != nil {
-		t.Fatalf("seed failed: %v", err)
-	}
+	lib, roots := seedLibrary(t, transactor, "NFC-NFD Lib",
+		[]domain.ResolverName{domain.ResolverFolder, domain.ResolverMetadata, domain.ResolverFilename},
+		[]byte(nfcRoot), []byte(nfdRoot))
 
 	snapNFC := snapshotTree(t, nfcRoot)
 	snapNFD := snapshotTree(t, nfdRoot)
 
-	sc, err := scanner.NewScanner(transactor, scanner.Options{})
-	if err != nil {
-		t.Fatalf("NewScanner: %v", err)
-	}
+	sc := mustScanner(t, transactor, scanner.Options{})
 	res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{})
 	if err != nil {
 		t.Fatalf("ScanLibrary: %v", err)
@@ -558,22 +532,10 @@ func TestScanner_InvalidUTF8NameIndexedAndFlagged(t *testing.T) {
 			t.Fatalf("WriteFile invalid UTF-8: %v", err)
 		}
 
-		var (
-			lib   domain.Library
-			roots []domain.LibraryRoot
-		)
-		if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-			lib, roots = seedLibraryAndRoots(ctx, t, tx, "Invalid UTF8 Disk", nil, root)
-			return nil
-		}); err != nil {
-			t.Fatalf("seed failed: %v", err)
-		}
+		lib, roots := seedLibrary(t, transactor, "Invalid UTF8 Disk", nil, root)
 
 		snap := snapshotTree(t, string(root))
-		sc, err := scanner.NewScanner(transactor, scanner.Options{})
-		if err != nil {
-			t.Fatalf("NewScanner: %v", err)
-		}
+		sc := mustScanner(t, transactor, scanner.Options{})
 		res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{})
 		if err != nil {
 			t.Fatalf("ScanLibrary: %v", err)
@@ -596,21 +558,9 @@ func TestScanner_InvalidUTF8NameIndexedAndFlagged(t *testing.T) {
 		badFileName := string([]byte{'b', 'o', 'o', 'k', 0x80, '.', 'c', 'b', 'z'})
 		now := time.Unix(1700000000, 0).UTC()
 
-		var (
-			lib   domain.Library
-			roots []domain.LibraryRoot
-		)
-		if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-			lib, roots = seedLibraryAndRoots(ctx, t, tx, "Invalid UTF8 Synth", nil, fakeRoot)
-			return nil
-		}); err != nil {
-			t.Fatalf("seed failed: %v", err)
-		}
+		lib, roots := seedLibrary(t, transactor, "Invalid UTF8 Synth", nil, fakeRoot)
 
-		sc, err := scanner.NewScanner(transactor, scanner.Options{})
-		if err != nil {
-			t.Fatalf("NewScanner: %v", err)
-		}
+		sc := mustScanner(t, transactor, scanner.Options{})
 		res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{
 			ReadDir: func(rawDir []byte) ([]os.DirEntry, error) {
 				switch string(rawDir) {
@@ -670,30 +620,21 @@ func TestScanner_MetadataFirstVsFolderFirstAndStandalones(t *testing.T) {
 		writeDiskFile(t, filepath.Join(root, "OneShot.cbz"), standaloneBook)
 	}
 
-	var metaLib, folderLib domain.Library
-	if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-		metaLib, _ = seedLibraryAndRoots(
-			ctx, t, tx, "Meta-First",
-			[]domain.ResolverName{domain.ResolverMetadata, domain.ResolverFolder, domain.ResolverFilename},
-			[]byte(metaRoot),
-		)
-		folderLib, _ = seedLibraryAndRoots(
-			ctx, t, tx, "Folder-First",
-			[]domain.ResolverName{domain.ResolverFolder, domain.ResolverMetadata, domain.ResolverFilename},
-			[]byte(folderRoot),
-		)
-		return nil
-	}); err != nil {
-		t.Fatalf("seed failed: %v", err)
-	}
+	metaLib, _ := seedLibrary(
+		t, transactor, "Meta-First",
+		[]domain.ResolverName{domain.ResolverMetadata, domain.ResolverFolder, domain.ResolverFilename},
+		[]byte(metaRoot),
+	)
+	folderLib, _ := seedLibrary(
+		t, transactor, "Folder-First",
+		[]domain.ResolverName{domain.ResolverFolder, domain.ResolverMetadata, domain.ResolverFilename},
+		[]byte(folderRoot),
+	)
 
 	snapMeta := snapshotTree(t, metaRoot)
 	snapFolder := snapshotTree(t, folderRoot)
 
-	sc, err := scanner.NewScanner(transactor, scanner.Options{})
-	if err != nil {
-		t.Fatalf("NewScanner: %v", err)
-	}
+	sc := mustScanner(t, transactor, scanner.Options{})
 	resMeta, err := sc.ScanLibrary(ctx, metaLib.ID, scanner.ScanOptions{})
 	if err != nil || !resMeta.Complete || resMeta.IndexedCount != 2 {
 		t.Fatalf("ScanLibrary(metaLib) = (%+v, %v)", resMeta, err)
@@ -755,21 +696,9 @@ func TestScanner_FailuresSkippedAndWalkCompleteness(t *testing.T) {
 		writeDiskFile(t, filepath.Join(root1, "good1.cbz"), goodA)
 		writeDiskFile(t, filepath.Join(root2, "good2.cbz"), goodB)
 
-		var (
-			lib   domain.Library
-			roots []domain.LibraryRoot
-		)
-		if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-			lib, roots = seedLibraryAndRoots(ctx, t, tx, "Corrupt Skip Lib", nil, []byte(root1), []byte(root2))
-			return nil
-		}); err != nil {
-			t.Fatalf("seed failed: %v", err)
-		}
+		lib, roots := seedLibrary(t, transactor, "Corrupt Skip Lib", nil, []byte(root1), []byte(root2))
 
-		sc, err := scanner.NewScanner(transactor, scanner.Options{})
-		if err != nil {
-			t.Fatalf("NewScanner: %v", err)
-		}
+		sc := mustScanner(t, transactor, scanner.Options{})
 		res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{})
 		if err != nil {
 			t.Fatalf("ScanLibrary: %v", err)
@@ -799,16 +728,7 @@ func TestScanner_FailuresSkippedAndWalkCompleteness(t *testing.T) {
 		writeDiskFile(t, filepath.Join(root1, "fail.cbz"), goodB)
 		writeDiskFile(t, filepath.Join(root2, "omega.cbz"), goodC)
 
-		var (
-			lib   domain.Library
-			roots []domain.LibraryRoot
-		)
-		if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-			lib, roots = seedLibraryAndRoots(ctx, t, tx, "Index Fail Lib", nil, []byte(root1), []byte(root2))
-			return nil
-		}); err != nil {
-			t.Fatalf("seed failed: %v", err)
-		}
+		lib, roots := seedLibrary(t, transactor, "Index Fail Lib", nil, []byte(root1), []byte(root2))
 
 		injectedErr := errors.New("injected asset failure")
 		faultTx := &faultInjectingTransactor{
@@ -817,10 +737,7 @@ func TestScanner_FailuresSkippedAndWalkCompleteness(t *testing.T) {
 			failAssetPath: "fail.cbz",
 			err:           injectedErr,
 		}
-		scFault, err := scanner.NewScanner(faultTx, scanner.Options{})
-		if err != nil {
-			t.Fatalf("NewScanner(faultTx): %v", err)
-		}
+		scFault := mustScanner(t, faultTx, scanner.Options{})
 
 		res, err := scFault.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{})
 		if err != nil {
@@ -848,10 +765,7 @@ func TestScanner_FailuresSkippedAndWalkCompleteness(t *testing.T) {
 		}
 
 		// Rerun without fault: committed alpha.cbz and omega.cbz are skipped without opening; fail.cbz indexes.
-		scClean, err := scanner.NewScanner(transactor, scanner.Options{})
-		if err != nil {
-			t.Fatalf("NewScanner(clean): %v", err)
-		}
+		scClean := mustScanner(t, transactor, scanner.Options{})
 		var openCalls atomic.Int32
 		res2, err := scClean.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{
 			Open: func(_ context.Context, rawPath []byte) (scanner.ReadAtCloser, error) {
@@ -883,24 +797,12 @@ func TestScanner_FailuresSkippedAndWalkCompleteness(t *testing.T) {
 		writeDiskFile(t, filepath.Join(root1, "locked_dir/hidden.cbz"), goodB)
 		writeDiskFile(t, filepath.Join(root2, "beta.cbz"), goodC)
 
-		var (
-			lib   domain.Library
-			roots []domain.LibraryRoot
-		)
-		if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-			lib, roots = seedLibraryAndRoots(ctx, t, tx, "Incomplete Subtree Lib", nil, []byte(root1), []byte(root2))
-			return nil
-		}); err != nil {
-			t.Fatalf("seed failed: %v", err)
-		}
+		lib, roots := seedLibrary(t, transactor, "Incomplete Subtree Lib", nil, []byte(root1), []byte(root2))
 
 		logHandler := &scanLogHandler{}
-		sc, err := scanner.NewScanner(transactor, scanner.Options{
+		sc := mustScanner(t, transactor, scanner.Options{
 			Logger: slog.New(logHandler),
 		})
-		if err != nil {
-			t.Fatalf("NewScanner: %v", err)
-		}
 		var blockSubdir atomic.Bool
 		blockSubdir.Store(true)
 		res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{
@@ -972,21 +874,9 @@ func TestScanner_FailuresSkippedAndWalkCompleteness(t *testing.T) {
 		healthyRoot := filepath.Join(base, "b-healthy")
 		writeDiskFile(t, filepath.Join(healthyRoot, "ok.cbz"), goodA)
 
-		var (
-			lib   domain.Library
-			roots []domain.LibraryRoot
-		)
-		if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-			lib, roots = seedLibraryAndRoots(ctx, t, tx, "Missing Root Lib", nil, []byte(missingRoot), []byte(healthyRoot))
-			return nil
-		}); err != nil {
-			t.Fatalf("seed failed: %v", err)
-		}
+		lib, roots := seedLibrary(t, transactor, "Missing Root Lib", nil, []byte(missingRoot), []byte(healthyRoot))
 
-		sc, err := scanner.NewScanner(transactor, scanner.Options{})
-		if err != nil {
-			t.Fatalf("NewScanner: %v", err)
-		}
+		sc := mustScanner(t, transactor, scanner.Options{})
 		res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{})
 		if err != nil {
 			t.Fatalf("ScanLibrary(offline): %v", err)
@@ -1019,21 +909,9 @@ func TestScanner_FailuresSkippedAndWalkCompleteness(t *testing.T) {
 		writeDiskFile(t, filepath.Join(flakyRoot, "precheck.cbz"), goodA)
 		writeDiskFile(t, filepath.Join(healthyRoot, "ok.cbz"), goodB)
 
-		var (
-			lib   domain.Library
-			roots []domain.LibraryRoot
-		)
-		if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-			lib, roots = seedLibraryAndRoots(ctx, t, tx, "Walk Error Root Lib", nil, []byte(flakyRoot), []byte(healthyRoot))
-			return nil
-		}); err != nil {
-			t.Fatalf("seed failed: %v", err)
-		}
+		lib, roots := seedLibrary(t, transactor, "Walk Error Root Lib", nil, []byte(flakyRoot), []byte(healthyRoot))
 
-		sc, err := scanner.NewScanner(transactor, scanner.Options{})
-		if err != nil {
-			t.Fatalf("NewScanner: %v", err)
-		}
+		sc := mustScanner(t, transactor, scanner.Options{})
 		res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{
 			OpenDir: func(rawDir []byte) (scanner.DirStream, error) {
 				return os.Open(string(rawDir))
@@ -1077,23 +955,10 @@ func TestScanner_FailuresSkippedAndWalkCompleteness(t *testing.T) {
 		writeDiskFile(t, keepPath, goodA)
 		writeDiskFile(t, otherPath, goodB)
 
-		var (
-			lib     domain.Library
-			rootRow domain.LibraryRoot
-		)
-		if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-			var roots []domain.LibraryRoot
-			lib, roots = seedLibraryAndRoots(ctx, t, tx, "Unreadable Known Asset Lib", nil, []byte(root))
-			rootRow = roots[0]
-			return nil
-		}); err != nil {
-			t.Fatalf("seed failed: %v", err)
-		}
+		lib, roots := seedLibrary(t, transactor, "Unreadable Known Asset Lib", nil, []byte(root))
+		rootRow := roots[0]
 
-		sc, err := scanner.NewScanner(transactor, scanner.Options{})
-		if err != nil {
-			t.Fatalf("NewScanner: %v", err)
-		}
+		sc := mustScanner(t, transactor, scanner.Options{})
 		if res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{}); err != nil || !res.Complete || res.IndexedCount != 2 {
 			t.Fatalf("baseline ScanLibrary = (%+v, %v)", res, err)
 		}
@@ -1152,16 +1017,7 @@ func TestScanner_InterruptedScanCommitsCompletedFilesAndRerunSkipsThem(t *testin
 	setupCtx, setupCancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer setupCancel()
 
-	var (
-		lib   domain.Library
-		roots []domain.LibraryRoot
-	)
-	if err := transactor.WithTx(setupCtx, func(tx storage.Tx) error {
-		lib, roots = seedLibraryAndRoots(setupCtx, t, tx, "Interrupted Lib", nil, []byte(root))
-		return nil
-	}); err != nil {
-		t.Fatalf("seed failed: %v", err)
-	}
+	lib, roots := seedLibrary(t, transactor, "Interrupted Lib", nil, []byte(root))
 
 	scanCtx, scanCancel := context.WithCancel(setupCtx)
 	defer scanCancel()
@@ -1172,10 +1028,7 @@ func TestScanner_InterruptedScanCommitsCompletedFilesAndRerunSkipsThem(t *testin
 		cancelAt:   3,
 		cancelFunc: scanCancel,
 	}
-	scInterrupt, err := scanner.NewScanner(cancelTx, scanner.Options{})
-	if err != nil {
-		t.Fatalf("NewScanner(cancelTx): %v", err)
-	}
+	scInterrupt := mustScanner(t, cancelTx, scanner.Options{})
 	res1, err := scInterrupt.ScanLibrary(scanCtx, lib.ID, scanner.ScanOptions{Workers: 1})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("ScanLibrary interrupted err = %v, want context.Canceled", err)
@@ -1189,10 +1042,7 @@ func TestScanner_InterruptedScanCommitsCompletedFilesAndRerunSkipsThem(t *testin
 		t.Fatalf("expected 2 committed assets before cancellation, got %d", len(committed))
 	}
 
-	sc, err := scanner.NewScanner(transactor, scanner.Options{})
-	if err != nil {
-		t.Fatalf("NewScanner: %v", err)
-	}
+	sc := mustScanner(t, transactor, scanner.Options{})
 	var rerunOpens atomic.Int32
 	res2, err := sc.ScanLibrary(setupCtx, lib.ID, scanner.ScanOptions{
 		Workers: 1,
@@ -1226,10 +1076,7 @@ func TestScanner_ValidationErrors(t *testing.T) {
 		t.Fatal("expected error for nil scanner")
 	}
 
-	sc, err := scanner.NewScanner(transactor, scanner.Options{})
-	if err != nil {
-		t.Fatalf("NewScanner: %v", err)
-	}
+	sc := mustScanner(t, transactor, scanner.Options{})
 	if _, err := sc.ScanLibrary(ctx, " ", scanner.ScanOptions{}); !errors.Is(err, domain.ErrEmptyLibraryID) {
 		t.Fatalf("empty libraryID err = %v, want ErrEmptyLibraryID", err)
 	}
@@ -1281,26 +1128,13 @@ func TestScanner_UnreadableSubtreeProtectsAssetsFromMissingAndMovesWhileIndexing
 	writeDiskFile(t, deleteMePath, siblingDeleteBytes)
 	writeDiskFile(t, filepath.Join(rootDir, "healthy/stay.cbz"), healthyStayBytes)
 
-	var (
-		lib  domain.Library
-		root domain.LibraryRoot
-	)
-	if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-		var roots []domain.LibraryRoot
-		lib, roots = seedLibraryAndRoots(ctx, t, tx, "Scoped Subtree Lib", nil, []byte(rootDir))
-		root = roots[0]
-		return nil
-	}); err != nil {
-		t.Fatalf("seedLibraryAndRoots: %v", err)
-	}
+	lib, roots := seedLibrary(t, transactor, "Scoped Subtree Lib", nil, []byte(rootDir))
+	root := roots[0]
 
 	logHandler := &scanLogHandler{}
-	sc, err := scanner.NewScanner(transactor, scanner.Options{
+	sc := mustScanner(t, transactor, scanner.Options{
 		Logger: slog.New(logHandler),
 	})
-	if err != nil {
-		t.Fatalf("NewScanner: %v", err)
-	}
 	if res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{}); err != nil || !res.Complete || res.IndexedCount != 4 {
 		t.Fatalf("baseline scan = (%+v, %v)", res, err)
 	}
@@ -1397,18 +1231,9 @@ func TestScanner_CapsRetainedSkipsAtTenThousandAndCountsByReason(t *testing.T) {
 		entries = append(entries, syntheticSkipDirEntry{name: fmt.Sprintf("extra-%05d.jpg", i)})
 	}
 
-	var lib domain.Library
-	if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-		lib, _ = seedLibraryAndRoots(ctx, t, tx, "Ten Thousand Skips Lib", nil, []byte(rootDir))
-		return nil
-	}); err != nil {
-		t.Fatalf("seedLibraryAndRoots: %v", err)
-	}
+	lib, _ := seedLibrary(t, transactor, "Ten Thousand Skips Lib", nil, []byte(rootDir))
 
-	sc, err := scanner.NewScanner(transactor, scanner.Options{})
-	if err != nil {
-		t.Fatalf("NewScanner: %v", err)
-	}
+	sc := mustScanner(t, transactor, scanner.Options{})
 	scanOpts := scanner.ScanOptions{
 		ReadDir: func(rawDir []byte) ([]os.DirEntry, error) {
 			if string(rawDir) == rootDir {
@@ -1484,23 +1309,10 @@ func TestScanner_ClearsComicInfoPagesWhilePreservingCoverAndSuppressedPages(t *t
 		zipEntry{name: "004.jpg", data: []byte("p3"), method: zip.Store},
 	))
 
-	var (
-		lib  domain.Library
-		root domain.LibraryRoot
-	)
-	if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-		var roots []domain.LibraryRoot
-		lib, roots = seedLibraryAndRoots(ctx, t, tx, "ComicInfo Pages Clear Lib", nil, []byte(rootDir))
-		root = roots[0]
-		return nil
-	}); err != nil {
-		t.Fatalf("seedLibraryAndRoots: %v", err)
-	}
+	lib, roots := seedLibrary(t, transactor, "ComicInfo Pages Clear Lib", nil, []byte(rootDir))
+	root := roots[0]
 
-	sc, err := scanner.NewScanner(transactor, scanner.Options{})
-	if err != nil {
-		t.Fatalf("NewScanner: %v", err)
-	}
+	sc := mustScanner(t, transactor, scanner.Options{})
 	res1, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{})
 	if err != nil || !res1.Complete || res1.IndexedCount != 1 {
 		t.Fatalf("initial ScanLibrary = (%+v, %v)", res1, err)

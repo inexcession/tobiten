@@ -123,19 +123,8 @@ func TestPreCheckLibrary_FailureModesTransitionsAndRecovery(t *testing.T) {
 	bookBytes := buildDeterministicZip(t, "", zipEntry{name: "001.jpg", data: []byte("page-1"), method: zip.Store})
 	writeDiskFile(t, filepath.Join(healthyRoot, "Nested/Vol01.cbz"), bookBytes)
 
-	var (
-		lib   domain.Library
-		roots []domain.LibraryRoot
-	)
-	if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-		lib, roots = seedLibraryAndRoots(
-			ctx, t, tx, "PreCheck Lifecycle Lib", nil,
-			[]byte(missingRoot), []byte(emptyRoot), []byte(unreadableRoot), []byte(healthyRoot),
-		)
-		return nil
-	}); err != nil {
-		t.Fatalf("seed failed: %v", err)
-	}
+	lib, roots := seedLibrary(t, transactor, "PreCheck Lifecycle Lib", nil,
+		[]byte(missingRoot), []byte(emptyRoot), []byte(unreadableRoot), []byte(healthyRoot))
 
 	clockNow := time.Date(2026, 11, 21, 10, 0, 0, 0, time.UTC)
 	var mu sync.Mutex
@@ -150,10 +139,7 @@ func TestPreCheckLibrary_FailureModesTransitionsAndRecovery(t *testing.T) {
 		return clockNow
 	}
 
-	sc, err := scanner.NewScanner(transactor, scanner.Options{Now: getClock})
-	if err != nil {
-		t.Fatalf("NewScanner: %v", err)
-	}
+	sc := mustScanner(t, transactor, scanner.Options{Now: getClock})
 
 	snapEmpty := snapshotTree(t, emptyRoot)
 	snapHealthy := snapshotTree(t, healthyRoot)
@@ -357,18 +343,9 @@ func TestPreCheckLibrary_OSPermissionsFileRootAndStopsAtFirstFile(t *testing.T) 
 		fileRoot := filepath.Join(t.TempDir(), "not-a-dir.cbz")
 		writeDiskFile(t, fileRoot, []byte("not-a-dir"))
 
-		var lib domain.Library
-		if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-			lib, _ = seedLibraryAndRoots(ctx, t, tx, "File Root Lib", nil, []byte(fileRoot))
-			return nil
-		}); err != nil {
-			t.Fatalf("seed failed: %v", err)
-		}
+		lib, _ := seedLibrary(t, transactor, "File Root Lib", nil, []byte(fileRoot))
 
-		sc, err := scanner.NewScanner(transactor, scanner.Options{})
-		if err != nil {
-			t.Fatalf("NewScanner: %v", err)
-		}
+		sc := mustScanner(t, transactor, scanner.Options{})
 		res, err := sc.PreCheckLibrary(ctx, lib.ID, scanner.PreCheckOptions{})
 		if err != nil {
 			t.Fatalf("PreCheckLibrary: %v", err)
@@ -395,18 +372,9 @@ func TestPreCheckLibrary_OSPermissionsFileRootAndStopsAtFirstFile(t *testing.T) 
 			_ = os.Chmod(dir, 0o755)
 		})
 
-		var lib domain.Library
-		if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-			lib, _ = seedLibraryAndRoots(ctx, t, tx, "Chmod Unreadable Lib", nil, []byte(dir))
-			return nil
-		}); err != nil {
-			t.Fatalf("seed failed: %v", err)
-		}
+		lib, _ := seedLibrary(t, transactor, "Chmod Unreadable Lib", nil, []byte(dir))
 
-		sc, err := scanner.NewScanner(transactor, scanner.Options{})
-		if err != nil {
-			t.Fatalf("NewScanner: %v", err)
-		}
+		sc := mustScanner(t, transactor, scanner.Options{})
 		res, err := sc.PreCheckLibrary(ctx, lib.ID, scanner.PreCheckOptions{})
 		if err != nil {
 			t.Fatalf("PreCheckLibrary: %v", err)
@@ -430,18 +398,9 @@ func TestPreCheckLibrary_OSPermissionsFileRootAndStopsAtFirstFile(t *testing.T) 
 			writeDiskFile(t, name, []byte("x"))
 		}
 
-		var lib domain.Library
-		if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-			lib, _ = seedLibraryAndRoots(ctx, t, tx, "Large Root Lib", nil, []byte(largeRoot))
-			return nil
-		}); err != nil {
-			t.Fatalf("seed failed: %v", err)
-		}
+		lib, _ := seedLibrary(t, transactor, "Large Root Lib", nil, []byte(largeRoot))
 
-		sc, err := scanner.NewScanner(transactor, scanner.Options{})
-		if err != nil {
-			t.Fatalf("NewScanner: %v", err)
-		}
+		sc := mustScanner(t, transactor, scanner.Options{})
 
 		var (
 			readCalls   atomic.Int32
@@ -486,16 +445,7 @@ func TestPreCheckLibrary_AtomicRollbackConcurrencyAndScanStop(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 		missingRoot := filepath.Join(t.TempDir(), "missing")
-		var (
-			lib   domain.Library
-			roots []domain.LibraryRoot
-		)
-		if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-			lib, roots = seedLibraryAndRoots(ctx, t, tx, "Rollback PreCheck Lib", nil, []byte(missingRoot))
-			return nil
-		}); err != nil {
-			t.Fatalf("seed failed: %v", err)
-		}
+		lib, roots := seedLibrary(t, transactor, "Rollback PreCheck Lib", nil, []byte(missingRoot))
 
 		injectedErr := errors.New("injected outbox failure")
 		faultTx := &faultInjectingTransactor{
@@ -503,10 +453,7 @@ func TestPreCheckLibrary_AtomicRollbackConcurrencyAndScanStop(t *testing.T) {
 			failStage: "event_added",
 			err:       injectedErr,
 		}
-		sc, err := scanner.NewScanner(faultTx, scanner.Options{})
-		if err != nil {
-			t.Fatalf("NewScanner: %v", err)
-		}
+		sc := mustScanner(t, faultTx, scanner.Options{})
 		if _, err := sc.PreCheckLibrary(ctx, lib.ID, scanner.PreCheckOptions{}); !errors.Is(err, injectedErr) {
 			t.Fatalf("expected injectedErr, got %v", err)
 		}
@@ -533,18 +480,9 @@ func TestPreCheckLibrary_AtomicRollbackConcurrencyAndScanStop(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 		missingRoot := filepath.Join(t.TempDir(), "missing")
-		var lib domain.Library
-		if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-			lib, _ = seedLibraryAndRoots(ctx, t, tx, "Concurrent PreCheck Lib", nil, []byte(missingRoot))
-			return nil
-		}); err != nil {
-			t.Fatalf("seed failed: %v", err)
-		}
+		lib, _ := seedLibrary(t, transactor, "Concurrent PreCheck Lib", nil, []byte(missingRoot))
 
-		sc, err := scanner.NewScanner(transactor, scanner.Options{})
-		if err != nil {
-			t.Fatalf("NewScanner: %v", err)
-		}
+		sc := mustScanner(t, transactor, scanner.Options{})
 
 		start := make(chan struct{})
 		var wg sync.WaitGroup
@@ -609,24 +547,10 @@ func TestPreCheckLibrary_AtomicRollbackConcurrencyAndScanStop(t *testing.T) {
 		}
 		writeDiskFile(t, filepath.Join(rootC, "c.cbz"), cbzC)
 
-		var (
-			lib   domain.Library
-			roots []domain.LibraryRoot
-		)
-		if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-			lib, roots = seedLibraryAndRoots(
-				ctx, t, tx, "D10 Stop Scan Lib", nil,
-				[]byte(rootA), []byte(rootB), []byte(rootC),
-			)
-			return nil
-		}); err != nil {
-			t.Fatalf("seed failed: %v", err)
-		}
+		lib, roots := seedLibrary(t, transactor, "D10 Stop Scan Lib", nil,
+			[]byte(rootA), []byte(rootB), []byte(rootC))
 
-		sc, err := scanner.NewScanner(transactor, scanner.Options{})
-		if err != nil {
-			t.Fatalf("NewScanner: %v", err)
-		}
+		sc := mustScanner(t, transactor, scanner.Options{})
 
 		var archiveOpens atomic.Int32
 		res1, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{
@@ -682,18 +606,9 @@ func TestPreCheckLibrary_AtomicRollbackConcurrencyAndScanStop(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 		missingRoot := filepath.Join(t.TempDir(), "missing")
-		var lib domain.Library
-		if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-			lib, _ = seedLibraryAndRoots(ctx, t, tx, "Cancel PreCheck Lib", nil, []byte(missingRoot))
-			return nil
-		}); err != nil {
-			t.Fatalf("seed failed: %v", err)
-		}
+		lib, _ := seedLibrary(t, transactor, "Cancel PreCheck Lib", nil, []byte(missingRoot))
 
-		sc, err := scanner.NewScanner(transactor, scanner.Options{})
-		if err != nil {
-			t.Fatalf("NewScanner: %v", err)
-		}
+		sc := mustScanner(t, transactor, scanner.Options{})
 
 		var nilScanner *scanner.Scanner
 		if _, err := nilScanner.PreCheckLibrary(ctx, lib.ID, scanner.PreCheckOptions{}); err == nil {
@@ -707,7 +622,7 @@ func TestPreCheckLibrary_AtomicRollbackConcurrencyAndScanStop(t *testing.T) {
 		}
 
 		probeCtx, probeCancel := context.WithCancel(ctx)
-		_, err = sc.PreCheckLibrary(probeCtx, lib.ID, scanner.PreCheckOptions{
+		_, err := sc.PreCheckLibrary(probeCtx, lib.ID, scanner.PreCheckOptions{
 			Stat: func(_ []byte) (os.FileInfo, error) {
 				probeCancel()
 				return nil, context.Canceled
@@ -728,18 +643,9 @@ func TestPreCheckLibrary_AtomicRollbackConcurrencyAndScanStop(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 		synthRoot := []byte("/synthetic/precheck-root")
-		var lib domain.Library
-		if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-			lib, _ = seedLibraryAndRoots(ctx, t, tx, "Synthetic PreCheck Lib", nil, synthRoot)
-			return nil
-		}); err != nil {
-			t.Fatalf("seed failed: %v", err)
-		}
+		lib, _ := seedLibrary(t, transactor, "Synthetic PreCheck Lib", nil, synthRoot)
 
-		sc, err := scanner.NewScanner(transactor, scanner.Options{})
-		if err != nil {
-			t.Fatalf("NewScanner: %v", err)
-		}
+		sc := mustScanner(t, transactor, scanner.Options{})
 
 		now := time.Unix(1700000000, 0).UTC()
 		res, err := sc.PreCheckLibrary(ctx, lib.ID, scanner.PreCheckOptions{
@@ -779,21 +685,9 @@ func TestPreCheckLibrary_AtomicRollbackConcurrencyAndScanStop(t *testing.T) {
 		bookBytes := buildDeterministicZip(t, "", zipEntry{name: "001.jpg", data: []byte("ok"), method: zip.Store})
 		writeDiskFile(t, filepath.Join(newHealthy, "ok.cbz"), bookBytes)
 
-		var (
-			lib   domain.Library
-			roots []domain.LibraryRoot
-		)
-		if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-			lib, roots = seedLibraryAndRoots(ctx, t, tx, "Root Replace Race Lib", nil, []byte(oldMissing))
-			return nil
-		}); err != nil {
-			t.Fatalf("seed failed: %v", err)
-		}
+		lib, roots := seedLibrary(t, transactor, "Root Replace Race Lib", nil, []byte(oldMissing))
 
-		sc, err := scanner.NewScanner(transactor, scanner.Options{})
-		if err != nil {
-			t.Fatalf("NewScanner: %v", err)
-		}
+		sc := mustScanner(t, transactor, scanner.Options{})
 
 		probedOld := make(chan struct{})
 		releaseOld := make(chan struct{})
@@ -869,13 +763,7 @@ func TestPreCheckLibrary_AtomicRollbackConcurrencyAndScanStop(t *testing.T) {
 		bookBytes := buildDeterministicZip(t, "", zipEntry{name: "001.jpg", data: []byte("ok"), method: zip.Store})
 		writeDiskFile(t, filepath.Join(rootDir, "book.cbz"), bookBytes)
 
-		var lib domain.Library
-		if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-			lib, _ = seedLibraryAndRoots(ctx, t, tx, "Overlapping Opposite Lib", nil, []byte(rootDir))
-			return nil
-		}); err != nil {
-			t.Fatalf("seed failed: %v", err)
-		}
+		lib, _ := seedLibrary(t, transactor, "Overlapping Opposite Lib", nil, []byte(rootDir))
 
 		t1 := time.Date(2026, 11, 21, 12, 0, 0, 0, time.UTC)
 		t2 := t1.Add(time.Minute)
@@ -884,14 +772,8 @@ func TestPreCheckLibrary_AtomicRollbackConcurrencyAndScanStop(t *testing.T) {
 
 		// Subcase A: older ONLINE observation (t1) pauses, newer OFFLINE observation (t2) commits;
 		// older observation must be rejected without restoring ONLINE or emitting library.online.
-		sc1, err := scanner.NewScanner(transactor, scanner.Options{Now: func() time.Time { return t1 }})
-		if err != nil {
-			t.Fatalf("NewScanner(sc1): %v", err)
-		}
-		sc2, err := scanner.NewScanner(transactor, scanner.Options{Now: func() time.Time { return t2 }})
-		if err != nil {
-			t.Fatalf("NewScanner(sc2): %v", err)
-		}
+		sc1 := mustScanner(t, transactor, scanner.Options{Now: func() time.Time { return t1 }})
+		sc2 := mustScanner(t, transactor, scanner.Options{Now: func() time.Time { return t2 }})
 
 		probed1 := make(chan struct{})
 		release1 := make(chan struct{})
@@ -947,14 +829,8 @@ func TestPreCheckLibrary_AtomicRollbackConcurrencyAndScanStop(t *testing.T) {
 
 		// Subcase B: older OFFLINE observation (t3) pauses, newer ONLINE recovery (t4) commits;
 		// older observation must be rejected without reverting to OFFLINE.
-		sc3, err := scanner.NewScanner(transactor, scanner.Options{Now: func() time.Time { return t3 }})
-		if err != nil {
-			t.Fatalf("NewScanner(sc3): %v", err)
-		}
-		sc4, err := scanner.NewScanner(transactor, scanner.Options{Now: func() time.Time { return t4 }})
-		if err != nil {
-			t.Fatalf("NewScanner(sc4): %v", err)
-		}
+		sc3 := mustScanner(t, transactor, scanner.Options{Now: func() time.Time { return t3 }})
+		sc4 := mustScanner(t, transactor, scanner.Options{Now: func() time.Time { return t4 }})
 
 		probed3 := make(chan struct{})
 		release3 := make(chan struct{})
@@ -1028,16 +904,7 @@ func TestPreCheckLibrary_AtomicRollbackConcurrencyAndScanStop(t *testing.T) {
 			writeDiskFile(t, filepath.Join(rootA, "a.cbz"), bookA)
 			writeDiskFile(t, filepath.Join(rootB, "b.cbz"), bookB)
 
-			var (
-				lib   domain.Library
-				roots []domain.LibraryRoot
-			)
-			if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-				lib, roots = seedLibraryAndRoots(ctx, t, tx, "Post-Check Root Drift Lib", nil, []byte(rootA))
-				return nil
-			}); err != nil {
-				t.Fatalf("seed failed: %v", err)
-			}
+			lib, roots := seedLibrary(t, transactor, "Post-Check Root Drift Lib", nil, []byte(rootA))
 
 			driftTx := &postPreCheckTransactor{
 				inner: transactor,
@@ -1074,10 +941,7 @@ func TestPreCheckLibrary_AtomicRollbackConcurrencyAndScanStop(t *testing.T) {
 				},
 			}
 
-			sc, err := scanner.NewScanner(driftTx, scanner.Options{})
-			if err != nil {
-				t.Fatalf("NewScanner: %v", err)
-			}
+			sc := mustScanner(t, driftTx, scanner.Options{})
 			var openCalls atomic.Int32
 			res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{
 				Open: func(_ context.Context, rawPath []byte) (scanner.ReadAtCloser, error) {
@@ -1111,21 +975,9 @@ func TestPreCheckLibrary_AtomicRollbackConcurrencyAndScanStop(t *testing.T) {
 			t.Fatalf("JoinRootRelative: %v", err)
 		}
 
-		var (
-			lib   domain.Library
-			roots []domain.LibraryRoot
-		)
-		if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-			lib, roots = seedLibraryAndRoots(ctx, t, tx, "Invalid UTF8 Raw Root Lib", nil, rawMissing)
-			return nil
-		}); err != nil {
-			t.Fatalf("seed failed: %v", err)
-		}
+		lib, roots := seedLibrary(t, transactor, "Invalid UTF8 Raw Root Lib", nil, rawMissing)
 
-		sc, err := scanner.NewScanner(transactor, scanner.Options{})
-		if err != nil {
-			t.Fatalf("NewScanner: %v", err)
-		}
+		sc := mustScanner(t, transactor, scanner.Options{})
 		res, err := sc.PreCheckLibrary(ctx, lib.ID, scanner.PreCheckOptions{})
 		if err != nil {
 			t.Fatalf("PreCheckLibrary(raw invalid UTF-8): %v", err)
@@ -1185,15 +1037,8 @@ func TestPreCheckLibrary_RootChangesBeforeStatusWrite(t *testing.T) {
 	}
 	writeDiskFile(t, filepath.Join(replacement.Display, scanner.RootMarkerFilename), nil)
 
-	var lib domain.Library
-	var roots []domain.LibraryRoot
-	if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
-		lib, roots = seedLibraryAndRoots(ctx, t, tx, "Status Write Race", nil,
-			[]byte(filepath.Join(base, "a-missing")), []byte(filepath.Join(base, "b-missing")))
-		return nil
-	}); err != nil {
-		t.Fatalf("seed library: %v", err)
-	}
+	lib, roots := seedLibrary(t, transactor, "Status Write Race", nil,
+		[]byte(filepath.Join(base, "a-missing")), []byte(filepath.Join(base, "b-missing")))
 
 	var writes []string
 	sc, err := scanner.NewScanner(rootStatusWriteTransactor{
