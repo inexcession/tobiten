@@ -1,11 +1,9 @@
 package roots_test
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"sync"
@@ -16,7 +14,6 @@ import (
 
 	"github.com/inexcession/tobiten/internal/app"
 	"github.com/inexcession/tobiten/internal/domain"
-	"github.com/inexcession/tobiten/internal/library/paths"
 	"github.com/inexcession/tobiten/internal/library/roots"
 	"github.com/inexcession/tobiten/internal/storage"
 	"github.com/inexcession/tobiten/internal/storage/postgres"
@@ -61,82 +58,9 @@ func setupConfigServiceTestDB(t *testing.T, opts roots.ConfigServiceOptions) (*t
 	return db, transactor, svc, admin
 }
 
-type fsSnapshot struct {
-	relPath string
-	mode    fs.FileMode
-	size    int64
-	modTime time.Time
-	content []byte
-	target  string
-}
-
-func captureSnapshot(t *testing.T, root string) []fsSnapshot {
-	t.Helper()
-	var entries []fsSnapshot
-	err := filepath.WalkDir(root, func(p string, _ fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		rel, err := filepath.Rel(root, p)
-		if err != nil {
-			return err
-		}
-		fi, err := os.Lstat(p)
-		if err != nil {
-			return err
-		}
-		s := fsSnapshot{
-			relPath: rel,
-			mode:    fi.Mode(),
-			size:    fi.Size(),
-			modTime: fi.ModTime(),
-		}
-		switch {
-		case fi.Mode()&os.ModeSymlink != 0:
-			target, err := os.Readlink(p)
-			if err != nil {
-				return err
-			}
-			s.target = target
-		case !fi.IsDir():
-			data, err := os.ReadFile(p)
-			if err != nil {
-				return err
-			}
-			s.content = data
-		}
-		entries = append(entries, s)
-		return nil
-	})
-	if err != nil {
-		t.Fatalf("captureSnapshot(%q): %v", root, err)
-	}
-	return entries
-}
-
-func assertSnapshotIdentical(t *testing.T, root string, before []fsSnapshot) {
-	t.Helper()
-	after := captureSnapshot(t, root)
-	if len(after) != len(before) {
-		t.Fatalf("fixture tree entry count changed: before=%d after=%d", len(before), len(after))
-	}
-	for i := range before {
-		b, a := before[i], after[i]
-		if b.relPath != a.relPath || b.mode != a.mode || b.size != a.size || !b.modTime.Equal(a.modTime) ||
-			b.target != a.target || !bytes.Equal(b.content, a.content) {
-			t.Fatalf("fixture tree changed at %q: before=%+v after=%+v", b.relPath, b, a)
-		}
-	}
-}
-
 func makeFixtureTree(t *testing.T) (canonBase, mntDir, dirA, dirASub, dirAB, intakeDir, aliasA, aliasMnt string) {
 	t.Helper()
-	base := t.TempDir()
-	var err error
-	canonBase, err = paths.CanonicalPath(base)
-	if err != nil {
-		t.Fatalf("CanonicalPath(base): %v", err)
-	}
+	canonBase = roots.CanonTempDir(t)
 
 	mntDir = filepath.Join(canonBase, "mnt")
 	dirA = filepath.Join(mntDir, "a")
@@ -175,7 +99,7 @@ func TestConfigService_CreateLibrary_OverlapModeAndRollback(t *testing.T) {
 		DefaultMode: domain.LibraryModeVirtual,
 	})
 	canonBase, mntDir, dirA, dirASub, dirAB, intakeDir, aliasA, aliasMnt := makeFixtureTree(t)
-	before := captureSnapshot(t, canonBase)
+	before := roots.CaptureSnapshot(t, canonBase)
 	t.Chdir(canonBase)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -288,7 +212,7 @@ func TestConfigService_CreateLibrary_OverlapModeAndRollback(t *testing.T) {
 	// Verify dirASub is still untouched by failed/succeeded operations.
 	_ = mntDir
 	_ = dirASub
-	assertSnapshotIdentical(t, canonBase, before)
+	roots.AssertSnapshotIdentical(t, canonBase, before)
 }
 
 func TestConfigService_AddRootAndSetManagedIntakePath(t *testing.T) {
@@ -303,7 +227,7 @@ func TestConfigService_AddRootAndSetManagedIntakePath(t *testing.T) {
 		}
 	}
 
-	before := captureSnapshot(t, canonBase)
+	before := roots.CaptureSnapshot(t, canonBase)
 	t.Chdir(canonBase)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -440,7 +364,7 @@ func TestConfigService_AddRootAndSetManagedIntakePath(t *testing.T) {
 		t.Fatalf("expected lib3 intake overlapping lib1 intake to fail, got %v", err)
 	}
 
-	assertSnapshotIdentical(t, canonBase, before)
+	roots.AssertSnapshotIdentical(t, canonBase, before)
 }
 
 func TestConfigService_ConcurrentConflictingRequests(t *testing.T) {
@@ -451,11 +375,7 @@ func TestConfigService_ConcurrentConflictingRequests(t *testing.T) {
 	defer cancel()
 
 	t.Run("deterministic advisory lock blocks conflicting request until first commits then rejects", func(t *testing.T) {
-		base := t.TempDir()
-		canonBase, err := paths.CanonicalPath(base)
-		if err != nil {
-			t.Fatalf("CanonicalPath(base): %v", err)
-		}
+		canonBase := roots.CanonTempDir(t)
 		realDir := filepath.Join(canonBase, "shared")
 		if err := os.MkdirAll(filepath.Join(realDir, "sub"), 0o755); err != nil {
 			t.Fatalf("MkdirAll: %v", err)
@@ -633,11 +553,7 @@ func TestConfigService_ConcurrentConflictingRequests(t *testing.T) {
 	}
 
 	t.Run("concurrent CreateLibrary with nested symlink overlap", func(t *testing.T) {
-		base := t.TempDir()
-		canonBase, err := paths.CanonicalPath(base)
-		if err != nil {
-			t.Fatalf("CanonicalPath(base): %v", err)
-		}
+		canonBase := roots.CanonTempDir(t)
 		realDir := filepath.Join(canonBase, "race-root")
 		if err := os.MkdirAll(filepath.Join(realDir, "nested"), 0o755); err != nil {
 			t.Fatalf("MkdirAll: %v", err)
@@ -667,11 +583,7 @@ func TestConfigService_ConcurrentConflictingRequests(t *testing.T) {
 	})
 
 	t.Run("concurrent AddRoot parent vs child on same library", func(t *testing.T) {
-		base := t.TempDir()
-		canonBase, err := paths.CanonicalPath(base)
-		if err != nil {
-			t.Fatalf("CanonicalPath(base): %v", err)
-		}
+		canonBase := roots.CanonTempDir(t)
 		parentDir := filepath.Join(canonBase, "add-parent")
 		childDir := filepath.Join(parentDir, "child")
 		if err := os.MkdirAll(childDir, 0o755); err != nil {
@@ -711,11 +623,7 @@ func TestConfigService_ConcurrentConflictingRequests(t *testing.T) {
 	})
 
 	t.Run("concurrent AddRoot vs SetManagedIntakePath on overlapping path", func(t *testing.T) {
-		base := t.TempDir()
-		canonBase, err := paths.CanonicalPath(base)
-		if err != nil {
-			t.Fatalf("CanonicalPath(base): %v", err)
-		}
+		canonBase := roots.CanonTempDir(t)
 		initIntake := filepath.Join(canonBase, "init-intake")
 		contested := filepath.Join(canonBase, "contested")
 		if err := os.MkdirAll(initIntake, 0o755); err != nil {
@@ -754,11 +662,7 @@ func TestConfigService_ConcurrentConflictingRequests(t *testing.T) {
 	})
 
 	t.Run("concurrent SetManagedIntakePath vs SetManagedIntakePath on overlapping target", func(t *testing.T) {
-		base := t.TempDir()
-		canonBase, err := paths.CanonicalPath(base)
-		if err != nil {
-			t.Fatalf("CanonicalPath(base): %v", err)
-		}
+		canonBase := roots.CanonTempDir(t)
 		in1 := filepath.Join(canonBase, "in-1")
 		in2 := filepath.Join(canonBase, "in-2")
 		target := filepath.Join(canonBase, "shared-target")
@@ -805,11 +709,7 @@ func TestConfigService_ConcurrentConflictingRequests(t *testing.T) {
 	})
 
 	t.Run("concurrent non-conflicting sibling prefix requests both commit", func(t *testing.T) {
-		base := t.TempDir()
-		canonBase, err := paths.CanonicalPath(base)
-		if err != nil {
-			t.Fatalf("CanonicalPath(base): %v", err)
-		}
+		canonBase := roots.CanonTempDir(t)
 		pathA := filepath.Join(canonBase, "a")
 		pathAB := filepath.Join(canonBase, "ab")
 		for _, d := range []string{pathA, pathAB} {
@@ -840,11 +740,7 @@ func TestConfigService_ConcurrentConflictingRequests(t *testing.T) {
 	})
 
 	t.Run("concurrent readable alias introduced between pre-lock check and locked recheck", func(t *testing.T) {
-		base := t.TempDir()
-		canonBase, err := paths.CanonicalPath(base)
-		if err != nil {
-			t.Fatalf("CanonicalPath(base): %v", err)
-		}
+		canonBase := roots.CanonTempDir(t)
 		realDir := filepath.Join(canonBase, "real-dir")
 		otherDir := filepath.Join(canonBase, "other-dir")
 		concurrentSafe := filepath.Join(canonBase, "concurrent-safe")
@@ -1070,11 +966,7 @@ func TestConfigService_IsolationContract(t *testing.T) {
 			t.Fatalf("NewConfigService(rrPool): %v", err)
 		}
 
-		base := t.TempDir()
-		canonBase, err := paths.CanonicalPath(base)
-		if err != nil {
-			t.Fatalf("CanonicalPath: %v", err)
-		}
+		canonBase := roots.CanonTempDir(t)
 		parentDir := filepath.Join(canonBase, "rr-parent")
 		childDir := filepath.Join(parentDir, "child")
 		if err := os.MkdirAll(childDir, 0o755); err != nil {
@@ -1187,11 +1079,7 @@ func TestConfigService_IsolationContract(t *testing.T) {
 	})
 
 	t.Run("caller-owned repeatable-read and serializable transactions fail closed", func(t *testing.T) {
-		base := t.TempDir()
-		canonBase, err := paths.CanonicalPath(base)
-		if err != nil {
-			t.Fatalf("CanonicalPath: %v", err)
-		}
+		canonBase := roots.CanonTempDir(t)
 		dirOK := filepath.Join(canonBase, "ok-root")
 		dirIn := filepath.Join(canonBase, "ok-intake")
 		for _, d := range []string{dirOK, dirIn} {
@@ -1261,11 +1149,7 @@ func TestConfigService_IsolationContract(t *testing.T) {
 	})
 
 	t.Run("caller-owned read-committed transaction sees fresh snapshot after advisory lock even after prior read", func(t *testing.T) {
-		base := t.TempDir()
-		canonBase, err := paths.CanonicalPath(base)
-		if err != nil {
-			t.Fatalf("CanonicalPath: %v", err)
-		}
+		canonBase := roots.CanonTempDir(t)
 		parentDir := filepath.Join(canonBase, "rc-parent")
 		childDir := filepath.Join(parentDir, "nested")
 		if err := os.MkdirAll(childDir, 0o755); err != nil {
@@ -1394,11 +1278,7 @@ func TestConfigService_IsolationContract(t *testing.T) {
 	})
 
 	t.Run("caller-owned read-committed transaction rejects existing readable alias and allows distinct root", func(t *testing.T) {
-		base := t.TempDir()
-		canonBase, err := paths.CanonicalPath(base)
-		if err != nil {
-			t.Fatalf("CanonicalPath: %v", err)
-		}
+		canonBase := roots.CanonTempDir(t)
 		realDir := filepath.Join(canonBase, "existing-real")
 		distinctDir := filepath.Join(canonBase, "caller-distinct")
 		caseUpper := filepath.Join(canonBase, "CallerCase")
@@ -1475,11 +1355,7 @@ func TestConfigService_IsolationContract(t *testing.T) {
 	})
 
 	t.Run("transactor without ReadTransactor validates existing readable aliases outside lock", func(t *testing.T) {
-		base := t.TempDir()
-		canonBase, err := paths.CanonicalPath(base)
-		if err != nil {
-			t.Fatalf("CanonicalPath: %v", err)
-		}
+		canonBase := roots.CanonTempDir(t)
 		realDir := filepath.Join(canonBase, "plain-tx-real")
 		distinctDir := filepath.Join(canonBase, "plain-tx-distinct")
 		for _, d := range []string{realDir, distinctDir} {
@@ -1555,52 +1431,18 @@ func TestConfigService_CaseAndNormalizationAliases(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	base := t.TempDir()
-	canonBase, err := paths.CanonicalPath(base)
-	if err != nil {
-		t.Fatalf("CanonicalPath(base): %v", err)
-	}
+	fx := roots.SetupCaseNormAliasFixture(t)
+	canonBase := fx.CanonBase
+	dirUpper, dirLower := fx.DirUpper, fx.DirLower
+	dirNFD, dirNFC := fx.DirNFD, fx.DirNFC
+	caseAliased, normAliased := fx.CaseAliased, fx.NormAliased
 
-	dirUpper := filepath.Join(canonBase, "Manga")
-	dirUpperSub := filepath.Join(dirUpper, "existing-sub")
-	dirNFD := filepath.Join(canonBase, "Cafe\u0301")
-	dirNFDSub := filepath.Join(dirNFD, "existing-sub")
 	childTarget := filepath.Join(canonBase, "AncestorRoot", "Nested")
-	for _, d := range []string{dirUpperSub, dirNFDSub, childTarget} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
-			t.Fatalf("MkdirAll(%q): %v", d, err)
-		}
+	if err := os.MkdirAll(childTarget, 0o755); err != nil {
+		t.Fatalf("MkdirAll(%q): %v", childTarget, err)
 	}
 
-	dirLower := filepath.Join(canonBase, "manga")
-	dirNFC := filepath.Join(canonBase, "Caf\u00e9")
-
-	upperInfo, err := os.Lstat(dirUpper)
-	if err != nil {
-		t.Fatalf("Lstat(%q): %v", dirUpper, err)
-	}
-	lowerInfo, lowerErr := os.Lstat(dirLower)
-	caseAliased := lowerErr == nil && os.SameFile(upperInfo, lowerInfo)
-
-	nfdInfo, err := os.Lstat(dirNFD)
-	if err != nil {
-		t.Fatalf("Lstat(%q): %v", dirNFD, err)
-	}
-	nfcInfo, nfcErr := os.Lstat(dirNFC)
-	normAliased := nfcErr == nil && os.SameFile(nfdInfo, nfcInfo)
-
-	if !caseAliased {
-		if err := os.MkdirAll(filepath.Join(dirLower, "existing-sub"), 0o755); err != nil {
-			t.Fatalf("MkdirAll(distinct lowercase): %v", err)
-		}
-	}
-	if !normAliased {
-		if err := os.MkdirAll(filepath.Join(dirNFC, "existing-sub"), 0o755); err != nil {
-			t.Fatalf("MkdirAll(distinct NFC): %v", err)
-		}
-	}
-
-	before := captureSnapshot(t, canonBase)
+	before := roots.CaptureSnapshot(t, canonBase)
 
 	libCase, err := svc.CreateLibrary(ctx, admin, app.CreateLibraryRequest{
 		Name:       "Alias Case Lib",
@@ -1708,7 +1550,7 @@ func TestConfigService_CaseAndNormalizationAliases(t *testing.T) {
 		t.Fatalf("storedLibs count = %d, want %d (%+v)", len(storedLibs), wantLibs, storedLibs)
 	}
 
-	assertSnapshotIdentical(t, canonBase, before)
+	roots.AssertSnapshotIdentical(t, canonBase, before)
 }
 
 func TestConfigService_MissingDirectoryAliases(t *testing.T) {
@@ -1718,12 +1560,8 @@ func TestConfigService_MissingDirectoryAliases(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	base := t.TempDir()
-	canonBase, err := paths.CanonicalPath(base)
-	if err != nil {
-		t.Fatalf("CanonicalPath(base): %v", err)
-	}
-	before := captureSnapshot(t, canonBase)
+	canonBase := roots.CanonTempDir(t)
+	before := roots.CaptureSnapshot(t, canonBase)
 
 	missingUpper := filepath.Join(canonBase, "Future")
 	missingLower := filepath.Join(canonBase, "future")
@@ -1895,7 +1733,7 @@ func TestConfigService_MissingDirectoryAliases(t *testing.T) {
 		t.Fatalf("storedLibs = %d, want %d (%+v)", len(storedLibs), wantLibs, storedLibs)
 	}
 
-	assertSnapshotIdentical(t, canonBase, before)
+	roots.AssertSnapshotIdentical(t, canonBase, before)
 }
 
 func TestConfigService_RemoveRoot_GuardsAssetsAndDeletesEmpty(t *testing.T) {
@@ -1903,11 +1741,7 @@ func TestConfigService_RemoveRoot_GuardsAssetsAndDeletesEmpty(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	base := t.TempDir()
-	canonBase, err := paths.CanonicalPath(base)
-	if err != nil {
-		t.Fatalf("CanonicalPath: %v", err)
-	}
+	canonBase := roots.CanonTempDir(t)
 	dirKeep := filepath.Join(canonBase, "keep")
 	dirEmpty := filepath.Join(canonBase, "empty")
 	dirSibling := filepath.Join(canonBase, "sibling")
@@ -2045,11 +1879,7 @@ func TestConfigService_RemoveRoot_GuardsAssetsAndDeletesEmpty(t *testing.T) {
 func TestConfigService_ReservedPathsAndRelativePaths(t *testing.T) {
 	t.Parallel()
 
-	base := t.TempDir()
-	canonBase, err := paths.CanonicalPath(base)
-	if err != nil {
-		t.Fatalf("CanonicalPath: %v", err)
-	}
+	canonBase := roots.CanonTempDir(t)
 
 	// Put each reserved directory (data, covers, cache) under its own parent so ancestor,
 	// exact, descendant, and symlink-alias checks exercise all three directories independently.
@@ -2351,11 +2181,7 @@ func TestConfigService_FailingLstatOnOtherLibraryRoot(t *testing.T) {
 		t.Fatalf("CreateUser(admin): %v", err)
 	}
 
-	base := t.TempDir()
-	canonBase, err := paths.CanonicalPath(base)
-	if err != nil {
-		t.Fatalf("CanonicalPath: %v", err)
-	}
+	canonBase := roots.CanonTempDir(t)
 	otherRoot := filepath.Join(canonBase, "other-root")
 	otherIntake := filepath.Join(canonBase, "other-intake")
 	targetOld := filepath.Join(canonBase, "target-old")
@@ -2456,11 +2282,7 @@ func TestConfigService_NoFilesystemHookInsideConfigTransaction(t *testing.T) {
 		t.Fatalf("CreateUser(admin): %v", err)
 	}
 
-	base := t.TempDir()
-	canonBase, err := paths.CanonicalPath(base)
-	if err != nil {
-		t.Fatalf("CanonicalPath: %v", err)
-	}
+	canonBase := roots.CanonTempDir(t)
 	dirA := filepath.Join(canonBase, "dir-a")
 	dirB := filepath.Join(canonBase, "dir-b")
 	dirIntake1 := filepath.Join(canonBase, "intake-1")
@@ -2636,11 +2458,7 @@ func TestConfigService_RollbackFailureStopsRetryWithoutFilesystemProbes(t *testi
 	t.Parallel()
 	ctx := context.Background()
 
-	base := t.TempDir()
-	canonBase, err := paths.CanonicalPath(base)
-	if err != nil {
-		t.Fatalf("CanonicalPath: %v", err)
-	}
+	canonBase := roots.CanonTempDir(t)
 	candDir := filepath.Join(canonBase, "cand-dir")
 	otherDir := filepath.Join(canonBase, "other-dir")
 	for _, d := range []string{candDir, otherDir} {

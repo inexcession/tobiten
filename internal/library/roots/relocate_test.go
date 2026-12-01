@@ -349,11 +349,7 @@ func TestRelocateRoot_VirtualAndManagedSuccessAndPreservation(t *testing.T) {
 		{name: "MANAGED present matching missing/retired verified", mode: domain.LibraryModeManaged, includeMissTarget: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			base := t.TempDir()
-			canonBase, err := paths.CanonicalPath(base)
-			if err != nil {
-				t.Fatalf("CanonicalPath: %v", err)
-			}
+			canonBase := roots.CanonTempDir(t)
 			oldRoot := filepath.Join(canonBase, "old")
 			newRoot := filepath.Join(canonBase, "new")
 			aliasNew := filepath.Join(canonBase, "alias-new")
@@ -427,11 +423,7 @@ func TestRelocateRoot_VerificationAndOverlapFailures(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	base := t.TempDir()
-	canonBase, err := paths.CanonicalPath(base)
-	if err != nil {
-		t.Fatalf("CanonicalPath: %v", err)
-	}
+	canonBase := roots.CanonTempDir(t)
 
 	// Setup an unrelated library root + managed intake to test overlap rejection.
 	otherRoot := filepath.Join(canonBase, "other-root")
@@ -761,11 +753,7 @@ func TestRelocateRoot_CancellationAndCrashRecoveryBothSides(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	base := t.TempDir()
-	canonBase, err := paths.CanonicalPath(base)
-	if err != nil {
-		t.Fatalf("CanonicalPath: %v", err)
-	}
+	canonBase := roots.CanonTempDir(t)
 	jobRepo := postgres.NewJobRepository(db.Pool)
 	jobSvc := jobs.NewService(jobRepo, jobs.ServiceOptions{})
 
@@ -923,11 +911,7 @@ func TestRelocateRoot_SameLibraryExclusionAndIndependentLibraries(t *testing.T) 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	base := t.TempDir()
-	canonBase, err := paths.CanonicalPath(base)
-	if err != nil {
-		t.Fatalf("CanonicalPath: %v", err)
-	}
+	canonBase := roots.CanonTempDir(t)
 
 	oldA := filepath.Join(canonBase, "libA-old")
 	newA := filepath.Join(canonBase, "libA-new")
@@ -1115,11 +1099,7 @@ func TestRelocateRoot_CommitAckAndInFlightOutcomeSettlement(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	base := t.TempDir()
-	canonBase, err := paths.CanonicalPath(base)
-	if err != nil {
-		t.Fatalf("CanonicalPath: %v", err)
-	}
+	canonBase := roots.CanonTempDir(t)
 	jobRepo := postgres.NewJobRepository(db.Pool)
 	jobSvc := jobs.NewService(jobRepo, jobs.ServiceOptions{})
 
@@ -1454,11 +1434,7 @@ func TestRelocateRoot_VerificationAndRecheckDoNotBlockOtherLibraryConfig(t *test
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	base := t.TempDir()
-	canonBase, err := paths.CanonicalPath(base)
-	if err != nil {
-		t.Fatalf("CanonicalPath: %v", err)
-	}
+	canonBase := roots.CanonTempDir(t)
 	oldA := filepath.Join(canonBase, "libA-old")
 	newA := filepath.Join(canonBase, "libA-new")
 	oldB := filepath.Join(canonBase, "libB-old")
@@ -1583,11 +1559,7 @@ func TestRelocateRoot_ReservedPathsRejectedDuringVerificationAndActivation(t *te
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
-	base := t.TempDir()
-	canonBase, err := paths.CanonicalPath(base)
-	if err != nil {
-		t.Fatalf("CanonicalPath: %v", err)
-	}
+	canonBase := roots.CanonTempDir(t)
 
 	dataParent := filepath.Join(canonBase, "srv-data")
 	dataDir := filepath.Join(dataParent, "data")
@@ -1748,11 +1720,7 @@ func TestRelocateRoot_RejectsEscapingRelativeAssetPathWithoutCallingOpen(t *test
 		}
 	}
 
-	base := t.TempDir()
-	canonBase, err := paths.CanonicalPath(base)
-	if err != nil {
-		t.Fatalf("CanonicalPath: %v", err)
-	}
+	canonBase := roots.CanonTempDir(t)
 
 	jobRepo := postgres.NewJobRepository(db.Pool)
 	sc, err := scanner.NewScanner(transactor, scanner.Options{})
@@ -1852,11 +1820,7 @@ func TestRelocator_FailingLstatOnOtherLibraryAndNoFSHooksInsideConfigTx(t *testi
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	base := t.TempDir()
-	canonBase, err := paths.CanonicalPath(base)
-	if err != nil {
-		t.Fatalf("CanonicalPath: %v", err)
-	}
+	canonBase := roots.CanonTempDir(t)
 
 	otherRoot := filepath.Join(canonBase, "other-root")
 	if err := os.MkdirAll(otherRoot, 0o755); err != nil {
@@ -2014,11 +1978,7 @@ func TestRelocator_ConcurrentReadableAliasBeforeActivationLock(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	base := t.TempDir()
-	canonBase, err := paths.CanonicalPath(base)
-	if err != nil {
-		t.Fatalf("CanonicalPath: %v", err)
-	}
+	canonBase := roots.CanonTempDir(t)
 	jobRepo := postgres.NewJobRepository(db.Pool)
 
 	t.Run("readable alias inserted after pre-lock recheck fails activation permanently", func(t *testing.T) {
@@ -2165,11 +2125,7 @@ func TestRelocator_RollbackFailureStopsActivationRetryWithoutFilesystemProbes(t 
 	t.Parallel()
 	ctx := context.Background()
 
-	base := t.TempDir()
-	canonBase, err := paths.CanonicalPath(base)
-	if err != nil {
-		t.Fatalf("CanonicalPath: %v", err)
-	}
+	canonBase := roots.CanonTempDir(t)
 	oldDir := filepath.Join(canonBase, "old-dir")
 	newDir := filepath.Join(canonBase, "new-dir")
 	otherDir := filepath.Join(canonBase, "other-dir")
@@ -2330,11 +2286,7 @@ func TestRelocateRoot_ThrottledCancelProbeBoundedQueriesAndStopWithinInterval(t 
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 
-	base := t.TempDir()
-	canonBase, err := paths.CanonicalPath(base)
-	if err != nil {
-		t.Fatalf("CanonicalPath: %v", err)
-	}
+	canonBase := roots.CanonTempDir(t)
 	cbzData := buildTestCBZBytes(t, "ThrottleReloc", "Volume", "1", "page-reloc-throttle")
 	fp, err := scanner.PartialFingerprint(bytes.NewReader(cbzData), int64(len(cbzData)))
 	if err != nil {

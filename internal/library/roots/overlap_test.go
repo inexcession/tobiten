@@ -18,7 +18,8 @@ import (
 	"github.com/inexcession/tobiten/internal/mount"
 )
 
-type treeEntrySnapshot struct {
+// FSSnapshot captures one filesystem entry's metadata, content, or symlink target.
+type FSSnapshot struct {
 	relPath string
 	mode    fs.FileMode
 	size    int64
@@ -27,10 +28,12 @@ type treeEntrySnapshot struct {
 	target  string
 }
 
-func snapshotTree(t *testing.T, root string) []treeEntrySnapshot {
+// CaptureSnapshot walks root and records every entry's metadata, file bytes,
+// and symlink targets for read-only assertions.
+func CaptureSnapshot(t *testing.T, root string) []FSSnapshot {
 	t.Helper()
-	var entries []treeEntrySnapshot
-	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
+	var entries []FSSnapshot
+	err := filepath.WalkDir(root, func(p string, _ fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
@@ -42,7 +45,7 @@ func snapshotTree(t *testing.T, root string) []treeEntrySnapshot {
 		if err != nil {
 			return err
 		}
-		snap := treeEntrySnapshot{
+		s := FSSnapshot{
 			relPath: rel,
 			mode:    fi.Mode(),
 			size:    fi.Size(),
@@ -54,35 +57,120 @@ func snapshotTree(t *testing.T, root string) []treeEntrySnapshot {
 			if err != nil {
 				return err
 			}
-			snap.target = target
+			s.target = target
 		case !fi.IsDir():
 			data, err := os.ReadFile(p)
 			if err != nil {
 				return err
 			}
-			snap.content = data
+			s.content = data
 		}
-		entries = append(entries, snap)
+		entries = append(entries, s)
 		return nil
 	})
 	if err != nil {
-		t.Fatalf("snapshotTree(%q): %v", root, err)
+		t.Fatalf("CaptureSnapshot(%q): %v", root, err)
 	}
 	return entries
 }
 
-func assertTreeUnchanged(t *testing.T, root string, before []treeEntrySnapshot) {
+// AssertSnapshotIdentical verifies that root matches a previously captured
+// FSSnapshot slice in entry count, modes, sizes, modification times, symlink
+// targets, and file bytes.
+func AssertSnapshotIdentical(t *testing.T, root string, before []FSSnapshot) {
 	t.Helper()
-	after := snapshotTree(t, root)
+	after := CaptureSnapshot(t, root)
 	if len(after) != len(before) {
-		t.Fatalf("tree entry count changed: before=%d after=%d", len(before), len(after))
+		t.Fatalf("fixture tree entry count changed: before=%d after=%d", len(before), len(after))
 	}
 	for i := range before {
 		b, a := before[i], after[i]
 		if b.relPath != a.relPath || b.mode != a.mode || b.size != a.size || !b.modTime.Equal(a.modTime) ||
 			b.target != a.target || !bytes.Equal(b.content, a.content) {
-			t.Fatalf("fixture tree mutated at %q: before=%+v after=%+v", b.relPath, b, a)
+			t.Fatalf("fixture tree changed at %q: before=%+v after=%+v", b.relPath, b, a)
 		}
+	}
+}
+
+// CanonTempDir creates a temporary directory and returns its canonicalized path.
+func CanonTempDir(t *testing.T) string {
+	t.Helper()
+	canonBase, err := paths.CanonicalPath(t.TempDir())
+	if err != nil {
+		t.Fatalf("CanonicalPath(base): %v", err)
+	}
+	return canonBase
+}
+
+// CaseNormAliasFixture holds a canonical temporary directory with case- and
+// normalization-variant paths and flags indicating whether the underlying
+// filesystem aliases them.
+type CaseNormAliasFixture struct {
+	CanonBase   string
+	DirUpper    string
+	DirUpperSub string
+	DirLower    string
+	DirNFD      string
+	DirNFDSub   string
+	DirNFC      string
+	CaseAliased bool
+	NormAliased bool
+}
+
+// SetupCaseNormAliasFixture creates the shared case- and normalization-alias
+// directory fixture inside a canonical temporary directory.
+func SetupCaseNormAliasFixture(t *testing.T) CaseNormAliasFixture {
+	t.Helper()
+	canonBase := CanonTempDir(t)
+
+	dirUpper := filepath.Join(canonBase, "Manga")
+	dirUpperSub := filepath.Join(dirUpper, "existing-sub")
+	dirNFD := filepath.Join(canonBase, "Cafe\u0301")
+	dirNFDSub := filepath.Join(dirNFD, "existing-sub")
+	for _, d := range []string{dirUpperSub, dirNFDSub} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("MkdirAll(%q): %v", d, err)
+		}
+	}
+
+	dirLower := filepath.Join(canonBase, "manga")
+	dirNFC := filepath.Join(canonBase, "Caf\u00e9")
+
+	upperInfo, err := os.Lstat(dirUpper)
+	if err != nil {
+		t.Fatalf("Lstat(%q): %v", dirUpper, err)
+	}
+	lowerInfo, lowerErr := os.Lstat(dirLower)
+	caseAliased := lowerErr == nil && os.SameFile(upperInfo, lowerInfo)
+
+	nfdInfo, err := os.Lstat(dirNFD)
+	if err != nil {
+		t.Fatalf("Lstat(%q): %v", dirNFD, err)
+	}
+	nfcInfo, nfcErr := os.Lstat(dirNFC)
+	normAliased := nfcErr == nil && os.SameFile(nfdInfo, nfcInfo)
+
+	if !caseAliased {
+		if err := os.MkdirAll(filepath.Join(dirLower, "existing-sub"), 0o755); err != nil {
+			t.Fatalf("MkdirAll(distinct lowercase): %v", err)
+		}
+	}
+	if !normAliased {
+		if err := os.MkdirAll(filepath.Join(dirNFC, "existing-sub"), 0o755); err != nil {
+			t.Fatalf("MkdirAll(distinct NFC): %v", err)
+		}
+	}
+
+	return CaseNormAliasFixture{
+		CanonBase:   canonBase,
+		DirUpper:    dirUpper,
+		DirUpperSub: dirUpperSub,
+		DirLower:    dirLower,
+		DirNFD:      dirNFD,
+		DirNFDSub:   dirNFDSub,
+		DirNFC:      dirNFC,
+		CaseAliased: caseAliased,
+		NormAliased: normAliased,
 	}
 }
 
@@ -129,11 +217,7 @@ func TestCanonicalPathsOverlap_ComponentBoundaries(t *testing.T) {
 }
 
 func TestCheckPathOverlap_SymlinksRelativeDotDotAndTreeUntouched(t *testing.T) {
-	base := t.TempDir()
-	canonBase, err := paths.CanonicalPath(base)
-	if err != nil {
-		t.Fatalf("CanonicalPath(base): %v", err)
-	}
+	canonBase := CanonTempDir(t)
 
 	// Build a realistic fixture tree with files, subdirs, and symlinks.
 	mntDir := filepath.Join(canonBase, "mnt")
@@ -181,7 +265,7 @@ func TestCheckPathOverlap_SymlinksRelativeDotDotAndTreeUntouched(t *testing.T) {
 		t.Fatalf("Symlink(aliasFile): %v", err)
 	}
 
-	before := snapshotTree(t, canonBase)
+	before := CaptureSnapshot(t, canonBase)
 	t.Chdir(canonBase)
 
 	reservedDir := filepath.Join(canonBase, "tobiten-data")
@@ -270,56 +354,18 @@ func TestCheckPathOverlap_SymlinksRelativeDotDotAndTreeUntouched(t *testing.T) {
 		t.Fatalf("expected direct path inside existing symlink root to be rejected, got %v", err)
 	}
 
-	assertTreeUnchanged(t, canonBase, before)
+	AssertSnapshotIdentical(t, canonBase, before)
 }
 
 func TestCheckPathOverlap_CaseAndNormalizationAliases(t *testing.T) {
 	t.Parallel()
-	base := t.TempDir()
-	canonBase, err := paths.CanonicalPath(base)
-	if err != nil {
-		t.Fatalf("CanonicalPath(base): %v", err)
-	}
+	fx := SetupCaseNormAliasFixture(t)
+	canonBase := fx.CanonBase
+	dirCaseUpper, dirCaseUpperSub, dirCaseLower := fx.DirUpper, fx.DirUpperSub, fx.DirLower
+	dirNFD, dirNFDSub, dirNFC := fx.DirNFD, fx.DirNFDSub, fx.DirNFC
+	caseAliased, normAliased := fx.CaseAliased, fx.NormAliased
 
-	dirCaseUpper := filepath.Join(canonBase, "Manga")
-	dirCaseUpperSub := filepath.Join(dirCaseUpper, "existing-sub")
-	dirNFD := filepath.Join(canonBase, "Cafe\u0301")
-	dirNFDSub := filepath.Join(dirNFD, "existing-sub")
-	for _, d := range []string{dirCaseUpperSub, dirNFDSub} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
-			t.Fatalf("MkdirAll(%q): %v", d, err)
-		}
-	}
-
-	dirCaseLower := filepath.Join(canonBase, "manga")
-	dirNFC := filepath.Join(canonBase, "Caf\u00e9")
-
-	upperInfo, err := os.Lstat(dirCaseUpper)
-	if err != nil {
-		t.Fatalf("Lstat(%q): %v", dirCaseUpper, err)
-	}
-	lowerInfo, lowerErr := os.Lstat(dirCaseLower)
-	caseAliased := lowerErr == nil && os.SameFile(upperInfo, lowerInfo)
-
-	nfdInfo, err := os.Lstat(dirNFD)
-	if err != nil {
-		t.Fatalf("Lstat(%q): %v", dirNFD, err)
-	}
-	nfcInfo, nfcErr := os.Lstat(dirNFC)
-	normAliased := nfcErr == nil && os.SameFile(nfdInfo, nfcInfo)
-
-	if !caseAliased {
-		if err := os.MkdirAll(filepath.Join(dirCaseLower, "existing-sub"), 0o755); err != nil {
-			t.Fatalf("MkdirAll(distinct lowercase): %v", err)
-		}
-	}
-	if !normAliased {
-		if err := os.MkdirAll(filepath.Join(dirNFC, "existing-sub"), 0o755); err != nil {
-			t.Fatalf("MkdirAll(distinct NFC): %v", err)
-		}
-	}
-
-	before := snapshotTree(t, canonBase)
+	before := CaptureSnapshot(t, canonBase)
 
 	existingParents := []ExistingPath{
 		{LibraryID: "lib-case", RootID: "r-case", Kind: PathKindRoot, Path: []byte(dirCaseUpper)},
@@ -391,7 +437,7 @@ func TestCheckPathOverlap_CaseAndNormalizationAliases(t *testing.T) {
 		t.Fatalf("distinct sibling manga2 rejected: %v", err)
 	}
 
-	assertTreeUnchanged(t, canonBase, before)
+	AssertSnapshotIdentical(t, canonBase, before)
 }
 
 func TestComponentEqual_LookupSemantics(t *testing.T) {
@@ -475,13 +521,9 @@ func TestComponentEqual_LookupSemantics(t *testing.T) {
 
 func TestCheckPathOverlap_MissingDirectoryAliases(t *testing.T) {
 	t.Parallel()
-	base := t.TempDir()
-	canonBase, err := paths.CanonicalPath(base)
-	if err != nil {
-		t.Fatalf("CanonicalPath(base): %v", err)
-	}
+	canonBase := CanonTempDir(t)
 
-	before := snapshotTree(t, canonBase)
+	before := CaptureSnapshot(t, canonBase)
 	sem := directoryLookupSemantics(canonBase)
 
 	missingUpper := filepath.Join(canonBase, "Future")
@@ -584,16 +626,12 @@ func TestCheckPathOverlap_MissingDirectoryAliases(t *testing.T) {
 		}
 	}
 
-	assertTreeUnchanged(t, canonBase, before)
+	AssertSnapshotIdentical(t, canonBase, before)
 }
 
 func TestCheckCanonicalCandidatesOverlap_UninspectableExistingFallsBackToStoredBytes(t *testing.T) {
 	t.Parallel()
-	base := t.TempDir()
-	canonBase, err := paths.CanonicalPath(base)
-	if err != nil {
-		t.Fatalf("CanonicalPath(base): %v", err)
-	}
+	canonBase := CanonTempDir(t)
 
 	otherRoot := filepath.Join(canonBase, "other-root")
 	otherIntake := filepath.Join(canonBase, "other-intake")
