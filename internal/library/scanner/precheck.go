@@ -285,7 +285,9 @@ func rootStatusChanged(initial, current domain.LibraryRoot) bool {
 	if initial.State != current.State {
 		return true
 	}
-	if !ptrEqualFunc(initial.LastCheckedAt, current.LastCheckedAt, time.Time.Equal) {
+	if !ptrEqualFunc(initial.LastCheckedAt, current.LastCheckedAt, func(a, b time.Time) bool {
+		return a.UTC().Equal(b.UTC())
+	}) {
 		return true
 	}
 	return !ptrEqual(initial.LastError, current.LastError)
