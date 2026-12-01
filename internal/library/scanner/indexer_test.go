@@ -1327,41 +1327,15 @@ func TestIndexer_InputValidation(t *testing.T) {
 
 func waitForBlockedVolumeRowLock(ctx context.Context, t *testing.T, db *testdb.TestDB) {
 	t.Helper()
-	waitForBlockedTableRowLock(ctx, t, db, "volumes", "")
+	waitForBlockedTableRowLock(ctx, t, db, "")
 }
 
-func waitForBlockedTableRowLock(ctx context.Context, t *testing.T, db *testdb.TestDB, relation, queryFilter string) {
+func waitForBlockedTableRowLock(ctx context.Context, t *testing.T, db *testdb.TestDB, predicate string) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		var blocked int
-		err := db.QueryRow(ctx,
-			`SELECT COUNT(*) FROM pg_locks WHERE relation = $1::regclass AND locktype = 'tuple' AND NOT granted`,
-			relation,
-		).Scan(&blocked)
-		if err == nil && blocked > 0 {
-			return
-		}
-		// Fallback check for transactionid lock when waiting on a row lock without tuple lock.
-		var waiting int
-		var err2 error
-		if queryFilter != "" {
-			err2 = db.QueryRow(ctx,
-				`SELECT COUNT(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query ILIKE $1`,
-				queryFilter,
-			).Scan(&waiting)
-		} else {
-			err2 = db.QueryRow(ctx,
-				`SELECT COUNT(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`,
-			).Scan(&waiting)
-		}
-		if err2 == nil && waiting > 0 {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for concurrent indexer to block on %s lock (err1=%v err2=%v)", relation, err, err2)
-		}
-		time.Sleep(10 * time.Millisecond)
+	waitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := testdb.WaitForLockWaiter(waitCtx, db, predicate, 1, nil); err != nil {
+		t.Fatalf("timed out waiting for concurrent indexer to block on lock: %v", err)
 	}
 }
 
@@ -1743,7 +1717,9 @@ func TestIndexer_ConcurrentNewNumberInExistingSeriesAttachesToOneVolume(t *testi
 	defer closeRelease()
 
 	holderDone := make(chan error, 1)
+	holderExited := make(chan struct{})
 	go func() {
+		defer close(holderExited)
 		holderDone <- transactor.WithTx(ctx, func(tx storage.Tx) error {
 			cw := tx.CatalogueWrites()
 			if err := cw.AcquireSeriesVariantLock(ctx, seedRes.Series.ID, domain.VolumeKindVolume, 99); err != nil {
@@ -1786,29 +1762,9 @@ func TestIndexer_ConcurrentNewNumberInExistingSeriesAttachesToOneVolume(t *testi
 		waiterDone <- waiterOutcome{res: r, err: err}
 	}()
 
-	waitForAdvisoryBlock := func() error {
-		deadline := time.Now().Add(5 * time.Second)
-		for {
-			var waiting int
-			if err := db.QueryRow(ctx,
-				`SELECT COUNT(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted`,
-			).Scan(&waiting); err == nil && waiting > 0 {
-				return nil
-			}
-			select {
-			case err := <-holderDone:
-				return fmt.Errorf("holder exited prematurely while waiting for waiter: %w", err)
-			case <-ctx.Done():
-				return fmt.Errorf("context expired waiting for waiter to block on advisory lock: %w", ctx.Err())
-			default:
-			}
-			if time.Now().After(deadline) {
-				return errors.New("timed out waiting for IndexFile to block on AcquireSeriesVariantLock")
-			}
-			time.Sleep(10 * time.Millisecond)
-		}
-	}
-	blockErr := waitForAdvisoryBlock()
+	waitCtx, cancelWait := context.WithTimeout(ctx, 5*time.Second)
+	blockErr := testdb.WaitForLockWaiter(waitCtx, db, "wait_event = 'advisory'", 1, holderExited)
+	cancelWait()
 	closeRelease()
 	if blockErr != nil {
 		// Drain holderDone (if not already drained above) and join waiter before failing.
@@ -1990,7 +1946,7 @@ func TestIndexer_ConcurrentExistingVolumesSeriesMetadataRefreshNoDeadlock(t *tes
 	}()
 
 	// Wait until Import B holds Volume #2's lock and is blocked on GetSeriesByIDForWriteForUpdate.
-	waitForBlockedTableRowLock(ctx, t, db, "series", "%FROM series%FOR UPDATE%")
+	waitForBlockedTableRowLock(ctx, t, db, `EXISTS (SELECT 1 FROM pg_locks l WHERE l.pid = pg_stat_activity.pid AND l.relation = 'series'::regclass AND l.locktype = 'tuple' AND NOT l.granted) OR query ILIKE '%FROM series%FOR UPDATE%'`)
 	closeA()
 
 	outA := <-outACh

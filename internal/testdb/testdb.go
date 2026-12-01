@@ -2,7 +2,9 @@ package testdb
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -40,6 +42,54 @@ func NewMigrated(t testing.TB) *TestDB {
 		t.Fatalf("testdb.NewMigrated: applying core migrations: %v", err)
 	}
 	return db
+}
+
+// WaitForLockWaiter polls pg_stat_activity until at least minWaiters active sessions
+// in the current database are waiting on a heavyweight lock matching extraPredicate,
+// or until exited closes or ctx is cancelled.
+func WaitForLockWaiter(ctx context.Context, db RowQuerier, extraPredicate string, minWaiters int, exited <-chan struct{}) error {
+	if minWaiters < 1 {
+		return fmt.Errorf("testdb.WaitForLockWaiter: minWaiters must be >= 1, got %d", minWaiters)
+	}
+	query := `
+		SELECT COUNT(*)
+		FROM pg_stat_activity
+		WHERE datname = current_database()
+		  AND pid <> pg_backend_pid()
+		  AND state = 'active'
+		  AND wait_event_type = 'Lock'`
+	if trimmed := strings.TrimSpace(extraPredicate); trimmed != "" {
+		query += "\n\t\t  AND (" + trimmed + ")"
+	}
+
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+
+	var lastCount int
+	for {
+		select {
+		case <-exited:
+			return errors.New("waiting operation exited before blocking on lock")
+		case <-ctx.Done():
+			return fmt.Errorf("waiting for lock waiter (min=%d, last=%d): %w", minWaiters, lastCount, ctx.Err())
+		default:
+		}
+
+		if err := db.QueryRow(ctx, query).Scan(&lastCount); err != nil {
+			return fmt.Errorf("polling pg_stat_activity for lock waiter: %w", err)
+		}
+		if lastCount >= minWaiters {
+			return nil
+		}
+
+		select {
+		case <-exited:
+			return errors.New("waiting operation exited before blocking on lock")
+		case <-ctx.Done():
+			return fmt.Errorf("waiting for lock waiter (min=%d, last=%d): %w", minWaiters, lastCount, ctx.Err())
+		case <-ticker.C:
+		}
+	}
 }
 
 // TestDB represents an isolated, fresh PostgreSQL 18 test database.

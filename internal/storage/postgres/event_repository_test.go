@@ -1736,35 +1736,6 @@ func (t *subLockAttemptTx) Exec(ctx context.Context, sqlStr string, args ...any)
 	return t.Tx.Exec(ctx, sqlStr, args...)
 }
 
-func waitForSubscriberLockWaiters(ctx context.Context, t *testing.T, db *testdb.TestDB, minWaiters int) {
-	t.Helper()
-	ticker := time.NewTicker(2 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		var count int
-		err := db.QueryRow(ctx, `
-			SELECT COUNT(*)
-			FROM pg_stat_activity
-			WHERE datname = current_database()
-			  AND pid <> pg_backend_pid()
-			  AND state = 'active'
-			  AND wait_event_type = 'Lock'
-			  AND query LIKE '%event_subscribers%'
-		`).Scan(&count)
-		if err != nil {
-			t.Fatalf("polling pg_stat_activity for event_subscribers lock wait: %v", err)
-		}
-		if count >= minWaiters {
-			return
-		}
-		select {
-		case <-ctx.Done():
-			t.Fatalf("timed out waiting for %d waiters on event_subscribers lock (last=%d): %v", minWaiters, count, ctx.Err())
-		case <-ticker.C:
-		}
-	}
-}
-
 func TestEventRepository_RepeatableReadAndLockContentionPreserveRetryLimit(t *testing.T) {
 	t.Parallel()
 	db, repo := setupEventTestDB(t)
@@ -1973,7 +1944,9 @@ func TestEventRepository_RepeatableReadAndLockContentionPreserveRetryLimit(t *te
 	case <-ctx.Done():
 		t.Fatalf("timed out waiting for Enqueue lock query: %v", ctx.Err())
 	}
-	waitForSubscriberLockWaiters(ctx, t, db, 2)
+	if err := testdb.WaitForLockWaiter(ctx, db, `query LIKE '%event_subscribers%'`, 2, nil); err != nil {
+		t.Fatalf("waiting for event_subscribers lock waiters: %v", err)
+	}
 
 	// Release FailOrRetry commit and verify both waiters observe the terminal FAILED outcome.
 	close(blockingDB.release)

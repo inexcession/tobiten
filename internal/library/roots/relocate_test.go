@@ -649,26 +649,11 @@ func TestRelocateRoot_VerificationAndOverlapFailures(t *testing.T) {
 
 						// Wait until Relocator's TryLockConfiguration observed contention and entered
 						// waitForConfigLockRelease (blocked on AcquireLibraryConfigLock).
-						deadline := time.Now().Add(8 * time.Second)
-						for {
-							var blocked int
-							if err := db.QueryRow(holderCtx, `
-								SELECT COUNT(*)
-								FROM pg_stat_activity
-								WHERE datname = current_database()
-								  AND pid <> pg_backend_pid()
-								  AND wait_event_type = 'Lock'
-								  AND query ILIKE '%pg_advisory_xact_lock%'
-							`).Scan(&blocked); err != nil {
-								return err
-							}
-							if blocked > 0 {
-								break
-							}
-							if time.Now().After(deadline) {
-								return errors.New("timed out waiting for relocator to block on config lock release")
-							}
-							time.Sleep(15 * time.Millisecond)
+						waitCtx, cancelWait := context.WithTimeout(holderCtx, 8*time.Second)
+						waitErr := testdb.WaitForLockWaiter(waitCtx, db, "query ILIKE '%pg_advisory_xact_lock%'", 1, nil)
+						cancelWait()
+						if waitErr != nil {
+							return waitErr
 						}
 
 						if err := os.WriteFile(dst, altered, 0o600); err != nil {
@@ -1391,34 +1376,9 @@ func (r *inFlightBgJobRepo) SaveCheckpoint(ctx context.Context, id string, attem
 }
 
 func waitForJobOutcomeLockWaiter(ctx context.Context, db *testdb.TestDB, done <-chan struct{}) error {
-	deadline := time.Now().Add(8 * time.Second)
-	for {
-		var count int
-		if err := db.QueryRow(ctx, `
-			SELECT COUNT(*)
-			FROM pg_stat_activity
-			WHERE datname = current_database()
-			  AND pid <> pg_backend_pid()
-			  AND wait_event_type = 'Lock'
-			  AND query ILIKE '%FROM jobs%FOR UPDATE%'
-		`).Scan(&count); err != nil {
-			return err
-		}
-		if count > 0 {
-			return nil
-		}
-		select {
-		case <-done:
-			return errors.New("runner outcome handling exited without waiting for jobs row lock")
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
-		}
-		if time.Now().After(deadline) {
-			return errors.New("timed out waiting for outcome handler to block on jobs FOR UPDATE lock")
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
+	waitCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	return testdb.WaitForLockWaiter(waitCtx, db, "query ILIKE '%FROM jobs%FOR UPDATE%'", 1, done)
 }
 
 func TestRelocateRoot_VerificationAndRecheckDoNotBlockOtherLibraryConfig(t *testing.T) {

@@ -2004,43 +2004,7 @@ func TestReconcile_RootSnapshotInvalidatedBeforeWrite(t *testing.T) {
 func waitForScannerLockWaiter(ctx context.Context, db *testdb.TestDB, earlyExit <-chan struct{}) error {
 	waitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-
-	ticker := time.NewTicker(10 * time.Millisecond)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-earlyExit:
-			return errors.New("raced transaction exited before blocking on lock")
-		case <-waitCtx.Done():
-			return fmt.Errorf("waiting for lock contention: %w", waitCtx.Err())
-		default:
-		}
-
-		var waiting bool
-		if err := db.QueryRow(waitCtx, `
-			SELECT EXISTS (
-				SELECT 1
-				FROM pg_stat_activity
-				WHERE datname = current_database()
-				  AND pid <> pg_backend_pid()
-				  AND state = 'active'
-				  AND wait_event_type = 'Lock'
-			)`).Scan(&waiting); err != nil {
-			return fmt.Errorf("polling lock waiter: %w", err)
-		}
-		if waiting {
-			return nil
-		}
-
-		select {
-		case <-earlyExit:
-			return errors.New("raced transaction exited before blocking on lock")
-		case <-waitCtx.Done():
-			return fmt.Errorf("waiting for lock contention: %w", waitCtx.Err())
-		case <-ticker.C:
-		}
-	}
+	return testdb.WaitForLockWaiter(waitCtx, db, "", 1, earlyExit)
 }
 
 func TestReconcile_OverlappingMoveAndModifySerializesWithoutDeadlockAndSurfacesStaleState(t *testing.T) {

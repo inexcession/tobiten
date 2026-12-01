@@ -2,10 +2,12 @@ package testdb_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -258,4 +260,85 @@ func TestNewMigrated(t *testing.T) {
 	if !usersExists {
 		t.Fatal("expected migrated database to contain users table")
 	}
+}
+
+func TestWaitForLockWaiter(t *testing.T) {
+	db := testdb.New(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	if err := testdb.WaitForLockWaiter(ctx, db, "", 0, nil); err == nil {
+		t.Fatal("expected error for minWaiters=0")
+	}
+
+	// Early exit channel short-circuits before timeout.
+	exited := make(chan struct{})
+	close(exited)
+	if err := testdb.WaitForLockWaiter(ctx, db, "", 1, exited); err == nil {
+		t.Fatal("expected error when exited channel is already closed")
+	}
+
+	// Deadline expires cleanly when no lock waiter exists.
+	shortCtx, shortCancel := context.WithTimeout(ctx, 25*time.Millisecond)
+	defer shortCancel()
+	if err := testdb.WaitForLockWaiter(shortCtx, db, "wait_event = 'advisory'", 1, nil); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded without waiters, got %v", err)
+	}
+
+	// Real advisory lock contention with predicate and minWaiters=2.
+	const lockKey int64 = 99112233
+	holderTx, err := db.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin holder tx: %v", err)
+	}
+	defer func() { _ = holderTx.Rollback(context.Background()) }()
+	if _, err := holderTx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", lockKey); err != nil {
+		t.Fatalf("acquire advisory lock: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	waiter1Done := make(chan struct{})
+	waiter2Done := make(chan struct{})
+	startWaiter := func(done chan struct{}) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer close(done)
+			tx, txErr := db.Begin(ctx)
+			if txErr != nil {
+				t.Errorf("begin waiter tx: %v", txErr)
+				return
+			}
+			defer func() { _ = tx.Rollback(context.Background()) }()
+			if _, execErr := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", lockKey); execErr != nil {
+				t.Errorf("waiter advisory lock: %v", execErr)
+			}
+		}()
+	}
+
+	startWaiter(waiter1Done)
+	wait1Ctx, cancelWait1 := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelWait1()
+	if err := testdb.WaitForLockWaiter(wait1Ctx, db, "wait_event = 'advisory'", 1, waiter1Done); err != nil {
+		t.Fatalf("WaitForLockWaiter(minWaiters=1): %v", err)
+	}
+
+	// Only 1 waiter exists so minWaiters=2 must time out.
+	onlyOneCtx, cancelOnlyOne := context.WithTimeout(ctx, 30*time.Millisecond)
+	defer cancelOnlyOne()
+	if err := testdb.WaitForLockWaiter(onlyOneCtx, db, "wait_event = 'advisory'", 2, waiter1Done); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded for minWaiters=2 with 1 waiter, got %v", err)
+	}
+
+	startWaiter(waiter2Done)
+	wait2Ctx, cancelWait2 := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelWait2()
+	if err := testdb.WaitForLockWaiter(wait2Ctx, db, "wait_event = 'advisory'", 2, waiter2Done); err != nil {
+		t.Fatalf("WaitForLockWaiter(minWaiters=2): %v", err)
+	}
+
+	if err := holderTx.Rollback(ctx); err != nil {
+		t.Fatalf("rollback holder tx: %v", err)
+	}
+	wg.Wait()
 }

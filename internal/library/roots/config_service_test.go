@@ -452,33 +452,8 @@ func TestConfigService_ConcurrentConflictingRequests(t *testing.T) {
 		}()
 
 		// Wait until Request 2 is blocked on PostgreSQL's advisory lock.
-		waitDeadline := time.Now().Add(5 * time.Second)
-		for {
-			select {
-			case <-req2Done:
-				t.Fatalf("Request 2 exited before blocking on advisory lock: %v", req2Err)
-			default:
-			}
-			var waiting bool
-			if err := db.QueryRow(subCtx, `
-				SELECT EXISTS (
-					SELECT 1
-					FROM pg_stat_activity
-					WHERE datname = current_database()
-					  AND pid <> pg_backend_pid()
-					  AND state = 'active'
-					  AND wait_event_type = 'Lock'
-					  AND wait_event = 'advisory'
-				)`).Scan(&waiting); err != nil {
-				t.Fatalf("polling advisory lock waiter: %v", err)
-			}
-			if waiting {
-				break
-			}
-			if time.Now().After(waitDeadline) {
-				t.Fatal("timed out waiting for Request 2 to block on advisory lock")
-			}
-			time.Sleep(10 * time.Millisecond)
+		if err := pollAdvisoryLockWaiter(subCtx, db, req2Done); err != nil {
+			t.Fatal(err)
 		}
 
 		closeRelease()
@@ -900,34 +875,9 @@ func (a *afterPreReadTransactor) WithRepeatableReadTx(ctx context.Context, fn fu
 }
 
 func pollAdvisoryLockWaiter(ctx context.Context, db *testdb.TestDB, exited <-chan struct{}) error {
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		select {
-		case <-exited:
-			return errors.New("waiting operation exited before hitting advisory lock")
-		default:
-		}
-		var waiting bool
-		if err := db.QueryRow(ctx, `
-			SELECT EXISTS (
-				SELECT 1
-				FROM pg_stat_activity
-				WHERE datname = current_database()
-				  AND pid <> pg_backend_pid()
-				  AND state = 'active'
-				  AND wait_event_type = 'Lock'
-				  AND wait_event = 'advisory'
-			)`).Scan(&waiting); err != nil {
-			return fmt.Errorf("polling advisory lock waiter: %w", err)
-		}
-		if waiting {
-			return nil
-		}
-		if time.Now().After(deadline) {
-			return errors.New("timed out waiting for PostgreSQL advisory lock contention")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	waitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	return testdb.WaitForLockWaiter(waitCtx, db, "wait_event = 'advisory'", 1, exited)
 }
 
 func TestConfigService_IsolationContract(t *testing.T) {
