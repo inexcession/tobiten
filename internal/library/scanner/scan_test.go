@@ -348,8 +348,8 @@ func TestScanner_MultiRootIndexingUnchangedRescanAndChangedFile(t *testing.T) {
 	if res3.UnchangedCount != 3 || res3.IndexedCount != 0 || res3.ChangedCount != 1 || res3.ModifiedCount != 1 || res3.MovedCount != 0 || res3.SkippedCount != 2 {
 		t.Fatalf("unexpected counts after modify: %+v", res3)
 	}
-	if len(res3.Roots[0].Changed) != 1 || res3.Roots[0].ModifiedCount != 1 {
-		t.Fatalf("expected 1 changed & modified file in rootA, got %+v", res3.Roots[0])
+	if len(res3.Roots[0].Changed) != 1 || res3.ModifiedCount != 1 {
+		t.Fatalf("expected 1 changed & modified file in rootA, got root=%+v res=%+v", res3.Roots[0], res3)
 	}
 	ch := res3.Roots[0].Changed[0]
 	if string(ch.Existing.RelPathBytes) != "Standalone.cbz" || ch.Inspected.PageCount != 2 || ch.Inspected.Size != int64(len(modifiedBytes)) {
@@ -1057,7 +1057,7 @@ func TestScanner_FailuresSkippedAndWalkCompleteness(t *testing.T) {
 		if res.Roots[0].Complete || res.Roots[0].Err == nil {
 			t.Fatalf("expected root walk error and Complete=false, got %+v", res.Roots[0])
 		}
-		if !res.Roots[1].Complete || res.Roots[1].IndexedCount != 0 || res.IndexedCount != 0 {
+		if !res.Roots[1].Complete || res.IndexedCount != 0 {
 			t.Fatalf("expected healthy root walk to complete while deferring indexing, got root=%+v res=%+v", res.Roots[1], res)
 		}
 		if len(listAssetsForRoot(ctx, t, transactor, roots[1].ID)) != 0 {

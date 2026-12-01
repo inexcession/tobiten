@@ -43,10 +43,7 @@ type IndexFileResult struct {
 	SeriesCreated        bool
 	Volume               domain.Volume
 	VolumeCreated        bool
-	Memberships          []domain.SeriesMembership
 	Asset                domain.MediaAsset
-	Resolution           resolver.Result
-	AddedEvent           domain.DomainEvent
 	InvalidUTF8PathEvent *domain.DomainEvent
 }
 
@@ -234,11 +231,9 @@ func (idx *Indexer) indexFileWithValidatedPath(
 		}
 	}
 
-	memberships, err := syncIndexedVolumeMemberships(ctx, tx, vol.ID, seriesID, res, volCreated)
-	if err != nil {
+	if err := syncIndexedVolumeMemberships(ctx, tx, vol.ID, seriesID, res, volCreated); err != nil {
 		return nil, err
 	}
-	vol.Memberships = memberships
 
 	asset, err := createIndexedAsset(ctx, cw, vol.ID, root.ID, relPath, in.Inspected, now)
 	if err != nil {
@@ -251,7 +246,7 @@ func (idx *Indexer) indexFileWithValidatedPath(
 		}
 	}
 
-	addedEv, invalidEv, err := idx.appendIndexEvents(ctx, tx.Events(), lib.ID, asset)
+	invalidEv, err := idx.appendIndexEvents(ctx, tx.Events(), lib.ID, asset)
 	if err != nil {
 		return nil, err
 	}
@@ -261,10 +256,7 @@ func (idx *Indexer) indexFileWithValidatedPath(
 		SeriesCreated:        seriesCreated,
 		Volume:               vol,
 		VolumeCreated:        volCreated,
-		Memberships:          memberships,
 		Asset:                asset,
-		Resolution:           res,
-		AddedEvent:           addedEv,
 		InvalidUTF8PathEvent: invalidEv,
 	}, nil
 }
@@ -397,9 +389,9 @@ func syncIndexedVolumeMemberships(
 	volumeID, seriesID string,
 	res resolver.Result,
 	volCreated bool,
-) ([]domain.SeriesMembership, error) {
+) error {
 	if res.Standalone && volCreated {
-		return nil, nil
+		return nil
 	}
 	var desired []domain.SeriesMembership
 	if !res.Standalone && seriesID != "" {
@@ -414,11 +406,7 @@ func syncIndexedVolumeMemberships(
 			},
 		}
 	}
-	repo := tx.SeriesMemberships()
-	if err := repo.SyncResolverMemberships(ctx, volumeID, desired); err != nil {
-		return nil, err
-	}
-	return repo.ListMembershipsByVolume(ctx, volumeID)
+	return tx.SeriesMemberships().SyncResolverMemberships(ctx, volumeID, desired)
 }
 
 func createIndexedAsset(
@@ -473,7 +461,7 @@ func (idx *Indexer) appendIndexEvents(
 	appender events.Appender,
 	libraryID string,
 	asset domain.MediaAsset,
-) (domain.DomainEvent, *domain.DomainEvent, error) {
+) (*domain.DomainEvent, error) {
 	payload := domain.AssetEventPayloadV1{
 		AssetID:       asset.ID,
 		VolumeID:      asset.VolumeID,
@@ -482,7 +470,7 @@ func (idx *Indexer) appendIndexEvents(
 		Format:        asset.Format,
 		PathDisplay:   asset.RelPathDisplay,
 	}
-	addedEv, err := idx.outbox.AppendPayload(
+	if _, err := idx.outbox.AppendPayload(
 		ctx,
 		appender,
 		domain.EventAssetAdded,
@@ -490,9 +478,8 @@ func (idx *Indexer) appendIndexEvents(
 		domain.AggregateTypeAsset,
 		asset.ID,
 		payload,
-	)
-	if err != nil {
-		return domain.DomainEvent{}, nil, err
+	); err != nil {
+		return nil, err
 	}
 
 	var invalidEv *domain.DomainEvent
@@ -507,11 +494,11 @@ func (idx *Indexer) appendIndexEvents(
 			payload,
 		)
 		if err != nil {
-			return domain.DomainEvent{}, nil, err
+			return nil, err
 		}
 		invalidEv = ev
 	}
-	return *addedEv, invalidEv, nil
+	return invalidEv, nil
 }
 
 func buildProposedSeries(

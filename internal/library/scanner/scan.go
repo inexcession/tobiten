@@ -60,9 +60,6 @@ type Options struct {
 	Outbox *events.Outbox
 	Now    func() time.Time
 	Logger *slog.Logger
-	// MissingGracePeriod optionally overrides the MissingGraceDaysSettingKey
-	// system_settings value when non-nil (ADR-0019 §6).
-	MissingGracePeriod *time.Duration
 	// Open optionally overrides default read-only file opening for archive
 	// inspection when ScanOptions.Open is nil.
 	Open func(ctx context.Context, rawPath []byte) (ReadAtCloser, error)
@@ -152,12 +149,6 @@ type RootScanResult struct {
 	RootPath           domain.PathIdentity
 	Complete           bool
 	Err                error
-	IndexedCount       int
-	MovedCount         int
-	ModifiedCount      int
-	RestoredCount      int
-	MissingCount       int
-	RetiredCount       int
 	UnchangedCount     int
 	Changed            []ChangedFile
 	Skipped            []SkippedEntry
@@ -191,21 +182,17 @@ type ScanResult struct {
 // opening them, collects inspection data for changed existing paths, and indexes
 // newly discovered CBZ files sequentially in one transaction per file.
 type Scanner struct {
-	tx                 storage.Transactor
-	indexer            *Indexer
-	outbox             *events.Outbox
-	now                func() time.Time
-	logger             *slog.Logger
-	missingGracePeriod *time.Duration
-	open               func(ctx context.Context, rawPath []byte) (ReadAtCloser, error)
-	readDir            func(rawDir []byte) ([]os.DirEntry, error)
+	tx      storage.Transactor
+	indexer *Indexer
+	outbox  *events.Outbox
+	now     func() time.Time
+	logger  *slog.Logger
+	open    func(ctx context.Context, rawPath []byte) (ReadAtCloser, error)
+	readDir func(rawDir []byte) ([]os.DirEntry, error)
 }
 
 // NewScanner constructs a Scanner backed by tx.
 func NewScanner(tx storage.Transactor, opts Options) (*Scanner, error) {
-	if opts.MissingGracePeriod != nil && *opts.MissingGracePeriod < 0 {
-		return nil, fmt.Errorf("%w: %s", ErrInvalidMissingGracePeriod, *opts.MissingGracePeriod)
-	}
 	nowFn := opts.Now
 	if nowFn == nil {
 		nowFn = time.Now
@@ -221,20 +208,14 @@ func NewScanner(tx storage.Transactor, opts Options) (*Scanner, error) {
 	if err != nil {
 		return nil, err
 	}
-	var graceOverride *time.Duration
-	if opts.MissingGracePeriod != nil {
-		d := *opts.MissingGracePeriod
-		graceOverride = &d
-	}
 	return &Scanner{
-		tx:                 tx,
-		indexer:            idx,
-		outbox:             outbox,
-		now:                nowFn,
-		logger:             opts.Logger,
-		missingGracePeriod: graceOverride,
-		open:               opts.Open,
-		readDir:            opts.ReadDir,
+		tx:      tx,
+		indexer: idx,
+		outbox:  outbox,
+		now:     nowFn,
+		logger:  opts.Logger,
+		open:    opts.Open,
+		readDir: opts.ReadDir,
 	}, nil
 }
 
@@ -416,12 +397,6 @@ func (r *ScanResult) recordRoot(rootRes RootScanResult) {
 			Err:           prefix.Err,
 		})
 	}
-	r.IndexedCount += rootRes.IndexedCount
-	r.MovedCount += rootRes.MovedCount
-	r.ModifiedCount += rootRes.ModifiedCount
-	r.RestoredCount += rootRes.RestoredCount
-	r.MissingCount += rootRes.MissingCount
-	r.RetiredCount += rootRes.RetiredCount
 	r.UnchangedCount += rootRes.UnchangedCount
 	r.ChangedCount += len(rootRes.Changed)
 	r.SkippedCount += rootRes.SkippedCount
@@ -443,48 +418,6 @@ func (r *ScanResult) findRootIndex(rootID string) int {
 		}
 	}
 	return -1
-}
-
-func (r *ScanResult) recordReconcileMoved(rootID string) {
-	r.MovedCount++
-	if i := r.findRootIndex(rootID); i >= 0 {
-		r.Roots[i].MovedCount++
-	}
-}
-
-func (r *ScanResult) recordReconcileModified(rootID string) {
-	r.ModifiedCount++
-	if i := r.findRootIndex(rootID); i >= 0 {
-		r.Roots[i].ModifiedCount++
-	}
-}
-
-func (r *ScanResult) recordReconcileRestored(rootID string) {
-	r.RestoredCount++
-	if i := r.findRootIndex(rootID); i >= 0 {
-		r.Roots[i].RestoredCount++
-	}
-}
-
-func (r *ScanResult) recordReconcileMissing(rootID string) {
-	r.MissingCount++
-	if i := r.findRootIndex(rootID); i >= 0 {
-		r.Roots[i].MissingCount++
-	}
-}
-
-func (r *ScanResult) recordReconcileRetired(rootID string) {
-	r.RetiredCount++
-	if i := r.findRootIndex(rootID); i >= 0 {
-		r.Roots[i].RetiredCount++
-	}
-}
-
-func (r *ScanResult) recordReconcileIndexed(rootID string) {
-	r.IndexedCount++
-	if i := r.findRootIndex(rootID); i >= 0 {
-		r.Roots[i].IndexedCount++
-	}
 }
 
 func (r *ScanResult) recordReconcileSkipped(rootID string, skip SkippedEntry) {
@@ -585,9 +518,6 @@ func (s *Scanner) loadLibraryScanSnapshot(ctx context.Context, libraryID string)
 }
 
 func (s *Scanner) resolveMissingGracePeriod(ctx context.Context, tx storage.Tx) (time.Duration, error) {
-	if s.missingGracePeriod != nil {
-		return *s.missingGracePeriod, nil
-	}
 	settings := tx.Settings()
 	if settings == nil {
 		return 0, errors.New("scanner: settings repository is required")

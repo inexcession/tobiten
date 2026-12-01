@@ -48,15 +48,15 @@ func (c *fakeScannerClock) Set(t time.Time) {
 	c.now = t.UTC()
 }
 
-func setSystemSetting(ctx context.Context, t *testing.T, transactor *postgres.Transactor, key, jsonLiteral string) {
+func setMissingGraceDaysSetting(ctx context.Context, t *testing.T, transactor *postgres.Transactor, jsonLiteral string) {
 	t.Helper()
 	if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
 		return tx.Settings().SetSetting(ctx, &domain.SystemSetting{
-			Key:   key,
+			Key:   scanner.MissingGraceDaysSettingKey,
 			Value: []byte(jsonLiteral),
 		})
 	}); err != nil {
-		t.Fatalf("SetSetting(%s=%s): %v", key, jsonLiteral, err)
+		t.Fatalf("SetSetting(%s=%s): %v", scanner.MissingGraceDaysSettingKey, jsonLiteral, err)
 	}
 }
 
@@ -728,7 +728,7 @@ func TestMissing_ConfigurableGracePeriodAndRetirement(t *testing.T) {
 		}
 	})
 
-	t.Run("system_settings scanner.missing_grace_days and service option override", func(t *testing.T) {
+	t.Run("system_settings scanner.missing_grace_days", func(t *testing.T) {
 		t.Parallel()
 		db, transactor := setupIndexerTestDB(t)
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -754,7 +754,7 @@ func TestMissing_ConfigurableGracePeriodAndRetirement(t *testing.T) {
 			t.Fatalf("seed failed: %v", err)
 		}
 
-		setSystemSetting(ctx, t, transactor, scanner.MissingGraceDaysSettingKey, `3`)
+		setMissingGraceDaysSetting(ctx, t, transactor, `3`)
 		t0 := time.Date(2026, 6, 10, 0, 0, 0, 0, time.UTC)
 		clock := newFakeClock(t0)
 		sc, err := scanner.NewScanner(transactor, scanner.Options{Now: clock.Now})
@@ -796,7 +796,7 @@ func TestMissing_ConfigurableGracePeriodAndRetirement(t *testing.T) {
 			t.Fatalf("restore scan: res=%+v err=%v", res, err)
 		}
 
-		setSystemSetting(ctx, t, transactor, scanner.MissingGraceDaysSettingKey, `"0"`)
+		setMissingGraceDaysSetting(ctx, t, transactor, `"0"`)
 		if err := os.Remove(filePath); err != nil {
 			t.Fatalf("remove 2: %v", err)
 		}
@@ -810,31 +810,19 @@ func TestMissing_ConfigurableGracePeriodAndRetirement(t *testing.T) {
 		}
 
 		// Invalid setting returns ErrInvalidMissingGracePeriod.
-		setSystemSetting(ctx, t, transactor, scanner.MissingGraceDaysSettingKey, `-5`)
+		setMissingGraceDaysSetting(ctx, t, transactor, `-5`)
 		if _, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{}); !errors.Is(err, scanner.ErrInvalidMissingGracePeriod) {
 			t.Fatalf("expected ErrInvalidMissingGracePeriod for -5, got %v", err)
 		}
 
-		// Negative service option rejected at construction; valid service option overrides invalid DB setting.
-		neg := -time.Hour
-		if _, err := scanner.NewScanner(transactor, scanner.Options{MissingGracePeriod: &neg}); !errors.Is(err, scanner.ErrInvalidMissingGracePeriod) {
-			t.Fatalf("expected ErrInvalidMissingGracePeriod for negative option, got %v", err)
-		}
-		override := 2 * time.Hour
-		scOverride, err := scanner.NewScanner(transactor, scanner.Options{
-			Now:                clock.Now,
-			MissingGracePeriod: &override,
-		})
-		if err != nil {
-			t.Fatalf("NewScanner(override): %v", err)
-		}
-		// Revive asset first using scOverride (ignores invalid DB setting).
+		// Restoring a valid setting allows revival again.
+		setMissingGraceDaysSetting(ctx, t, transactor, `1`)
 		writeDiskFile(t, filePath, buildDeterministicZip(t, "",
 			zipEntry{name: "001.jpg", data: []byte("p1"), method: zip.Store},
 		))
 		clock.Advance(time.Minute)
-		if res, err := scOverride.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{}); err != nil || res.RestoredCount != 1 {
-			t.Fatalf("override restore scan: res=%+v err=%v", res, err)
+		if res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{}); err != nil || res.RestoredCount != 1 {
+			t.Fatalf("restore scan after valid setting: res=%+v err=%v", res, err)
 		}
 		_ = db
 		_ = orig

@@ -342,8 +342,12 @@ func TestIndexer_StandaloneAndSeriesReuseAndDistinctRuns(t *testing.T) {
 	if err != nil {
 		t.Fatalf("IndexFile standalone: %v", err)
 	}
-	if standaloneRes.Series != nil || standaloneRes.SeriesCreated || len(standaloneRes.Memberships) != 0 {
-		t.Fatalf("expected standalone with no series or memberships, got %+v", standaloneRes)
+	standaloneMemberships, err := postgres.NewSeriesMembershipRepository(db.Pool).ListMembershipsByVolume(ctx, standaloneRes.Volume.ID)
+	if err != nil {
+		t.Fatalf("ListMembershipsByVolume(standalone): %v", err)
+	}
+	if standaloneRes.Series != nil || standaloneRes.SeriesCreated || len(standaloneMemberships) != 0 {
+		t.Fatalf("expected standalone with no series or memberships, got res=%+v memberships=%+v", standaloneRes, standaloneMemberships)
 	}
 	var seriesCount int
 	if err := db.QueryRow(ctx, `SELECT COUNT(*) FROM series WHERE library_id = $1`, lib1.ID).Scan(&seriesCount); err != nil {

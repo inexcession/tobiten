@@ -953,9 +953,9 @@ func (s *Scanner) executeMoves(
 			continue
 		}
 		for _, mv := range comp {
-			res.recordReconcileMoved(mv.TargetRootID)
+			res.MovedCount++
 			if mv.Asset.MissingSince != nil {
-				res.recordReconcileRestored(mv.TargetRootID)
+				res.RestoredCount++
 			}
 		}
 	}
@@ -1279,9 +1279,9 @@ func (s *Scanner) executeModifies(
 				return err
 			}
 			if applied {
-				res.recordReconcileModified(mod.RootID)
+				res.ModifiedCount++
 				if wasMissing {
-					res.recordReconcileRestored(mod.RootID)
+					res.RestoredCount++
 				}
 			}
 			return nil
@@ -1481,7 +1481,7 @@ func reconcileModifiedSeriesAndMemberships(
 	if series != nil {
 		seriesID = series.ID
 	}
-	if _, err := syncIndexedVolumeMemberships(ctx, tx, volumeID, seriesID, res, false); err != nil {
+	if err := syncIndexedVolumeMemberships(ctx, tx, volumeID, seriesID, res, false); err != nil {
 		return err
 	}
 	if !seriesCreated && series != nil {
@@ -1513,7 +1513,7 @@ func reconcileImmutableModifyPrimary(
 		return tx.SeriesMemberships().SyncResolverMemberships(ctx, volumeID, nil)
 	}
 
-	if _, err := syncIndexedVolumeMemberships(ctx, tx, volumeID, existingSeries.ID, res, false); err != nil {
+	if err := syncIndexedVolumeMemberships(ctx, tx, volumeID, existingSeries.ID, res, false); err != nil {
 		return err
 	}
 	proposedSeries := buildProposedSeries(libraryID, *res.Series, meta, now)
@@ -1615,7 +1615,7 @@ func (s *Scanner) executeRestores(
 			if err := s.applySamePathRestore(ctx, libraryID, checkedRoots, r); err != nil {
 				return err
 			}
-			res.recordReconcileRestored(r.RootID)
+			res.RestoredCount++
 			return nil
 		},
 		func(r plannedRestore, err error) {
@@ -1738,7 +1738,7 @@ func (s *Scanner) executeMarkMissing(
 			if err := s.applyMarkMissing(ctx, libraryID, checkedRoots, item, missingAt); err != nil {
 				return err
 			}
-			res.recordReconcileMissing(item.RootID)
+			res.MissingCount++
 			return nil
 		},
 		nil,
@@ -1790,7 +1790,7 @@ func (s *Scanner) executeRetireMissing(
 			if err := s.applyRetireMissing(ctx, libraryID, checkedRoots, item, grace, retiredAt); err != nil {
 				return err
 			}
-			res.recordReconcileRetired(item.RootID)
+			res.RetiredCount++
 			return nil
 		},
 		nil,
@@ -1856,7 +1856,7 @@ func (s *Scanner) executeDeferredIndexes(
 			})
 			continue
 		}
-		res.recordReconcileIndexed(item.rootID)
+		res.IndexedCount++
 	}
 	return nil
 }
