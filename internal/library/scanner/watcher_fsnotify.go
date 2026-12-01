@@ -47,19 +47,6 @@ func (r *realFSNotifyHandle) WatchList() []string           { return r.w.WatchLi
 func (r *realFSNotifyHandle) Events() <-chan fsnotify.Event { return r.w.Events }
 func (r *realFSNotifyHandle) Errors() <-chan error          { return r.w.Errors }
 
-type contextOSWatcher interface {
-	AddRootContext(ctx context.Context, root domain.LibraryRoot) error
-}
-
-type watchPathInspector interface {
-	WatchedPaths() []string
-	RootWatchedPaths(rootID string) []string
-}
-
-type symlinkAwareOSWatcher interface {
-	RootHasFileSymlinks(rootID string) bool
-}
-
 type osRootEntry struct {
 	root      domain.LibraryRoot
 	rootPath  string
@@ -102,28 +89,12 @@ func newFSNotifyOSWatcher(opts fsnotifyOSWatcherOptions) *fsnotifyOSWatcher {
 	if newHandle == nil {
 		newHandle = newRealFSNotifyHandle
 	}
-	readDirFn := opts.readDir
-	if readDirFn == nil {
-		readDirFn = func(rawDir []byte) ([]os.DirEntry, error) {
-			return os.ReadDir(string(rawDir))
-		}
-	}
-	statFn := opts.stat
-	if statFn == nil {
-		statFn = func(rawPath []byte) (os.FileInfo, error) {
-			return os.Stat(string(rawPath))
-		}
-	}
-	logger := opts.logger
-	if logger == nil {
-		logger = slog.Default()
-	}
 	return &fsnotifyOSWatcher{
 		newHandle:  newHandle,
-		readDir:    readDirFn,
-		stat:       statFn,
+		readDir:    opts.readDir,
+		stat:       opts.stat,
 		customStat: opts.customStat,
-		logger:     logger,
+		logger:     opts.logger,
 		onChange:   opts.onChange,
 		onRepair:   opts.onRepair,
 		onOverflow: opts.onOverflow,
@@ -131,14 +102,7 @@ func newFSNotifyOSWatcher(opts fsnotifyOSWatcherOptions) *fsnotifyOSWatcher {
 	}
 }
 
-func (f *fsnotifyOSWatcher) AddRoot(root domain.LibraryRoot) error {
-	return f.AddRootContext(context.Background(), root)
-}
-
 func (f *fsnotifyOSWatcher) AddRootContext(ctx context.Context, root domain.LibraryRoot) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -559,25 +523,6 @@ func (f *fsnotifyOSWatcher) WatchedPaths() []string {
 	return list
 }
 
-func (f *fsnotifyOSWatcher) RootWatchedPaths(rootID string) []string {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	if f.closed {
-		return nil
-	}
-	entry, ok := f.roots[rootID]
-	if !ok || entry.removed || len(entry.dirs) == 0 {
-		return nil
-	}
-	out := make([]string, 0, len(entry.dirs))
-	for dir := range entry.dirs {
-		out = append(out, dir)
-	}
-	slices.Sort(out)
-	return out
-}
-
 func (f *fsnotifyOSWatcher) RootHasFileSymlinks(rootID string) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -621,9 +566,7 @@ func (f *fsnotifyOSWatcher) handleError(err error) {
 	} else {
 		f.logger.Warn("fsnotify watch error; triggering full library scan", logging.Err(err))
 	}
-	if f.onOverflow != nil {
-		f.onOverflow()
-	}
+	f.onOverflow()
 }
 
 type matchedOSRoot struct {
@@ -1060,19 +1003,11 @@ func (f *fsnotifyOSWatcher) removeWatchedPrefix(h fsnotifyHandle, rootID, prefix
 }
 
 func (f *fsnotifyOSWatcher) emitChange(rootID string) {
-	if f.onChange != nil {
-		f.onChange(rootID)
-	}
+	f.onChange(rootID)
 }
 
 func (f *fsnotifyOSWatcher) emitRepair(rootID string) {
-	if f.onRepair != nil {
-		f.onRepair(rootID)
-		return
-	}
-	if f.onChange != nil {
-		f.onChange(rootID)
-	}
+	f.onRepair(rootID)
 }
 
 func isSymlinkEntry(absPath []byte, entryType fs.FileMode) bool {

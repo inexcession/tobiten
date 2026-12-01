@@ -459,7 +459,6 @@ func TestRunDaemon_WatcherAndCoverShutdownGraceExpiryLogsComponent(t *testing.T)
 			return scanner.NewWatcher(scanner.WatcherOptions{
 				Roots:        postgres.NewLibraryRepository(pool),
 				Trigger:      ds.jobs,
-				Jobs:         postgres.NewJobRepository(pool),
 				PollInterval: time.Second,
 				MountDetector: scanner.MountDetectorFunc(func([]byte) (mount.FilesystemInfo, error) {
 					probeStarted.Store(true)

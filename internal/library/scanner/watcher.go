@@ -101,23 +101,19 @@ func (r *realTimer) C() <-chan time.Time        { return r.t.C }
 func (r *realTimer) Stop() bool                 { return r.t.Stop() }
 func (r *realTimer) Reset(d time.Duration) bool { return r.t.Reset(d) }
 
-// OSWatcher is the optional OS-notification backend seam (implemented in M1-T11.2).
+// OSWatcher is the OS-notification backend seam (implemented in M1-T11.2).
 // Network-mounted roots never register with OSWatcher.
 type OSWatcher interface {
-	AddRoot(root domain.LibraryRoot) error
+	AddRootContext(ctx context.Context, root domain.LibraryRoot) error
 	RemoveRoot(rootID string) error
 	Close() error
+	WatchedPaths() []string
+	RootHasFileSymlinks(rootID string) bool
 }
 
 // RootLister loads the currently configured library roots for watcher synchronization.
 type RootLister interface {
 	ListAllLibraryRoots(ctx context.Context) ([]domain.LibraryRoot, error)
-}
-
-// JobReader retrieves persisted job state when checking whether a deduplicated
-// active scan can still cover a newly observed filesystem change.
-type JobReader interface {
-	GetJobByID(ctx context.Context, id string) (*domain.Job, error)
 }
 
 // RootWatchStatus reports the resolved watch mode and mount metadata for one root.
@@ -134,8 +130,7 @@ type RootWatchStatus struct {
 type WatcherOptions struct {
 	Roots          RootLister
 	StaticRoots    []domain.LibraryRoot
-	Trigger        JobTrigger
-	Jobs           JobReader
+	Trigger        DetailedJobTrigger
 	MountDetector  MountDetector
 	OSWatcher      OSWatcher
 	Clock          Clock
@@ -189,8 +184,7 @@ type pendingScan struct {
 type Watcher struct {
 	roots          RootLister
 	staticRoots    []domain.LibraryRoot
-	trigger        JobTrigger
-	jobs           JobReader
+	trigger        DetailedJobTrigger
 	mountDetector  MountDetector
 	osWatcher      OSWatcher
 	clock          Clock
@@ -280,7 +274,6 @@ func NewWatcher(opts WatcherOptions) (*Watcher, error) {
 		roots:          opts.Roots,
 		staticRoots:    slices.Clone(opts.StaticRoots),
 		trigger:        opts.Trigger,
-		jobs:           opts.Jobs,
 		mountDetector:  detector,
 		osWatcher:      opts.OSWatcher,
 		clock:          clk,
@@ -320,15 +313,6 @@ func (w *Watcher) PollInterval() time.Duration {
 		return 0
 	}
 	return w.pollInterval
-}
-
-// RetryInterval returns the effective bounded retry interval used when a scan
-// cannot yet be admitted.
-func (w *Watcher) RetryInterval() time.Duration {
-	if w == nil {
-		return 0
-	}
-	return w.retryInterval
 }
 
 // Start launches the background mount watcher loop without blocking the caller on
@@ -381,9 +365,7 @@ func (w *Watcher) Stop() {
 
 	w.wg.Wait()
 
-	if w.osWatcher != nil {
-		_ = w.osWatcher.Close()
-	}
+	_ = w.osWatcher.Close()
 
 	w.mu.Lock()
 	clear(w.watched)
@@ -425,23 +407,6 @@ func (w *Watcher) RootStatus(rootID string) (RootWatchStatus, bool) {
 	return toRootWatchStatus(wr), true
 }
 
-// RootStatuses returns a deterministic snapshot of all currently tracked roots.
-func (w *Watcher) RootStatuses() []RootWatchStatus {
-	if w == nil {
-		return nil
-	}
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	out := make([]RootWatchStatus, 0, len(w.watched))
-	for _, wr := range w.watched {
-		out = append(out, toRootWatchStatus(wr))
-	}
-	slices.SortFunc(out, func(a, b RootWatchStatus) int {
-		return strings.Compare(a.RootID, b.RootID)
-	})
-	return out
-}
-
 // WatchedPaths returns a sorted snapshot of the paths explicitly registered
 // with the OS notification backend via fsnotify.Watcher.Add (WatchList):
 // watched directories, plus on Linux any explicitly registered followed file
@@ -449,35 +414,17 @@ func (w *Watcher) RootStatuses() []RootWatchStatus {
 // O_EVTONLY file descriptor for each file entry inside a watched directory
 // even though WatchList reports only the parent directory path.
 func (w *Watcher) WatchedPaths() []string {
-	if w == nil || w.osWatcher == nil {
+	if w == nil {
 		return nil
 	}
-	if insp, ok := w.osWatcher.(watchPathInspector); ok {
-		return insp.WatchedPaths()
-	}
-	return nil
-}
-
-// RootWatchedPaths returns a sorted snapshot of directory paths currently
-// watched by the OS notification backend for rootID.
-func (w *Watcher) RootWatchedPaths(rootID string) []string {
-	if w == nil || w.osWatcher == nil {
-		return nil
-	}
-	if insp, ok := w.osWatcher.(watchPathInspector); ok {
-		return insp.RootWatchedPaths(rootID)
-	}
-	return nil
+	return w.osWatcher.WatchedPaths()
 }
 
 func (w *Watcher) rootHasFileSymlinks(rootID string) bool {
-	if w == nil || w.osWatcher == nil {
+	if w == nil {
 		return false
 	}
-	if sw, ok := w.osWatcher.(symlinkAwareOSWatcher); ok {
-		return sw.RootHasFileSymlinks(rootID)
-	}
-	return false
+	return w.osWatcher.RootHasFileSymlinks(rootID)
 }
 
 func (w *Watcher) notifyOSRootChange(rootID string) {
@@ -634,9 +581,7 @@ func (w *Watcher) recoverRootWatch(ctx context.Context, wr *watchedRoot) {
 		return
 	}
 	w.clearRemovedRootDirty(wr.root.ID)
-	if w.osWatcher != nil {
-		_ = w.osWatcher.RemoveRoot(wr.root.ID)
-	}
+	_ = w.osWatcher.RemoveRoot(wr.root.ID)
 	if !resolved.mountDetected && !resolved.isNetwork {
 		w.logger.Warn("failed to register OS watch; falling back to polling",
 			slog.String("library_id", wr.root.LibraryID),
@@ -812,36 +757,11 @@ func (w *Watcher) admitScan(ctx context.Context, libraryID string) (bool, string
 		return false, "", err
 	}
 
-	if dt, ok := w.trigger.(DetailedJobTrigger); ok {
-		res, err := dt.TriggerOutcome(ctx, req)
-		if err != nil {
-			return false, "", err
-		}
-		if res.Created || res.State == domain.JobStateQueued {
-			return true, res.JobID, nil
-		}
-		if res.State == "" && w.jobs != nil {
-			return w.checkExistingJobQueued(ctx, res.JobID)
-		}
-		return false, res.JobID, nil
-	}
-
-	jobID, err := w.trigger.Trigger(ctx, req)
+	res, err := w.trigger.TriggerOutcome(ctx, req)
 	if err != nil {
 		return false, "", err
 	}
-	if w.jobs != nil {
-		return w.checkExistingJobQueued(ctx, jobID)
-	}
-	return true, jobID, nil
-}
-
-func (w *Watcher) checkExistingJobQueued(ctx context.Context, jobID string) (bool, string, error) {
-	job, err := w.jobs.GetJobByID(ctx, jobID)
-	if err != nil {
-		return false, jobID, err
-	}
-	return job.State == domain.JobStateQueued, jobID, nil
+	return res.Created || res.State == domain.JobStateQueued, res.JobID, nil
 }
 
 func (w *Watcher) pollStep(ctx context.Context, pending map[string]*pendingScan) {
@@ -917,9 +837,7 @@ func (w *Watcher) reprobeOSRootMount(ctx context.Context, wr *watchedRoot) (rebu
 	)
 
 	w.clearRemovedRootDirty(wr.root.ID)
-	if w.osWatcher != nil {
-		_ = w.osWatcher.RemoveRoot(wr.root.ID)
-	}
+	_ = w.osWatcher.RemoveRoot(wr.root.ID)
 
 	resolved, ok := w.resolveWatchModeFromMountInfo(ctx, wr.root, info)
 	if !ok || ctx.Err() != nil {
@@ -1014,7 +932,7 @@ func (w *Watcher) syncRoots(ctx context.Context, pending map[string]*pendingScan
 	removed, toAdd := w.planRootSync(roots, desired)
 	for _, rem := range removed {
 		w.clearRemovedRootDirty(rem.id)
-		if rem.osWatched && w.osWatcher != nil {
+		if rem.osWatched {
 			_ = w.osWatcher.RemoveRoot(rem.id)
 		}
 	}
@@ -1071,7 +989,7 @@ func (w *Watcher) planRootSync(
 func (w *Watcher) commitAddedWatchedRoot(ctx context.Context, wr *watchedRoot) bool {
 	if ctx.Err() != nil {
 		w.clearRemovedRootDirty(wr.root.ID)
-		if wr.osWatched && w.osWatcher != nil {
+		if wr.osWatched {
 			_ = w.osWatcher.RemoveRoot(wr.root.ID)
 		}
 		return false
@@ -1080,7 +998,7 @@ func (w *Watcher) commitAddedWatchedRoot(ctx context.Context, wr *watchedRoot) b
 	if ctx.Err() != nil {
 		w.mu.Unlock()
 		w.clearRemovedRootDirty(wr.root.ID)
-		if wr.osWatched && w.osWatcher != nil {
+		if wr.osWatched {
 			_ = w.osWatcher.RemoveRoot(wr.root.ID)
 		}
 		return false
@@ -1143,13 +1061,13 @@ func (w *Watcher) resolveWatchModeFromMountInfo(
 		isNetwork:     info.IsNetwork,
 		mountDetected: true,
 	}
-	if info.IsNetwork || w.osWatcher == nil {
+	if info.IsNetwork {
 		return resolved, true
 	}
 	if ctx.Err() != nil {
 		return resolvedWatchMode{}, false
 	}
-	if err := w.addOSWatchRoot(ctx, r); err != nil {
+	if err := w.osWatcher.AddRootContext(ctx, r); err != nil {
 		w.clearRemovedRootDirty(r.ID)
 		if ctx.Err() != nil {
 			return resolvedWatchMode{}, false
@@ -1165,13 +1083,6 @@ func (w *Watcher) resolveWatchModeFromMountInfo(
 	resolved.mode = WatchModeOS
 	resolved.osWatched = true
 	return resolved, true
-}
-
-func (w *Watcher) addOSWatchRoot(ctx context.Context, r domain.LibraryRoot) error {
-	if cw, ok := w.osWatcher.(contextOSWatcher); ok {
-		return cw.AddRootContext(ctx, r)
-	}
-	return w.osWatcher.AddRoot(r)
 }
 
 func (w *Watcher) applyWatchMode(wr *watchedRoot, resolved resolvedWatchMode) {

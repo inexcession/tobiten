@@ -180,14 +180,23 @@ type recordedTrigger struct {
 	err  error
 }
 
-func (r *recordedTrigger) Trigger(_ context.Context, req jobs.TriggerRequest) (string, error) {
+func (r *recordedTrigger) Trigger(ctx context.Context, req jobs.TriggerRequest) (string, error) {
+	out, err := r.TriggerOutcome(ctx, req)
+	return out.JobID, err
+}
+
+func (r *recordedTrigger) TriggerOutcome(_ context.Context, req jobs.TriggerRequest) (jobs.TriggerOutcome, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.err != nil {
-		return "", r.err
+		return jobs.TriggerOutcome{}, r.err
 	}
 	r.reqs = append(r.reqs, req)
-	return "job-auto-" + string(rune('0'+len(r.reqs))), nil
+	return jobs.TriggerOutcome{
+		JobID:   "job-auto-" + string(rune('0'+len(r.reqs))),
+		Created: true,
+		State:   domain.JobStateQueued,
+	}, nil
 }
 
 func (r *recordedTrigger) snapshot() []jobs.TriggerRequest {
@@ -203,7 +212,7 @@ type spyOSWatcher struct {
 	closeCnt int
 }
 
-func (s *spyOSWatcher) AddRoot(root domain.LibraryRoot) error {
+func (s *spyOSWatcher) AddRootContext(_ context.Context, root domain.LibraryRoot) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.added = append(s.added, root)
@@ -223,6 +232,10 @@ func (s *spyOSWatcher) Close() error {
 	s.closeCnt++
 	return nil
 }
+
+func (s *spyOSWatcher) WatchedPaths() []string { return nil }
+
+func (s *spyOSWatcher) RootHasFileSymlinks(string) bool { return false }
 
 func (s *spyOSWatcher) addedCount() int {
 	s.mu.Lock()
@@ -351,13 +364,13 @@ func TestWatcher_NetworkMountPollsWithNoOSWatch(t *testing.T) {
 	if osSpy.addedCount() != 0 {
 		t.Fatalf("OSWatcher.AddRoot called %d times for network mounts, want 0", osSpy.addedCount())
 	}
-	statuses := w.RootStatuses()
-	if len(statuses) != 2 {
-		t.Fatalf("RootStatuses len = %d, want 2", len(statuses))
-	}
-	for _, st := range statuses {
+	for _, id := range []string{r1.ID, r2.ID} {
+		st, ok := w.RootStatus(id)
+		if !ok {
+			t.Fatalf("RootStatus(%q) not found", id)
+		}
 		if st.Mode != WatchModePoll || !st.IsNetwork {
-			t.Fatalf("status = %+v, want Mode=poll IsNetwork=true", st)
+			t.Fatalf("status(%q) = %+v, want Mode=poll IsNetwork=true", id, st)
 		}
 	}
 }
@@ -1589,16 +1602,27 @@ func waitForOSWatchedRoot(t *testing.T, w *Watcher, rootID string) RootWatchStat
 	}
 }
 
-func waitForRootRemoved(t *testing.T, w *Watcher, rootID string) {
+func watchedPathsUnderRoot(w *Watcher, rootDir string) []string {
+	prefix := strings.TrimRight(rootDir, string(filepath.Separator)) + string(filepath.Separator)
+	var out []string
+	for _, p := range w.WatchedPaths() {
+		if p == rootDir || strings.HasPrefix(p, prefix) {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func waitForRootRemoved(t *testing.T, w *Watcher, rootID, rootDir string) {
 	t.Helper()
 	deadline := time.Now().Add(3 * time.Second)
 	for {
-		if _, ok := w.RootStatus(rootID); !ok && len(w.RootWatchedPaths(rootID)) == 0 {
+		if _, ok := w.RootStatus(rootID); !ok && len(watchedPathsUnderRoot(w, rootDir)) == 0 {
 			return
 		}
 		if time.Now().After(deadline) {
 			st, ok := w.RootStatus(rootID)
-			t.Fatalf("timed out waiting for root %q removal (ok=%v status=%+v watched=%v)", rootID, ok, st, w.RootWatchedPaths(rootID))
+			t.Fatalf("timed out waiting for root %q removal (ok=%v status=%+v watched=%v)", rootID, ok, st, watchedPathsUnderRoot(w, rootDir))
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
@@ -2591,7 +2615,7 @@ func TestWatcher_RemovingLibraryOrRootReleasesWatchesAndShutdownStopsGoroutines(
 
 	lister.setRoots([]domain.LibraryRoot{root1A, root2})
 	w.NotifySync()
-	waitForRootRemoved(t, w, root1B.ID)
+	waitForRootRemoved(t, w, root1B.ID, dir1B)
 	releaseInflight()
 
 	select {
@@ -2632,7 +2656,7 @@ func TestWatcher_RemovingLibraryOrRootReleasesWatchesAndShutdownStopsGoroutines(
 	// 4. Remove library lib-2 (root2) -> releases watches for dir2 and sub2.
 	lister.setRoots([]domain.LibraryRoot{root1A})
 	w.NotifySync()
-	waitForRootRemoved(t, w, root2.ID)
+	waitForRootRemoved(t, w, root2.ID, dir2)
 
 	wantAfterLibRemove := []string{dir1A, sub1A}
 	slices.Sort(wantAfterLibRemove)

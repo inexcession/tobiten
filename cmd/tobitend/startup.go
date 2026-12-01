@@ -201,7 +201,6 @@ var newDaemonWatcher = func(pool *pgxpool.Pool, cfg *config.Config, ds *daemonSe
 	return scanner.NewWatcher(scanner.WatcherOptions{
 		Roots:        postgres.NewLibraryRepository(pool),
 		Trigger:      ds.jobs,
-		Jobs:         postgres.NewJobRepository(pool),
 		PollInterval: pollInterval,
 		Logger:       slog.Default(),
 	})

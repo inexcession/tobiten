@@ -123,7 +123,6 @@ func TestRunDaemon_WatchersStartAfterRecoveryAndStopBeforeStorageCleanup(t *test
 				},
 			},
 			Trigger:      ds.jobs,
-			Jobs:         postgres.NewJobRepository(pool),
 			PollInterval: 50 * time.Millisecond,
 			MountDetector: scanner.MountDetectorFunc(func([]byte) (mount.FilesystemInfo, error) {
 				probeCalls.Add(1)
@@ -438,7 +437,6 @@ func TestRunDaemon_PollingWatcherRetriesAfterRelocationAndRunningScan(t *testing
 		return scanner.NewWatcher(scanner.WatcherOptions{
 			Roots:          postgres.NewLibraryRepository(pool),
 			Trigger:        ds.jobs,
-			Jobs:           postgres.NewJobRepository(pool),
 			PollInterval:   15 * time.Millisecond,
 			DebounceWindow: 30 * time.Millisecond,
 			RetryInterval:  30 * time.Millisecond,
@@ -699,7 +697,6 @@ func TestRunDaemon_LocalFSNotifyWatcherTriggersScanReleasesWatchesAndStopsCleanl
 		w, err := scanner.NewWatcher(scanner.WatcherOptions{
 			Roots:          postgres.NewLibraryRepository(pool),
 			Trigger:        ds.jobs,
-			Jobs:           postgres.NewJobRepository(pool),
 			PollInterval:   time.Hour,
 			DebounceWindow: 35 * time.Millisecond,
 			Logger:         slog.Default(),
@@ -733,7 +730,7 @@ func TestRunDaemon_LocalFSNotifyWatcherTriggersScanReleasesWatchesAndStopsCleanl
 				break
 			}
 			if time.Now().After(waitDeadline) {
-				return fmt.Errorf("timed out waiting for WatchModeOS on roots (statuses=%+v)", w.RootStatuses())
+				return fmt.Errorf("timed out waiting for WatchModeOS on roots (A=%+v/%v B=%+v/%v)", stA, okA, stB, okB)
 			}
 			time.Sleep(10 * time.Millisecond)
 		}
