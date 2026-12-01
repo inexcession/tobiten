@@ -1000,7 +1000,7 @@ func isTemporaryName(name []byte) bool {
 		return true
 	}
 	for _, suffix := range tempSuffixes {
-		if len(name) >= len(suffix) && asciiEqualFoldBytes(name[len(name)-len(suffix):], suffix) {
+		if len(name) >= len(suffix) && bytes.EqualFold(name[len(name)-len(suffix):], suffix) {
 			return true
 		}
 	}
@@ -1011,26 +1011,7 @@ func isCBZName(name []byte) bool {
 	if len(name) <= 4 {
 		return false
 	}
-	return asciiEqualFoldBytes(name[len(name)-4:], []byte(".cbz"))
-}
-
-func asciiEqualFoldBytes(a, b []byte) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		ca, cb := a[i], b[i]
-		if ca >= 'A' && ca <= 'Z' {
-			ca += 'a' - 'A'
-		}
-		if cb >= 'A' && cb <= 'Z' {
-			cb += 'a' - 'A'
-		}
-		if ca != cb {
-			return false
-		}
-	}
-	return true
+	return bytes.EqualFold(name[len(name)-4:], []byte(".cbz"))
 }
 
 func classifyStatError(err error) SkipReason {

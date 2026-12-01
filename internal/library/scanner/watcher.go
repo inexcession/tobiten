@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"maps"
 	"os"
 	"slices"
 	"strings"
@@ -489,16 +490,10 @@ func (w *Watcher) drainOSEvents(ctx context.Context, pending map[string]*pending
 		w.osEventMu.Unlock()
 		return
 	}
-	dirtyRoots := make([]string, 0, len(w.osDirtyRoots))
-	for rootID := range w.osDirtyRoots {
-		dirtyRoots = append(dirtyRoots, rootID)
-	}
+	dirtyRoots := slices.Collect(maps.Keys(w.osDirtyRoots))
 	clear(w.osDirtyRoots)
 
-	repairRoots := make([]string, 0, len(w.osRepairRoots))
-	for rootID := range w.osRepairRoots {
-		repairRoots = append(repairRoots, rootID)
-	}
+	repairRoots := slices.Collect(maps.Keys(w.osRepairRoots))
 	clear(w.osRepairRoots)
 
 	overflow := w.osOverflow
@@ -553,18 +548,10 @@ func (w *Watcher) resolveDrainedOSActions(dirtyRoots, repairRoots []string, over
 
 	var out drainedOSActions
 	if len(libs) > 0 {
-		out.dirtyLibs = make([]string, 0, len(libs))
-		for libID := range libs {
-			out.dirtyLibs = append(out.dirtyLibs, libID)
-		}
-		slices.Sort(out.dirtyLibs)
+		out.dirtyLibs = slices.Sorted(maps.Keys(libs))
 	}
 	if len(repairMap) > 0 {
-		out.repairRoots = make([]*watchedRoot, 0, len(repairMap))
-		for _, wr := range repairMap {
-			out.repairRoots = append(out.repairRoots, wr)
-		}
-		slices.SortFunc(out.repairRoots, func(a, b *watchedRoot) int {
+		out.repairRoots = slices.SortedFunc(maps.Values(repairMap), func(a, b *watchedRoot) int {
 			return strings.Compare(a.root.ID, b.root.ID)
 		})
 	}
@@ -886,14 +873,9 @@ func (w *Watcher) syncAndBaseline(ctx context.Context, pending map[string]*pendi
 func (w *Watcher) snapshotWatchedRoots() []*watchedRoot {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	out := make([]*watchedRoot, 0, len(w.watched))
-	for _, wr := range w.watched {
-		out = append(out, wr)
-	}
-	slices.SortFunc(out, func(a, b *watchedRoot) int {
+	return slices.SortedFunc(maps.Values(w.watched), func(a, b *watchedRoot) int {
 		return strings.Compare(a.root.ID, b.root.ID)
 	})
-	return out
 }
 
 type removedRootWatch struct {

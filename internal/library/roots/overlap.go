@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"os"
 	"slices"
-	"strings"
 	"unicode"
 	"unicode/utf8"
 
@@ -19,6 +18,7 @@ import (
 	"github.com/inexcession/tobiten/internal/mount"
 	"github.com/inexcession/tobiten/internal/storage"
 	"golang.org/x/text/cases"
+	"golang.org/x/text/runes"
 	"golang.org/x/text/unicode/norm"
 )
 
@@ -334,17 +334,7 @@ func SplitCanonicalComponents(canonicalPath []byte) ([][]byte, error) {
 		return nil, fmt.Errorf("%w: canonical path must be non-empty, absolute, and NUL-free", app.ErrInvalidInput)
 	}
 	var comps [][]byte
-	start := 1
-	for start <= len(canonicalPath) {
-		rel := bytes.IndexByte(canonicalPath[start:], '/')
-		var seg []byte
-		if rel < 0 {
-			seg = canonicalPath[start:]
-			start = len(canonicalPath) + 1
-		} else {
-			seg = canonicalPath[start : start+rel]
-			start += rel + 1
-		}
+	for seg := range bytes.SplitSeq(canonicalPath[1:], []byte{'/'}) {
 		if len(seg) == 0 {
 			continue
 		}
@@ -400,7 +390,7 @@ func componentEqual(a, b []byte, sem lookupSemantics) bool {
 
 func normalizeComponent(s string, sem lookupSemantics) string {
 	if sem.ignoreDefaultIgnorable {
-		s = stripDefaultIgnorable(s)
+		s = runes.Remove(runes.In(defaultIgnorableRangeTable)).String(s)
 	}
 	if sem.normInsensitive {
 		s = norm.NFC.String(s)
@@ -412,27 +402,6 @@ func normalizeComponent(s string, sem lookupSemantics) string {
 		}
 	}
 	return s
-}
-
-func stripDefaultIgnorable(s string) string {
-	hasIgnorable := false
-	for _, r := range s {
-		if unicode.Is(defaultIgnorableRangeTable, r) {
-			hasIgnorable = true
-			break
-		}
-	}
-	if !hasIgnorable {
-		return s
-	}
-	var b strings.Builder
-	b.Grow(len(s))
-	for _, r := range s {
-		if !unicode.Is(defaultIgnorableRangeTable, r) {
-			b.WriteRune(r)
-		}
-	}
-	return b.String()
 }
 
 type candidatePath struct {

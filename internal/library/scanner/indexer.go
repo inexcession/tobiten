@@ -684,22 +684,22 @@ func mergeVolumeForIndex(existing, proposed domain.Volume, now time.Time) (domai
 func indexedSeriesEqual(a, b domain.Series) bool {
 	return a.Title == b.Title &&
 		a.TitleSort == b.TitleSort &&
-		optStringEqual(a.Language, b.Language) &&
-		optStringEqual(a.Publisher, b.Publisher) &&
-		optStringEqual(a.Imprint, b.Imprint) &&
-		optStringEqual(a.AgeRating, b.AgeRating) &&
+		ptrEqual(a.Language, b.Language) &&
+		ptrEqual(a.Publisher, b.Publisher) &&
+		ptrEqual(a.Imprint, b.Imprint) &&
+		ptrEqual(a.AgeRating, b.AgeRating) &&
 		slices.Equal(a.Genres, b.Genres) &&
 		slices.Equal(a.Tags, b.Tags) &&
-		optIntEqual(a.TotalVolumes, b.TotalVolumes) &&
-		optIntEqual(a.ReleaseYear, b.ReleaseYear)
+		ptrEqual(a.TotalVolumes, b.TotalVolumes) &&
+		ptrEqual(a.ReleaseYear, b.ReleaseYear)
 }
 
 func indexedVolumesEqual(a, b domain.Volume) (bool, error) {
 	if a.Kind != b.Kind ||
-		!optFloatEqual(a.Number, b.Number) ||
-		!optStringEqual(a.Title, b.Title) ||
-		!optStringEqual(a.Summary, b.Summary) ||
-		!optDateEqual(a.ReleaseDate, b.ReleaseDate) ||
+		!ptrEqual(a.Number, b.Number) ||
+		!ptrEqual(a.Title, b.Title) ||
+		!ptrEqual(a.Summary, b.Summary) ||
+		!ptrEqualFunc(a.ReleaseDate, b.ReleaseDate, sameUTCDate) ||
 		a.PageCount != b.PageCount {
 		return false, nil
 	}
@@ -761,31 +761,18 @@ func normalizeZeroFloatPtr(v *float64) *float64 {
 	return &c
 }
 
-func optStringEqual(a, b *string) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	return *a == *b
+func ptrEqual[T comparable](a, b *T) bool {
+	return ptrEqualFunc(a, b, func(x, y T) bool { return x == y })
 }
 
-func optIntEqual(a, b *int) bool {
+func ptrEqualFunc[T any](a, b *T, eq func(T, T) bool) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
-	return *a == *b
+	return eq(*a, *b)
 }
 
-func optFloatEqual(a, b *float64) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	return *a == *b
-}
-
-func optDateEqual(a, b *time.Time) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
+func sameUTCDate(a, b time.Time) bool {
 	return a.UTC().Format(time.DateOnly) == b.UTC().Format(time.DateOnly)
 }
 

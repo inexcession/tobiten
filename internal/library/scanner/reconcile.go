@@ -1071,13 +1071,13 @@ func lockComponentAssets(
 }
 
 func verifyLockedAssetSnapshot(fresh, expected domain.MediaAsset, action string) error {
-	if !equalOptionalTimePtr(fresh.MissingSince, expected.MissingSince) ||
-		!equalOptionalTimePtr(fresh.RetiredAt, expected.RetiredAt) ||
+	if !ptrEqualFunc(fresh.MissingSince, expected.MissingSince, time.Time.Equal) ||
+		!ptrEqualFunc(fresh.RetiredAt, expected.RetiredAt, time.Time.Equal) ||
 		fresh.VolumeID != expected.VolumeID ||
 		fresh.LibraryRootID != expected.LibraryRootID ||
 		!bytes.Equal(fresh.RelPathBytes, expected.RelPathBytes) ||
 		fresh.FileSize != expected.FileSize ||
-		!equalOptionalTimePtr(fresh.FileMtime, expected.FileMtime) ||
+		!ptrEqualFunc(fresh.FileMtime, expected.FileMtime, time.Time.Equal) ||
 		!fresh.UpdatedAt.Equal(expected.UpdatedAt) {
 		return fmt.Errorf("%w: asset %q changed concurrently before %s", ErrStaleAssetState, expected.ID, action)
 	}
@@ -1894,11 +1894,4 @@ func equalOptionalNormalizedMtime(stored *time.Time, inspected time.Time) bool {
 		return false
 	}
 	return normalizeMtime(*stored).Equal(normalizeMtime(inspected))
-}
-
-func equalOptionalTimePtr(a, b *time.Time) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	return a.Equal(*b)
 }

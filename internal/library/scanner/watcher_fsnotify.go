@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io/fs"
 	"log/slog"
+	"maps"
 	"os"
 	"runtime"
 	"slices"
@@ -267,20 +268,12 @@ func (f *fsnotifyOSWatcher) abortRootRegistration(
 
 	candidate.removed = true
 	all := make(map[string]struct{}, len(candidate.watches)+len(prevWatches))
-	for p := range candidate.watches {
-		all[p] = struct{}{}
-	}
-	for p := range prevWatches {
-		all[p] = struct{}{}
-	}
+	maps.Copy(all, candidate.watches)
+	maps.Copy(all, prevWatches)
 	if f.roots[rootID] == candidate {
 		delete(f.roots, rootID)
 	}
-	toRemove := make([]string, 0, len(all))
-	for p := range all {
-		toRemove = append(toRemove, p)
-	}
-	f.removeUnwatchedPathsLocked(h, candidate, toRemove)
+	f.removeUnwatchedPathsLocked(h, candidate, slices.Collect(maps.Keys(all)))
 }
 
 func (f *fsnotifyOSWatcher) finishRootRegistration(
@@ -478,11 +471,7 @@ func (f *fsnotifyOSWatcher) RemoveRoot(rootID string) error {
 	if len(entry.watches) == 0 {
 		return nil
 	}
-	toRemove := make([]string, 0, len(entry.watches))
-	for p := range entry.watches {
-		toRemove = append(toRemove, p)
-	}
-	f.removeUnwatchedPathsLocked(f.handle, entry, toRemove)
+	f.removeUnwatchedPathsLocked(f.handle, entry, slices.Collect(maps.Keys(entry.watches)))
 	return nil
 }
 
@@ -964,10 +953,7 @@ func (f *fsnotifyOSWatcher) clearRootWatches(h fsnotifyHandle, rootID string) {
 	if !ok || entry.removed {
 		return
 	}
-	toRemove := make([]string, 0, len(entry.watches))
-	for p := range entry.watches {
-		toRemove = append(toRemove, p)
-	}
+	toRemove := slices.Collect(maps.Keys(entry.watches))
 	clear(entry.dirs)
 	clear(entry.watches)
 	clear(entry.fileLinks)

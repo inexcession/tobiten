@@ -285,24 +285,10 @@ func rootStatusChanged(initial, current domain.LibraryRoot) bool {
 	if initial.State != current.State {
 		return true
 	}
-	if !equalOptionalTime(initial.LastCheckedAt, current.LastCheckedAt) {
+	if !ptrEqualFunc(initial.LastCheckedAt, current.LastCheckedAt, time.Time.Equal) {
 		return true
 	}
-	return !equalOptionalString(initial.LastError, current.LastError)
-}
-
-func equalOptionalTime(a, b *time.Time) bool {
-	if a == nil || b == nil {
-		return a == nil && b == nil
-	}
-	return a.UTC().Equal(b.UTC())
-}
-
-func equalOptionalString(a, b *string) bool {
-	if a == nil || b == nil {
-		return a == nil && b == nil
-	}
-	return *a == *b
+	return !ptrEqual(initial.LastError, current.LastError)
 }
 
 func formatSafeDiagnosticError(err error) string {
