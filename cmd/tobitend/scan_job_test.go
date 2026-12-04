@@ -39,7 +39,16 @@ import (
 
 func buildTestCBZ(t *testing.T, series, title string, number string) []byte {
 	t.Helper()
-	return cbztest.ComicCBZ(t, series, title, number, "page-bytes-"+series+"-"+number)
+	ci := fmt.Sprintf(`<?xml version="1.0" encoding="utf-8"?>
+<ComicInfo>
+  <Series>%s</Series>
+  <Title>%s</Title>
+  <Number>%s</Number>
+</ComicInfo>`, series, title, number)
+	return cbztest.Build(t, "",
+		cbztest.Deflate("ComicInfo.xml", []byte(ci)),
+		cbztest.Deflate("001.jpg", []byte("page-bytes-"+series+"-"+number)),
+	)
 }
 
 func writeTestFile(t *testing.T, path string, data []byte) {
