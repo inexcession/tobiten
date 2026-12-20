@@ -5,9 +5,11 @@ package komga
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -86,10 +88,12 @@ func (m *Module) buildRouter() http.Handler {
 	mux.HandleFunc("GET /komga/api/v1/series/{id}/books", m.handleGetSeriesBooks)
 	mux.HandleFunc("GET /komga/api/v1/series/{id}/thumbnail", m.handleGetSeriesThumbnail)
 
-	// Books browse, search, detail, and cover thumbnail.
+	// Books browse, search, detail, pages, and cover thumbnail.
 	mux.HandleFunc("POST /komga/api/v1/books/list", m.handlePostBooksList)
 	mux.HandleFunc("GET /komga/api/v1/books", m.handleGetBooksList)
 	mux.HandleFunc("GET /komga/api/v1/books/{id}", m.handleGetBook)
+	mux.HandleFunc("GET /komga/api/v1/books/{id}/pages", m.handleGetBookPages)
+	mux.HandleFunc("GET /komga/api/v1/books/{id}/pages/{pageNumber}", m.handleGetBookPage)
 	mux.HandleFunc("GET /komga/api/v1/books/{id}/thumbnail", m.handleGetBookThumbnail)
 
 	// Unknown paths under /komga always return JSON 404 (KOMGA-ADAPTER §9).
@@ -527,6 +531,182 @@ func (m *Module) handleGetBook(w http.ResponseWriter, r *http.Request) {
 		st = titles[*vol.SeriesID]
 	}
 	writeJSON(w, r, http.StatusOK, bookToDTO(*vol, st))
+}
+
+func (m *Module) handleGetBookPages(w http.ResponseWriter, r *http.Request) {
+	p, _, ok := m.prepareRead(w, r)
+	if !ok {
+		return
+	}
+	if !acceptsJSON(r.Header.Get("Accept")) {
+		writeJSON(w, r, http.StatusNotAcceptable, map[string]string{"error": "not acceptable"})
+		return
+	}
+	if m.services == nil || m.services.Pages == nil {
+		writeJSON(w, r, http.StatusServiceUnavailable, map[string]string{"error": "service unavailable"})
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeJSON(w, r, http.StatusNotFound, map[string]string{"error": "not found"})
+		return
+	}
+	pages, err := m.services.Pages.ListVolumePages(r.Context(), p, id)
+	if err != nil {
+		middleware.WriteAppError(w, r, err)
+		return
+	}
+	out := make([]PageDto, 0, len(pages))
+	for _, entry := range pages {
+		out = append(out, pageEntryToDTO(entry))
+	}
+	writeJSON(w, r, http.StatusOK, out)
+}
+
+func (m *Module) handleGetBookPage(w http.ResponseWriter, r *http.Request) {
+	p, ok := domain.PrincipalFromContext(r.Context())
+	if !ok || p == nil {
+		middleware.WriteUnauthorized(w, r)
+		return
+	}
+	if !p.HasPermission(domain.PermissionLibraryRead) {
+		middleware.WriteAppError(w, r, app.ErrForbidden)
+		return
+	}
+	if m.services == nil || m.services.Pages == nil {
+		writeJSON(w, r, http.StatusServiceUnavailable, map[string]string{"error": "service unavailable"})
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeJSON(w, r, http.StatusNotFound, map[string]string{"error": "not found"})
+		return
+	}
+	pageNum, errCode := parsePageNumberParam(r.PathValue("pageNumber"))
+	if errCode != 0 {
+		msg := "not found"
+		if errCode == http.StatusBadRequest {
+			msg = "invalid page number"
+		}
+		writeJSON(w, r, errCode, map[string]string{"error": msg})
+		return
+	}
+	vals := parseRawQuery(r)
+	convert := strings.ToLower(strings.TrimSpace(vals.Get("convert")))
+	if convert != "" && convert != "png" {
+		writeJSON(w, r, http.StatusBadRequest, map[string]string{"error": "unsupported convert parameter"})
+		return
+	}
+
+	stream, err := m.services.Pages.OpenVolumePage(r.Context(), p, id, pageNum, app.PageReadOptions{
+		Convert:     convert,
+		IfNoneMatch: r.Header.Get("If-None-Match"),
+	})
+	if err != nil {
+		middleware.WriteAppError(w, r, err)
+		return
+	}
+	if stream == nil {
+		writeJSON(w, r, http.StatusInternalServerError, map[string]string{"error": "invalid page stream"})
+		return
+	}
+	if stream.Body != nil {
+		defer func() { _ = stream.Body.Close() }()
+	}
+
+	w.Header().Set("Cache-Control", "private, no-cache")
+	if stream.ETag != "" {
+		w.Header().Set("ETag", stream.ETag)
+	}
+	if stream.NotModified {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+
+	contentType := strings.TrimSpace(stream.MediaType)
+	if contentType == "" {
+		contentType = "application/octet-stream"
+	}
+	w.Header().Set("Content-Type", contentType)
+	if stream.Width != nil && *stream.Width > 0 {
+		w.Header().Set("X-Page-Width", strconv.Itoa(*stream.Width))
+	}
+	if stream.Height != nil && *stream.Height > 0 {
+		w.Header().Set("X-Page-Height", strconv.Itoa(*stream.Height))
+	}
+	if stream.Width != nil && stream.Height != nil && *stream.Width > 0 && *stream.Height > 0 {
+		w.Header().Set("X-Aspect-Ratio", fmt.Sprintf("%.4f", float64(*stream.Width)/float64(*stream.Height)))
+	}
+	if stream.Converted && stream.SizeBytes >= 0 {
+		w.Header().Set("Content-Length", strconv.FormatInt(stream.SizeBytes, 10))
+	}
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead && stream.Body != nil {
+		_, _ = io.Copy(w, stream.Body)
+	}
+}
+
+func parsePageNumberParam(raw string) (int, int) {
+	if raw == "" {
+		return 0, http.StatusNotFound
+	}
+	if strings.HasPrefix(raw, "+") {
+		return 0, http.StatusBadRequest
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0, http.StatusBadRequest
+	}
+	if n < 1 {
+		return 0, http.StatusNotFound
+	}
+	return n, 0
+}
+
+// acceptsJSON reports whether an HTTP Accept header permits application/json.
+// Empty Accept headers are accepted per RFC 9110 §12.5.1.
+func acceptsJSON(accept string) bool {
+	if strings.TrimSpace(accept) == "" {
+		return true
+	}
+	bestQ := -1.0
+	bestSpec := -1
+	for part := range strings.SplitSeq(accept, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		media, params, _ := strings.Cut(part, ";")
+		media = strings.ToLower(strings.TrimSpace(media))
+		q := 1.0
+		for param := range strings.SplitSeq(params, ";") {
+			k, v, ok := strings.Cut(strings.TrimSpace(param), "=")
+			if ok && strings.EqualFold(strings.TrimSpace(k), "q") {
+				parsed, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+				if err != nil || parsed < 0 || parsed > 1 {
+					q = 0
+				} else {
+					q = parsed
+				}
+			}
+		}
+		var spec int
+		switch media {
+		case "application/json":
+			spec = 3
+		case "application/*":
+			spec = 2
+		case "*/*":
+			spec = 1
+		default:
+			continue
+		}
+		if spec > bestSpec || (spec == bestSpec && q > bestQ) {
+			bestSpec = spec
+			bestQ = q
+		}
+	}
+	return bestSpec > 0 && bestQ > 0
 }
 
 func loadSeriesTitles(r *http.Request, p *domain.Principal, svc app.LibraryService, vols []app.Volume) (map[string]string, error) {

@@ -1,15 +1,24 @@
 package main
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	stdimage "image"
+	"image/color"
+	"image/jpeg"
+	"image/png"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -21,6 +30,7 @@ import (
 	"github.com/inexcession/tobiten/internal/bootstrap"
 	"github.com/inexcession/tobiten/internal/config"
 	"github.com/inexcession/tobiten/internal/domain"
+	"github.com/inexcession/tobiten/internal/library/scanner"
 	"github.com/inexcession/tobiten/internal/storage/postgres"
 	"github.com/inexcession/tobiten/internal/testdb"
 )
@@ -752,5 +762,374 @@ func TestDaemonKomgaOverlappingBasePathCredentialScoping(t *testing.T) {
 	_ = mutResp.Body.Close()
 	if mutResp.StatusCode != http.StatusForbidden {
 		t.Fatalf("overlapping native mutation without CSRF = %d, want 403", mutResp.StatusCode)
+	}
+}
+
+func makeSolidJPEG(t *testing.T, w, h int, c color.RGBA) []byte {
+	t.Helper()
+	img := stdimage.NewRGBA(stdimage.Rect(0, 0, w, h))
+	for y := range h {
+		for x := range w {
+			img.SetRGBA(x, y, c)
+		}
+	}
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 90}); err != nil {
+		t.Fatalf("jpeg.Encode: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func makeSolidPNG(t *testing.T, w, h int, c color.RGBA) []byte {
+	t.Helper()
+	img := stdimage.NewRGBA(stdimage.Rect(0, 0, w, h))
+	for y := range h {
+		for x := range w {
+			img.SetRGBA(x, y, c)
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("png.Encode: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func writeCustomCBZ(t *testing.T, path string, entries []struct {
+	name string
+	data []byte
+}) (int64, string) {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for _, e := range entries {
+		w, err := zw.Create(e.name)
+		if err != nil {
+			t.Fatalf("zip create %s: %v", e.name, err)
+		}
+		if _, err := w.Write(e.data); err != nil {
+			t.Fatalf("zip write %s: %v", e.name, err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("zip close: %v", err)
+	}
+	if err := os.WriteFile(path, buf.Bytes(), 0o600); err != nil {
+		t.Fatalf("write cbz %s: %v", path, err)
+	}
+	digest, err := scanner.PartialFingerprint(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	if err != nil {
+		t.Fatalf("PartialFingerprint: %v", err)
+	}
+	return int64(buf.Len()), digest
+}
+
+func TestDaemonKomgaBookPagesAndDelivery(t *testing.T) {
+	db := testdb.NewMigrated(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	rootDir := t.TempDir()
+	allowedP1 := makeSolidJPEG(t, 12, 18, color.RGBA{R: 220, G: 20, B: 20, A: 255})
+	allowedP2 := makeSolidPNG(t, 16, 24, color.RGBA{R: 20, G: 200, B: 40, A: 255})
+	// JXL codestream signature stub (cannot be decoded by pure-Go Tier 1).
+	allowedP3JXL := []byte{0xFF, 0x0A, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C}
+	// Misnamed PNG stored with .jpg extension to verify sniffing keeps Content-Type truthful while streaming exact bytes.
+	allowedP10Misnamed := makeSolidPNG(t, 10, 14, color.RGBA{R: 20, G: 40, B: 220, A: 255})
+
+	allowedCBZPath := filepath.Join(rootDir, "allowed.cbz")
+	allowedSize, allowedDigest := writeCustomCBZ(t, allowedCBZPath, []struct {
+		name string
+		data []byte
+	}{
+		{"ComicInfo.xml", []byte("<ComicInfo><Series>Page Test</Series></ComicInfo>")},
+		{"__MACOSX/._junk.jpg", []byte("junk")},
+		{".hidden.png", []byte("hidden")},
+		{"page10.jpg", allowedP10Misnamed},
+		{"page2.png", allowedP2},
+		{"page3.jxl", allowedP3JXL},
+		{"page1.jpg", allowedP1},
+	})
+
+	restrCBZPath := filepath.Join(rootDir, "restricted.cbz")
+	restrP1 := makeSolidJPEG(t, 8, 8, color.RGBA{R: 0, G: 0, B: 0, A: 255})
+	restrSize, restrDigest := writeCustomCBZ(t, restrCBZPath, []struct {
+		name string
+		data []byte
+	}{
+		{"001.jpg", restrP1},
+	})
+	raCBZPath := filepath.Join(rootDir, "restricted-only.cbz")
+	raSize, raDigest := writeCustomCBZ(t, raCBZPath, []struct {
+		name string
+		data []byte
+	}{
+		{"001.jpg", restrP1},
+	})
+	secCBZPath := filepath.Join(rootDir, "secret-series.cbz")
+	secSize, secDigest := writeCustomCBZ(t, secCBZPath, []struct {
+		name string
+		data []byte
+	}{
+		{"001.jpg", restrP1},
+	})
+
+	cfg, err := config.Load(nil, config.WithoutEnvFile(), config.WithEnviron([]string{
+		"TOBITEN_STORAGE_MODE=postgres",
+		"TOBITEN_DATABASE_URL=" + db.URL,
+		"TOBITEN_BASE_URL=http://localhost:8080/comics",
+		"TOBITEN_LOG_FORMAT=json",
+	}))
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+
+	userRepo := postgres.NewUserRepository(db.Pool)
+	discardLogger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	setup, err := bootstrap.NewSetup(ctx, userRepo, discardLogger, "http://localhost:8080/comics/api/v1/auth/setup")
+	if err != nil {
+		t.Fatalf("bootstrap.NewSetup: %v", err)
+	}
+	defer setup.Close()
+
+	daemonSvcs, err := newDaemonServices(db.Pool, cfg, setup, userRepo)
+	if err != nil {
+		t.Fatalf("newDaemonServices: %v", err)
+	}
+	reg := BuildRegistryWithServices(cfg, daemonSvcs.app)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	srv, err := api.NewServer(api.ServerOptions{
+		Config:   cfg,
+		Logger:   discardLogger,
+		Listener: ln,
+		Registry: reg,
+	})
+	if err != nil {
+		_ = ln.Close()
+		t.Fatalf("api.NewServer: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	client := &http.Client{Timeout: 5 * time.Second}
+
+	reader := createTestUserWithPassword(ctx, t, userRepo, "pagereader", "page-pass-123", domain.RoleReaderID)
+	now := time.Now().UTC().Truncate(time.Second)
+	mustExec := func(sql string, args ...any) {
+		t.Helper()
+		if _, err := db.Exec(ctx, sql, args...); err != nil {
+			t.Fatalf("seed SQL failed: %v\n%s", err, sql)
+		}
+	}
+
+	mustExec(`INSERT INTO libraries (id, name, mode, resolver_chain, metadata_precedence, default_cover_policy, created_at) VALUES ('lib-p1', 'Manga', 'VIRTUAL', ARRAY['metadata','folder','filename'], 'EMBEDDED_OVER_ONLINE', 'FIRST', $1)`, now)
+	mustExec(`INSERT INTO library_roots (id, library_id, path_bytes, path_display, path_match, state) VALUES ('root-p1', 'lib-p1', convert_to($1, 'UTF8'), $1, lower($1), 'ONLINE')`, rootDir)
+	mustExec(`INSERT INTO labels (id, name, scope) VALUES ('lbl-p-18', 'adult', 'SERVER')`)
+	mustExec(`INSERT INTO user_label_policies (user_id, label_id, effect) VALUES ($1, 'lbl-p-18', 'RESTRICT')`, reader.ID)
+
+	mustExec(`INSERT INTO series (id, library_id, title, title_sort, status, genres, tags, created_at, updated_at) VALUES
+		('ser-p-ok', 'lib-p1', 'Page Series', 'Page Series', 'ONGOING', ARRAY[]::text[], ARRAY[]::text[], $1, $1),
+		('ser-p-restr', 'lib-p1', 'Secret Page Series', 'Secret Page Series', 'ONGOING', ARRAY[]::text[], ARRAY[]::text[], $1, $1)`, now)
+	mustExec(`INSERT INTO item_labels (label_id, item_type, item_id) VALUES ('lbl-p-18', 'SERIES', 'ser-p-restr')`)
+
+	// vol-p-multi has preferred_asset_id pointing to the older RESTRICTED asset -> detail, manifest, and page bytes must ALL select allowed.cbz!
+	mustExec(`INSERT INTO volumes (id, library_id, kind, number, title, page_count, created_at, updated_at) VALUES
+		('vol-p-multi', 'lib-p1', 'VOLUME', 1, 'Multi Variant', 4, $1, $1),
+		('vol-p-ra', 'lib-p1', 'VOLUME', 2, 'Restricted Only', 1, $1, $1),
+		('vol-p-miss', 'lib-p1', 'VOLUME', 3, 'Missing', 0, $1, $1),
+		('vol-p-sec', 'lib-p1', 'VOLUME', 1, 'Secret Vol', 1, $1, $1)`, now)
+	mustExec(`INSERT INTO series_memberships (series_id, volume_id, is_primary, kind, position, source) VALUES
+		('ser-p-ok', 'vol-p-multi', true, 'VOLUME', 1, 'RESOLVER'),
+		('ser-p-ok', 'vol-p-ra', true, 'VOLUME', 2, 'RESOLVER'),
+		('ser-p-ok', 'vol-p-miss', true, 'VOLUME', 3, 'RESOLVER'),
+		('ser-p-restr', 'vol-p-sec', true, 'VOLUME', 1, 'RESOLVER')`)
+	mustExec(`INSERT INTO media_assets (id, volume_id, library_root_id, rel_path_bytes, rel_path_display, rel_path_match, file_size, file_mtime, format, page_count, created_at, updated_at) VALUES
+		('ast-p-restr', 'vol-p-multi', 'root-p1', convert_to('restricted.cbz', 'UTF8'), 'restricted.cbz', 'restricted.cbz', $1, $2, 'CBZ', 1, $3, $3),
+		('ast-p-ok', 'vol-p-multi', 'root-p1', convert_to('allowed.cbz', 'UTF8'), 'allowed.cbz', 'allowed.cbz', $4, $2, 'CBZ', 4, $2, $2),
+		('ast-p-ra', 'vol-p-ra', 'root-p1', convert_to('restricted-only.cbz', 'UTF8'), 'restricted-only.cbz', 'restricted-only.cbz', $5, $2, 'CBZ', 1, $2, $2),
+		('ast-p-sec', 'vol-p-sec', 'root-p1', convert_to('secret-series.cbz', 'UTF8'), 'secret-series.cbz', 'secret-series.cbz', $6, $2, 'CBZ', 1, $2, $2)`,
+		restrSize, now, now.Add(-time.Hour), allowedSize, raSize, secSize)
+	mustExec(`UPDATE volumes SET preferred_asset_id = 'ast-p-restr' WHERE id = 'vol-p-multi'`)
+	mustExec(`INSERT INTO asset_digests (asset_id, kind, value, is_current, reason, recorded_at) VALUES
+		('ast-p-restr', 'XXH3_64_PARTIAL', $1, true, 'SCAN', $5),
+		('ast-p-ok', 'XXH3_64_PARTIAL', $2, true, 'SCAN', $5),
+		('ast-p-ra', 'XXH3_64_PARTIAL', $3, true, 'SCAN', $5),
+		('ast-p-sec', 'XXH3_64_PARTIAL', $4, true, 'SCAN', $5)`,
+		restrDigest, allowedDigest, raDigest, secDigest, now)
+	mustExec(`INSERT INTO item_labels (label_id, item_type, item_id) VALUES
+		('lbl-p-18', 'ASSET', 'ast-p-restr'),
+		('lbl-p-18', 'ASSET', 'ast-p-ra')`)
+
+	// Seed an existing progress row to verify page reads never alter progress or emit events.
+	mustExec(`INSERT INTO reading_progress (user_id, volume_id, completed, total_progression, locator, source, updated_at) VALUES ($1, 'vol-p-multi', false, 0.25, '{"type":"page","asset_id":"ast-p-ok","page":1,"page_count":4}'::jsonb, 'komga', $2)`, reader.ID, now)
+
+	authHdr := komgaBasicHeader("pagereader", "page-pass-123")
+	doReq := func(method, path string, headers map[string]string) (*http.Response, []byte) {
+		t.Helper()
+		req, _ := http.NewRequest(method, ts.URL+path, nil)
+		req.Header.Set("Authorization", authHdr)
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", method, path, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp, body
+	}
+
+	// 1. Book detail selects allowed.cbz (4 pages, allowedSize, name "allowed").
+	detailResp, detailBody := doReq(http.MethodGet, "/comics/komga/api/v1/books/vol-p-multi", nil)
+	if detailResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET book detail = %d, body=%s", detailResp.StatusCode, detailBody)
+	}
+	var book komga.BookDto
+	if err := json.Unmarshal(detailBody, &book); err != nil {
+		t.Fatalf("unmarshal book detail: %v", err)
+	}
+	if book.Media.PagesCount != 4 || book.SizeBytes != allowedSize || book.Name != "allowed" {
+		t.Fatalf("book detail selected wrong asset: pages=%d size=%d name=%q (want 4, %d, allowed)", book.Media.PagesCount, book.SizeBytes, book.Name, allowedSize)
+	}
+
+	// 2. Accept: image/* on manifest returns 406.
+	accResp, _ := doReq(http.MethodGet, "/comics/komga/api/v1/books/vol-p-multi/pages", map[string]string{"Accept": "image/*"})
+	if accResp.StatusCode != http.StatusNotAcceptable {
+		t.Fatalf("manifest Accept: image/* = %d, want 406", accResp.StatusCode)
+	}
+
+	// 3. Manifest selects allowed.cbz, excludes ComicInfo/hidden/__MACOSX, and keeps natural order (page1, page2, page3, page10).
+	manResp, manBody := doReq(http.MethodGet, "/comics/komga/api/v1/books/vol-p-multi/pages", nil)
+	if manResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET pages manifest = %d, body=%s", manResp.StatusCode, manBody)
+	}
+	var manifest []komga.PageDto
+	if err := json.Unmarshal(manBody, &manifest); err != nil {
+		t.Fatalf("unmarshal manifest: %v", err)
+	}
+	if len(manifest) != 4 {
+		t.Fatalf("manifest len = %d, want 4 (%+v)", len(manifest), manifest)
+	}
+	wantNames := []string{"page1.jpg", "page2.png", "page3.jxl", "page10.jpg"}
+	wantTypes := []string{"image/jpeg", "image/png", "image/jxl", "image/jpeg"}
+	for i := range wantNames {
+		if manifest[i].Number != i+1 || manifest[i].FileName != wantNames[i] || manifest[i].MediaType != wantTypes[i] {
+			t.Errorf("manifest[%d] = %+v, want number=%d fileName=%q mediaType=%q", i, manifest[i], i+1, wantNames[i], wantTypes[i])
+		}
+	}
+	if manifest[0].Width == nil || *manifest[0].Width != 12 || manifest[0].Height == nil || *manifest[0].Height != 18 {
+		t.Errorf("page 1 dims = (%v, %v), want (12, 18)", manifest[0].Width, manifest[0].Height)
+	}
+	if manifest[2].Width != nil || manifest[2].Height != nil {
+		t.Errorf("page 3 (jxl) dims = (%v, %v), want (nil, nil)", manifest[2].Width, manifest[2].Height)
+	}
+
+	// 4. First page (JPEG) streamed bit-for-bit identically, and If-None-Match returns 304.
+	p1Resp, p1Body := doReq(http.MethodGet, "/comics/komga/api/v1/books/vol-p-multi/pages/1", nil)
+	if p1Resp.StatusCode != http.StatusOK || p1Resp.Header.Get("Content-Type") != "image/jpeg" ||
+		p1Resp.Header.Get("X-Page-Width") != "12" || p1Resp.Header.Get("X-Page-Height") != "18" ||
+		sha256.Sum256(p1Body) != sha256.Sum256(allowedP1) {
+		t.Fatalf("page 1 mismatch: code=%d ct=%q hdr=%v len=%d", p1Resp.StatusCode, p1Resp.Header.Get("Content-Type"), p1Resp.Header, len(p1Body))
+	}
+	p1ETag := p1Resp.Header.Get("ETag")
+	p1NotMod, p1NotModBody := doReq(http.MethodGet, "/comics/komga/api/v1/books/vol-p-multi/pages/1", map[string]string{"If-None-Match": p1ETag})
+	if p1NotMod.StatusCode != http.StatusNotModified || len(p1NotModBody) != 0 {
+		t.Fatalf("page 1 If-None-Match = (%d, %d bytes), want (304, 0)", p1NotMod.StatusCode, len(p1NotModBody))
+	}
+
+	// 5. Last page (misnamed PNG stored as page10.jpg) streamed bit-for-bit identically with sniffed Content-Type: image/png.
+	pLastResp, pLastBody := doReq(http.MethodGet, "/comics/komga/api/v1/books/vol-p-multi/pages/4", nil)
+	if pLastResp.StatusCode != http.StatusOK || pLastResp.Header.Get("Content-Type") != "image/png" ||
+		sha256.Sum256(pLastBody) != sha256.Sum256(allowedP10Misnamed) {
+		t.Fatalf("page 4 (last) mismatch: code=%d ct=%q len=%d", pLastResp.StatusCode, pLastResp.Header.Get("Content-Type"), len(pLastBody))
+	}
+
+	// 6. ?convert=png on JPEG returns decodable PNG; on PNG streams original bytes verbatim; on JXL returns 415; JXL without convert streams raw bytes.
+	convResp, convBody := doReq(http.MethodGet, "/comics/komga/api/v1/books/vol-p-multi/pages/1?convert=png", nil)
+	if convResp.StatusCode != http.StatusOK || convResp.Header.Get("Content-Type") != "image/png" {
+		t.Fatalf("convert=png JPEG = (%d, %q)", convResp.StatusCode, convResp.Header.Get("Content-Type"))
+	}
+	if _, err := png.Decode(bytes.NewReader(convBody)); err != nil {
+		t.Fatalf("converted PNG failed to decode: %v", err)
+	}
+
+	p2ConvResp, p2ConvBody := doReq(http.MethodGet, "/comics/komga/api/v1/books/vol-p-multi/pages/2?convert=png", nil)
+	if p2ConvResp.StatusCode != http.StatusOK || p2ConvResp.Header.Get("Content-Type") != "image/png" ||
+		sha256.Sum256(p2ConvBody) != sha256.Sum256(allowedP2) {
+		t.Fatalf("convert=png on PNG should stream verbatim: code=%d ct=%q", p2ConvResp.StatusCode, p2ConvResp.Header.Get("Content-Type"))
+	}
+
+	p3RawResp, p3RawBody := doReq(http.MethodGet, "/comics/komga/api/v1/books/vol-p-multi/pages/3", nil)
+	if p3RawResp.StatusCode != http.StatusOK || p3RawResp.Header.Get("Content-Type") != "image/jxl" || !bytes.Equal(p3RawBody, allowedP3JXL) {
+		t.Fatalf("page 3 raw JXL mismatch: code=%d ct=%q", p3RawResp.StatusCode, p3RawResp.Header.Get("Content-Type"))
+	}
+
+	p3ConvResp, _ := doReq(http.MethodGet, "/comics/komga/api/v1/books/vol-p-multi/pages/3?convert=png", nil)
+	if p3ConvResp.StatusCode != http.StatusUnsupportedMediaType {
+		t.Fatalf("page 3 JXL convert=png = %d, want 415", p3ConvResp.StatusCode)
+	}
+
+	// 7. Out-of-range and bad page numbers.
+	for _, tc := range []struct {
+		path string
+		want int
+	}{
+		{"/comics/komga/api/v1/books/vol-p-multi/pages/0", http.StatusNotFound},
+		{"/comics/komga/api/v1/books/vol-p-multi/pages/5", http.StatusNotFound},
+		{"/comics/komga/api/v1/books/vol-p-multi/pages/abc", http.StatusBadRequest},
+	} {
+		r, _ := doReq(http.MethodGet, tc.path, nil)
+		if r.StatusCode != tc.want {
+			t.Errorf("GET %s = %d, want %d", tc.path, r.StatusCode, tc.want)
+		}
+	}
+
+	// 8. Restricted-only, restricted-series, and truly missing books return 404 without creating jobs.
+	for _, bid := range []string{"vol-p-ra", "vol-p-sec", "vol-p-miss", "vol-does-not-exist"} {
+		rm, _ := doReq(http.MethodGet, "/comics/komga/api/v1/books/"+bid+"/pages", nil)
+		if rm.StatusCode != http.StatusNotFound {
+			t.Errorf("manifest %s = %d, want 404", bid, rm.StatusCode)
+		}
+		rp, _ := doReq(http.MethodGet, "/comics/komga/api/v1/books/"+bid+"/pages/1", nil)
+		if rp.StatusCode != http.StatusNotFound {
+			t.Errorf("page 1 %s = %d, want 404", bid, rp.StatusCode)
+		}
+	}
+	var jobCount int
+	if err := db.QueryRow(ctx, `SELECT COUNT(*) FROM jobs`).Scan(&jobCount); err != nil {
+		t.Fatalf("count jobs: %v", err)
+	}
+	if jobCount != 0 {
+		t.Fatalf("expected 0 jobs created by page reads, got %d", jobCount)
+	}
+
+	// 9. Progress and outbox events remain untouched by all page reads.
+	var progCompleted bool
+	var progVal float64
+	var progPage int
+	if err := db.QueryRow(ctx, `SELECT completed, total_progression, (locator->>'page')::int FROM reading_progress WHERE user_id = $1 AND volume_id = 'vol-p-multi'`, reader.ID).Scan(&progCompleted, &progVal, &progPage); err != nil {
+		t.Fatalf("check reading_progress: %v", err)
+	}
+	if progCompleted || progVal != 0.25 || progPage != 1 {
+		t.Fatalf("page reads mutated reading_progress: completed=%v prog=%v page=%d", progCompleted, progVal, progPage)
+	}
+	var eventCount int
+	if err := db.QueryRow(ctx, `SELECT COUNT(*) FROM domain_events`).Scan(&eventCount); err != nil {
+		t.Fatalf("count domain_events: %v", err)
+	}
+	if eventCount != 0 {
+		t.Fatalf("expected 0 domain_events from page reads, got %d", eventCount)
+	}
+
+	// 10. Offline root returns 503 Service Unavailable.
+	mustExec(`UPDATE library_roots SET state = 'OFFLINE' WHERE id = 'root-p1'`)
+	offResp, _ := doReq(http.MethodGet, "/comics/komga/api/v1/books/vol-p-multi/pages/1", nil)
+	if offResp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("offline root page 1 = %d, want 503", offResp.StatusCode)
 	}
 }

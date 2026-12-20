@@ -823,6 +823,10 @@ func newDaemonServices(
 	if err != nil {
 		return nil, err
 	}
+	pageService, err := newDaemonPageService(transactor)
+	if err != nil {
+		return nil, err
+	}
 	var defaultLibraryMode domain.LibraryMode
 	if cfg != nil && strings.TrimSpace(cfg.LibraryMode) != "" {
 		parsedMode, err := domain.ParseLibraryMode(cfg.LibraryMode)
@@ -874,6 +878,7 @@ func newDaemonServices(
 		Events:        eventService,
 		Library:       libraryService,
 		LibraryConfig: libraryConfigService,
+		Pages:         pageService,
 		Curation:      coverService,
 	})
 	ds.app = services
@@ -947,6 +952,16 @@ func resolveDaemonReservedPaths(cfg *config.Config) (daemonReservedPaths, error)
 		covers: coversDir,
 		cache:  canonCache,
 	}, nil
+}
+
+func newDaemonPageService(tx storage.ReadTransactor) (*library.PageService, error) {
+	pageFormats := container.NewFormatRegistry()
+	if err := pageFormats.Register(cbz.Format()); err != nil {
+		return nil, fmt.Errorf("registering cbz container format for pages: %w", err)
+	}
+	return library.NewPageService(tx, library.PageServiceOptions{
+		Formats: pageFormats,
+	})
 }
 
 func newDaemonCoverService(tx storage.ReadTransactor, cfg *config.Config, coversDir string) (*curation.CoverService, *tobitenimage.CoverCache, error) {

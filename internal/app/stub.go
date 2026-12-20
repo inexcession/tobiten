@@ -1,8 +1,10 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"sync"
 	"time"
 
@@ -14,6 +16,7 @@ func NewStubServices() *Services {
 	return &Services{
 		Events:   NewStubEventService(),
 		Library:  NewStubLibraryService(),
+		Pages:    NewStubPageService(),
 		Reading:  NewStubReadingService(),
 		Curation: NewStubCurationService(),
 		Admin:    NewStubAdminService(),
@@ -597,6 +600,46 @@ func (s *StubAdminService) CancelJob(_ context.Context, p *domain.Principal, job
 		return &cp, nil
 	}
 	return nil, ErrNotFound
+}
+
+// StubPageService implements PageService for testing and bootstrap composition.
+type StubPageService struct{}
+
+// NewStubPageService creates a new StubPageService.
+func NewStubPageService() *StubPageService {
+	return &StubPageService{}
+}
+
+func (s *StubPageService) ListVolumePages(_ context.Context, _ *domain.Principal, _ string) ([]PageEntry, error) {
+	w, h := 1, 1
+	return []PageEntry{
+		{
+			Number:    1,
+			FileName:  "001.png",
+			MediaType: "image/png",
+			Width:     &w,
+			Height:    &h,
+			SizeBytes: 0,
+		},
+	}, nil
+}
+
+func (s *StubPageService) OpenVolumePage(_ context.Context, _ *domain.Principal, _ string, pageNumber int, _ PageReadOptions) (*PageStream, error) {
+	if pageNumber != 1 {
+		return nil, ErrNotFound
+	}
+	w, h := 1, 1
+	return &PageStream{
+		AssetID:    "ast-stub-1",
+		PageNumber: 1,
+		FileName:   "001.png",
+		MediaType:  "image/png",
+		Width:      &w,
+		Height:     &h,
+		SizeBytes:  0,
+		ETag:       `"page-stub-1"`,
+		Body:       io.NopCloser(bytes.NewReader(nil)),
+	}, nil
 }
 
 // StubEventService implements EventService for testing and bootstrap composition.

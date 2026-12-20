@@ -102,6 +102,20 @@ type spyCurationService struct {
 	writeCalls int
 }
 
+type spyPageService struct {
+	readCalls int
+}
+
+func (s *spyPageService) ListVolumePages(context.Context, *domain.Principal, string) ([]PageEntry, error) {
+	s.readCalls++
+	return []PageEntry{{Number: 1, FileName: "001.jpg", MediaType: "image/jpeg"}}, nil
+}
+
+func (s *spyPageService) OpenVolumePage(context.Context, *domain.Principal, string, int, PageReadOptions) (*PageStream, error) {
+	s.readCalls++
+	return &PageStream{AssetID: "ast-1", PageNumber: 1, MediaType: "image/jpeg"}, nil
+}
+
 func (s *spyCurationService) GetCover(context.Context, *domain.Principal, domain.ItemType, string) (*CoverRendition, error) {
 	s.readCalls++
 	return &CoverRendition{ContentType: "image/webp"}, nil
@@ -329,12 +343,14 @@ func TestAuthorizingServices_ReadScopedPATCannotWriteProgressOrMetadata(t *testi
 	ctx := context.Background()
 
 	libSpy := &spyLibraryService{}
+	pageSpy := &spyPageService{}
 	readSpy := &spyReadingService{}
 	curSpy := &spyCurationService{}
 	adminSpy := &spyAdminService{}
 
 	svcs := NewAuthorizingServices(&Services{
 		Library:  libSpy,
+		Pages:    pageSpy,
 		Reading:  readSpy,
 		Curation: curSpy,
 		Admin:    adminSpy,
@@ -360,8 +376,20 @@ func TestAuthorizingServices_ReadScopedPATCannotWriteProgressOrMetadata(t *testi
 	if _, err := svcs.Curation.GetCover(ctx, readPATPrincipal, domain.ItemTypeVolume, "vol-1"); err != nil {
 		t.Fatalf("GetCover(read PAT) = %v, want nil", err)
 	}
-	if libSpy.calls != 3 || readSpy.readCalls != 1 || curSpy.readCalls != 1 {
-		t.Fatalf("unexpected read spy counts: lib=%d read=%d cur=%d", libSpy.calls, readSpy.readCalls, curSpy.readCalls)
+	if _, err := svcs.Pages.ListVolumePages(ctx, readPATPrincipal, "vol-1"); err != nil {
+		t.Fatalf("ListVolumePages(read PAT) = %v, want nil", err)
+	}
+	if _, err := svcs.Pages.OpenVolumePage(ctx, readPATPrincipal, "vol-1", 1, PageReadOptions{}); err != nil {
+		t.Fatalf("OpenVolumePage(read PAT) = %v, want nil", err)
+	}
+	if _, err := svcs.Pages.ListVolumePages(ctx, nil, "vol-1"); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("ListVolumePages(nil) = %v, want ErrUnauthorized", err)
+	}
+	if _, err := svcs.Pages.OpenVolumePage(ctx, nil, "vol-1", 1, PageReadOptions{}); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("OpenVolumePage(nil) = %v, want ErrUnauthorized", err)
+	}
+	if libSpy.calls != 3 || pageSpy.readCalls != 2 || readSpy.readCalls != 1 || curSpy.readCalls != 1 {
+		t.Fatalf("unexpected read spy counts: lib=%d page=%d read=%d cur=%d", libSpy.calls, pageSpy.readCalls, readSpy.readCalls, curSpy.readCalls)
 	}
 
 	// Progress mutations must return ErrForbidden AND never invoke mutation callbacks/services.

@@ -193,6 +193,29 @@ type ReadListDto struct {
 	Filtered         bool     `json:"filtered"`
 }
 
+// PageDto matches Komga /api/v1/books/{bookId}/pages array elements (KOMGA-ADAPTER §7).
+type PageDto struct {
+	Number    int    `json:"number"`
+	FileName  string `json:"fileName"`
+	MediaType string `json:"mediaType"`
+	Width     *int   `json:"width"`
+	Height    *int   `json:"height"`
+	SizeBytes int64  `json:"sizeBytes"`
+	Size      string `json:"size"`
+}
+
+func pageEntryToDTO(p app.PageEntry) PageDto {
+	return PageDto{
+		Number:    p.Number,
+		FileName:  p.FileName,
+		MediaType: p.MediaType,
+		Width:     p.Width,
+		Height:    p.Height,
+		SizeBytes: p.SizeBytes,
+		Size:      formatByteSize(p.SizeBytes),
+	}
+}
+
 func newSortDto(sorted bool) SortDto {
 	return SortDto{
 		Sorted:   sorted,

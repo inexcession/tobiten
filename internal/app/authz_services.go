@@ -32,6 +32,9 @@ func NewAuthorizingServices(next *Services) *Services {
 	if next.LibraryConfig != nil {
 		out.LibraryConfig = NewAuthorizingLibraryConfigService(next.LibraryConfig)
 	}
+	if next.Pages != nil {
+		out.Pages = NewAuthorizingPageService(next.Pages)
+	}
 	if next.Reading != nil {
 		out.Reading = NewAuthorizingReadingService(next.Reading)
 	}
@@ -185,6 +188,33 @@ func (s *authorizingLibraryConfigService) RelocateRoot(ctx context.Context, prin
 			return "", ErrNotImplemented
 		}
 		return s.next.RelocateRoot(ctx, principal, req)
+	})
+}
+
+type authorizingPageService struct {
+	next PageService
+}
+
+// NewAuthorizingPageService wraps next with library:read permission checks on every PageService method.
+func NewAuthorizingPageService(next PageService) PageService {
+	return &authorizingPageService{next: next}
+}
+
+func (s *authorizingPageService) ListVolumePages(ctx context.Context, principal *domain.Principal, volumeID string) ([]PageEntry, error) {
+	return AuthorizeValue(principal, domain.PermissionLibraryRead, func() ([]PageEntry, error) {
+		if s.next == nil {
+			return nil, ErrNotImplemented
+		}
+		return s.next.ListVolumePages(ctx, principal, volumeID)
+	})
+}
+
+func (s *authorizingPageService) OpenVolumePage(ctx context.Context, principal *domain.Principal, volumeID string, pageNumber int, opts PageReadOptions) (*PageStream, error) {
+	return AuthorizeValue(principal, domain.PermissionLibraryRead, func() (*PageStream, error) {
+		if s.next == nil {
+			return nil, ErrNotImplemented
+		}
+		return s.next.OpenVolumePage(ctx, principal, volumeID, pageNumber, opts)
 	})
 }
 

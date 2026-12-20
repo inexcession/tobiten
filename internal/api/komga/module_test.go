@@ -6,8 +6,10 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -181,6 +183,85 @@ func (f *fakeCurationService) RestoreTrash(context.Context, *domain.Principal, s
 }
 func (f *fakeCurationService) PurgeTrash(context.Context, *domain.Principal, app.PurgeTrashRequest) (string, error) {
 	return "", nil
+}
+
+type fakePageService struct {
+	pages       map[string][]app.PageEntry
+	pageBytes   map[string][]byte
+	pageType    map[string]string
+	pageDims    map[string][2]int
+	listErr     error
+	openErr     error
+	lastConvert string
+	lastBookID  string
+	lastPageNum int
+	lastIFNM    string
+}
+
+func (f *fakePageService) ListVolumePages(_ context.Context, _ *domain.Principal, volumeID string) ([]app.PageEntry, error) {
+	f.lastBookID = volumeID
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
+	entries, ok := f.pages[volumeID]
+	if !ok {
+		return nil, app.ErrNotFound
+	}
+	return entries, nil
+}
+
+func (f *fakePageService) OpenVolumePage(_ context.Context, _ *domain.Principal, volumeID string, pageNumber int, opts app.PageReadOptions) (*app.PageStream, error) {
+	f.lastBookID = volumeID
+	f.lastPageNum = pageNumber
+	f.lastConvert = opts.Convert
+	f.lastIFNM = opts.IfNoneMatch
+	if f.openErr != nil {
+		return nil, f.openErr
+	}
+	entries, ok := f.pages[volumeID]
+	if !ok || pageNumber < 1 || pageNumber > len(entries) {
+		return nil, app.ErrNotFound
+	}
+	key := volumeID + ":" + strconv.Itoa(pageNumber)
+	etag := `"` + volumeID + `-p` + strconv.Itoa(pageNumber) + `"`
+	if opts.Convert != "" {
+		etag = `"` + volumeID + `-p` + strconv.Itoa(pageNumber) + `-` + opts.Convert + `"`
+	}
+	if opts.IfNoneMatch == etag {
+		return &app.PageStream{
+			AssetID:     "ast-" + volumeID,
+			PageNumber:  pageNumber,
+			ETag:        etag,
+			NotModified: true,
+		}, nil
+	}
+	entry := entries[pageNumber-1]
+	data := f.pageBytes[key]
+	mt := entry.MediaType
+	if override := f.pageType[key]; override != "" {
+		mt = override
+	}
+	if opts.Convert == "png" && mt != "image/png" {
+		mt = "image/png"
+		data = []byte("converted-png-bytes")
+	}
+	w, h := entry.Width, entry.Height
+	if dims, hasDims := f.pageDims[key]; hasDims {
+		dw, dh := dims[0], dims[1]
+		w, h = &dw, &dh
+	}
+	return &app.PageStream{
+		AssetID:    "ast-" + volumeID,
+		PageNumber: pageNumber,
+		FileName:   entry.FileName,
+		MediaType:  mt,
+		Width:      w,
+		Height:     h,
+		SizeBytes:  int64(len(data)),
+		ETag:       etag,
+		Converted:  opts.Convert == "png" && entry.MediaType != "image/png",
+		Body:       io.NopCloser(bytes.NewReader(data)),
+	}, nil
 }
 
 type fakeKomgaSessionSvc struct {
@@ -373,6 +454,8 @@ func TestKomgaAuth_UnauthenticatedReturns401WithBasicChallenge(t *testing.T) {
 		{http.MethodGet, "/komga/api/v1/series/ser-1/books"},
 		{http.MethodPost, "/komga/api/v1/books/list"},
 		{http.MethodGet, "/komga/api/v1/series/ser-1/thumbnail"},
+		{http.MethodGet, "/komga/api/v1/books/vol-1/pages"},
+		{http.MethodGet, "/komga/api/v1/books/vol-1/pages/1"},
 		{http.MethodGet, "/komga/api/v1/books/vol-1/thumbnail"},
 	}
 	for _, tc := range cases {
@@ -828,4 +911,163 @@ func TestKomgaSeriesBooks_ContractFilteringAndCap(t *testing.T) {
 		t.Fatalf("unexpected capped unpaged envelope: len=%d size=%d noe=%d total=%d first=%v last=%v unpaged=%v",
 			len(capPage.Content), capPage.Size, capPage.NumberOfElements, capPage.TotalElements, capPage.First, capPage.Last, capPage.Pageable.Unpaged)
 	}
+}
+
+func TestKomgaPagesManifestAndDelivery(t *testing.T) {
+	w1, h1 := 800, 1200
+	w2, h2 := 640, 960
+	pageSvc := &fakePageService{
+		pages: map[string][]app.PageEntry{
+			"vol-1": {
+				{Number: 1, FileName: "001.jpg", MediaType: "image/jpeg", Width: &w1, Height: &h1, SizeBytes: 1536},
+				{Number: 2, FileName: "002.png", MediaType: "image/png", Width: &w2, Height: &h2, SizeBytes: 2048},
+				{Number: 3, FileName: "003.jxl", MediaType: "image/jxl", Width: nil, Height: nil, SizeBytes: 512},
+			},
+		},
+		pageBytes: map[string][]byte{
+			"vol-1:1": []byte("jpeg-page-1-bytes"),
+			"vol-1:2": []byte("png-page-2-bytes"),
+			"vol-1:3": []byte("jxl-page-3-bytes"),
+		},
+	}
+	svcs := &app.Services{
+		Library: &fakeLibraryService{},
+		Pages:   pageSvc,
+	}
+	mod := komga.NewModule(svcs, komga.Options{})
+	baseHandler := mod.RouteMounts()[0].Handler
+	p := domain.NewPrincipal(
+		domain.User{ID: "u-reader", Username: "reader"},
+		[]domain.Role{domain.BuiltInRoles()[1]},
+		domain.CredentialKindPassword,
+		"cred-1",
+		nil,
+	)
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		baseHandler.ServeHTTP(w, r.WithContext(domain.ContextWithPrincipal(r.Context(), p)))
+	})
+
+	// Accept: image/* -> 406 Not Acceptable JSON.
+	for _, badAccept := range []string{"image/*", "image/png", "text/html", "application/json;q=0"} {
+		req := httptest.NewRequest(http.MethodGet, "/komga/api/v1/books/vol-1/pages", nil)
+		req.Header.Set("Accept", badAccept)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotAcceptable || !strings.Contains(rec.Header().Get("Content-Type"), "application/json") {
+			t.Errorf("Accept=%q status=%d ct=%q, want 406 application/json", badAccept, rec.Code, rec.Header().Get("Content-Type"))
+		}
+	}
+
+	// Valid Accept headers return JSON manifest with explicit null width/height on unknown codecs.
+	for _, goodAccept := range []string{"", "*/*", "application/*", "application/json", "image/png;q=0.5, application/json;q=0.9"} {
+		req := httptest.NewRequest(http.MethodGet, "/komga/api/v1/books/vol-1/pages", nil)
+		if goodAccept != "" {
+			req.Header.Set("Accept", goodAccept)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("Accept=%q status=%d, want 200", goodAccept, rec.Code)
+		}
+		var raw []map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &raw); err != nil {
+			t.Fatalf("unmarshal raw manifest: %v", err)
+		}
+		if len(raw) != 3 {
+			t.Fatalf("manifest len=%d, want 3", len(raw))
+		}
+		// Check required Komga PageDto keys including explicit nulls.
+		if _, ok := raw[2]["width"]; !ok || raw[2]["width"] != nil {
+			t.Errorf("expected explicit null width on page 3, got %v", raw[2]["width"])
+		}
+		if _, ok := raw[2]["height"]; !ok || raw[2]["height"] != nil {
+			t.Errorf("expected explicit null height on page 3, got %v", raw[2]["height"])
+		}
+		if raw[0]["number"] != float64(1) || raw[0]["fileName"] != "001.jpg" || raw[0]["mediaType"] != "image/jpeg" || raw[0]["size"] != "1.5 KiB" || raw[0]["sizeBytes"] != float64(1536) {
+			t.Errorf("unexpected page[0] DTO: %+v", raw[0])
+		}
+	}
+
+	// Missing book manifest -> 404 JSON.
+	reqMiss := httptest.NewRequest(http.MethodGet, "/komga/api/v1/books/missing/pages", nil)
+	recMiss := httptest.NewRecorder()
+	h.ServeHTTP(recMiss, reqMiss)
+	if recMiss.Code != http.StatusNotFound {
+		t.Fatalf("missing book manifest = %d, want 404", recMiss.Code)
+	}
+
+	// First page GET with metadata headers and ETag.
+	reqP1 := httptest.NewRequest(http.MethodGet, "/komga/api/v1/books/vol-1/pages/1", nil)
+	recP1 := httptest.NewRecorder()
+	h.ServeHTTP(recP1, reqP1)
+	if recP1.Code != http.StatusOK || recP1.Header().Get("Content-Type") != "image/jpeg" ||
+		recP1.Header().Get("Cache-Control") != "private, no-cache" ||
+		recP1.Header().Get("X-Page-Width") != "800" || recP1.Header().Get("X-Page-Height") != "1200" ||
+		recP1.Header().Get("X-Aspect-Ratio") != "0.6667" ||
+		recP1.Body.String() != "jpeg-page-1-bytes" {
+		t.Fatalf("unexpected page 1 response: code=%d hdr=%v body=%q", recP1.Code, recP1.Header(), recP1.Body.String())
+	}
+
+	// If-None-Match -> 304 Not Modified.
+	etag := recP1.Header().Get("ETag")
+	req304 := httptest.NewRequest(http.MethodGet, "/komga/api/v1/books/vol-1/pages/1", nil)
+	req304.Header.Set("If-None-Match", etag)
+	rec304 := httptest.NewRecorder()
+	h.ServeHTTP(rec304, req304)
+	if rec304.Code != http.StatusNotModified || rec304.Body.Len() != 0 {
+		t.Fatalf("expected 304 Not Modified, got code=%d len=%d", rec304.Code, rec304.Body.Len())
+	}
+
+	// HEAD omits body.
+	reqHead := httptest.NewRequest(http.MethodHead, "/komga/api/v1/books/vol-1/pages/1", nil)
+	recHead := httptest.NewRecorder()
+	h.ServeHTTP(recHead, reqHead)
+	if recHead.Code != http.StatusOK || recHead.Body.Len() != 0 || recHead.Header().Get("Content-Type") != "image/jpeg" {
+		t.Fatalf("unexpected HEAD response: code=%d len=%d ct=%q", recHead.Code, recHead.Body.Len(), recHead.Header().Get("Content-Type"))
+	}
+
+	// ?convert=png forwarded and returns image/png.
+	reqConv := httptest.NewRequest(http.MethodGet, "/komga/api/v1/books/vol-1/pages/1?convert=png", nil)
+	recConv := httptest.NewRecorder()
+	h.ServeHTTP(recConv, reqConv)
+	if recConv.Code != http.StatusOK || recConv.Header().Get("Content-Type") != "image/png" || pageSvc.lastConvert != "png" || recConv.Body.String() != "converted-png-bytes" {
+		t.Fatalf("unexpected convert=png response: code=%d ct=%q convert=%q body=%q", recConv.Code, recConv.Header().Get("Content-Type"), pageSvc.lastConvert, recConv.Body.String())
+	}
+
+	// Invalid convert parameter -> 400.
+	reqBadConv := httptest.NewRequest(http.MethodGet, "/komga/api/v1/books/vol-1/pages/1?convert=avif", nil)
+	recBadConv := httptest.NewRecorder()
+	h.ServeHTTP(recBadConv, reqBadConv)
+	if recBadConv.Code != http.StatusBadRequest {
+		t.Fatalf("convert=avif status=%d, want 400", recBadConv.Code)
+	}
+
+	// Non-numeric / signed positive page numbers -> 400; out-of-range -> 404.
+	for _, tc := range []struct {
+		raw  string
+		want int
+	}{
+		{"abc", http.StatusBadRequest},
+		{"+1", http.StatusBadRequest},
+		{"0", http.StatusNotFound},
+		{"-1", http.StatusNotFound},
+		{"4", http.StatusNotFound},
+	} {
+		r := httptest.NewRequest(http.MethodGet, "/komga/api/v1/books/vol-1/pages/"+tc.raw, nil)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != tc.want {
+			t.Errorf("pageNumber=%q status=%d, want %d", tc.raw, w.Code, tc.want)
+		}
+	}
+
+	// Unsupported conversion error -> 415.
+	pageSvc.openErr = app.ErrUnsupportedMediaType
+	req415 := httptest.NewRequest(http.MethodGet, "/komga/api/v1/books/vol-1/pages/3?convert=png", nil)
+	rec415 := httptest.NewRecorder()
+	h.ServeHTTP(rec415, req415)
+	if rec415.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("unsupported conversion status=%d, want 415", rec415.Code)
+	}
+	pageSvc.openErr = nil
 }
