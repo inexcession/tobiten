@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -137,6 +138,10 @@ func (r *recordingLibraryService) GetVolume(_ context.Context, _ *domain.Princip
 	return &app.Volume{ID: id, LibraryID: "lib-1", Kind: "VOLUME", SeriesID: nil}, nil
 }
 
+func (r *recordingLibraryService) CountSeriesVolumes(_ context.Context, _ *domain.Principal, _ []string) (map[string]app.SeriesBookCounts, error) {
+	return map[string]app.SeriesBookCounts{}, nil
+}
+
 func (r *recordingLibraryService) ScanLibrary(_ context.Context, _ *domain.Principal, libraryID string) (string, error) {
 	r.scanCalls++
 	r.lastScanLibID = libraryID
@@ -243,7 +248,7 @@ func TestLibraryReadRoutes_QueryValidationJSONContractAndHEAD(t *testing.T) {
 		if !strings.Contains(rec.Body.String(), `"series_id":null`) {
 			t.Fatalf("expected explicit null series_id in JSON, got %s", rec.Body.String())
 		}
-		if recSvc.lastVolumeFilter != (app.VolumeFilter{LibraryID: "lib-1", SeriesID: "ser-1", Search: "vol", Limit: 10, Offset: 5}) {
+		if !reflect.DeepEqual(recSvc.lastVolumeFilter, app.VolumeFilter{LibraryID: "lib-1", SeriesID: "ser-1", Search: "vol", Limit: 10, Offset: 5}) {
 			t.Fatalf("unexpected VolumeFilter forwarded: %+v", recSvc.lastVolumeFilter)
 		}
 

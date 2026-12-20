@@ -13,11 +13,12 @@ func NewAuthorizingServices(next *Services) *Services {
 		return nil
 	}
 	out := &Services{
-		Setup:       next.Setup,
-		BasicAuth:   next.BasicAuth,
-		PATAuth:     next.PATAuth,
-		Session:     next.Session,
-		SessionAuth: next.SessionAuth,
+		Setup:        next.Setup,
+		BasicAuth:    next.BasicAuth,
+		PATAuth:      next.PATAuth,
+		Session:      next.Session,
+		SessionAuth:  next.SessionAuth,
+		KomgaSession: next.KomgaSession,
 	}
 	if next.Jobs != nil {
 		out.Jobs = NewAuthorizingJobService(next.Jobs)
@@ -112,6 +113,15 @@ func (s *authorizingLibraryService) GetVolume(ctx context.Context, principal *do
 			return nil, ErrNotImplemented
 		}
 		return s.next.GetVolume(ctx, principal, id)
+	})
+}
+
+func (s *authorizingLibraryService) CountSeriesVolumes(ctx context.Context, principal *domain.Principal, seriesIDs []string) (map[string]SeriesBookCounts, error) {
+	return AuthorizeValue(principal, domain.PermissionLibraryRead, func() (map[string]SeriesBookCounts, error) {
+		if s.next == nil {
+			return nil, ErrNotImplemented
+		}
+		return s.next.CountSeriesVolumes(ctx, principal, seriesIDs)
 	})
 }
 

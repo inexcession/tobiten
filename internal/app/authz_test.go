@@ -62,6 +62,11 @@ func (s *spyLibraryService) GetVolume(context.Context, *domain.Principal, string
 	return &Volume{ID: "vol-1"}, nil
 }
 
+func (s *spyLibraryService) CountSeriesVolumes(context.Context, *domain.Principal, []string) (map[string]SeriesBookCounts, error) {
+	s.calls++
+	return map[string]SeriesBookCounts{}, nil
+}
+
 func (s *spyLibraryService) ScanLibrary(context.Context, *domain.Principal, string) (string, error) {
 	s.calls++
 	return "job-scan-1", nil

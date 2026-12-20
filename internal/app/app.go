@@ -25,6 +25,7 @@ type Services struct {
 	PATAuth       PATAuthenticator
 	Session       SessionService
 	SessionAuth   SessionAuthenticator
+	KomgaSession  KomgaSessionService
 	Jobs          JobService
 	Events        EventService
 	Library       LibraryService

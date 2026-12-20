@@ -11,6 +11,7 @@ import (
 	"syscall"
 
 	"github.com/inexcession/tobiten/internal/api"
+	"github.com/inexcession/tobiten/internal/api/komga"
 	"github.com/inexcession/tobiten/internal/api/openapi"
 	"github.com/inexcession/tobiten/internal/app"
 	"github.com/inexcession/tobiten/internal/config"
@@ -104,6 +105,16 @@ func BuildRegistryWithDeps(cfg *config.Config, services *app.Services, deps Regi
 			Auths:      auths,
 		})
 	}
+	var komgaAuths []module.Authenticator
+	if services != nil {
+		if kp, ok := services.KomgaSession.(interface {
+			CookieAuthenticator() module.TieredAuthenticator
+			TokenAuthenticator() module.TieredAuthenticator
+		}); ok {
+			komgaAuths = append(komgaAuths, kp.CookieAuthenticator(), kp.TokenAuthenticator())
+		}
+	}
+	_ = reg.Register(komga.NewModule(services, komga.Options{Authenticators: komgaAuths}))
 	if deps.Scanner != nil {
 		mod, err := scanner.NewModule(deps.Scanner, scanner.ModuleOptions{
 			Workers: deps.ScannerWorkers,

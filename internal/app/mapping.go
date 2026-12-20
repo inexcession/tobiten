@@ -132,10 +132,18 @@ func VolumeFromDomain(v domain.Volume) Volume {
 	}
 
 	pageCount := 0
+	var selectedSize int64
+	var selectedFormat, selectedName string
 	if chosen, ok := v.SelectPreferredAsset(v.LocatorAssetID, func(a domain.MediaAsset) bool {
 		return a.IsAvailable() && !a.Trashed
 	}); ok && chosen != nil {
 		pageCount = chosen.PageCount
+		selectedSize = chosen.FileSize
+		selectedFormat = string(chosen.Format)
+		selectedName = chosen.RelPathDisplay
+		if idx := max(lastSlashIndex(selectedName), lastBackslashIndex(selectedName)); idx >= 0 && idx+1 < len(selectedName) {
+			selectedName = selectedName[idx+1:]
+		}
 	}
 
 	memberships := make([]SeriesMembership, 0, len(v.Memberships))
@@ -158,25 +166,46 @@ func VolumeFromDomain(v domain.Volume) Volume {
 	})
 
 	return Volume{
-		ID:                v.ID,
-		LibraryID:         v.LibraryID,
-		SeriesID:          seriesID,
-		SeriesMemberships: memberships,
-		Kind:              string(v.Kind),
-		Number:            cloneFloat64Ptr(v.Number),
-		ChapterStart:      cloneFloat64Ptr(v.ChapterStart),
-		ChapterEnd:        cloneFloat64Ptr(v.ChapterEnd),
-		Title:             title,
-		Summary:           cloneStringPtr(v.Summary),
-		ReleaseDate:       cloneTimePtr(v.ReleaseDate),
-		NumberSort:        numberSort,
-		PageCount:         pageCount,
-		AssetCount:        len(v.AvailableAssets()),
-		PreferredAssetID:  cloneStringPtr(v.PreferredAssetID),
-		IsMissing:         v.IsMissing(),
-		CreatedAt:         v.CreatedAt,
-		UpdatedAt:         v.UpdatedAt,
+		ID:                    v.ID,
+		LibraryID:             v.LibraryID,
+		SeriesID:              seriesID,
+		SeriesMemberships:     memberships,
+		Kind:                  string(v.Kind),
+		Number:                cloneFloat64Ptr(v.Number),
+		ChapterStart:          cloneFloat64Ptr(v.ChapterStart),
+		ChapterEnd:            cloneFloat64Ptr(v.ChapterEnd),
+		Title:                 title,
+		Summary:               cloneStringPtr(v.Summary),
+		ReleaseDate:           cloneTimePtr(v.ReleaseDate),
+		NumberSort:            numberSort,
+		PageCount:             pageCount,
+		AssetCount:            len(v.AvailableAssets()),
+		PreferredAssetID:      cloneStringPtr(v.PreferredAssetID),
+		IsMissing:             v.IsMissing(),
+		CreatedAt:             v.CreatedAt,
+		UpdatedAt:             v.UpdatedAt,
+		SelectedAssetFileSize: selectedSize,
+		SelectedAssetFormat:   selectedFormat,
+		SelectedAssetName:     selectedName,
 	}
+}
+
+func lastSlashIndex(s string) int {
+	for i := len(s) - 1; i >= 0; i-- {
+		if s[i] == '/' {
+			return i
+		}
+	}
+	return -1
+}
+
+func lastBackslashIndex(s string) int {
+	for i := len(s) - 1; i >= 0; i-- {
+		if s[i] == '\\' {
+			return i
+		}
+	}
+	return -1
 }
 
 func cloneStringPtr(v *string) *string {

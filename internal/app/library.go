@@ -97,6 +97,12 @@ type Volume struct {
 	IsMissing         bool               `json:"is_missing"`
 	CreatedAt         time.Time          `json:"created_at"`
 	UpdatedAt         time.Time          `json:"updated_at"`
+
+	// SelectedAsset* fields expose metadata from the same authorized manifestation selected
+	// per ADR-0018 S5 for compatibility adapters (e.g. Komga) without changing the native REST JSON shape.
+	SelectedAssetFileSize int64  `json:"-"`
+	SelectedAssetFormat   string `json:"-"`
+	SelectedAssetName     string `json:"-"`
 }
 
 // FolderEntry represents one immediate child folder or available file in a library folder listing (ADR-0019 §4).
@@ -166,21 +172,42 @@ type VolumePage struct {
 	Offset     int      `json:"offset"`
 }
 
+// SortField specifies a validated server-side sort key and direction.
+type SortField struct {
+	Field string `json:"field"`
+	Desc  bool   `json:"desc"`
+}
+
+// SeriesBookCounts summarizes authorized, available volume counts and per-user reading state for a series.
+type SeriesBookCounts struct {
+	Total      int64 `json:"total"`
+	Read       int64 `json:"read"`
+	Unread     int64 `json:"unread"`
+	InProgress int64 `json:"in_progress"`
+}
+
 // SeriesFilter specifies criteria for listing series.
 type SeriesFilter struct {
-	LibraryID string `json:"library_id,omitempty"`
-	Search    string `json:"search,omitempty"`
-	Limit     int    `json:"limit,omitempty"`
-	Offset    int    `json:"offset,omitempty"`
+	IDs        []string    `json:"ids,omitempty"`
+	LibraryID  string      `json:"library_id,omitempty"`
+	LibraryIDs []string    `json:"library_ids,omitempty"`
+	Search     string      `json:"search,omitempty"`
+	Sort       []SortField `json:"sort,omitempty"`
+	Limit      int         `json:"limit,omitempty"`
+	Offset     int         `json:"offset,omitempty"`
 }
 
 // VolumeFilter specifies criteria for listing volumes.
 type VolumeFilter struct {
-	LibraryID string `json:"library_id,omitempty"`
-	SeriesID  string `json:"series_id,omitempty"`
-	Search    string `json:"search,omitempty"`
-	Limit     int    `json:"limit,omitempty"`
-	Offset    int    `json:"offset,omitempty"`
+	LibraryID      string      `json:"library_id,omitempty"`
+	LibraryIDs     []string    `json:"library_ids,omitempty"`
+	SeriesID       string      `json:"series_id,omitempty"`
+	Search         string      `json:"search,omitempty"`
+	ExcludeMissing bool        `json:"exclude_missing,omitempty"`
+	OnlyMissing    bool        `json:"only_missing,omitempty"`
+	Sort           []SortField `json:"sort,omitempty"`
+	Limit          int         `json:"limit,omitempty"`
+	Offset         int         `json:"offset,omitempty"`
 }
 
 // LibraryService defines use-cases for library catalogue, folder browsing, series, volumes, and scanning.
@@ -192,5 +219,6 @@ type LibraryService interface {
 	GetSeries(ctx context.Context, principal *domain.Principal, id string) (*Series, error)
 	ListVolumes(ctx context.Context, principal *domain.Principal, filter VolumeFilter) (*VolumePage, error)
 	GetVolume(ctx context.Context, principal *domain.Principal, id string) (*Volume, error)
+	CountSeriesVolumes(ctx context.Context, principal *domain.Principal, seriesIDs []string) (map[string]SeriesBookCounts, error)
 	ScanLibrary(ctx context.Context, principal *domain.Principal, libraryID string) (string, error)
 }

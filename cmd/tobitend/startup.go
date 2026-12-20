@@ -721,16 +721,17 @@ func newDaemonServices(
 	if err != nil {
 		return nil, err
 	}
-	basicAuth, err := auth.NewBasicAuthenticator(userRepo, auth.BasicOptions{
+	patAuth, err := auth.NewPATAuthenticator(userRepo, auth.PATOptions{
 		Logger:  slog.Default(),
 		Limiter: hashLimiter,
 	})
 	if err != nil {
 		return nil, err
 	}
-	patAuth, err := auth.NewPATAuthenticator(userRepo, auth.PATOptions{
+	basicAuth, err := auth.NewBasicAuthenticator(userRepo, auth.BasicOptions{
 		Logger:  slog.Default(),
 		Limiter: hashLimiter,
+		PAT:     patAuth,
 	})
 	if err != nil {
 		return nil, err
@@ -741,6 +742,21 @@ func newDaemonServices(
 		return nil, err
 	}
 	sessionAuth, err := auth.NewSessionAuthenticator(userRepo, sessionRepo, auth.SessionOptions{})
+	if err != nil {
+		return nil, err
+	}
+	var subPath, subPathDecoded string
+	if cfg != nil && strings.TrimSpace(cfg.BaseURL) != "" {
+		if ub, ubErr := api.NewURLBuilder(cfg.BaseURL); ubErr == nil {
+			subPath = ub.SubPath()
+			subPathDecoded = ub.SubPathDecoded()
+		}
+	}
+	komgaSessionSvc, err := auth.NewKomgaSessionService(userRepo, sessionRepo, auth.KomgaSessionOptions{
+		SubPath:        subPath,
+		SubPathDecoded: subPathDecoded,
+		PAT:            patAuth,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -799,6 +815,7 @@ func newDaemonServices(
 		PATAuth:       patAuth,
 		Session:       sessionService,
 		SessionAuth:   sessionAuth,
+		KomgaSession:  komgaSessionSvc,
 		Jobs:          jobService,
 		Events:        eventService,
 		Library:       libraryService,

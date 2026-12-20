@@ -47,16 +47,21 @@ type BasicOptions struct {
 	MaxHashQueue        int
 	HashWaitTimeout     time.Duration
 
+	// Optional PAT verifier used to accept ADR-0006 PATs pasted into Basic password fields.
+	PAT *PATAuthenticator
+
 	// Optional test hooks.
 	Now        func() time.Time
 	VerifyFunc func(password, encodedHash string) (bool, error)
 }
 
 // BasicAuthenticator implements HTTP Basic authentication against PASSWORD credentials
+// (and optionally PAT credentials when pasted into the password field)
 // with per-IP and per-user failure throttling, bounded concurrent Argon2id hashing,
 // and a bounded verification cache bound to exact credential and hash identity (ADR-0006 §3).
 type BasicAuthenticator struct {
 	store        BasicStore
+	pat          *PATAuthenticator
 	rt           *authRuntime
 	ipThrottle   *boundedThrottleMap
 	userThrottle *boundedThrottleMap
@@ -99,6 +104,7 @@ func NewBasicAuthenticator(store BasicStore, opts BasicOptions) (*BasicAuthentic
 
 	return &BasicAuthenticator{
 		store:        store,
+		pat:          opts.PAT,
 		rt:           rt,
 		ipThrottle:   rt.throttles.ipThrottle,
 		userThrottle: rt.throttles.idThrottle,
@@ -159,6 +165,12 @@ func (a *BasicAuthenticator) authenticateBasicWithDigest(ctx context.Context, us
 		return nil, "", ErrAuthThrottled
 	}
 
+	// Accept ADR-0006 PATs pasted into mobile-client Basic password fields while
+	// binding the token strictly to the supplied username and preserving PAT scopes.
+	if a.pat != nil && strings.HasPrefix(password, PATPrefix) {
+		return a.authenticatePATBasic(ctx, username, password, clientIP)
+	}
+
 	user, err := a.store.GetUserByUsername(ctx, username)
 	if err != nil {
 		if errors.Is(err, storage.ErrNotFound) {
@@ -214,6 +226,19 @@ func (a *BasicAuthenticator) authenticateBasicWithDigest(ctx context.Context, us
 	principal := domain.NewPrincipal(*user, roles, cred.Kind, cred.ID, cred.Scopes)
 	principal.CredentialHashDigest = verifiedDigest
 	return principal, verifiedDigest, nil
+}
+
+func (a *BasicAuthenticator) authenticatePATBasic(ctx context.Context, username, password, clientIP string) (*domain.Principal, string, error) {
+	principal, err := a.pat.AuthenticatePAT(ctx, password, clientIP)
+	if err != nil {
+		return nil, "", err
+	}
+	if principal == nil || principal.User.Username != username || principal.CredentialHashDigest == "" {
+		a.rt.throttles.recordFailure(clientIP, username, a.rt.now())
+		return nil, "", ErrInvalidCredentials
+	}
+	a.rt.throttles.resetID(username)
+	return principal, principal.CredentialHashDigest, nil
 }
 
 // ClearCache removes all cached password verification entries.

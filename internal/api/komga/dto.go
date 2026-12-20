@@ -1,0 +1,530 @@
+package komga
+
+import (
+	"fmt"
+	"math"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/inexcession/tobiten/internal/app"
+)
+
+// LibraryDto matches Komga /api/v1/libraries array elements while omitting host paths.
+type LibraryDto struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Unavailable bool   `json:"unavailable"`
+}
+
+// SortDto matches Spring Pageable sort metadata.
+type SortDto struct {
+	Sorted   bool `json:"sorted"`
+	Unsorted bool `json:"unsorted"`
+	Empty    bool `json:"empty"`
+}
+
+// PageableDto matches Spring Pageable metadata.
+type PageableDto struct {
+	PageNumber int     `json:"pageNumber"`
+	PageSize   int     `json:"pageSize"`
+	Offset     int64   `json:"offset"`
+	Paged      bool    `json:"paged"`
+	Unpaged    bool    `json:"unpaged"`
+	Sort       SortDto `json:"sort"`
+}
+
+// SpringPage matches the full Spring Page JSON envelope required by Komga clients (KOMGA-ADAPTER §3).
+type SpringPage[T any] struct {
+	Content          []T         `json:"content"`
+	Pageable         PageableDto `json:"pageable"`
+	TotalElements    int64       `json:"totalElements"`
+	TotalPages       int64       `json:"totalPages"`
+	Last             bool        `json:"last"`
+	First            bool        `json:"first"`
+	Number           int         `json:"number"`
+	Size             int         `json:"size"`
+	NumberOfElements int         `json:"numberOfElements"`
+	Sort             SortDto     `json:"sort"`
+	Empty            bool        `json:"empty"`
+}
+
+// AuthorDto matches Komga author credit entries.
+type AuthorDto struct {
+	Name string `json:"name"`
+	Role string `json:"role"`
+}
+
+// SeriesMetadataDto matches Komga series metadata including required non-null strings and *Lock flags.
+type SeriesMetadataDto struct {
+	Status               string   `json:"status"`
+	Created              string   `json:"created"`
+	LastModified         string   `json:"lastModified"`
+	Title                string   `json:"title"`
+	TitleLock            bool     `json:"titleLock"`
+	TitleSort            string   `json:"titleSort"`
+	TitleSortLock        bool     `json:"titleSortLock"`
+	Summary              string   `json:"summary"`
+	SummaryLock          bool     `json:"summaryLock"`
+	ReadingDirection     string   `json:"readingDirection"`
+	ReadingDirectionLock bool     `json:"readingDirectionLock"`
+	Publisher            string   `json:"publisher"`
+	PublisherLock        bool     `json:"publisherLock"`
+	AgeRating            *int     `json:"ageRating"`
+	AgeRatingLock        bool     `json:"ageRatingLock"`
+	Language             string   `json:"language"`
+	LanguageLock         bool     `json:"languageLock"`
+	Genres               []string `json:"genres"`
+	GenresLock           bool     `json:"genresLock"`
+	Tags                 []string `json:"tags"`
+	TagsLock             bool     `json:"tagsLock"`
+	TotalBookCount       *int     `json:"totalBookCount"`
+	TotalBookCountLock   bool     `json:"totalBookCountLock"`
+	SharingLabels        []string `json:"sharingLabels"`
+	SharingLabelsLock    bool     `json:"sharingLabelsLock"`
+	Links                []any    `json:"links"`
+	LinksLock            bool     `json:"linksLock"`
+	AlternateTitles      []any    `json:"alternateTitles"`
+	AlternateTitlesLock  bool     `json:"alternateTitlesLock"`
+}
+
+// BookMetadataAggregationDto matches Komga series.booksMetadata.
+type BookMetadataAggregationDto struct {
+	Authors       []AuthorDto `json:"authors"`
+	Tags          []string    `json:"tags"`
+	ReleaseDate   *string     `json:"releaseDate"`
+	Summary       string      `json:"summary"`
+	SummaryNumber string      `json:"summaryNumber"`
+	Created       string      `json:"created"`
+	LastModified  string      `json:"lastModified"`
+}
+
+// SeriesDto matches Komga /api/v1/series DTOs required by Mihon, Aidoku, and Komelia.
+type SeriesDto struct {
+	ID                   string                     `json:"id"`
+	LibraryID            string                     `json:"libraryId"`
+	Name                 string                     `json:"name"`
+	URL                  string                     `json:"url"`
+	Created              string                     `json:"created"`
+	LastModified         string                     `json:"lastModified"`
+	FileLastModified     string                     `json:"fileLastModified"`
+	BooksCount           int64                      `json:"booksCount"`
+	BooksReadCount       int64                      `json:"booksReadCount"`
+	BooksUnreadCount     int64                      `json:"booksUnreadCount"`
+	BooksInProgressCount int64                      `json:"booksInProgressCount"`
+	Metadata             SeriesMetadataDto          `json:"metadata"`
+	BooksMetadata        BookMetadataAggregationDto `json:"booksMetadata"`
+	Deleted              bool                       `json:"deleted"`
+	Oneshot              bool                       `json:"oneshot"`
+}
+
+// MediaDto matches Komga book.media.
+type MediaDto struct {
+	Status               string `json:"status"`
+	MediaType            string `json:"mediaType"`
+	PagesCount           int    `json:"pagesCount"`
+	Comment              string `json:"comment"`
+	MediaProfile         string `json:"mediaProfile"`
+	EpubDivinaCompatible bool   `json:"epubDivinaCompatible"`
+}
+
+// BookMetadataDto matches Komga book.metadata with required *Lock flags.
+type BookMetadataDto struct {
+	Title           string      `json:"title"`
+	TitleLock       bool        `json:"titleLock"`
+	Summary         string      `json:"summary"`
+	SummaryLock     bool        `json:"summaryLock"`
+	Number          string      `json:"number"`
+	NumberLock      bool        `json:"numberLock"`
+	NumberSort      float64     `json:"numberSort"`
+	NumberSortLock  bool        `json:"numberSortLock"`
+	ReleaseDate     *string     `json:"releaseDate"`
+	ReleaseDateLock bool        `json:"releaseDateLock"`
+	Authors         []AuthorDto `json:"authors"`
+	AuthorsLock     bool        `json:"authorsLock"`
+	Tags            []string    `json:"tags"`
+	TagsLock        bool        `json:"tagsLock"`
+	ISBN            string      `json:"isbn"`
+	ISBNLock        bool        `json:"isbnLock"`
+	Links           []any       `json:"links"`
+	LinksLock       bool        `json:"linksLock"`
+}
+
+// BookDto matches Komga /api/v1/books DTOs.
+type BookDto struct {
+	ID               string          `json:"id"`
+	SeriesID         string          `json:"seriesId"`
+	SeriesTitle      string          `json:"seriesTitle"`
+	LibraryID        string          `json:"libraryId"`
+	Name             string          `json:"name"`
+	URL              string          `json:"url"`
+	Number           float64         `json:"number"`
+	Created          string          `json:"created"`
+	LastModified     string          `json:"lastModified"`
+	FileLastModified string          `json:"fileLastModified"`
+	SizeBytes        int64           `json:"sizeBytes"`
+	Size             string          `json:"size"`
+	Media            MediaDto        `json:"media"`
+	Metadata         BookMetadataDto `json:"metadata"`
+	ReadProgress     any             `json:"readProgress"`
+	Deleted          bool            `json:"deleted"`
+	Oneshot          bool            `json:"oneshot"`
+}
+
+// CollectionDto is the Komga collection DTO (empty pages returned in M1).
+type CollectionDto struct {
+	ID               string   `json:"id"`
+	Name             string   `json:"name"`
+	Ordered          bool     `json:"ordered"`
+	SeriesIDs        []string `json:"seriesIds"`
+	CreatedDate      string   `json:"createdDate"`
+	LastModifiedDate string   `json:"lastModifiedDate"`
+	Filtered         bool     `json:"filtered"`
+}
+
+// ReadListDto is the Komga read-list DTO (empty pages returned in M1).
+type ReadListDto struct {
+	ID               string   `json:"id"`
+	Name             string   `json:"name"`
+	Summary          string   `json:"summary"`
+	BookIDs          []string `json:"bookIds"`
+	CreatedDate      string   `json:"createdDate"`
+	LastModifiedDate string   `json:"lastModifiedDate"`
+	Filtered         bool     `json:"filtered"`
+}
+
+func newSortDto(sorted bool) SortDto {
+	return SortDto{
+		Sorted:   sorted,
+		Unsorted: !sorted,
+		Empty:    !sorted,
+	}
+}
+
+func newSpringPage[T any](content []T, totalElements int64, page, size int, unpaged, sorted bool) SpringPage[T] {
+	if content == nil {
+		content = []T{}
+	}
+	sortMeta := newSortDto(sorted)
+
+	var totalPages int64
+	var offset int64
+	var first, last bool
+	var effectiveSize int
+	var effectivePage int
+
+	switch {
+	case unpaged:
+		effectivePage = 0
+		effectiveSize = len(content)
+		offset = 0
+		if totalElements > 0 {
+			totalPages = 1
+		}
+		first = true
+		last = int64(len(content)) >= totalElements
+	case size == 0:
+		effectivePage = 0
+		effectiveSize = 0
+		offset = 0
+		totalPages = 0
+		first = true
+		last = true
+	default:
+		effectivePage = page
+		effectiveSize = size
+		offset = int64(page) * int64(size)
+		if totalElements > 0 {
+			totalPages = (totalElements + int64(size) - 1) / int64(size)
+		}
+		first = page == 0
+		last = totalPages == 0 || int64(page) >= totalPages-1
+	}
+
+	return SpringPage[T]{
+		Content: content,
+		Pageable: PageableDto{
+			PageNumber: effectivePage,
+			PageSize:   effectiveSize,
+			Offset:     offset,
+			Paged:      !unpaged,
+			Unpaged:    unpaged,
+			Sort:       sortMeta,
+		},
+		TotalElements:    totalElements,
+		TotalPages:       totalPages,
+		Last:             last,
+		First:            first,
+		Number:           effectivePage,
+		Size:             effectiveSize,
+		NumberOfElements: len(content),
+		Sort:             sortMeta,
+		Empty:            len(content) == 0,
+	}
+}
+
+func emptySpringPage[T any](page, size int, unpaged bool) SpringPage[T] {
+	return newSpringPage([]T{}, 0, page, size, unpaged, false)
+}
+
+func formatTimestamp(t time.Time) string {
+	if t.IsZero() {
+		return time.Unix(0, 0).UTC().Format(time.RFC3339)
+	}
+	return t.UTC().Format(time.RFC3339)
+}
+
+func nonNilStrings(in []string) []string {
+	if len(in) == 0 {
+		return []string{}
+	}
+	return in
+}
+
+func derefString(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return *p
+}
+
+func parseOptionalInt(p *string) *int {
+	if p == nil {
+		return nil
+	}
+	v, err := strconv.Atoi(strings.TrimSpace(*p))
+	if err != nil {
+		return nil
+	}
+	return &v
+}
+
+func mapKomgaSeriesStatus(raw string) string {
+	switch strings.ToUpper(strings.TrimSpace(raw)) {
+	case "ONGOING":
+		return "ONGOING"
+	case "ENDED", "COMPLETED":
+		return "ENDED"
+	case "ABANDONED", "CANCELLED":
+		return "ABANDONED"
+	case "HIATUS":
+		return "HIATUS"
+	default:
+		return "ONGOING"
+	}
+}
+
+func seriesToDTO(s app.Series, counts app.SeriesBookCounts) SeriesDto {
+	created := formatTimestamp(s.CreatedAt)
+	updated := formatTimestamp(s.UpdatedAt)
+	titleSort := s.TitleSort
+	if titleSort == "" {
+		titleSort = s.Title
+	}
+	var releaseDate *string
+	if s.ReleaseYear != nil && *s.ReleaseYear > 0 {
+		rd := fmt.Sprintf("%04d-01-01", *s.ReleaseYear)
+		releaseDate = &rd
+	}
+	return SeriesDto{
+		ID:                   s.ID,
+		LibraryID:            s.LibraryID,
+		Name:                 s.Title,
+		URL:                  "",
+		Created:              created,
+		LastModified:         updated,
+		FileLastModified:     updated,
+		BooksCount:           counts.Total,
+		BooksReadCount:       counts.Read,
+		BooksUnreadCount:     counts.Unread,
+		BooksInProgressCount: counts.InProgress,
+		Metadata: SeriesMetadataDto{
+			Status:               mapKomgaSeriesStatus(s.Status),
+			Created:              created,
+			LastModified:         updated,
+			Title:                s.Title,
+			TitleLock:            false,
+			TitleSort:            titleSort,
+			TitleSortLock:        false,
+			Summary:              derefString(s.Summary),
+			SummaryLock:          false,
+			ReadingDirection:     "",
+			ReadingDirectionLock: false,
+			Publisher:            derefString(s.Publisher),
+			PublisherLock:        false,
+			AgeRating:            parseOptionalInt(s.AgeRating),
+			AgeRatingLock:        false,
+			Language:             derefString(s.Language),
+			LanguageLock:         false,
+			Genres:               nonNilStrings(s.Genres),
+			GenresLock:           false,
+			Tags:                 nonNilStrings(s.Tags),
+			TagsLock:             false,
+			TotalBookCount:       s.TotalVolumes,
+			TotalBookCountLock:   false,
+			SharingLabels:        []string{},
+			SharingLabelsLock:    false,
+			Links:                []any{},
+			LinksLock:            false,
+			AlternateTitles:      []any{},
+			AlternateTitlesLock:  false,
+		},
+		BooksMetadata: BookMetadataAggregationDto{
+			Authors:       []AuthorDto{},
+			Tags:          []string{},
+			ReleaseDate:   releaseDate,
+			Summary:       "",
+			SummaryNumber: "",
+			Created:       created,
+			LastModified:  updated,
+		},
+		Deleted: false,
+		Oneshot: false,
+	}
+}
+
+func formatNumberLabel(n float64) string {
+	if math.Trunc(n) == n {
+		return strconv.FormatInt(int64(n), 10)
+	}
+	return strconv.FormatFloat(n, 'f', -1, 64)
+}
+
+func formatMediaType(format string) string {
+	switch strings.ToUpper(strings.TrimSpace(format)) {
+	case "CBZ", "ZIP":
+		return "application/zip"
+	case "CBR", "RAR":
+		return "application/x-rar-compressed"
+	case "CB7", "7Z":
+		return "application/x-7z-compressed"
+	case "EPUB":
+		return "application/epub+zip"
+	case "PDF":
+		return "application/pdf"
+	default:
+		return "application/zip"
+	}
+}
+
+func formatByteSize(bytes int64) string {
+	if bytes < 1024 {
+		return fmt.Sprintf("%d B", max(bytes, 0))
+	}
+	const unit = 1024.0
+	f := float64(bytes)
+	units := []string{"KiB", "MiB", "GiB", "TiB"}
+	idx := -1
+	for f >= unit && idx < len(units)-1 {
+		f /= unit
+		idx++
+	}
+	return fmt.Sprintf("%.1f %s", f, units[idx])
+}
+
+func bookToDTO(v app.Volume, seriesTitle string) BookDto {
+	created := formatTimestamp(v.CreatedAt)
+	updated := formatTimestamp(v.UpdatedAt)
+
+	oneshot := v.SeriesID == nil || *v.SeriesID == ""
+	seriesID := v.ID
+	if !oneshot {
+		seriesID = *v.SeriesID
+	}
+
+	numLabel := "1"
+	numFloat := v.NumberSort
+	if v.Number != nil {
+		numLabel = formatNumberLabel(*v.Number)
+	} else if v.NumberSort != 0 {
+		numLabel = formatNumberLabel(v.NumberSort)
+	}
+
+	name := strings.TrimSuffix(v.SelectedAssetName, ".cbz")
+	name = strings.TrimSuffix(name, ".CBZ")
+	if name == "" {
+		name = v.Title
+	}
+	if name == "" {
+		if seriesTitle != "" {
+			name = fmt.Sprintf("%s %s", seriesTitle, numLabel)
+		} else {
+			name = fmt.Sprintf("Book %s", numLabel)
+		}
+	}
+
+	title := strings.TrimSpace(v.Title)
+	if title == "" {
+		if !oneshot && seriesTitle != "" {
+			title = fmt.Sprintf("%s %s", seriesTitle, numLabel)
+		} else {
+			title = name
+		}
+	}
+	if seriesTitle == "" {
+		seriesTitle = title
+	}
+
+	var releaseDate *string
+	if v.ReleaseDate != nil {
+		rd := v.ReleaseDate.UTC().Format("2006-01-02")
+		releaseDate = &rd
+	}
+
+	mediaStatus := "READY"
+	mediaType := formatMediaType(v.SelectedAssetFormat)
+	pagesCount := v.PageCount
+	sizeBytes := v.SelectedAssetFileSize
+	if v.IsMissing {
+		mediaStatus = "UNKNOWN"
+		mediaType = ""
+		pagesCount = 0
+		sizeBytes = 0
+	}
+
+	return BookDto{
+		ID:               v.ID,
+		SeriesID:         seriesID,
+		SeriesTitle:      seriesTitle,
+		LibraryID:        v.LibraryID,
+		Name:             name,
+		URL:              "",
+		Number:           numFloat,
+		Created:          created,
+		LastModified:     updated,
+		FileLastModified: updated,
+		SizeBytes:        sizeBytes,
+		Size:             formatByteSize(sizeBytes),
+		Media: MediaDto{
+			Status:               mediaStatus,
+			MediaType:            mediaType,
+			PagesCount:           pagesCount,
+			Comment:              "",
+			MediaProfile:         "DIVINA",
+			EpubDivinaCompatible: false,
+		},
+		Metadata: BookMetadataDto{
+			Title:           title,
+			TitleLock:       false,
+			Summary:         derefString(v.Summary),
+			SummaryLock:     false,
+			Number:          numLabel,
+			NumberLock:      false,
+			NumberSort:      v.NumberSort,
+			NumberSortLock:  false,
+			ReleaseDate:     releaseDate,
+			ReleaseDateLock: false,
+			Authors:         []AuthorDto{},
+			AuthorsLock:     false,
+			Tags:            []string{},
+			TagsLock:        false,
+			ISBN:            "",
+			ISBNLock:        false,
+			Links:           []any{},
+			LinksLock:       false,
+		},
+		ReadProgress: nil,
+		Deleted:      v.IsMissing,
+		Oneshot:      oneshot,
+	}
+}

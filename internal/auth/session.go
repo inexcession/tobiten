@@ -24,7 +24,6 @@ const (
 	DefaultSessionLastUsedInterval = 5 * time.Minute
 
 	sessionTokenByteLen = 32
-	csrfTokenByteLen    = 32
 )
 
 // SessionCredentialStore defines the minimal read methods required to verify credential
@@ -138,11 +137,11 @@ func (s *SessionService) Login(ctx context.Context, req app.LoginRequest) (*app.
 	if err != nil {
 		return nil, fmt.Errorf("generating session id: %w", err)
 	}
-	sessionToken, err := generateOpaqueToken(sessionTokenByteLen)
+	sessionToken, err := generateOpaqueToken()
 	if err != nil {
 		return nil, fmt.Errorf("generating session token: %w", err)
 	}
-	csrfToken, err := generateOpaqueToken(csrfTokenByteLen)
+	csrfToken, err := generateOpaqueToken()
 	if err != nil {
 		return nil, fmt.Errorf("generating csrf token: %w", err)
 	}
@@ -328,8 +327,8 @@ func countCookiesNamed(r *http.Request, name string) int {
 	return count
 }
 
-func generateOpaqueToken(numBytes int) (string, error) {
-	buf := make([]byte, numBytes)
+func generateOpaqueToken() (string, error) {
+	buf := make([]byte, sessionTokenByteLen)
 	if _, err := rand.Read(buf); err != nil {
 		return "", err
 	}

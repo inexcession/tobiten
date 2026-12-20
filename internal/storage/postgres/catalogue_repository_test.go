@@ -94,6 +94,13 @@ var catalogueReadEnforcementSpecs = map[string]catalogueReadEnforcementSpec{
 			return err
 		},
 	},
+	"CountSeriesVolumes": {
+		runEnforcement: enforceCountSeriesVolumes,
+		callWithRepo: func(ctx context.Context, repo *postgres.CatalogueRepository, scope storage.CatalogueReadScope) error {
+			_, err := repo.CountSeriesVolumes(ctx, scope, []string{"ser-none"})
+			return err
+		},
+	},
 	"GetAssetByID": {
 		runEnforcement: enforceGetAssetByID,
 		callWithRepo: func(ctx context.Context, repo *postgres.CatalogueRepository, scope storage.CatalogueReadScope) error {
@@ -710,6 +717,50 @@ func enforceCountVolumes(t *testing.T, ec *catalogueEnforcementCtx) {
 	assertCount("reader SeriesID=sNSFW", storage.CatalogueReadScope{Principal: ec.reader}, storage.VolumeReadFilter{SeriesID: ec.cat.sNSFW}, 0)
 	assertCount("adminPAT IncludeTrashed=true excludes 3 trashed volumes", storage.CatalogueReadScope{Principal: ec.adminPAT, IncludeTrashed: true}, storage.VolumeReadFilter{}, int64(len(ec.cat.allVolumeIDs)-3))
 	assertCount("admin IncludeTrashed=true sees all volumes", storage.CatalogueReadScope{Principal: ec.admin, IncludeTrashed: true}, storage.VolumeReadFilter{}, int64(len(ec.cat.allVolumeIDs)))
+}
+
+func enforceCountSeriesVolumes(t *testing.T, ec *catalogueEnforcementCtx) {
+	allSeries := []string{ec.cat.sKids, ec.cat.sClean, ec.cat.sNSFW}
+
+	// Nil principal and label-required role with zero policies fail closed (no rows returned).
+	for _, tc := range []struct {
+		name  string
+		scope storage.CatalogueReadScope
+	}{
+		{"nil principal", storage.CatalogueReadScope{IncludeTrashed: true}},
+		{"multiRole zero policies", storage.CatalogueReadScope{Principal: ec.multiRole}},
+	} {
+		got, err := ec.repo.CountSeriesVolumes(ec.ctx, tc.scope, allSeries)
+		if err != nil {
+			t.Fatalf("%s: CountSeriesVolumes err: %v", tc.name, err)
+		}
+		if len(got) != 0 {
+			t.Fatalf("%s: CountSeriesVolumes = %+v, want empty map", tc.name, got)
+		}
+	}
+
+	// Restricted/hidden series never appear in counts for reader or timmy.
+	readerCounts, err := ec.repo.CountSeriesVolumes(ec.ctx, storage.CatalogueReadScope{Principal: ec.reader}, allSeries)
+	if err != nil {
+		t.Fatalf("reader CountSeriesVolumes err: %v", err)
+	}
+	if _, leaked := readerCounts[ec.cat.sNSFW]; leaked {
+		t.Fatalf("reader CountSeriesVolumes leaked restricted series %s: %+v", ec.cat.sNSFW, readerCounts)
+	}
+
+	timmyCounts, err := ec.repo.CountSeriesVolumes(ec.ctx, storage.CatalogueReadScope{Principal: ec.timmy}, allSeries)
+	if err != nil {
+		t.Fatalf("timmy CountSeriesVolumes err: %v", err)
+	}
+	if _, leaked := timmyCounts[ec.cat.sClean]; leaked {
+		t.Fatalf("timmy CountSeriesVolumes leaked unallowed series %s: %+v", ec.cat.sClean, timmyCounts)
+	}
+	if _, leaked := timmyCounts[ec.cat.sNSFW]; leaked {
+		t.Fatalf("timmy CountSeriesVolumes leaked restricted series %s: %+v", ec.cat.sNSFW, timmyCounts)
+	}
+	if c := timmyCounts[ec.cat.sKids]; c.Total <= 0 || c.Total != c.Read+c.Unread+c.InProgress {
+		t.Fatalf("timmy CountSeriesVolumes(sKids) = %+v, want positive consistent counts", c)
+	}
 }
 
 func enforceGetAssetByID(t *testing.T, ec *catalogueEnforcementCtx) {

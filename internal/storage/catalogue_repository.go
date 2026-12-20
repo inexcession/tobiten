@@ -15,21 +15,42 @@ type CatalogueReadScope struct {
 	IncludeTrashed bool
 }
 
+// SortField defines a validated server-side sort key and direction for catalogue queries.
+type SortField struct {
+	Field string
+	Desc  bool
+}
+
 // SeriesReadFilter specifies optional filtering and pagination for series read/count queries.
 type SeriesReadFilter struct {
-	LibraryID string
-	Search    string
-	Limit     int
-	Offset    int
+	IDs        []string
+	LibraryID  string
+	LibraryIDs []string
+	Search     string
+	Sort       []SortField
+	Limit      int
+	Offset     int
 }
 
 // VolumeReadFilter specifies optional filtering and pagination for volume read/count queries.
 type VolumeReadFilter struct {
-	LibraryID string
-	SeriesID  string
-	Search    string
-	Limit     int
-	Offset    int
+	LibraryID      string
+	LibraryIDs     []string
+	SeriesID       string
+	Search         string
+	ExcludeMissing bool
+	OnlyMissing    bool
+	Sort           []SortField
+	Limit          int
+	Offset         int
+}
+
+// SeriesBookCounts summarizes authorized, available volume counts and per-user reading state for one series.
+type SeriesBookCounts struct {
+	Total      int64
+	Read       int64
+	Unread     int64
+	InProgress int64
 }
 
 // ReadingProgressReadFilter specifies optional filtering and pagination for reading-progress queries.
@@ -184,6 +205,7 @@ type CatalogueRepository interface {
 	ListVolumes(ctx context.Context, scope CatalogueReadScope, filter VolumeReadFilter) ([]domain.Volume, error)
 	ListVolumesPaged(ctx context.Context, scope CatalogueReadScope, filter VolumeReadFilter) (*VolumePageResult, error)
 	CountVolumes(ctx context.Context, scope CatalogueReadScope, filter VolumeReadFilter) (int64, error)
+	CountSeriesVolumes(ctx context.Context, scope CatalogueReadScope, seriesIDs []string) (map[string]SeriesBookCounts, error)
 
 	GetAssetByID(ctx context.Context, scope CatalogueReadScope, id string) (*domain.MediaAsset, error)
 	ListAssetsByVolume(ctx context.Context, scope CatalogueReadScope, volumeID string) ([]domain.MediaAsset, error)

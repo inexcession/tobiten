@@ -81,6 +81,23 @@ type PATAuthenticator interface {
 // NativeSessionCookieName is the HTTP cookie carrying the native tobiten session token.
 const NativeSessionCookieName = "tobiten_session"
 
+// Komga compatibility cookie names (KOMGA-ADAPTER §8).
+const (
+	KomgaSessionCookieName    = "KOMGA-SESSION"
+	KomgaRememberMeCookieName = "komga-remember-me"
+)
+
+// KomgaSessionResult holds a newly minted Komga-compatible session token.
+type KomgaSessionResult struct {
+	Token     string
+	ExpiresAt time.Time
+}
+
+// KomgaSessionService creates credential-bound Komga adapter sessions (ADR-0006 §3, KOMGA-ADAPTER §8).
+type KomgaSessionService interface {
+	CreateKomgaSession(ctx context.Context, principal *domain.Principal, rememberMe bool) (*KomgaSessionResult, error)
+}
+
 // LoginRequest defines parameters for password-backed session creation.
 type LoginRequest struct {
 	Username   string

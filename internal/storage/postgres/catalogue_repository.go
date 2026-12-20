@@ -472,7 +472,7 @@ func (r *CatalogueRepository) ListSeries(ctx context.Context, scope storage.Cata
 	if err != nil {
 		return nil, err
 	}
-	spec := buildSeriesQuerySpec(selectSeriesColumns, filter, " ORDER BY s.title_sort ASC, s.id ASC", true)
+	spec := buildSeriesQuerySpec(selectSeriesColumns, filter, " ORDER BY "+buildSeriesOrderBy(filter.Sort, "s"), true)
 	return queryList(ctx, &r.guard, pred, spec, scanSeriesRow)
 }
 
@@ -492,7 +492,7 @@ func (r *CatalogueRepository) ListSeriesPaged(ctx context.Context, scope storage
 	spec.offset = filter.Offset
 	spec.pagedTotal = &guardedPagedTotalSpec{
 		columns: seriesPagedColumns,
-		orderBy: "e.title_sort ASC, e.id ASC",
+		orderBy: buildSeriesOrderBy(filter.Sort, "e"),
 	}
 	items, total, err := queryPagedTotal(ctx, &r.guard, pred, spec, scanSeriesPagedRow)
 	if err != nil {
@@ -552,12 +552,12 @@ func (r *CatalogueRepository) ListVolumes(ctx context.Context, scope storage.Cat
 	if err != nil {
 		return nil, err
 	}
-	orderBy := " ORDER BY v.created_at ASC, v.id ASC"
-	if filter.SeriesID != "" {
-		orderBy = " ORDER BY sm_f.position ASC NULLS LAST, v.number ASC NULLS LAST, v.id ASC"
+	orderBy := " ORDER BY " + buildVolumeOrderBy(filter.Sort, "v", filter.SeriesID != "")
+	spec, err := buildVolumeQuerySpecWithPredicate(pred, selectVolumeColumns, filter, orderBy, true)
+	if err != nil {
+		return nil, err
 	}
-	spec := buildVolumeQuerySpec(selectVolumeColumns, filter, orderBy, true)
-	out, err := queryList(ctx, &r.guard, pred, spec, scanVolumeRow)
+	out, err := queryList(ctx, &r.guard, pred, *spec, scanVolumeRow)
 	if err != nil {
 		return nil, err
 	}
@@ -582,19 +582,21 @@ func (r *CatalogueRepository) ListVolumesPaged(ctx context.Context, scope storag
 		return nil, err
 	}
 	baseSelect := selectVolumePagedColumnsNoSeries
-	orderBy := "e.created_at ASC, e.id ASC"
 	if filter.SeriesID != "" {
 		baseSelect = selectVolumePagedColumnsWithSeries
-		orderBy = "e.membership_position ASC NULLS LAST, e.number ASC NULLS LAST, e.id ASC"
 	}
-	spec := buildVolumeQuerySpec(baseSelect, filter, "", false)
+	orderBy := buildVolumeOrderBy(filter.Sort, "e", filter.SeriesID != "")
+	spec, err := buildVolumeQuerySpecWithPredicate(pred, baseSelect, filter, "", false)
+	if err != nil {
+		return nil, err
+	}
 	spec.limit = limit
 	spec.offset = filter.Offset
 	spec.pagedTotal = &guardedPagedTotalSpec{
 		columns: volumePagedColumns,
 		orderBy: orderBy,
 	}
-	out, total, err := queryPagedTotal(ctx, &r.guard, pred, spec, scanVolumePagedRow)
+	out, total, err := queryPagedTotal(ctx, &r.guard, pred, *spec, scanVolumePagedRow)
 	if err != nil {
 		return nil, err
 	}
@@ -814,8 +816,75 @@ func (r *CatalogueRepository) CountVolumes(ctx context.Context, scope storage.Ca
 	if err != nil {
 		return 0, err
 	}
-	spec := buildVolumeQuerySpec("SELECT COUNT(*) FROM volumes v", filter, "", false)
-	return queryCount(ctx, &r.guard, pred, spec)
+	spec, err := buildVolumeQuerySpecWithPredicate(pred, "SELECT COUNT(*) FROM volumes v", filter, "", false)
+	if err != nil {
+		return 0, err
+	}
+	return queryCount(ctx, &r.guard, pred, *spec)
+}
+
+// CountSeriesVolumes returns authorized, available (non-missing, non-restricted-out) volume counts
+// and per-user reading progress rollups for the given series IDs in a single guarded snapshot query.
+func (r *CatalogueRepository) CountSeriesVolumes(ctx context.Context, scope storage.CatalogueReadScope, seriesIDs []string) (map[string]storage.SeriesBookCounts, error) {
+	out := make(map[string]storage.SeriesBookCounts)
+	if len(seriesIDs) == 0 {
+		return out, nil
+	}
+	pred, err := r.loadPredicate(ctx, scope)
+	if err != nil {
+		return nil, err
+	}
+	userID := principalUserID(scope)
+	args := []any{seriesIDs, userID}
+	assetFrag, err := pred.AssetFragment("a_cnt", len(args)+1)
+	if err != nil {
+		return nil, fmt.Errorf("building asset label predicate for series counts: %w", err)
+	}
+	args = append(args, assetFrag.Args...)
+	spec := guardedQuerySpec{
+		selectFrom: `SELECT sm.series_id,
+			COUNT(DISTINCT v.id)::bigint AS total_count,
+			COUNT(DISTINCT v.id) FILTER (WHERE rp.completed = TRUE)::bigint AS read_count,
+			COUNT(DISTINCT v.id) FILTER (WHERE rp.volume_id IS NOT NULL AND rp.completed = FALSE)::bigint AS in_progress_count
+		FROM series_memberships sm
+		JOIN series s ON s.id = sm.series_id
+		JOIN volumes v ON v.id = sm.volume_id
+		LEFT JOIN reading_progress rp ON rp.volume_id = v.id AND rp.user_id = $2`,
+		whereParts: []string{
+			"sm.series_id = ANY($1::text[])",
+			fmt.Sprintf("EXISTS (SELECT 1 FROM media_assets a_cnt WHERE a_cnt.volume_id = v.id AND a_cnt.missing_since IS NULL AND a_cnt.retired_at IS NULL AND (%s))", assetFrag.SQL),
+		},
+		args: args,
+		predicates: []predicateClause{
+			{alias: "s", fragmentFn: (*LabelPredicate).SeriesFragment},
+			{alias: "v", fragmentFn: (*LabelPredicate).VolumeFragment},
+		},
+		groupBy: " GROUP BY sm.series_id",
+	}
+	rows, err := r.guard.query(ctx, pred, spec)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var seriesID string
+		var total, read, inProgress int64
+		if err := rows.Scan(&seriesID, &total, &read, &inProgress); err != nil {
+			return nil, mapPgError(err)
+		}
+		unread := max(total-read-inProgress, 0)
+		out[seriesID] = storage.SeriesBookCounts{
+			Total:      total,
+			Read:       read,
+			Unread:     unread,
+			InProgress: inProgress,
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, mapPgError(err)
+	}
+	return out, nil
 }
 
 // GetAssetByID retrieves a single available media asset if visible under the principal's label predicate.
@@ -1361,13 +1430,86 @@ func escapeILIKE(term string) string {
 	return "%" + replacer.Replace(term) + "%"
 }
 
+func buildSeriesOrderBy(sort []storage.SortField, alias string) string {
+	var parts []string
+	for _, s := range sort {
+		dir := "ASC"
+		if s.Desc {
+			dir = "DESC"
+		}
+		switch s.Field {
+		case "title_sort", "title":
+			parts = append(parts, fmt.Sprintf("%s.title_sort %s", alias, dir))
+		case "created_at":
+			parts = append(parts, fmt.Sprintf("%s.created_at %s", alias, dir))
+		case "updated_at":
+			parts = append(parts, fmt.Sprintf("%s.updated_at %s", alias, dir))
+		case "random":
+			parts = append(parts, fmt.Sprintf("%s.id %s", alias, dir))
+		}
+	}
+	if len(parts) == 0 {
+		return fmt.Sprintf("%s.title_sort ASC, %s.id ASC", alias, alias)
+	}
+	parts = append(parts, fmt.Sprintf("%s.id ASC", alias))
+	return strings.Join(parts, ", ")
+}
+
+func buildVolumeOrderBy(sort []storage.SortField, alias string, withSeries bool) string {
+	var parts []string
+	for _, s := range sort {
+		dir := "ASC"
+		if s.Desc {
+			dir = "DESC"
+		}
+		switch s.Field {
+		case "title":
+			parts = append(parts, fmt.Sprintf("COALESCE(%s.title, '') %s", alias, dir))
+		case "created_at":
+			parts = append(parts, fmt.Sprintf("%s.created_at %s", alias, dir))
+		case "updated_at":
+			parts = append(parts, fmt.Sprintf("%s.updated_at %s", alias, dir))
+		case "number", "number_sort":
+			if withSeries {
+				col := "sm_f.position"
+				if alias == "e" {
+					col = "e.membership_position"
+				}
+				parts = append(parts, fmt.Sprintf("%s %s NULLS LAST, %s.number %s NULLS LAST", col, dir, alias, dir))
+			} else {
+				parts = append(parts, fmt.Sprintf("%s.number %s NULLS LAST", alias, dir))
+			}
+		}
+	}
+	if len(parts) == 0 {
+		if withSeries {
+			col := "sm_f.position"
+			if alias == "e" {
+				col = "e.membership_position"
+			}
+			return fmt.Sprintf("%s ASC NULLS LAST, %s.number ASC NULLS LAST, %s.id ASC", col, alias, alias)
+		}
+		return fmt.Sprintf("%s.created_at ASC, %s.id ASC", alias, alias)
+	}
+	parts = append(parts, fmt.Sprintf("%s.id ASC", alias))
+	return strings.Join(parts, ", ")
+}
+
 func buildSeriesQuerySpec(selectFrom string, filter storage.SeriesReadFilter, orderBy string, withPagination bool) guardedQuerySpec {
 	var whereParts []string
 	var args []any
 
+	if len(filter.IDs) > 0 {
+		args = append(args, filter.IDs)
+		whereParts = append(whereParts, fmt.Sprintf("s.id = ANY($%d::text[])", len(args)))
+	}
 	if filter.LibraryID != "" {
 		args = append(args, filter.LibraryID)
 		whereParts = append(whereParts, fmt.Sprintf("s.library_id = $%d", len(args)))
+	}
+	if len(filter.LibraryIDs) > 0 {
+		args = append(args, filter.LibraryIDs)
+		whereParts = append(whereParts, fmt.Sprintf("s.library_id = ANY($%d::text[])", len(args)))
 	}
 	if search := strings.TrimSpace(filter.Search); search != "" {
 		args = append(args, escapeILIKE(search))
@@ -1392,7 +1534,7 @@ func buildSeriesQuerySpec(selectFrom string, filter storage.SeriesReadFilter, or
 	return spec
 }
 
-func buildVolumeQuerySpec(baseSelect string, filter storage.VolumeReadFilter, orderBy string, withPagination bool) guardedQuerySpec {
+func buildVolumeQuerySpecWithPredicate(pred *LabelPredicate, baseSelect string, filter storage.VolumeReadFilter, orderBy string, withPagination bool) (*guardedQuerySpec, error) {
 	var whereParts []string
 	var args []any
 	predicates := []predicateClause{{alias: "v", fragmentFn: (*LabelPredicate).VolumeFragment}}
@@ -1408,12 +1550,43 @@ func buildVolumeQuerySpec(baseSelect string, filter storage.VolumeReadFilter, or
 		args = append(args, filter.LibraryID)
 		whereParts = append(whereParts, fmt.Sprintf("v.library_id = $%d", len(args)))
 	}
+	if len(filter.LibraryIDs) > 0 {
+		args = append(args, filter.LibraryIDs)
+		whereParts = append(whereParts, fmt.Sprintf("v.library_id = ANY($%d::text[])", len(args)))
+	}
 	if search := strings.TrimSpace(filter.Search); search != "" {
 		args = append(args, escapeILIKE(search))
-		whereParts = append(whereParts, fmt.Sprintf("COALESCE(v.title, '') ILIKE $%d ESCAPE '\\'", len(args)))
+		p := len(args)
+		serFrag, err := pred.SeriesFragment("s_src", len(args)+1)
+		if err != nil {
+			return nil, fmt.Errorf("building series search predicate: %w", err)
+		}
+		args = append(args, serFrag.Args...)
+		whereParts = append(whereParts, fmt.Sprintf(
+			"(COALESCE(v.title, '') ILIKE $%d ESCAPE '\\' OR EXISTS (SELECT 1 FROM series_memberships sm_src JOIN series s_src ON s_src.id = sm_src.series_id WHERE sm_src.volume_id = v.id AND sm_src.is_primary = TRUE AND (%s) AND (s_src.title ILIKE $%d ESCAPE '\\' OR COALESCE(s_src.romaji_title, '') ILIKE $%d ESCAPE '\\' OR COALESCE(s_src.original_title, '') ILIKE $%d ESCAPE '\\')))",
+			p, serFrag.SQL, p, p, p,
+		))
+	}
+	if filter.ExcludeMissing {
+		assetFrag, err := pred.AssetFragment("a_ex", len(args)+1)
+		if err != nil {
+			return nil, fmt.Errorf("building asset visibility predicate: %w", err)
+		}
+		args = append(args, assetFrag.Args...)
+		whereParts = append(whereParts, fmt.Sprintf(
+			"EXISTS (SELECT 1 FROM media_assets a_ex WHERE a_ex.volume_id = v.id AND a_ex.missing_since IS NULL AND a_ex.retired_at IS NULL AND (%s))",
+			assetFrag.SQL,
+		))
+	}
+	if filter.OnlyMissing {
+		// Truly missing volumes have zero available manifestations across all assets,
+		// so volumes whose only files are restricted are never exposed as missing substitutes (KOMGA-ADAPTER §4).
+		whereParts = append(whereParts,
+			"NOT EXISTS (SELECT 1 FROM media_assets a_ms WHERE a_ms.volume_id = v.id AND a_ms.missing_since IS NULL AND a_ms.retired_at IS NULL)",
+		)
 	}
 
-	spec := guardedQuerySpec{
+	spec := &guardedQuerySpec{
 		selectFrom: baseSelect,
 		whereParts: whereParts,
 		args:       args,
@@ -1424,7 +1597,7 @@ func buildVolumeQuerySpec(baseSelect string, filter storage.VolumeReadFilter, or
 		spec.limit = filter.Limit
 		spec.offset = filter.Offset
 	}
-	return spec
+	return spec, nil
 }
 
 func buildProgressQuerySpec(selectFrom, userID string, filter storage.ReadingProgressReadFilter, orderBy string, withPagination bool) guardedQuerySpec {

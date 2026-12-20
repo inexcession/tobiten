@@ -193,10 +193,13 @@ func (s *Service) ListSeries(ctx context.Context, principal *domain.Principal, f
 			return err
 		}
 		page, err := catRepo.ListSeriesPaged(ctx, catalogueReadScope(principal), storage.SeriesReadFilter{
-			LibraryID: strings.TrimSpace(filter.LibraryID),
-			Search:    filter.Search,
-			Limit:     limit,
-			Offset:    offset,
+			IDs:        cleanNonEmptyStrings(filter.IDs),
+			LibraryID:  strings.TrimSpace(filter.LibraryID),
+			LibraryIDs: cleanNonEmptyStrings(filter.LibraryIDs),
+			Search:     filter.Search,
+			Sort:       mapSortFields(filter.Sort),
+			Limit:      limit,
+			Offset:     offset,
 		})
 		if err != nil {
 			return mapServiceError(err)
@@ -248,11 +251,15 @@ func (s *Service) ListVolumes(ctx context.Context, principal *domain.Principal, 
 			return err
 		}
 		page, err := catRepo.ListVolumesPaged(ctx, catalogueReadScope(principal), storage.VolumeReadFilter{
-			LibraryID: strings.TrimSpace(filter.LibraryID),
-			SeriesID:  strings.TrimSpace(filter.SeriesID),
-			Search:    filter.Search,
-			Limit:     limit,
-			Offset:    offset,
+			LibraryID:      strings.TrimSpace(filter.LibraryID),
+			LibraryIDs:     cleanNonEmptyStrings(filter.LibraryIDs),
+			SeriesID:       strings.TrimSpace(filter.SeriesID),
+			Search:         filter.Search,
+			ExcludeMissing: filter.ExcludeMissing,
+			OnlyMissing:    filter.OnlyMissing,
+			Sort:           mapSortFields(filter.Sort),
+			Limit:          limit,
+			Offset:         offset,
 		})
 		if err != nil {
 			return mapServiceError(err)
@@ -285,6 +292,68 @@ func (s *Service) GetVolume(ctx context.Context, principal *domain.Principal, id
 		},
 		app.VolumeFromDomain,
 	)
+}
+
+// CountSeriesVolumes returns authorized, available volume counts and per-user reading state for seriesIDs.
+func (s *Service) CountSeriesVolumes(ctx context.Context, principal *domain.Principal, seriesIDs []string) (map[string]app.SeriesBookCounts, error) {
+	if err := validateReadPrincipal(principal); err != nil {
+		return nil, err
+	}
+	ids := cleanNonEmptyStrings(seriesIDs)
+	out := make(map[string]app.SeriesBookCounts, len(ids))
+	if len(ids) == 0 {
+		return out, nil
+	}
+	err := s.withReadTx(ctx, func(tx storage.ReadTx) error {
+		catRepo, err := requireCatalogueRepo(tx)
+		if err != nil {
+			return err
+		}
+		counts, err := catRepo.CountSeriesVolumes(ctx, catalogueReadScope(principal), ids)
+		if err != nil {
+			return mapServiceError(err)
+		}
+		for id, c := range counts {
+			out[id] = app.SeriesBookCounts{
+				Total:      c.Total,
+				Read:       c.Read,
+				Unread:     c.Unread,
+				InProgress: c.InProgress,
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func cleanNonEmptyStrings(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	var out []string
+	for _, s := range in {
+		if trimmed := strings.TrimSpace(s); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
+func mapSortFields(in []app.SortField) []storage.SortField {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]storage.SortField, len(in))
+	for i, f := range in {
+		out[i] = storage.SortField{
+			Field: strings.TrimSpace(f.Field),
+			Desc:  f.Desc,
+		}
+	}
+	return out
 }
 
 func getCatalogueEntity[DomainT any, DTO any](

@@ -177,6 +177,29 @@ func (s *StubLibraryService) GetVolume(_ context.Context, _ *domain.Principal, i
 	return nil, ErrNotFound
 }
 
+func (s *StubLibraryService) CountSeriesVolumes(_ context.Context, _ *domain.Principal, seriesIDs []string) (map[string]SeriesBookCounts, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	wanted := make(map[string]struct{}, len(seriesIDs))
+	for _, id := range seriesIDs {
+		wanted[id] = struct{}{}
+	}
+	out := make(map[string]SeriesBookCounts, len(wanted))
+	for _, v := range s.Volumes {
+		if v.SeriesID == nil || v.IsMissing {
+			continue
+		}
+		if _, ok := wanted[*v.SeriesID]; !ok {
+			continue
+		}
+		c := out[*v.SeriesID]
+		c.Total++
+		c.Unread++
+		out[*v.SeriesID] = c
+	}
+	return out, nil
+}
+
 func (s *StubLibraryService) ScanLibrary(_ context.Context, _ *domain.Principal, libraryID string) (string, error) {
 	return "job-scan-" + libraryID, nil
 }
