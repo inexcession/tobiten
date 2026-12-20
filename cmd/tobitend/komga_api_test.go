@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -393,6 +394,224 @@ func TestDaemonKomgaBrowseAuthAndVisibility(t *testing.T) {
 	reaped, err := sessRepo.DeleteExpiredSessions(ctx, now)
 	if err != nil || reaped != 1 {
 		t.Fatalf("DeleteExpiredSessions = (%d, %v), want (1, nil)", reaped, err)
+	}
+}
+
+func TestDaemonKomgaSeriesBooksEndpoint(t *testing.T) {
+	db := testdb.NewMigrated(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	cfg, err := config.Load(nil, config.WithoutEnvFile(), config.WithEnviron([]string{
+		"TOBITEN_STORAGE_MODE=postgres",
+		"TOBITEN_DATABASE_URL=" + db.URL,
+		"TOBITEN_BASE_URL=http://localhost:8080/comics",
+		"TOBITEN_LOG_FORMAT=json",
+	}))
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+
+	userRepo := postgres.NewUserRepository(db.Pool)
+	discardLogger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	setup, err := bootstrap.NewSetup(ctx, userRepo, discardLogger, "http://localhost:8080/comics/api/v1/auth/setup")
+	if err != nil {
+		t.Fatalf("bootstrap.NewSetup: %v", err)
+	}
+	defer setup.Close()
+
+	daemonSvcs, err := newDaemonServices(db.Pool, cfg, setup, userRepo)
+	if err != nil {
+		t.Fatalf("newDaemonServices: %v", err)
+	}
+	reg := BuildRegistryWithServices(cfg, daemonSvcs.app)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	srv, err := api.NewServer(api.ServerOptions{
+		Config:   cfg,
+		Logger:   discardLogger,
+		Listener: ln,
+		Registry: reg,
+	})
+	if err != nil {
+		_ = ln.Close()
+		t.Fatalf("api.NewServer: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	client := &http.Client{Timeout: 5 * time.Second}
+
+	reader := createTestUserWithPassword(ctx, t, userRepo, "chapreader", "chap-pass-123", domain.RoleReaderID)
+	now := time.Now().UTC().Truncate(time.Second)
+	mustExec := func(sql string, args ...any) {
+		t.Helper()
+		if _, err := db.Exec(ctx, sql, args...); err != nil {
+			t.Fatalf("seed SQL failed: %v\n%s", err, sql)
+		}
+	}
+
+	mustExec(`INSERT INTO libraries (id, name, mode, resolver_chain, metadata_precedence, default_cover_policy, created_at) VALUES ('lib-c1', 'Manga', 'VIRTUAL', ARRAY['metadata','folder','filename'], 'EMBEDDED_OVER_ONLINE', 'FIRST', $1)`, now)
+	mustExec(`INSERT INTO library_roots (id, library_id, path_bytes, path_display, path_match, state) VALUES ('root-c1', 'lib-c1', convert_to('/comics', 'UTF8'), '/comics', '/comics', 'ONLINE')`)
+	mustExec(`INSERT INTO labels (id, name, scope) VALUES ('lbl-c-all', 'all-ages', 'SERVER'), ('lbl-c-18', 'adult', 'SERVER')`)
+	mustExec(`INSERT INTO user_label_policies (user_id, label_id, effect) VALUES ($1, 'lbl-c-18', 'RESTRICT')`, reader.ID)
+
+	mustExec(`INSERT INTO series (id, library_id, title, title_sort, status, genres, tags, created_at, updated_at) VALUES
+		('ser-c-opm', 'lib-c1', 'One-Punch Man', 'One-Punch Man', 'ONGOING', ARRAY['Action'], ARRAY[]::text[], $1, $1),
+		('ser-c-sec', 'lib-c1', 'Secondary Series', 'Secondary Series', 'ONGOING', ARRAY[]::text[], ARRAY[]::text[], $1, $1),
+		('ser-c-restr', 'lib-c1', 'Restricted Series', 'Restricted Series', 'ONGOING', ARRAY[]::text[], ARRAY[]::text[], $1, $1),
+		('ser-c-big', 'lib-c1', 'Big Series', 'Big Series', 'ONGOING', ARRAY[]::text[], ARRAY[]::text[], $1, $1)`, now)
+	mustExec(`INSERT INTO item_labels (label_id, item_type, item_id) VALUES ('lbl-c-18', 'SERIES', 'ser-c-restr')`)
+
+	// One-Punch Man:
+	// - vol-1: number=1, primary pos=1, single permitted asset
+	// - vol-2: number=2, primary pos=2, multi-variant (older asset restricted, newer asset permitted -> selects permitted!)
+	//   also has secondary membership in ser-c-sec with pos=99 (must NOT affect ser-c-opm numberSort or appear in ser-c-sec Komga list)
+	// - vol-4: number=4, primary pos=3 (deliberately different from volume number to prove numberSort uses primary position while metadata.number keeps "4")
+	// - vol-ra: only asset is restricted (must be hidden in BOTH READY and deleted=true)
+	// - vol-miss: zero assets (excluded in READY/deleted=false, included in deleted=true)
+	mustExec(`INSERT INTO volumes (id, library_id, kind, number, title, page_count, created_at, updated_at) VALUES
+		('vol-c-1', 'lib-c1', 'VOLUME', 1, '', 191, $1, $1),
+		('vol-c-2', 'lib-c1', 'VOLUME', 2, '', 186, $1, $1),
+		('vol-c-4', 'lib-c1', 'VOLUME', 4, '', 199, $1, $1),
+		('vol-c-ra', 'lib-c1', 'VOLUME', 5, 'Restricted Only', 100, $1, $1),
+		('vol-c-miss', 'lib-c1', 'VOLUME', 6, 'Missing Vol', 0, $1, $1)`, now)
+	mustExec(`INSERT INTO series_memberships (series_id, volume_id, is_primary, kind, position, source) VALUES
+		('ser-c-opm', 'vol-c-1', true, 'VOLUME', 1, 'RESOLVER'),
+		('ser-c-opm', 'vol-c-2', true, 'VOLUME', 2, 'RESOLVER'),
+		('ser-c-sec', 'vol-c-2', false, 'VOLUME', 99, 'MANUAL'),
+		('ser-c-opm', 'vol-c-4', true, 'VOLUME', 3, 'MANUAL'),
+		('ser-c-opm', 'vol-c-ra', true, 'VOLUME', 5, 'RESOLVER'),
+		('ser-c-opm', 'vol-c-miss', true, 'VOLUME', 6, 'RESOLVER')`)
+	mustExec(`INSERT INTO media_assets (id, volume_id, library_root_id, rel_path_bytes, rel_path_display, rel_path_match, file_size, file_mtime, format, page_count, created_at, updated_at) VALUES
+		('ast-c-1', 'vol-c-1', 'root-c1', convert_to('One-Punch Man v01.cbz', 'UTF8'), 'One-Punch Man v01.cbz', 'one-punch man v01.cbz', 1111, $1, 'CBZ', 191, $1, $1),
+		('ast-c-2-restr', 'vol-c-2', 'root-c1', convert_to('One-Punch Man v02-alt.cbz', 'UTF8'), 'One-Punch Man v02-alt.cbz', 'one-punch man v02-alt.cbz', 2222, $1, 'CBZ', 190, $2, $2),
+		('ast-c-2-ok', 'vol-c-2', 'root-c1', convert_to('One-Punch Man v02.cbz', 'UTF8'), 'One-Punch Man v02.cbz', 'one-punch man v02.cbz', 2333, $1, 'CBZ', 186, $1, $1),
+		('ast-c-4', 'vol-c-4', 'root-c1', convert_to('One-Punch Man v04.cbz', 'UTF8'), 'One-Punch Man v04.cbz', 'one-punch man v04.cbz', 4444, $1, 'CBZ', 199, $1, $1),
+		('ast-c-ra', 'vol-c-ra', 'root-c1', convert_to('One-Punch Man v05.cbz', 'UTF8'), 'One-Punch Man v05.cbz', 'one-punch man v05.cbz', 5555, $1, 'CBZ', 100, $1, $1)`, now, now.Add(-time.Hour))
+	mustExec(`INSERT INTO item_labels (label_id, item_type, item_id) VALUES
+		('lbl-c-18', 'ASSET', 'ast-c-2-restr'),
+		('lbl-c-18', 'ASSET', 'ast-c-ra')`)
+
+	// Seed 205 books in ser-c-big to exercise the unpaged listing cap (MaxLibraryPageLimit = 200).
+	const bigTotal = app.MaxLibraryPageLimit + 5
+	for i := 1; i <= bigTotal; i++ {
+		vid := fmt.Sprintf("vol-big-%03d", i)
+		aid := fmt.Sprintf("ast-big-%03d", i)
+		rel := fmt.Sprintf("Big v%03d.cbz", i)
+		mustExec(`INSERT INTO volumes (id, library_id, kind, number, title, page_count, created_at, updated_at) VALUES ($1, 'lib-c1', 'VOLUME', $2, '', 10, $3, $3)`, vid, float64(i), now)
+		mustExec(`INSERT INTO series_memberships (series_id, volume_id, is_primary, kind, position, source) VALUES ('ser-c-big', $1, true, 'VOLUME', $2, 'RESOLVER')`, vid, float64(i))
+		mustExec(`INSERT INTO media_assets (id, volume_id, library_root_id, rel_path_bytes, rel_path_display, rel_path_match, file_size, file_mtime, format, page_count, created_at, updated_at) VALUES ($1, $2, 'root-c1', convert_to($3, 'UTF8'), $3, lower($3), 100, $4, 'CBZ', 10, $4, $4)`, aid, vid, rel, now)
+	}
+
+	authHdr := komgaBasicHeader("chapreader", "chap-pass-123")
+	doGet := func(path string) (*http.Response, []byte) {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodGet, ts.URL+path, nil)
+		req.Header.Set("Authorization", authHdr)
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp, body
+	}
+
+	// 1. Series detail count matches chapter-list totalElements for One-Punch Man.
+	serResp, serBody := doGet("/comics/komga/api/v1/series/ser-c-opm")
+	if serResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET series detail = %d, body=%s", serResp.StatusCode, serBody)
+	}
+	var serDTO komga.SeriesDto
+	if err := json.Unmarshal(serBody, &serDTO); err != nil {
+		t.Fatalf("unmarshal series dto: %v", err)
+	}
+	if serDTO.BooksCount != 3 {
+		t.Fatalf("ser-c-opm BooksCount = %d, want 3", serDTO.BooksCount)
+	}
+
+	// 2. Mihon chapter list request: unpaged=true&media_status=READY&deleted=false.
+	booksResp, booksBody := doGet("/comics/komga/api/v1/series/ser-c-opm/books?unpaged=true&media_status=READY&deleted=false")
+	if booksResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET series books = %d, body=%s", booksResp.StatusCode, booksBody)
+	}
+	var booksPage komga.SpringPage[komga.BookDto]
+	if err := json.Unmarshal(booksBody, &booksPage); err != nil {
+		t.Fatalf("unmarshal books page: %v", err)
+	}
+	if booksPage.TotalElements != serDTO.BooksCount || len(booksPage.Content) != 3 || !booksPage.Pageable.Unpaged || !booksPage.Last {
+		t.Fatalf("unexpected chapter list page: %+v", booksPage)
+	}
+	// vol-c-1: num="1" sort=1; vol-c-2: num="2" sort=2 (permitted asset selected: size 2333, pages 186); vol-c-4: num="4" sort=3.
+	if booksPage.Content[0].ID != "vol-c-1" || booksPage.Content[0].Metadata.Number != "1" || booksPage.Content[0].Metadata.NumberSort != 1 {
+		t.Errorf("unexpected book[0]: %+v", booksPage.Content[0])
+	}
+	if booksPage.Content[1].ID != "vol-c-2" || booksPage.Content[1].Metadata.Number != "2" || booksPage.Content[1].Metadata.NumberSort != 2 || booksPage.Content[1].SizeBytes != 2333 || booksPage.Content[1].Media.PagesCount != 186 {
+		t.Errorf("unexpected book[1] (should pick permitted variant and ignore secondary pos=99): %+v", booksPage.Content[1])
+	}
+	if booksPage.Content[2].ID != "vol-c-4" || booksPage.Content[2].Metadata.Number != "4" || booksPage.Content[2].Metadata.NumberSort != 3 {
+		t.Errorf("unexpected book[2] (numberSort from primary pos=3, metadata.number='4'): %+v", booksPage.Content[2])
+	}
+
+	// 3. deleted=true includes ONLY truly missing vol-c-miss (NOT restricted-asset-only vol-c-ra).
+	delResp, delBody := doGet("/comics/komga/api/v1/series/ser-c-opm/books?deleted=true")
+	if delResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET deleted series books = %d, body=%s", delResp.StatusCode, delBody)
+	}
+	var delPage komga.SpringPage[komga.BookDto]
+	if err := json.Unmarshal(delBody, &delPage); err != nil {
+		t.Fatalf("unmarshal deleted page: %v", err)
+	}
+	if delPage.TotalElements != 1 || len(delPage.Content) != 1 || delPage.Content[0].ID != "vol-c-miss" || !delPage.Content[0].Deleted || delPage.Content[0].Media.Status != "UNKNOWN" || delPage.Content[0].Media.PagesCount != 0 {
+		t.Fatalf("unexpected deleted series books: %+v", delPage.Content)
+	}
+
+	// 4. Secondary membership series: Komga returns empty list (consistent with BooksCount=0), while native /api/v1/volumes?series_id=... preserves secondary membership!
+	secResp, secBody := doGet("/comics/komga/api/v1/series/ser-c-sec/books?unpaged=true&media_status=READY&deleted=false")
+	if secResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET secondary series books = %d, body=%s", secResp.StatusCode, secBody)
+	}
+	var secPage komga.SpringPage[komga.BookDto]
+	if err := json.Unmarshal(secBody, &secPage); err != nil {
+		t.Fatalf("unmarshal secondary page: %v", err)
+	}
+	if secPage.TotalElements != 0 || len(secPage.Content) != 0 {
+		t.Fatalf("Komga secondary series books leaked %d items: %+v", secPage.TotalElements, secPage.Content)
+	}
+
+	natResp, natBody := doGet("/comics/api/v1/volumes?series_id=ser-c-sec")
+	if natResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET native volumes?series_id=ser-c-sec = %d, body=%s", natResp.StatusCode, natBody)
+	}
+	var natPage app.VolumePage
+	if err := json.Unmarshal(natBody, &natPage); err != nil {
+		t.Fatalf("unmarshal native volume page: %v", err)
+	}
+	if natPage.TotalCount != 1 || len(natPage.Items) != 1 || natPage.Items[0].ID != "vol-c-2" {
+		t.Fatalf("native series_id filter lost secondary membership: %+v", natPage)
+	}
+
+	// 5. Restricted series returns JSON 404.
+	restrResp, _ := doGet("/comics/komga/api/v1/series/ser-c-restr/books?unpaged=true&media_status=READY&deleted=false")
+	if restrResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("restricted series books = %d, want 404", restrResp.StatusCode)
+	}
+
+	// 6. Listing cap: unpaged=true on 205 books returns 200 items, totalElements=205, last=false.
+	bigResp, bigBody := doGet("/comics/komga/api/v1/series/ser-c-big/books?unpaged=true&media_status=READY&deleted=false")
+	if bigResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET big series books = %d, body=%s", bigResp.StatusCode, bigBody)
+	}
+	var bigPage komga.SpringPage[komga.BookDto]
+	if err := json.Unmarshal(bigBody, &bigPage); err != nil {
+		t.Fatalf("unmarshal big page: %v", err)
+	}
+	if len(bigPage.Content) != app.MaxLibraryPageLimit || bigPage.Size != app.MaxLibraryPageLimit || bigPage.TotalElements != bigTotal || bigPage.Last || !bigPage.Pageable.Unpaged {
+		t.Fatalf("big series cap mismatch: len=%d size=%d total=%d last=%v unpaged=%v", len(bigPage.Content), bigPage.Size, bigPage.TotalElements, bigPage.Last, bigPage.Pageable.Unpaged)
 	}
 }
 

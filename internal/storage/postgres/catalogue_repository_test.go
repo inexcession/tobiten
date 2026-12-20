@@ -787,6 +787,23 @@ func enforceCountSeriesVolumes(t *testing.T, ec *catalogueEnforcementCtx) {
 		if got := readerCounts[sid].Total; got != primaryCount {
 			t.Fatalf("reader CountSeriesVolumes(%s).Total = %d, want primary-only count %d", sid, got, primaryCount)
 		}
+		primaryVols, err := ec.repo.ListVolumesPaged(ec.ctx, storage.CatalogueReadScope{Principal: ec.reader}, storage.VolumeReadFilter{
+			SeriesID:              sid,
+			PrimaryMembershipOnly: true,
+			ExcludeMissing:        true,
+		})
+		if err != nil {
+			t.Fatalf("reader ListVolumesPaged(PrimaryMembershipOnly, %s) err: %v", sid, err)
+		}
+		if primaryVols.TotalCount != readerCounts[sid].Total {
+			t.Fatalf("reader PrimaryMembershipOnly ListVolumesPaged(%s).TotalCount = %d, want CountSeriesVolumes %d", sid, primaryVols.TotalCount, readerCounts[sid].Total)
+		}
+		for _, v := range primaryVols.Items {
+			pm, ok := v.PrimaryMembership()
+			if !ok || pm.SeriesID != sid {
+				t.Fatalf("PrimaryMembershipOnly leaked non-primary volume %s into series %s: %+v", v.ID, sid, v.Memberships)
+			}
+		}
 	}
 }
 

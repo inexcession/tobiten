@@ -1545,6 +1545,9 @@ func buildVolumeQuerySpecWithPredicate(pred *LabelPredicate, baseSelect string, 
 		baseSelect += " JOIN series_memberships sm_f ON sm_f.volume_id = v.id JOIN series s_f ON s_f.id = sm_f.series_id"
 		args = append(args, filter.SeriesID)
 		whereParts = append(whereParts, fmt.Sprintf("sm_f.series_id = $%d", len(args)))
+		if filter.PrimaryMembershipOnly {
+			whereParts = append(whereParts, "sm_f.is_primary = TRUE")
+		}
 		// Guard the series membership join so hidden series cannot be enumerated via cross-series volumes.
 		predicates = append(predicates, predicateClause{alias: "s_f", fragmentFn: (*LabelPredicate).SeriesFragment})
 	}

@@ -252,6 +252,63 @@ func parseDeletedParam(vals url.Values) *bool {
 	return nil
 }
 
+type bookAvailabilityFilter struct {
+	excludeMissing        bool
+	onlyMissing           bool
+	excludeRestrictedOnly bool
+}
+
+func parseMediaStatusFilter(vals url.Values) (present, wantsReady, wantsUnknown bool) {
+	for _, raw := range vals["media_status"] {
+		for _, part := range strings.Split(raw, ",") {
+			st := strings.ToUpper(strings.TrimSpace(part))
+			if st == "" {
+				continue
+			}
+			present = true
+			switch st {
+			case "READY":
+				wantsReady = true
+			case "UNKNOWN":
+				wantsUnknown = true
+			}
+		}
+	}
+	return present, wantsReady, wantsUnknown
+}
+
+// resolveBookAvailability translates Komga media_status and deleted query parameters
+// into repository availability flags consistent with KOMGA-ADAPTER §4.
+// It returns empty=true when the requested filter combination cannot match any M1 book.
+func resolveBookAvailability(vals url.Values, deleted *bool) (bookAvailabilityFilter, bool) {
+	hasMediaStatus, wantsReady, wantsUnknown := parseMediaStatusFilter(vals)
+	if hasMediaStatus && !wantsReady && !wantsUnknown {
+		return bookAvailabilityFilter{}, true
+	}
+	if deleted != nil && *deleted {
+		if hasMediaStatus && !wantsUnknown {
+			return bookAvailabilityFilter{}, true
+		}
+		return bookAvailabilityFilter{onlyMissing: true}, false
+	}
+	if deleted != nil && !*deleted {
+		if hasMediaStatus && !wantsReady {
+			return bookAvailabilityFilter{}, true
+		}
+		return bookAvailabilityFilter{excludeMissing: true}, false
+	}
+	if hasMediaStatus {
+		if wantsReady && wantsUnknown {
+			return bookAvailabilityFilter{excludeRestrictedOnly: true}, false
+		}
+		if wantsUnknown {
+			return bookAvailabilityFilter{onlyMissing: true}, false
+		}
+		return bookAvailabilityFilter{excludeMissing: true}, false
+	}
+	return bookAvailabilityFilter{excludeMissing: true}, false
+}
+
 func parseSeriesSort(vals url.Values) ([]app.SortField, bool) {
 	var fields []app.SortField
 	for _, raw := range vals["sort"] {

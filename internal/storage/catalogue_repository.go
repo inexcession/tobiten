@@ -38,6 +38,7 @@ type VolumeReadFilter struct {
 	LibraryID                string
 	LibraryIDs               []string
 	SeriesID                 string
+	PrimaryMembershipOnly    bool
 	Search                   string
 	IncludeSeriesTitleSearch bool
 	ExcludeMissing           bool

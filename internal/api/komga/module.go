@@ -79,10 +79,11 @@ func (m *Module) buildRouter() http.Handler {
 	mux.HandleFunc("GET /komga/api/v1/publishers", m.handleEmptyList)
 	mux.HandleFunc("GET /komga/api/v1/authors", m.handleEmptyList)
 
-	// Series browse, search, detail, and cover thumbnail.
+	// Series browse, search, detail, books listing, and cover thumbnail.
 	mux.HandleFunc("POST /komga/api/v1/series/list", m.handlePostSeriesList)
 	mux.HandleFunc("GET /komga/api/v1/series", m.handleGetSeriesList)
 	mux.HandleFunc("GET /komga/api/v1/series/{id}", m.handleGetSeries)
+	mux.HandleFunc("GET /komga/api/v1/series/{id}/books", m.handleGetSeriesBooks)
 	mux.HandleFunc("GET /komga/api/v1/series/{id}/thumbnail", m.handleGetSeriesThumbnail)
 
 	// Books browse, search, detail, and cover thumbnail.
@@ -362,6 +363,66 @@ func (m *Module) handleGetSeries(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, r, http.StatusOK, seriesToDTO(*ser, counts[ser.ID]))
+}
+
+func (m *Module) handleGetSeriesBooks(w http.ResponseWriter, r *http.Request) {
+	p, svc, ok := m.prepareRead(w, r)
+	if !ok {
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeJSON(w, r, http.StatusNotFound, map[string]string{"error": "not found"})
+		return
+	}
+	ser, err := svc.GetSeries(r.Context(), p, id)
+	if err != nil {
+		middleware.WriteAppError(w, r, err)
+		return
+	}
+
+	vals := parseRawQuery(r)
+	pg := parseKomgaPaging(vals)
+	sortFields, sorted := parseBookSort(vals)
+	deleted := parseDeletedParam(vals)
+	avail, empty := resolveBookAvailability(vals, deleted)
+	if empty {
+		writeJSON(w, r, http.StatusOK, emptySpringPage[BookDto](pg.page, pg.size, pg.unpaged))
+		return
+	}
+
+	reqLimit := pg.size
+	reqOffset := pg.page * pg.size
+	if pg.zero {
+		reqLimit = 1
+		reqOffset = 0
+	}
+
+	page, err := svc.ListVolumes(r.Context(), p, app.VolumeFilter{
+		SeriesID:              ser.ID,
+		PrimaryMembershipOnly: true,
+		ExcludeMissing:        avail.excludeMissing,
+		OnlyMissing:           avail.onlyMissing,
+		ExcludeRestrictedOnly: avail.excludeRestrictedOnly,
+		Sort:                  sortFields,
+		Limit:                 reqLimit,
+		Offset:                reqOffset,
+	})
+	if err != nil {
+		middleware.WriteAppError(w, r, err)
+		return
+	}
+
+	if pg.zero {
+		writeJSON(w, r, http.StatusOK, newSpringPage([]BookDto{}, page.TotalCount, 0, 0, false, sorted))
+		return
+	}
+
+	content := make([]BookDto, 0, len(page.Items))
+	for _, v := range page.Items {
+		content = append(content, bookToDTO(v, ser.Title))
+	}
+	writeJSON(w, r, http.StatusOK, newSpringPage(content, page.TotalCount, pg.page, pg.size, pg.unpaged, sorted))
 }
 
 func (m *Module) handlePostBooksList(w http.ResponseWriter, r *http.Request) {

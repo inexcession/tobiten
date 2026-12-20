@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -87,6 +88,21 @@ func (f *fakeLibraryService) ListVolumes(_ context.Context, _ *domain.Principal,
 	for _, v := range f.volumes {
 		if len(filter.IDs) > 0 && !contains(filter.IDs, v.ID) {
 			continue
+		}
+		if filter.SeriesID != "" {
+			matched := false
+			for _, m := range v.SeriesMemberships {
+				if m.SeriesID == filter.SeriesID && (!filter.PrimaryMembershipOnly || m.IsPrimary) {
+					matched = true
+					break
+				}
+			}
+			if !matched && len(v.SeriesMemberships) == 0 && v.SeriesID != nil && *v.SeriesID == filter.SeriesID {
+				matched = true
+			}
+			if !matched {
+				continue
+			}
 		}
 		if filter.ExcludeMissing && v.IsMissing {
 			continue
@@ -354,6 +370,7 @@ func TestKomgaAuth_UnauthenticatedReturns401WithBasicChallenge(t *testing.T) {
 	}{
 		{http.MethodGet, "/komga/api/v1/libraries"},
 		{http.MethodPost, "/komga/api/v1/series/list"},
+		{http.MethodGet, "/komga/api/v1/series/ser-1/books"},
 		{http.MethodPost, "/komga/api/v1/books/list"},
 		{http.MethodGet, "/komga/api/v1/series/ser-1/thumbnail"},
 		{http.MethodGet, "/komga/api/v1/books/vol-1/thumbnail"},
@@ -580,5 +597,235 @@ func TestKomgaThumbnailsAndDisabledModule(t *testing.T) {
 	srvOff.Handler().ServeHTTP(recOff, reqOff)
 	if recOff.Code != http.StatusNotFound {
 		t.Errorf("disabled komga module status = %d, want 404", recOff.Code)
+	}
+}
+
+func TestKomgaSeriesBooks_ContractFilteringAndCap(t *testing.T) {
+	lib, cur, ks := seedFixture()
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	ser1 := "ser-1"
+	pos1, pos2, pos4 := 1.0, 2.0, 4.0
+	num1, num2, num4 := 1.0, 2.0, 4.0
+	lib.volumes = []app.Volume{
+		{
+			ID:                    "vol-1",
+			LibraryID:             "lib-1",
+			SeriesID:              &ser1,
+			SeriesMemberships:     []app.SeriesMembership{{SeriesID: "ser-1", IsPrimary: true, Kind: "SERIES", Position: &pos1}},
+			Number:                &num1,
+			NumberSort:            1,
+			PageCount:             191,
+			AssetCount:            1,
+			SelectedAssetFileSize: 1000,
+			SelectedAssetFormat:   "CBZ",
+			SelectedAssetName:     "One-Punch Man v01.cbz",
+			CreatedAt:             now,
+			UpdatedAt:             now,
+		},
+		{
+			ID:        "vol-2",
+			LibraryID: "lib-1",
+			SeriesID:  &ser1,
+			SeriesMemberships: []app.SeriesMembership{
+				{SeriesID: "ser-1", IsPrimary: true, Kind: "SERIES", Position: &pos2},
+				{SeriesID: "ser-2", IsPrimary: false, Kind: "SUB_SERIES", Position: &pos4},
+			},
+			Number:                &num2,
+			NumberSort:            2,
+			PageCount:             186,
+			AssetCount:            1,
+			SelectedAssetFileSize: 2000,
+			SelectedAssetFormat:   "CBZ",
+			SelectedAssetName:     "One-Punch Man v02.cbz",
+			CreatedAt:             now,
+			UpdatedAt:             now,
+		},
+		{
+			ID:                    "vol-4",
+			LibraryID:             "lib-1",
+			SeriesID:              &ser1,
+			SeriesMemberships:     []app.SeriesMembership{{SeriesID: "ser-1", IsPrimary: true, Kind: "SERIES", Position: &pos4}},
+			Number:                &num4,
+			NumberSort:            4,
+			PageCount:             199,
+			AssetCount:            1,
+			SelectedAssetFileSize: 4000,
+			SelectedAssetFormat:   "CBZ",
+			SelectedAssetName:     "One-Punch Man v04.cbz",
+			CreatedAt:             now,
+			UpdatedAt:             now,
+		},
+		{
+			ID:                "vol-missing",
+			LibraryID:         "lib-1",
+			SeriesID:          &ser1,
+			SeriesMemberships: []app.SeriesMembership{{SeriesID: "ser-1", IsPrimary: true, Kind: "SERIES", Position: &pos4}},
+			NumberSort:        99,
+			Title:             "Missing Vol",
+			IsMissing:         true,
+			CreatedAt:         now,
+			UpdatedAt:         now,
+		},
+	}
+
+	srv := newTestServer(t, "http://localhost:8080", lib, cur, ks)
+	h := srv.Handler()
+
+	// Mihon chapter-list request shape: unpaged=true&media_status=READY&deleted=false.
+	req := httptest.NewRequest(http.MethodGet, "/komga/api/v1/series/ser-1/books?unpaged=true&media_status=READY&deleted=false", nil)
+	req.Header.Set("Authorization", basicHeader())
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET series books = %d, body=%s", rec.Code, rec.Body.String())
+	}
+	if !lib.lastVolumeFilter.PrimaryMembershipOnly || !lib.lastVolumeFilter.ExcludeMissing || lib.lastVolumeFilter.SeriesID != "ser-1" {
+		t.Fatalf("unexpected volume filter passed to service: %+v", lib.lastVolumeFilter)
+	}
+
+	var page komga.SpringPage[komga.BookDto]
+	if err := json.Unmarshal(rec.Body.Bytes(), &page); err != nil {
+		t.Fatalf("unmarshal series books: %v", err)
+	}
+	if !page.Pageable.Unpaged || page.Pageable.Paged || !page.First || !page.Last || page.TotalElements != 3 || page.NumberOfElements != 3 || page.Size != 3 || page.TotalPages != 1 {
+		t.Fatalf("unexpected unpaged envelope: %+v", page)
+	}
+	wantNums := []string{"1", "2", "4"}
+	for i, want := range wantNums {
+		b := page.Content[i]
+		if b.SeriesID != "ser-1" || b.SeriesTitle != "One-Punch Man" || b.Metadata.Number != want || b.Deleted || b.Media.Status != "READY" || b.Oneshot {
+			t.Errorf("book[%d] mismatch: %+v", i, b)
+		}
+	}
+
+	// Verify required fields and explicit null readProgress.
+	var raw map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &raw); err != nil {
+		t.Fatalf("unmarshal raw: %v", err)
+	}
+	firstBook := raw["content"].([]any)[0].(map[string]any)
+	for _, key := range []string{"id", "seriesId", "seriesTitle", "number", "sizeBytes", "media", "metadata", "readProgress", "deleted", "oneshot"} {
+		if _, ok := firstBook[key]; !ok {
+			t.Errorf("BookDto missing required field %q", key)
+		}
+	}
+	if firstBook["readProgress"] != nil {
+		t.Errorf("expected explicit null readProgress, got %v", firstBook["readProgress"])
+	}
+
+	// Secondary membership series returns empty page.
+	reqSec := httptest.NewRequest(http.MethodGet, "/komga/api/v1/series/ser-2/books?unpaged=true&media_status=READY&deleted=false", nil)
+	reqSec.Header.Set("Authorization", basicHeader())
+	recSec := httptest.NewRecorder()
+	h.ServeHTTP(recSec, reqSec)
+	var secPage komga.SpringPage[komga.BookDto]
+	if err := json.Unmarshal(recSec.Body.Bytes(), &secPage); err != nil {
+		t.Fatalf("unmarshal secondary series books: %v", err)
+	}
+	if recSec.Code != http.StatusOK || !secPage.Empty || secPage.TotalElements != 0 || !secPage.Last {
+		t.Fatalf("expected empty page for secondary-only series, got code=%d page=%+v", recSec.Code, secPage)
+	}
+
+	// Missing series returns JSON 404.
+	req404 := httptest.NewRequest(http.MethodGet, "/komga/api/v1/series/does-not-exist/books", nil)
+	req404.Header.Set("Authorization", basicHeader())
+	rec404 := httptest.NewRecorder()
+	h.ServeHTTP(rec404, req404)
+	if rec404.Code != http.StatusNotFound || !strings.Contains(rec404.Header().Get("Content-Type"), "application/json") {
+		t.Fatalf("missing series books = (%d, %q), want (404, application/json)", rec404.Code, rec404.Header().Get("Content-Type"))
+	}
+
+	// Filter combinations for media_status and deleted.
+	cases := []struct {
+		query         string
+		wantTotal     int64
+		wantOnlyMiss  bool
+		wantExclMiss  bool
+		wantExclRestr bool
+		skipFilterChk bool
+	}{
+		{"deleted=true", 1, true, false, false, false},
+		{"media_status=UNKNOWN", 1, true, false, false, false},
+		{"media_status=UNKNOWN&deleted=true", 1, true, false, false, false},
+		{"media_status=READY&deleted=true", 0, false, false, false, true},
+		{"media_status=UNKNOWN&deleted=false", 0, false, false, false, true},
+		{"media_status=ERROR", 0, false, false, false, true},
+		{"media_status=READY,UNKNOWN", 4, false, false, true, false},
+		{"media_status=READY", 3, false, true, false, false},
+		{"", 3, false, true, false, false},
+	}
+	for _, tc := range cases {
+		lib.lastVolumeFilter = app.VolumeFilter{}
+		target := "/komga/api/v1/series/ser-1/books"
+		if tc.query != "" {
+			target += "?" + tc.query
+		}
+		r := httptest.NewRequest(http.MethodGet, target, nil)
+		r.Header.Set("Authorization", basicHeader())
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != http.StatusOK {
+			t.Errorf("GET %s = %d", target, w.Code)
+			continue
+		}
+		var pg komga.SpringPage[komga.BookDto]
+		if err := json.Unmarshal(w.Body.Bytes(), &pg); err != nil {
+			t.Errorf("unmarshal %s: %v", target, err)
+			continue
+		}
+		if pg.TotalElements != tc.wantTotal {
+			t.Errorf("GET %s totalElements=%d, want %d", target, pg.TotalElements, tc.wantTotal)
+		}
+		if !tc.skipFilterChk {
+			f := lib.lastVolumeFilter
+			if f.OnlyMissing != tc.wantOnlyMiss || f.ExcludeMissing != tc.wantExclMiss || f.ExcludeRestrictedOnly != tc.wantExclRestr {
+				t.Errorf("GET %s filter=%+v, want onlyMiss=%v exclMiss=%v exclRestr=%v", target, f, tc.wantOnlyMiss, tc.wantExclMiss, tc.wantExclRestr)
+			}
+		}
+	}
+
+	// size=0 count query.
+	reqZero := httptest.NewRequest(http.MethodGet, "/komga/api/v1/series/ser-1/books?size=0&media_status=READY&deleted=false", nil)
+	reqZero.Header.Set("Authorization", basicHeader())
+	recZero := httptest.NewRecorder()
+	h.ServeHTTP(recZero, reqZero)
+	var zeroPage komga.SpringPage[komga.BookDto]
+	if err := json.Unmarshal(recZero.Body.Bytes(), &zeroPage); err != nil {
+		t.Fatalf("unmarshal zero page: %v", err)
+	}
+	if zeroPage.TotalElements != 3 || len(zeroPage.Content) != 0 || zeroPage.Size != 0 || !zeroPage.Last {
+		t.Errorf("unexpected size=0 page: %+v", zeroPage)
+	}
+
+	// Listing cap: > MaxLibraryPageLimit with unpaged=true is bounded and sets last=false.
+	const totalCapTest = app.MaxLibraryPageLimit + 5
+	capped := make([]app.Volume, totalCapTest)
+	for i := range capped {
+		pos := float64(i + 1)
+		capped[i] = app.Volume{
+			ID:                fmt.Sprintf("vol-%03d", i+1),
+			LibraryID:         "lib-1",
+			SeriesID:          &ser1,
+			SeriesMemberships: []app.SeriesMembership{{SeriesID: "ser-1", IsPrimary: true, Kind: "SERIES", Position: &pos}},
+			Number:            &pos,
+			NumberSort:        pos,
+			PageCount:         10,
+			AssetCount:        1,
+			CreatedAt:         now,
+			UpdatedAt:         now,
+		}
+	}
+	lib.volumes = capped
+	reqCap := httptest.NewRequest(http.MethodGet, "/komga/api/v1/series/ser-1/books?unpaged=true&media_status=READY&deleted=false", nil)
+	reqCap.Header.Set("Authorization", basicHeader())
+	recCap := httptest.NewRecorder()
+	h.ServeHTTP(recCap, reqCap)
+	var capPage komga.SpringPage[komga.BookDto]
+	if err := json.Unmarshal(recCap.Body.Bytes(), &capPage); err != nil {
+		t.Fatalf("unmarshal cap page: %v", err)
+	}
+	if len(capPage.Content) != app.MaxLibraryPageLimit || capPage.Size != app.MaxLibraryPageLimit || capPage.NumberOfElements != app.MaxLibraryPageLimit || capPage.TotalElements != totalCapTest || !capPage.First || capPage.Last || !capPage.Pageable.Unpaged {
+		t.Fatalf("unexpected capped unpaged envelope: len=%d size=%d noe=%d total=%d first=%v last=%v unpaged=%v",
+			len(capPage.Content), capPage.Size, capPage.NumberOfElements, capPage.TotalElements, capPage.First, capPage.Last, capPage.Pageable.Unpaged)
 	}
 }
