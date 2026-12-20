@@ -11,6 +11,7 @@ import (
 
 	"github.com/inexcession/tobiten/internal/app"
 	"github.com/inexcession/tobiten/internal/domain"
+	"github.com/inexcession/tobiten/internal/module"
 	"github.com/inexcession/tobiten/internal/storage"
 )
 
@@ -106,6 +107,16 @@ func (m *memSessionRepo) DeleteSession(_ context.Context, _ string) error { retu
 func (m *memSessionRepo) DeleteSessionsByCredentialID(_ context.Context, _ string) error {
 	return nil
 }
+func (m *memSessionRepo) DeleteExpiredSessions(_ context.Context, expiresBefore time.Time) (int64, error) {
+	var removed int64
+	for h, s := range m.byHash {
+		if !s.ExpiresAt.After(expiresBefore) {
+			delete(m.byHash, h)
+			removed++
+		}
+	}
+	return removed, nil
+}
 
 func TestBasicAuthWithPATAndKomgaSessionScoping(t *testing.T) {
 	ctx := context.Background()
@@ -185,29 +196,53 @@ func TestBasicAuthWithPATAndKomgaSessionScoping(t *testing.T) {
 
 	cookieAuth := ks.CookieAuthenticator()
 
-	// Rejected (passed through) on native API route.
-	nativeReq := httptest.NewRequest(http.MethodGet, "/api/v1/libraries", nil)
+	// Rejected (passed through) when resolved module is native "openapi" even if path starts with /komga.
+	nativeReq := httptest.NewRequest(http.MethodGet, "/komga/api/v1/libraries", nil)
+	nativeReq = nativeReq.WithContext(module.WithResolvedModule(nativeReq.Context(), "openapi"))
 	nativeReq.AddCookie(&http.Cookie{Name: app.KomgaSessionCookieName, Value: minted.Token})
 	if res, err := cookieAuth.Authenticate(nativeReq); err != nil || res.Handled {
-		t.Fatalf("expected cookie pass on /api/v1, got handled=%v err=%v", res.Handled, err)
+		t.Fatalf("expected cookie pass on resolved openapi module, got handled=%v err=%v", res.Handled, err)
 	}
 
-	// Accepted on /komga and preserves PAT scope cap.
+	// Fails closed when no resolved module is present in context.
+	unresolvedReq := httptest.NewRequest(http.MethodGet, "/komga/api/v1/libraries", nil)
+	unresolvedReq.AddCookie(&http.Cookie{Name: app.KomgaSessionCookieName, Value: minted.Token})
+	if res, err := cookieAuth.Authenticate(unresolvedReq); err != nil || res.Handled {
+		t.Fatalf("expected cookie pass when resolved module is absent, got handled=%v err=%v", res.Handled, err)
+	}
+
+	// Accepted when resolved module is "komga" and preserves PAT scope cap.
 	komgaReq := httptest.NewRequest(http.MethodGet, "/komga/api/v1/libraries", nil)
+	komgaReq = komgaReq.WithContext(module.WithResolvedModule(komgaReq.Context(), "komga"))
 	komgaReq.AddCookie(&http.Cookie{Name: app.KomgaSessionCookieName, Value: minted.Token})
 	res, err := cookieAuth.Authenticate(komgaReq)
 	if err != nil || !res.Handled || res.Principal == nil {
-		t.Fatalf("expected cookie auth on /komga, got handled=%v err=%v", res.Handled, err)
+		t.Fatalf("expected cookie auth on resolved komga module, got handled=%v err=%v", res.Handled, err)
 	}
 	if res.RequiresCSRF || res.Principal.HasPermission(domain.PermissionProgressWrite) {
 		t.Fatalf("unexpected komga session flags/perms: csrf=%v perms=%v", res.RequiresCSRF, res.Principal.Permissions)
 	}
 
-	// Decoded /a/b/komga does not match encoded /a%2Fb subpath.
-	decodedReq := httptest.NewRequest(http.MethodGet, "/a/b/komga/api/v1/libraries", nil)
-	decodedReq.AddCookie(&http.Cookie{Name: app.KomgaSessionCookieName, Value: minted.Token})
-	if res, err := cookieAuth.Authenticate(decodedReq); err != nil || res.Handled {
-		t.Fatalf("expected cookie pass on decoded %%2F subpath, got handled=%v err=%v", res.Handled, err)
+	// EnsureKomgaSession reuses matching existing cookie and cached session without creating extra rows.
+	if len(sessRepo.byHash) != 1 {
+		t.Fatalf("expected 1 session row, got %d", len(sessRepo.byHash))
+	}
+	reused, err := ks.EnsureKomgaSession(ctx, p, minted.Token)
+	if err != nil || reused.Token != minted.Token || len(sessRepo.byHash) != 1 {
+		t.Fatalf("EnsureKomgaSession(existing) = (%+v, %v), rows=%d", reused, err, len(sessRepo.byHash))
+	}
+	reusedCached, err := ks.EnsureKomgaSession(ctx, p, "")
+	if err != nil || reusedCached.Token != minted.Token || len(sessRepo.byHash) != 1 {
+		t.Fatalf("EnsureKomgaSession(cached) = (%+v, %v), rows=%d", reusedCached, err, len(sessRepo.byHash))
+	}
+
+	// X-Auth-Token is also rejected when resolved module is not "komga".
+	tokAuth := ks.TokenAuthenticator()
+	tokNativeReq := httptest.NewRequest(http.MethodGet, "/komga/api/v1/libraries", nil)
+	tokNativeReq = tokNativeReq.WithContext(module.WithResolvedModule(tokNativeReq.Context(), "openapi"))
+	tokNativeReq.Header.Set("X-Auth-Token", minted.Token)
+	if res, err := tokAuth.Authenticate(tokNativeReq); err != nil || res.Handled {
+		t.Fatalf("expected X-Auth-Token pass on resolved openapi module, got handled=%v err=%v", res.Handled, err)
 	}
 
 	// Revoking the originating PAT immediately invalidates the Komga session.
@@ -219,12 +254,92 @@ func TestBasicAuthWithPATAndKomgaSessionScoping(t *testing.T) {
 		t.Fatalf("revoked PAT cookie = %v, want ErrInvalidCredentials", err)
 	}
 
-	// Basic header format sanity check for test helper coverage.
-	tokAuth := ks.TokenAuthenticator()
 	tokReq := httptest.NewRequest(http.MethodGet, "/komga/api/v1/libraries", nil)
+	tokReq = tokReq.WithContext(module.WithResolvedModule(tokReq.Context(), "komga"))
 	tokReq.Header.Set("X-Auth-Token", minted.Token)
 	if _, err := tokAuth.Authenticate(tokReq); !errors.Is(err, ErrInvalidCredentials) {
 		t.Fatalf("revoked PAT X-Auth-Token = %v, want ErrInvalidCredentials", err)
 	}
 	_ = base64.StdEncoding.EncodeToString([]byte("alice:" + patToken))
+}
+
+func TestPasswordWithPATPrefixPreservesNativeAndBasicAuth(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	scheme := HashSchemeArgon2id
+	pwHash := "fake-tbt-pass-hash"
+	patHash := "fake-pat-hash"
+	patWithPrefix := PATPrefix + "nonexistent_secretpart"
+	realPAT, err := FormatPAT("patreal", "realsecret123")
+	if err != nil {
+		t.Fatalf("FormatPAT: %v", err)
+	}
+
+	var readerRole domain.Role
+	for _, r := range domain.BuiltInRoles() {
+		if r.Name == "Reader" {
+			readerRole = r
+			break
+		}
+	}
+	store := &memKomgaCredStore{
+		users: map[string]domain.User{
+			"u1": {ID: "u1", Username: "alice"},
+		},
+		creds: map[string]domain.Credential{
+			"pw1":     {ID: "pw1", UserID: "u1", Kind: domain.CredentialKindPassword, SecretHash: &pwHash, HashScheme: &scheme},
+			"patreal": {ID: "patreal", UserID: "u1", Kind: domain.CredentialKindPAT, Scopes: []domain.PATScope{domain.ScopeRead}, SecretHash: &patHash, HashScheme: &scheme},
+		},
+		roles: map[string][]domain.Role{
+			"u1": {readerRole},
+		},
+	}
+	verify := func(secret, hash string) (bool, error) {
+		if hash == pwHash {
+			return secret == patWithPrefix || secret == realPAT, nil
+		}
+		if hash == patHash {
+			return secret == "realsecret123", nil
+		}
+		return false, nil
+	}
+	patAuth, err := NewPATAuthenticator(store, PATOptions{DisableThrottle: true, DisableCache: true, Now: func() time.Time { return now }, VerifyFunc: verify})
+	if err != nil {
+		t.Fatalf("NewPATAuthenticator: %v", err)
+	}
+	basicAuth, err := NewBasicAuthenticator(store, BasicOptions{DisableThrottle: true, DisableCache: true, PAT: patAuth, Now: func() time.Time { return now }, VerifyFunc: verify})
+	if err != nil {
+		t.Fatalf("NewBasicAuthenticator: %v", err)
+	}
+	sessRepo := &memSessionRepo{byHash: map[string]*domain.Session{}}
+	sessSvc, err := NewSessionService(basicAuth, store, sessRepo, SessionOptions{Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatalf("NewSessionService: %v", err)
+	}
+
+	// HTTP Basic still accepts a real password starting with PATPrefix.
+	p, err := basicAuth.AuthenticateBasic(ctx, "alice", patWithPrefix, "127.0.0.1")
+	if err != nil || p.CredentialKind != domain.CredentialKindPassword {
+		t.Fatalf("Basic password with PAT prefix = (%+v, %v), want PASSWORD principal", p, err)
+	}
+
+	// HTTP Basic with a real revoked PAT does NOT fall back to password verification.
+	revoked := now
+	rc := store.creds["patreal"]
+	rc.RevokedAt = &revoked
+	store.creds["patreal"] = rc
+	if _, err := basicAuth.AuthenticateBasic(ctx, "alice", realPAT, "127.0.0.1"); !errors.Is(err, ErrInvalidCredentials) {
+		t.Fatalf("Basic with revoked real PAT = %v, want ErrInvalidCredentials", err)
+	}
+
+	// Native SessionService.Login stays pure password auth even if password starts with PATPrefix.
+	loginRes, err := sessSvc.Login(ctx, app.LoginRequest{Username: "alice", Password: patWithPrefix, RemoteAddr: "127.0.0.1:1234"})
+	if err != nil || loginRes == nil || loginRes.Principal.CredentialKind != domain.CredentialKindPassword {
+		t.Fatalf("SessionService.Login with PAT-prefixed password = (%+v, %v), want PASSWORD principal", loginRes, err)
+	}
+	// Native login does not route through PAT verification even for a PAT-ID-shaped password.
+	loginRes2, err := sessSvc.Login(ctx, app.LoginRequest{Username: "alice", Password: realPAT, RemoteAddr: "127.0.0.1:1234"})
+	if err != nil || loginRes2 == nil || loginRes2.Principal.CredentialKind != domain.CredentialKindPassword {
+		t.Fatalf("SessionService.Login with PAT-shaped password = (%+v, %v), want PASSWORD principal", loginRes2, err)
+	}
 }

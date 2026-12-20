@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/inexcession/tobiten/internal/app"
@@ -17,7 +18,23 @@ import (
 const (
 	// DefaultKomgaRememberMeTTL is the default lifetime for komga-remember-me sessions.
 	DefaultKomgaRememberMeTTL = 30 * 24 * time.Hour
+
+	komgaSessionReuseMargin = 5 * time.Minute
+	maxCachedKomgaSessions  = 256
 )
+
+type komgaSessionCacheKey struct {
+	userID               string
+	credentialID         string
+	credentialHashDigest string
+}
+
+type cachedKomgaSession struct {
+	sessionID string
+	token     string
+	expiresAt time.Time
+	cachedAt  time.Time
+}
 
 // KomgaSessionOptions configures lifetimes, path scoping, and clock behavior for Komga sessions.
 type KomgaSessionOptions struct {
@@ -39,10 +56,11 @@ type KomgaSessionService struct {
 	ttl              time.Duration
 	rememberMeTTL    time.Duration
 	lastUsedInterval time.Duration
-	subPath          string
-	subPathDecoded   string
 	pat              *PATAuthenticator
 	now              func() time.Time
+
+	cacheMu sync.Mutex
+	cache   map[komgaSessionCacheKey]cachedKomgaSession
 }
 
 var _ app.KomgaSessionService = (*KomgaSessionService)(nil)
@@ -81,10 +99,9 @@ func NewKomgaSessionService(
 		ttl:              ttl,
 		rememberMeTTL:    rememberTTL,
 		lastUsedInterval: lastUsed,
-		subPath:          opts.SubPath,
-		subPathDecoded:   opts.SubPathDecoded,
 		pat:              opts.PAT,
 		now:              nowFn,
+		cache:            make(map[komgaSessionCacheKey]cachedKomgaSession),
 	}, nil
 }
 
@@ -160,10 +177,142 @@ func (s *KomgaSessionService) CreateKomgaSession(ctx context.Context, principal 
 		return nil, fmt.Errorf("persisting komga session: %w", err)
 	}
 
+	if !rememberMe {
+		s.putCachedSession(komgaSessionCacheKey{
+			userID:               principal.User.ID,
+			credentialID:         cred.ID,
+			credentialHashDigest: principal.CredentialHashDigest,
+		}, cachedKomgaSession{
+			sessionID: sessionID,
+			token:     token,
+			expiresAt: expiresAt,
+			cachedAt:  now,
+		})
+	}
+
 	return &app.KomgaSessionResult{
 		Token:     token,
 		ExpiresAt: expiresAt,
 	}, nil
+}
+
+// EnsureKomgaSession returns an active non-remember-me Komga session for the freshly verified
+// principal, reusing existingToken (when it belongs to the exact same user, credential, and
+// secret digest) or a bounded in-memory cached session (verified live against the session store)
+// so routine Basic-authenticated requests do not create unbounded session rows.
+func (s *KomgaSessionService) EnsureKomgaSession(ctx context.Context, principal *domain.Principal, existingToken string) (*app.KomgaSessionResult, error) {
+	if s == nil {
+		return nil, errors.New("komga session service is nil")
+	}
+	if principal == nil ||
+		strings.TrimSpace(principal.User.ID) == "" ||
+		strings.TrimSpace(principal.CredentialID) == "" ||
+		strings.TrimSpace(principal.CredentialHashDigest) == "" {
+		return nil, fmt.Errorf("%w: %w", app.ErrUnauthorized, ErrInvalidCredentials)
+	}
+
+	now := s.now().UTC()
+	key := komgaSessionCacheKey{
+		userID:               principal.User.ID,
+		credentialID:         principal.CredentialID,
+		credentialHashDigest: principal.CredentialHashDigest,
+	}
+
+	if existingToken != "" && !hasControlOrSpace(existingToken) {
+		sess, err := s.sessions.GetSessionByTokenHash(ctx, HashOpaqueToken(existingToken))
+		if err == nil && s.isReusableSession(sess, key, now) {
+			s.putCachedSession(key, cachedKomgaSession{
+				sessionID: sess.ID,
+				token:     existingToken,
+				expiresAt: sess.ExpiresAt,
+				cachedAt:  now,
+			})
+			return &app.KomgaSessionResult{
+				Token:     existingToken,
+				ExpiresAt: sess.ExpiresAt,
+			}, nil
+		}
+	}
+
+	if cached, ok := s.getCachedSession(key, now); ok {
+		sess, err := s.sessions.GetSessionByID(ctx, cached.sessionID)
+		if err == nil && s.isReusableSession(sess, key, now) && sess.TokenHash == HashOpaqueToken(cached.token) {
+			return &app.KomgaSessionResult{
+				Token:     cached.token,
+				ExpiresAt: sess.ExpiresAt,
+			}, nil
+		}
+		s.deleteCachedSession(key, cached.sessionID)
+	}
+
+	return s.CreateKomgaSession(ctx, principal, false)
+}
+
+func (s *KomgaSessionService) isReusableSession(sess *domain.Session, key komgaSessionCacheKey, now time.Time) bool {
+	if sess == nil || sess.Kind != domain.SessionKindKomga || sess.IsRevoked() || sess.IsExpired(now) {
+		return false
+	}
+	if sess.UserID != key.userID || sess.CredentialID != key.credentialID || sess.CredentialHashDigest != key.credentialHashDigest {
+		return false
+	}
+	// Require sufficient remaining TTL so routine requests never hand back an about-to-expire cookie.
+	margin := min(komgaSessionReuseMargin, s.ttl/2)
+	return sess.ExpiresAt.Sub(now) > margin
+}
+
+func (s *KomgaSessionService) getCachedSession(key komgaSessionCacheKey, now time.Time) (cachedKomgaSession, bool) {
+	s.cacheMu.Lock()
+	defer s.cacheMu.Unlock()
+	entry, ok := s.cache[key]
+	if !ok {
+		return cachedKomgaSession{}, false
+	}
+	margin := min(komgaSessionReuseMargin, s.ttl/2)
+	if entry.expiresAt.Sub(now) <= margin {
+		delete(s.cache, key)
+		return cachedKomgaSession{}, false
+	}
+	return entry, true
+}
+
+func (s *KomgaSessionService) putCachedSession(key komgaSessionCacheKey, entry cachedKomgaSession) {
+	s.cacheMu.Lock()
+	defer s.cacheMu.Unlock()
+	if s.cache == nil {
+		s.cache = make(map[komgaSessionCacheKey]cachedKomgaSession)
+	}
+	if _, exists := s.cache[key]; !exists && len(s.cache) >= maxCachedKomgaSessions {
+		now := entry.cachedAt
+		for k, v := range s.cache {
+			if !now.Before(v.expiresAt) {
+				delete(s.cache, k)
+			}
+		}
+		if len(s.cache) >= maxCachedKomgaSessions {
+			var oldestKey komgaSessionCacheKey
+			var oldestTime time.Time
+			first := true
+			for k, v := range s.cache {
+				if first || v.cachedAt.Before(oldestTime) {
+					oldestKey = k
+					oldestTime = v.cachedAt
+					first = false
+				}
+			}
+			if !first {
+				delete(s.cache, oldestKey)
+			}
+		}
+	}
+	s.cache[key] = entry
+}
+
+func (s *KomgaSessionService) deleteCachedSession(key komgaSessionCacheKey, sessionID string) {
+	s.cacheMu.Lock()
+	defer s.cacheMu.Unlock()
+	if entry, ok := s.cache[key]; ok && entry.sessionID == sessionID {
+		delete(s.cache, key)
+	}
 }
 
 // AuthenticateKomgaSession verifies an opaque Komga session token (or remember-me token when
@@ -227,35 +376,11 @@ func (s *KomgaSessionService) AuthenticateKomgaSession(ctx context.Context, toke
 }
 
 func (s *KomgaSessionService) isKomgaRequest(r *http.Request) bool {
-	if r == nil || r.URL == nil {
+	if r == nil {
 		return false
 	}
-	hasEncodedSlash := strings.Contains(strings.ToUpper(s.subPath), "%2F")
-	if r.URL.RawPath != "" {
-		if matchesKomgaPrefix(r.URL.RawPath, s.subPath) {
-			return true
-		}
-		if hasEncodedSlash {
-			return false
-		}
-	}
-	if hasEncodedSlash {
-		return matchesKomgaPrefix(r.URL.Path, "")
-	}
-	return matchesKomgaPrefix(r.URL.Path, s.subPathDecoded)
-}
-
-func matchesKomgaPrefix(reqPath, subPath string) bool {
-	if reqPath == "/komga" || strings.HasPrefix(reqPath, "/komga/") {
-		return true
-	}
-	if subPath != "" {
-		pref := strings.TrimRight(subPath, "/") + "/komga"
-		if reqPath == pref || strings.HasPrefix(reqPath, pref+"/") {
-			return true
-		}
-	}
-	return false
+	mod, ok := module.ResolvedModuleFromContext(r.Context())
+	return ok && mod == "komga"
 }
 
 // CookieAuthenticator returns a CredentialTierCookie authenticator that accepts

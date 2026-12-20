@@ -17,4 +17,5 @@ type SessionRepository interface {
 	RevokeSessionsByCredentialID(ctx context.Context, credentialID string, revokedAt time.Time) error
 	DeleteSession(ctx context.Context, id string) error
 	DeleteSessionsByCredentialID(ctx context.Context, credentialID string) error
+	DeleteExpiredSessions(ctx context.Context, expiresBefore time.Time) (int64, error)
 }

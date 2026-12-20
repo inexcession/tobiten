@@ -186,6 +186,15 @@ func (r *SessionRepository) DeleteSessionsByCredentialID(ctx context.Context, cr
 	return nil
 }
 
+// DeleteExpiredSessions removes all session rows whose expires_at timestamp is at or before expiresBefore.
+func (r *SessionRepository) DeleteExpiredSessions(ctx context.Context, expiresBefore time.Time) (int64, error) {
+	rows, err := r.q.DeleteExpiredSessions(ctx, expiresBefore.UTC())
+	if err != nil {
+		return 0, fmt.Errorf("deleting expired sessions: %w", err)
+	}
+	return rows, nil
+}
+
 func sessionFromRow(row Session) domain.Session {
 	return domain.Session{
 		ID:                   row.ID,

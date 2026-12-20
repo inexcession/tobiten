@@ -824,7 +824,8 @@ func (r *CatalogueRepository) CountVolumes(ctx context.Context, scope storage.Ca
 }
 
 // CountSeriesVolumes returns authorized, available (non-missing, non-restricted-out) volume counts
-// and per-user reading progress rollups for the given series IDs in a single guarded snapshot query.
+// and per-user reading progress rollups for the given series IDs through primary memberships only
+// (matching Komga's single-series book assignment rule, KOMGA-ADAPTER §4) in a single guarded snapshot query.
 func (r *CatalogueRepository) CountSeriesVolumes(ctx context.Context, scope storage.CatalogueReadScope, seriesIDs []string) (map[string]storage.SeriesBookCounts, error) {
 	out := make(map[string]storage.SeriesBookCounts)
 	if len(seriesIDs) == 0 {
@@ -852,6 +853,7 @@ func (r *CatalogueRepository) CountSeriesVolumes(ctx context.Context, scope stor
 		LEFT JOIN reading_progress rp ON rp.volume_id = v.id AND rp.user_id = $2`,
 		whereParts: []string{
 			"sm.series_id = ANY($1::text[])",
+			"sm.is_primary = TRUE",
 			fmt.Sprintf("EXISTS (SELECT 1 FROM media_assets a_cnt WHERE a_cnt.volume_id = v.id AND a_cnt.missing_since IS NULL AND a_cnt.retired_at IS NULL AND (%s))", assetFrag.SQL),
 		},
 		args: args,
@@ -1546,6 +1548,10 @@ func buildVolumeQuerySpecWithPredicate(pred *LabelPredicate, baseSelect string, 
 		// Guard the series membership join so hidden series cannot be enumerated via cross-series volumes.
 		predicates = append(predicates, predicateClause{alias: "s_f", fragmentFn: (*LabelPredicate).SeriesFragment})
 	}
+	if len(filter.IDs) > 0 {
+		args = append(args, filter.IDs)
+		whereParts = append(whereParts, fmt.Sprintf("v.id = ANY($%d::text[])", len(args)))
+	}
 	if filter.LibraryID != "" {
 		args = append(args, filter.LibraryID)
 		whereParts = append(whereParts, fmt.Sprintf("v.library_id = $%d", len(args)))
@@ -1557,15 +1563,19 @@ func buildVolumeQuerySpecWithPredicate(pred *LabelPredicate, baseSelect string, 
 	if search := strings.TrimSpace(filter.Search); search != "" {
 		args = append(args, escapeILIKE(search))
 		p := len(args)
-		serFrag, err := pred.SeriesFragment("s_src", len(args)+1)
-		if err != nil {
-			return nil, fmt.Errorf("building series search predicate: %w", err)
+		if filter.IncludeSeriesTitleSearch {
+			serFrag, err := pred.SeriesFragment("s_src", len(args)+1)
+			if err != nil {
+				return nil, fmt.Errorf("building series search predicate: %w", err)
+			}
+			args = append(args, serFrag.Args...)
+			whereParts = append(whereParts, fmt.Sprintf(
+				"(COALESCE(v.title, '') ILIKE $%d ESCAPE '\\' OR EXISTS (SELECT 1 FROM series_memberships sm_src JOIN series s_src ON s_src.id = sm_src.series_id WHERE sm_src.volume_id = v.id AND sm_src.is_primary = TRUE AND (%s) AND (s_src.title ILIKE $%d ESCAPE '\\' OR COALESCE(s_src.romaji_title, '') ILIKE $%d ESCAPE '\\' OR COALESCE(s_src.original_title, '') ILIKE $%d ESCAPE '\\')))",
+				p, serFrag.SQL, p, p, p,
+			))
+		} else {
+			whereParts = append(whereParts, fmt.Sprintf("COALESCE(v.title, '') ILIKE $%d ESCAPE '\\'", p))
 		}
-		args = append(args, serFrag.Args...)
-		whereParts = append(whereParts, fmt.Sprintf(
-			"(COALESCE(v.title, '') ILIKE $%d ESCAPE '\\' OR EXISTS (SELECT 1 FROM series_memberships sm_src JOIN series s_src ON s_src.id = sm_src.series_id WHERE sm_src.volume_id = v.id AND sm_src.is_primary = TRUE AND (%s) AND (s_src.title ILIKE $%d ESCAPE '\\' OR COALESCE(s_src.romaji_title, '') ILIKE $%d ESCAPE '\\' OR COALESCE(s_src.original_title, '') ILIKE $%d ESCAPE '\\')))",
-			p, serFrag.SQL, p, p, p,
-		))
 	}
 	if filter.ExcludeMissing {
 		assetFrag, err := pred.AssetFragment("a_ex", len(args)+1)
@@ -1584,6 +1594,20 @@ func buildVolumeQuerySpecWithPredicate(pred *LabelPredicate, baseSelect string, 
 		whereParts = append(whereParts,
 			"NOT EXISTS (SELECT 1 FROM media_assets a_ms WHERE a_ms.volume_id = v.id AND a_ms.missing_since IS NULL AND a_ms.retired_at IS NULL)",
 		)
+	}
+	if filter.ExcludeRestrictedOnly {
+		// Match Komga's direct book-detail visibility rule: include volumes with at least one
+		// authorized available asset, or truly missing volumes with zero available assets,
+		// while hiding volumes whose only available manifestations are restricted/trashed (KOMGA-ADAPTER §4).
+		assetFrag, err := pred.AssetFragment("a_vis", len(args)+1)
+		if err != nil {
+			return nil, fmt.Errorf("building asset visibility predicate: %w", err)
+		}
+		args = append(args, assetFrag.Args...)
+		whereParts = append(whereParts, fmt.Sprintf(
+			"(EXISTS (SELECT 1 FROM media_assets a_vis WHERE a_vis.volume_id = v.id AND a_vis.missing_since IS NULL AND a_vis.retired_at IS NULL AND (%s)) OR NOT EXISTS (SELECT 1 FROM media_assets a_any WHERE a_any.volume_id = v.id AND a_any.missing_since IS NULL AND a_any.retired_at IS NULL))",
+			assetFrag.SQL,
+		))
 	}
 
 	spec := &guardedQuerySpec{

@@ -291,9 +291,12 @@ type daemonServices struct {
 	events        *events.StreamService
 	cover         *curation.CoverService
 	coverCache    *tobitenimage.CoverCache
+	sessions      storage.SessionRepository
 	reservedPaths [][]byte
 	triggerScan   func(ctx context.Context, libraryID string, opts scanner.TriggerScanOptions) (string, error)
 	rootsChanged  atomic.Pointer[func()]
+	reaperStop    context.CancelFunc
+	reaperDone    chan struct{}
 }
 
 func (ds *daemonServices) startBackground(ctx context.Context) error {
@@ -309,10 +312,51 @@ func (ds *daemonServices) startBackground(ctx context.Context) error {
 			slog.Info("cleaned interrupted cover cache temp files", slog.Int("removed", removed))
 		}
 	}
+	if ds.sessions != nil {
+		reapCtx, reapCancel := context.WithCancel(ctx)
+		done := make(chan struct{})
+		ds.reaperStop = reapCancel
+		ds.reaperDone = done
+		go runSessionReaper(reapCtx, done, ds.sessions, defaultSessionReapInterval, slog.Default())
+	}
 	if ds.cover != nil {
 		return ds.cover.Start(ctx)
 	}
 	return nil
+}
+
+const defaultSessionReapInterval = time.Hour
+
+func runSessionReaper(ctx context.Context, done chan struct{}, repo storage.SessionRepository, interval time.Duration, logger *slog.Logger) {
+	defer close(done)
+	reap := func() {
+		reapCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		removed, err := repo.DeleteExpiredSessions(reapCtx, time.Now().UTC())
+		if err != nil {
+			if ctx.Err() == nil && logger != nil {
+				logger.Warn("failed to reap expired sessions", logging.Err(err))
+			}
+			return
+		}
+		if removed > 0 && logger != nil {
+			logger.Info("reaped expired sessions", slog.Int64("removed", removed))
+		}
+	}
+	reap()
+	if interval <= 0 {
+		return
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			reap()
+		}
+	}
 }
 
 const defaultDaemonShutdownGrace = 10 * time.Second
@@ -345,7 +389,16 @@ func stopWithGrace(component string, grace time.Duration, stop func()) {
 }
 
 func (ds *daemonServices) stopBackground() {
-	if ds != nil && ds.cover != nil {
+	if ds == nil {
+		return
+	}
+	if ds.reaperStop != nil {
+		ds.reaperStop()
+		if ds.reaperDone != nil {
+			stopWithGrace("session reaper", daemonShutdownGrace, func() { <-ds.reaperDone })
+		}
+	}
+	if ds.cover != nil {
 		stopWithGrace("cover service", daemonShutdownGrace, ds.cover.Stop)
 	}
 }
@@ -783,8 +836,9 @@ func newDaemonServices(
 		Sessions: sessionRepo,
 	})
 	ds := &daemonServices{
-		jobs:   jobService,
-		events: eventService,
+		jobs:     jobService,
+		events:   eventService,
+		sessions: sessionRepo,
 		triggerScan: func(ctx context.Context, libraryID string, opts scanner.TriggerScanOptions) (string, error) {
 			return scanner.TriggerScan(ctx, jobService, libraryID, opts)
 		},

@@ -272,6 +272,19 @@ func (m *memSessionStore) DeleteSessionsByCredentialID(_ context.Context, credID
 	return nil
 }
 
+func (m *memSessionStore) DeleteExpiredSessions(_ context.Context, expiresBefore time.Time) (int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var removed int64
+	for id, s := range m.sessions {
+		if !s.ExpiresAt.After(expiresBefore) {
+			delete(m.sessions, id)
+			removed++
+		}
+	}
+	return removed, nil
+}
+
 func newTestSessionHarness(t *testing.T, nowFn func() time.Time) (*memSessionStore, *SessionService, *SessionAuthenticator) {
 	t.Helper()
 	store := newMemSessionStore()

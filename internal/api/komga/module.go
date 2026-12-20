@@ -136,7 +136,18 @@ func (m *Module) maybeIssueKomgaSessionCookie(w http.ResponseWriter, r *http.Req
 	if p.CredentialID == "" || p.CredentialHashDigest == "" {
 		return
 	}
-	sess, err := m.services.KomgaSession.CreateKomgaSession(r.Context(), p, false)
+	var existingToken string
+	var matchCount int
+	for _, c := range r.Cookies() {
+		if c.Name == app.KomgaSessionCookieName {
+			matchCount++
+			existingToken = c.Value
+		}
+	}
+	if matchCount != 1 {
+		existingToken = ""
+	}
+	sess, err := m.services.KomgaSession.EnsureKomgaSession(r.Context(), p, existingToken)
 	if err != nil || sess == nil || sess.Token == "" {
 		return
 	}
@@ -385,13 +396,14 @@ func (m *Module) serveBooksPage(
 	}
 
 	page, err := svc.ListVolumes(r.Context(), p, app.VolumeFilter{
-		LibraryIDs:     libraryIDs,
-		Search:         search,
-		ExcludeMissing: excludeMissing,
-		OnlyMissing:    onlyMissing,
-		Sort:           sortFields,
-		Limit:          reqLimit,
-		Offset:         reqOffset,
+		LibraryIDs:               libraryIDs,
+		Search:                   search,
+		IncludeSeriesTitleSearch: true,
+		ExcludeMissing:           excludeMissing,
+		OnlyMissing:              onlyMissing,
+		Sort:                     sortFields,
+		Limit:                    reqLimit,
+		Offset:                   reqOffset,
 	})
 	if err != nil {
 		middleware.WriteAppError(w, r, err)
@@ -430,11 +442,20 @@ func (m *Module) handleGetBook(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, r, http.StatusNotFound, map[string]string{"error": "not found"})
 		return
 	}
-	vol, err := svc.GetVolume(r.Context(), p, id)
+	page, err := svc.ListVolumes(r.Context(), p, app.VolumeFilter{
+		IDs:                   []string{id},
+		ExcludeRestrictedOnly: true,
+		Limit:                 1,
+	})
 	if err != nil {
 		middleware.WriteAppError(w, r, err)
 		return
 	}
+	if len(page.Items) == 0 {
+		writeJSON(w, r, http.StatusNotFound, map[string]string{"error": "not found"})
+		return
+	}
+	vol := &page.Items[0]
 	titles, err := loadSeriesTitles(r, p, svc, []app.Volume{*vol})
 	if err != nil {
 		middleware.WriteAppError(w, r, err)

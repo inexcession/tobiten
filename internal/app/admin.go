@@ -93,9 +93,10 @@ type KomgaSessionResult struct {
 	ExpiresAt time.Time
 }
 
-// KomgaSessionService creates credential-bound Komga adapter sessions (ADR-0006 §3, KOMGA-ADAPTER §8).
+// KomgaSessionService creates and reuses credential-bound Komga adapter sessions (ADR-0006 §3, KOMGA-ADAPTER §8).
 type KomgaSessionService interface {
 	CreateKomgaSession(ctx context.Context, principal *domain.Principal, rememberMe bool) (*KomgaSessionResult, error)
+	EnsureKomgaSession(ctx context.Context, principal *domain.Principal, existingToken string) (*KomgaSessionResult, error)
 }
 
 // LoginRequest defines parameters for password-backed session creation.

@@ -761,6 +761,33 @@ func enforceCountSeriesVolumes(t *testing.T, ec *catalogueEnforcementCtx) {
 	if c := timmyCounts[ec.cat.sKids]; c.Total <= 0 || c.Total != c.Read+c.Unread+c.InProgress {
 		t.Fatalf("timmy CountSeriesVolumes(sKids) = %+v, want positive consistent counts", c)
 	}
+
+	// Verify CountSeriesVolumes counts primary memberships only and agrees with primary-filtered volume listings
+	// even when vInKidsAndClean has sKids (primary) + sClean (secondary) (KOMGA-ADAPTER §4).
+	for _, sid := range []string{ec.cat.sKids, ec.cat.sClean} {
+		vols, err := ec.repo.ListVolumes(ec.ctx, storage.CatalogueReadScope{Principal: ec.reader}, storage.VolumeReadFilter{
+			SeriesID:       sid,
+			ExcludeMissing: true,
+		})
+		if err != nil {
+			t.Fatalf("reader ListVolumes(%s) err: %v", sid, err)
+		}
+		var primaryCount int64
+		var sawSecondary bool
+		for _, v := range vols {
+			if pm, ok := v.PrimaryMembership(); ok && pm.SeriesID == sid {
+				primaryCount++
+			} else {
+				sawSecondary = true
+			}
+		}
+		if sid == ec.cat.sClean && !sawSecondary {
+			t.Fatalf("expected seeded fixture to include secondary membership %s in %s", ec.cat.vInKidsAndClean, ec.cat.sClean)
+		}
+		if got := readerCounts[sid].Total; got != primaryCount {
+			t.Fatalf("reader CountSeriesVolumes(%s).Total = %d, want primary-only count %d", sid, got, primaryCount)
+		}
+	}
 }
 
 func enforceGetAssetByID(t *testing.T, ec *catalogueEnforcementCtx) {

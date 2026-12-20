@@ -145,15 +145,19 @@ func (a *BasicAuthenticator) Authenticate(r *http.Request) (module.AuthResult, e
 	return module.AuthSuccess(principal), nil
 }
 
-// AuthenticateBasic verifies username/password credentials and resolves a Principal with live roles.
+// AuthenticateBasic verifies username/password credentials (or credential-bound PATs for HTTP Basic mobile clients)
+// and resolves a Principal with live roles.
 func (a *BasicAuthenticator) AuthenticateBasic(ctx context.Context, username, password, clientIP string) (*domain.Principal, error) {
-	p, _, err := a.authenticateBasicWithDigest(ctx, username, password, clientIP)
+	p, _, err := a.authenticateBasicWithDigest(ctx, username, password, clientIP, true)
 	return p, err
 }
 
 // authenticateBasicWithDigest verifies username/password credentials and returns both the
 // resolved Principal and the SHA-256 hex digest of the exact credential secret_hash verified.
-func (a *BasicAuthenticator) authenticateBasicWithDigest(ctx context.Context, username, password, clientIP string) (*domain.Principal, string, error) {
+// When allowPAT is true (HTTP Basic requests), well-formed PAT tokens belonging to an existing
+// PAT credential are authenticated strictly via the PAT verifier and bound to username;
+// native password logins pass allowPAT=false so passwords with the PAT prefix keep working.
+func (a *BasicAuthenticator) authenticateBasicWithDigest(ctx context.Context, username, password, clientIP string, allowPAT bool) (*domain.Principal, string, error) {
 	if username == "" || password == "" || strings.ContainsRune(username, 0) || strings.ContainsRune(password, 0) {
 		a.rt.throttles.recordFailure(clientIP, "", a.rt.now())
 		return nil, "", ErrInvalidCredentials
@@ -167,8 +171,10 @@ func (a *BasicAuthenticator) authenticateBasicWithDigest(ctx context.Context, us
 
 	// Accept ADR-0006 PATs pasted into mobile-client Basic password fields while
 	// binding the token strictly to the supplied username and preserving PAT scopes.
-	if a.pat != nil && strings.HasPrefix(password, PATPrefix) {
-		return a.authenticatePATBasic(ctx, username, password, clientIP)
+	if allowPAT {
+		if p, digest, matched, err := a.tryAuthenticatePATBasic(ctx, username, password, clientIP); matched || err != nil {
+			return p, digest, err
+		}
 	}
 
 	user, err := a.store.GetUserByUsername(ctx, username)
@@ -226,6 +232,31 @@ func (a *BasicAuthenticator) authenticateBasicWithDigest(ctx context.Context, us
 	principal := domain.NewPrincipal(*user, roles, cred.Kind, cred.ID, cred.Scopes)
 	principal.CredentialHashDigest = verifiedDigest
 	return principal, verifiedDigest, nil
+}
+
+// tryAuthenticatePATBasic routes password to the PAT verifier only when it matches
+// PAT syntax and resolves to an existing PAT credential ID, so ordinary passwords
+// sharing the PAT prefix still verify normally.
+func (a *BasicAuthenticator) tryAuthenticatePATBasic(ctx context.Context, username, password, clientIP string) (*domain.Principal, string, bool, error) {
+	if a.pat == nil || !strings.HasPrefix(password, PATPrefix) {
+		return nil, "", false, nil
+	}
+	patID, _, ok := ParsePAT(password)
+	if !ok {
+		return nil, "", false, nil
+	}
+	cred, err := a.pat.store.GetCredentialByID(ctx, patID)
+	if err != nil {
+		if errors.Is(err, storage.ErrNotFound) {
+			return nil, "", false, nil
+		}
+		return nil, "", false, err
+	}
+	if cred == nil || cred.Kind != domain.CredentialKindPAT {
+		return nil, "", false, nil
+	}
+	p, digest, err := a.authenticatePATBasic(ctx, username, password, clientIP)
+	return p, digest, true, err
 }
 
 func (a *BasicAuthenticator) authenticatePATBasic(ctx context.Context, username, password, clientIP string) (*domain.Principal, string, error) {

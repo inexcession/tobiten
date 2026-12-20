@@ -100,7 +100,7 @@ func (s *SessionService) Login(ctx context.Context, req app.LoginRequest) (*app.
 	}
 
 	clientIP := extractClientIP(req.RemoteAddr)
-	principal, verifiedDigest, err := s.basic.authenticateBasicWithDigest(ctx, req.Username, req.Password, clientIP)
+	principal, verifiedDigest, err := s.basic.authenticateBasicWithDigest(ctx, req.Username, req.Password, clientIP, false)
 	if err != nil {
 		switch {
 		case errors.Is(err, ErrInvalidCredentials):

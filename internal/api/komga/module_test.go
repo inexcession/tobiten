@@ -85,6 +85,9 @@ func (f *fakeLibraryService) ListVolumes(_ context.Context, _ *domain.Principal,
 	f.lastVolumeFilter = filter
 	var filtered []app.Volume
 	for _, v := range f.volumes {
+		if len(filter.IDs) > 0 && !contains(filter.IDs, v.ID) {
+			continue
+		}
 		if filter.ExcludeMissing && v.IsMissing {
 			continue
 		}
@@ -175,6 +178,10 @@ func (f *fakeKomgaSessionSvc) CreateKomgaSession(_ context.Context, _ *domain.Pr
 		Token:     f.token,
 		ExpiresAt: time.Now().UTC().Add(time.Hour),
 	}, nil
+}
+
+func (f *fakeKomgaSessionSvc) EnsureKomgaSession(ctx context.Context, p *domain.Principal, _ string) (*app.KomgaSessionResult, error) {
+	return f.CreateKomgaSession(ctx, p, false)
 }
 
 type staticBasicAuth struct {

@@ -58,7 +58,12 @@ type AuthOptions struct {
 	Authenticators  []module.Authenticator
 	SubPathResolver SubPathResolver
 	OriginResolver  OriginResolver
-	Logger          *slog.Logger
+	// ResolveModule returns the canonical module name that owns the route for r,
+	// or "" if the route is unmatched or ambiguous across multiple modules.
+	// Non-core module authenticators (any module name other than "auth") are only
+	// invoked when ResolveModule returns that exact module name.
+	ResolveModule func(r *http.Request) string
+	Logger        *slog.Logger
 }
 
 type allowlistTarget struct {
@@ -194,10 +199,22 @@ func matchRequestAllowlist(r *http.Request, subDecoded, subEscaped string) (allo
 	return matchAllowlistTarget(r.URL.Path, subDecoded, subEscaped, !hasEncodedSlash)
 }
 
-func collectAuthenticators(opts AuthOptions) []module.Authenticator {
+func collectAuthenticators(opts AuthOptions, resolvedModule string) []module.Authenticator {
 	var auths []module.Authenticator
 	if opts.Registry != nil {
-		auths = append(auths, opts.Registry.Authenticators()...)
+		for _, mod := range opts.Registry.EnabledModules() {
+			ap, ok := mod.(module.AuthenticatorProvider)
+			if !ok {
+				continue
+			}
+			modName := mod.Name()
+			// Non-core module authenticators (e.g. komga) are strictly scoped to their own resolved module.
+			// When ResolveModule is configured, an unmatched or ambiguous route ("") only uses core auth.
+			if opts.ResolveModule != nil && modName != "auth" && (resolvedModule == "" || modName != resolvedModule) {
+				continue
+			}
+			auths = append(auths, ap.Authenticators()...)
+		}
 	}
 	auths = append(auths, opts.Authenticators...)
 	return auths
@@ -653,8 +670,8 @@ func (m *authMiddleware) inspectAllowlist(r *http.Request) allowlistRoute {
 	}
 }
 
-func (m *authMiddleware) authenticateRequest(w http.ResponseWriter, r *http.Request, route allowlistRoute) (authOutcome, bool) {
-	outcome := authenticateChainOutcome(r, collectAuthenticators(m.opts))
+func (m *authMiddleware) authenticateRequest(w http.ResponseWriter, r *http.Request, route allowlistRoute, resolvedModule string) (authOutcome, bool) {
+	outcome := authenticateChainOutcome(r, collectAuthenticators(m.opts, resolvedModule))
 	if outcome.err == nil {
 		return outcome, true
 	}
@@ -703,8 +720,16 @@ func (m *authMiddleware) serveHTTP(w http.ResponseWriter, r *http.Request, next 
 		r = r.WithContext(WithOriginResolver(r.Context(), m.opts.OriginResolver))
 	}
 
+	var resolvedModule string
+	if m.opts.ResolveModule != nil {
+		resolvedModule = m.opts.ResolveModule(r)
+		if resolvedModule != "" {
+			r = r.WithContext(module.WithResolvedModule(r.Context(), resolvedModule))
+		}
+	}
+
 	route := m.inspectAllowlist(r)
-	outcome, ok := m.authenticateRequest(w, r, route)
+	outcome, ok := m.authenticateRequest(w, r, route, resolvedModule)
 	if !ok {
 		return
 	}

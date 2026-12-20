@@ -34,15 +34,18 @@ type SeriesReadFilter struct {
 
 // VolumeReadFilter specifies optional filtering and pagination for volume read/count queries.
 type VolumeReadFilter struct {
-	LibraryID      string
-	LibraryIDs     []string
-	SeriesID       string
-	Search         string
-	ExcludeMissing bool
-	OnlyMissing    bool
-	Sort           []SortField
-	Limit          int
-	Offset         int
+	IDs                      []string
+	LibraryID                string
+	LibraryIDs               []string
+	SeriesID                 string
+	Search                   string
+	IncludeSeriesTitleSearch bool
+	ExcludeMissing           bool
+	OnlyMissing              bool
+	ExcludeRestrictedOnly    bool
+	Sort                     []SortField
+	Limit                    int
+	Offset                   int
 }
 
 // SeriesBookCounts summarizes authorized, available volume counts and per-user reading state for one series.

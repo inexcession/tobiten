@@ -251,15 +251,18 @@ func (s *Service) ListVolumes(ctx context.Context, principal *domain.Principal, 
 			return err
 		}
 		page, err := catRepo.ListVolumesPaged(ctx, catalogueReadScope(principal), storage.VolumeReadFilter{
-			LibraryID:      strings.TrimSpace(filter.LibraryID),
-			LibraryIDs:     cleanNonEmptyStrings(filter.LibraryIDs),
-			SeriesID:       strings.TrimSpace(filter.SeriesID),
-			Search:         filter.Search,
-			ExcludeMissing: filter.ExcludeMissing,
-			OnlyMissing:    filter.OnlyMissing,
-			Sort:           mapSortFields(filter.Sort),
-			Limit:          limit,
-			Offset:         offset,
+			IDs:                      cleanNonEmptyStrings(filter.IDs),
+			LibraryID:                strings.TrimSpace(filter.LibraryID),
+			LibraryIDs:               cleanNonEmptyStrings(filter.LibraryIDs),
+			SeriesID:                 strings.TrimSpace(filter.SeriesID),
+			Search:                   filter.Search,
+			IncludeSeriesTitleSearch: filter.IncludeSeriesTitleSearch,
+			ExcludeMissing:           filter.ExcludeMissing,
+			OnlyMissing:              filter.OnlyMissing,
+			ExcludeRestrictedOnly:    filter.ExcludeRestrictedOnly,
+			Sort:                     mapSortFields(filter.Sort),
+			Limit:                    limit,
+			Offset:                   offset,
 		})
 		if err != nil {
 			return mapServiceError(err)

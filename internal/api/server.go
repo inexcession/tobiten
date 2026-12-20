@@ -100,6 +100,7 @@ func NewServer(opts ServerOptions) (*Server, error) {
 		Authenticators:  opts.Authenticators,
 		SubPathResolver: ub,
 		OriginResolver:  ub,
+		ResolveModule:   resolveMountedModule(mux, ub),
 		Logger:          logger,
 	}
 	inner := URLBuilderMiddleware(ub)(
@@ -174,30 +175,36 @@ func stripSubPath(ub *URLBuilder, h http.Handler) http.Handler {
 	})
 }
 
+type routeEntry struct {
+	moduleName string
+	isDirect   bool
+	handler    http.Handler
+}
+
 type compositeHandler struct {
-	handlers []http.Handler
+	entries []routeEntry
 }
 
 func (c *compositeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if len(c.handlers) == 0 {
+	if len(c.entries) == 0 {
 		http.NotFound(w, r)
 		return
 	}
-	if len(c.handlers) == 1 {
-		c.handlers[0].ServeHTTP(w, r)
+	if len(c.entries) == 1 {
+		c.entries[0].handler.ServeHTTP(w, r)
 		return
 	}
 
 	var first404 *fallbackRecorder
 
-	for i, h := range c.handlers {
-		if i == len(c.handlers)-1 && first404 == nil {
-			h.ServeHTTP(w, r)
+	for i, e := range c.entries {
+		if i == len(c.entries)-1 && first404 == nil {
+			e.handler.ServeHTTP(w, r)
 			return
 		}
 
 		rec := newFallbackRecorder(w)
-		h.ServeHTTP(rec, r)
+		e.handler.ServeHTTP(rec, r)
 		if !rec.is404 {
 			rec.flush()
 			return
@@ -209,6 +216,57 @@ func (c *compositeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	if first404 != nil {
 		first404.flush()
+	}
+}
+
+func (c *compositeHandler) resolvedModule(r *http.Request, ub *URLBuilder) string {
+	var resolved string
+	for _, e := range c.entries {
+		if !e.isDirect && !matchesSubPath(r, ub) {
+			continue
+		}
+		if resolved == "" {
+			resolved = e.moduleName
+			continue
+		}
+		if resolved != e.moduleName {
+			// Ambiguous across distinct modules: fail closed so adapter credentials cannot leak.
+			return ""
+		}
+	}
+	return resolved
+}
+
+func matchesSubPath(r *http.Request, ub *URLBuilder) bool {
+	if r == nil || r.URL == nil || ub == nil || ub.SubPath() == "" {
+		return true
+	}
+	if !strings.HasPrefix(r.URL.Path, ub.SubPathDecoded()) {
+		return false
+	}
+	if strings.Contains(strings.ToUpper(ub.SubPath()), "%2F") && r.URL.RawPath == "" {
+		return false
+	}
+	if r.URL.RawPath != "" && !strings.HasPrefix(r.URL.RawPath, ub.SubPath()) {
+		return false
+	}
+	return true
+}
+
+func resolveMountedModule(mux *http.ServeMux, ub *URLBuilder) func(r *http.Request) string {
+	return func(r *http.Request) string {
+		if mux == nil || r == nil {
+			return ""
+		}
+		h, pattern := mux.Handler(r)
+		if pattern == "" {
+			return ""
+		}
+		ch, ok := h.(*compositeHandler)
+		if !ok {
+			return ""
+		}
+		return ch.resolvedModule(r, ub)
 	}
 }
 
@@ -323,16 +381,21 @@ func mountModuleRoutes(mux *http.ServeMux, reg module.Registry, ub *URLBuilder, 
 
 	patternHandlers := make(map[string]*compositeHandler)
 
-	registerPattern := func(pattern string, h http.Handler, isDirect bool) {
+	registerPattern := func(pattern string, moduleName string, h http.Handler, isDirect bool) {
+		entry := routeEntry{
+			moduleName: moduleName,
+			isDirect:   isDirect,
+			handler:    h,
+		}
 		if comp, exists := patternHandlers[pattern]; exists {
 			if isDirect {
 				// Direct module routes precede subpath aliases in fallback resolution order
-				comp.handlers = append([]http.Handler{h}, comp.handlers...)
+				comp.entries = append([]routeEntry{entry}, comp.entries...)
 			} else {
-				comp.handlers = append(comp.handlers, h)
+				comp.entries = append(comp.entries, entry)
 			}
 		} else {
-			comp := &compositeHandler{handlers: []http.Handler{h}}
+			comp := &compositeHandler{entries: []routeEntry{entry}}
 			patternHandlers[pattern] = comp
 			mux.Handle(pattern, comp)
 		}
@@ -363,24 +426,24 @@ func mountModuleRoutes(mux *http.ServeMux, reg module.Registry, ub *URLBuilder, 
 		)
 
 		if prefix == "/" {
-			registerPattern("/", guardedHandler, true)
+			registerPattern("/", moduleName, guardedHandler, true)
 			if ub != nil && ub.SubPath() != "" {
 				subPath := ub.SubPath()
 				subPathHandler := stripSubPath(ub, guardedHandler)
-				registerPattern(subPath, subPathHandler, false)
-				registerPattern(subPath+"/", subPathHandler, false)
+				registerPattern(subPath, moduleName, subPathHandler, false)
+				registerPattern(subPath+"/", moduleName, subPathHandler, false)
 			}
 			continue
 		}
 
-		registerPattern(prefix, guardedHandler, true)
-		registerPattern(prefix+"/", guardedHandler, true)
+		registerPattern(prefix, moduleName, guardedHandler, true)
+		registerPattern(prefix+"/", moduleName, guardedHandler, true)
 
 		if ub != nil && ub.SubPath() != "" {
 			subPrefix := ub.Path(prefix)
 			subPrefixHandler := stripSubPath(ub, guardedHandler)
-			registerPattern(subPrefix, subPrefixHandler, false)
-			registerPattern(subPrefix+"/", subPrefixHandler, false)
+			registerPattern(subPrefix, moduleName, subPrefixHandler, false)
+			registerPattern(subPrefix+"/", moduleName, subPrefixHandler, false)
 		}
 	}
 }
