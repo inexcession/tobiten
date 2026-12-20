@@ -4,9 +4,12 @@ package komga
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -642,7 +645,59 @@ func (m *Module) handleGetBookPage(w http.ResponseWriter, r *http.Request) {
 	}
 	w.WriteHeader(http.StatusOK)
 	if r.Method != http.MethodHead && stream.Body != nil {
-		_, _ = io.Copy(w, stream.Body)
+		copyPageStream(w, r, id, pageNum, stream.Body)
+	}
+}
+
+func copyPageStream(w http.ResponseWriter, r *http.Request, bookID string, pageNum int, src io.Reader) {
+	buf := make([]byte, 32*1024)
+	var written int64
+	for {
+		nr, rerr := src.Read(buf)
+		if nr > 0 {
+			nw, werr := w.Write(buf[:nr])
+			if nw > 0 {
+				written += int64(nw)
+			}
+			if werr != nil {
+				slog.DebugContext(r.Context(), "page stream write stopped",
+					slog.String("book_id", bookID),
+					slog.Int("page_number", pageNum),
+					slog.Int64("bytes_written", written),
+					slog.Any("error", werr),
+				)
+				return
+			}
+			if nw != nr {
+				slog.ErrorContext(r.Context(), "page stream short write",
+					slog.String("book_id", bookID),
+					slog.Int("page_number", pageNum),
+					slog.Int64("bytes_written", written),
+				)
+				panic(http.ErrAbortHandler)
+			}
+		}
+		if rerr != nil {
+			if errors.Is(rerr, io.EOF) {
+				return
+			}
+			if r.Context().Err() != nil || errors.Is(rerr, context.Canceled) || errors.Is(rerr, context.DeadlineExceeded) {
+				slog.DebugContext(r.Context(), "page stream canceled by client",
+					slog.String("book_id", bookID),
+					slog.Int("page_number", pageNum),
+					slog.Int64("bytes_written", written),
+					slog.Any("error", rerr),
+				)
+				return
+			}
+			slog.ErrorContext(r.Context(), "page stream read failed",
+				slog.String("book_id", bookID),
+				slog.Int("page_number", pageNum),
+				slog.Int64("bytes_written", written),
+				slog.Any("error", rerr),
+			)
+			panic(http.ErrAbortHandler)
+		}
 	}
 }
 

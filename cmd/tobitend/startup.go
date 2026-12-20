@@ -289,6 +289,7 @@ type daemonServices struct {
 	app           *app.Services
 	jobs          *jobs.Service
 	events        *events.StreamService
+	pages         *library.PageService
 	cover         *curation.CoverService
 	coverCache    *tobitenimage.CoverCache
 	sessions      storage.SessionRepository
@@ -319,8 +320,18 @@ func (ds *daemonServices) startBackground(ctx context.Context) error {
 		ds.reaperDone = done
 		go runSessionReaper(reapCtx, done, ds.sessions, defaultSessionReapInterval, slog.Default())
 	}
+	if ds.pages != nil {
+		if err := ds.pages.Start(ctx); err != nil {
+			return fmt.Errorf("starting page conversion service: %w", err)
+		}
+	}
 	if ds.cover != nil {
-		return ds.cover.Start(ctx)
+		if err := ds.cover.Start(ctx); err != nil {
+			if ds.pages != nil {
+				ds.pages.Stop()
+			}
+			return err
+		}
 	}
 	return nil
 }
@@ -400,6 +411,9 @@ func (ds *daemonServices) stopBackground() {
 	}
 	if ds.cover != nil {
 		stopWithGrace("cover service", daemonShutdownGrace, ds.cover.Stop)
+	}
+	if ds.pages != nil {
+		stopWithGrace("page conversion service", daemonShutdownGrace, ds.pages.Stop)
 	}
 }
 
@@ -842,6 +856,7 @@ func newDaemonServices(
 	ds := &daemonServices{
 		jobs:     jobService,
 		events:   eventService,
+		pages:    pageService,
 		sessions: sessionRepo,
 		triggerScan: func(ctx context.Context, libraryID string, opts scanner.TriggerScanOptions) (string, error) {
 			return scanner.TriggerScan(ctx, jobService, libraryID, opts)

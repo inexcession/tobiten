@@ -7,10 +7,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1070,4 +1072,138 @@ func TestKomgaPagesManifestAndDelivery(t *testing.T) {
 		t.Fatalf("unsupported conversion status=%d, want 415", rec415.Code)
 	}
 	pageSvc.openErr = nil
+}
+
+type failingPageBody struct {
+	prefix []byte
+	sent   bool
+	err    error
+}
+
+func (b *failingPageBody) Read(p []byte) (int, error) {
+	if !b.sent {
+		b.sent = true
+		n := copy(p, b.prefix)
+		return n, nil
+	}
+	return 0, b.err
+}
+
+func (b *failingPageBody) Close() error { return nil }
+
+type streamErrPageService struct {
+	body func() io.ReadCloser
+}
+
+func (s *streamErrPageService) ListVolumePages(context.Context, *domain.Principal, string) ([]app.PageEntry, error) {
+	return nil, app.ErrNotFound
+}
+
+func (s *streamErrPageService) OpenVolumePage(context.Context, *domain.Principal, string, int, app.PageReadOptions) (*app.PageStream, error) {
+	return &app.PageStream{
+		AssetID:    "ast-1",
+		PageNumber: 1,
+		FileName:   "001.jpg",
+		MediaType:  "image/jpeg",
+		ETag:       `"etag-1"`,
+		Body:       s.body(),
+	}, nil
+}
+
+type syncLogBuf struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (s *syncLogBuf) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.Write(p)
+}
+
+func (s *syncLogBuf) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.String()
+}
+
+func (s *syncLogBuf) Reset() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.buf.Reset()
+}
+
+func TestKomgaPageStream_ErrorAbortAndCancelDistinction(t *testing.T) {
+	p := domain.NewPrincipal(
+		domain.User{ID: "u-reader", Username: "reader"},
+		[]domain.Role{domain.BuiltInRoles()[1]},
+		domain.CredentialKindPassword,
+		"cred-1",
+		nil,
+	)
+
+	// 1. Source read error aborts response via http.ErrAbortHandler and logs ERROR.
+	var logBuf syncLogBuf
+	origLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	defer slog.SetDefault(origLogger)
+
+	modErr := komga.NewModule(&app.Services{
+		Library: &fakeLibraryService{},
+		Pages: &streamErrPageService{body: func() io.ReadCloser {
+			return &failingPageBody{prefix: []byte("partial"), err: io.ErrUnexpectedEOF}
+		}},
+	}, komga.Options{})
+	baseErr := modErr.RouteMounts()[0].Handler
+
+	handlerDone := make(chan struct{})
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(handlerDone)
+		baseErr.ServeHTTP(w, r.WithContext(domain.ContextWithPrincipal(r.Context(), p)))
+	}))
+	defer ts.Close()
+
+	resp, err := ts.Client().Get(ts.URL + "/komga/api/v1/books/vol-1/pages/1")
+	if err == nil {
+		_, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if readErr == nil {
+			t.Fatalf("expected truncated/aborted read error on client, got nil")
+		}
+	}
+	<-handlerDone
+	if !strings.Contains(logBuf.String(), "page stream read failed") {
+		t.Errorf("expected ERROR log 'page stream read failed', got logs: %s", logBuf.String())
+	}
+
+	// 2. Client context cancellation logs DEBUG and does NOT log 'page stream read failed'.
+	logBuf.Reset()
+	reqCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	modCancel := komga.NewModule(&app.Services{
+		Library: &fakeLibraryService{},
+		Pages: &streamErrPageService{body: func() io.ReadCloser {
+			return &failingPageBody{prefix: []byte("part"), err: context.Canceled}
+		}},
+	}, komga.Options{})
+	req := httptest.NewRequest(http.MethodGet, "/komga/api/v1/books/vol-1/pages/1", nil).WithContext(domain.ContextWithPrincipal(reqCtx, p))
+	rec := httptest.NewRecorder()
+	panicked := false
+	func() {
+		defer func() {
+			if recover() != nil {
+				panicked = true
+			}
+		}()
+		modCancel.RouteMounts()[0].Handler.ServeHTTP(rec, req)
+	}()
+	if panicked {
+		t.Fatalf("expected client cancellation not to panic http.ErrAbortHandler")
+	}
+	if strings.Contains(logBuf.String(), "page stream read failed") {
+		t.Errorf("expected cancellation not to log source read failure: %s", logBuf.String())
+	}
+	if !strings.Contains(logBuf.String(), "page stream canceled by client") {
+		t.Errorf("expected DEBUG log 'page stream canceled by client', got: %s", logBuf.String())
+	}
 }

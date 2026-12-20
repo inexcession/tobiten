@@ -1,0 +1,374 @@
+package library
+
+import (
+	"archive/zip"
+	"bytes"
+	"context"
+	"errors"
+	stdimage "image"
+	"image/color"
+	"image/jpeg"
+	"image/png"
+	"io"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/inexcession/tobiten/internal/app"
+	"github.com/inexcession/tobiten/internal/domain"
+	"github.com/inexcession/tobiten/internal/library/scanner"
+	"github.com/inexcession/tobiten/internal/storage"
+)
+
+type stubPageReadTx struct {
+	file *storage.AuthorizedAssetFile
+	err  error
+}
+
+func (s stubPageReadTx) WithRepeatableReadTx(_ context.Context, fn func(storage.ReadTx) error) error {
+	return fn(stubPageReadTxHandle{file: s.file, err: s.err})
+}
+
+type stubPageReadTxHandle struct {
+	storage.ReadTx
+	file *storage.AuthorizedAssetFile
+	err  error
+}
+
+func (h stubPageReadTxHandle) Catalogue() storage.CatalogueRepository {
+	return stubPageCatRepo{file: h.file, err: h.err}
+}
+
+type stubPageCatRepo struct {
+	storage.CatalogueRepository
+	file *storage.AuthorizedAssetFile
+	err  error
+}
+
+func (r stubPageCatRepo) SelectPreferredAssetFileForVolume(context.Context, storage.CatalogueReadScope, string) (*storage.AuthorizedAssetFile, error) {
+	if r.err != nil {
+		return nil, r.err
+	}
+	return r.file, nil
+}
+
+func testPagePrincipal() *domain.Principal {
+	return domain.NewPrincipal(
+		domain.User{ID: "u-reader", Username: "reader"},
+		[]domain.Role{domain.BuiltInRoles()[1]},
+		domain.CredentialKindPassword,
+		"c-1",
+		nil,
+	)
+}
+
+func makeTestJPEGBytes(t *testing.T, w, h int) []byte {
+	t.Helper()
+	img := stdimage.NewRGBA(stdimage.Rect(0, 0, w, h))
+	for y := range h {
+		for x := range w {
+			img.SetRGBA(x, y, color.RGBA{R: 180, G: 60, B: 40, A: 255})
+		}
+	}
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 90}); err != nil {
+		t.Fatalf("jpeg.Encode: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func makeTestPNGBytes(t *testing.T, w, h int) []byte {
+	t.Helper()
+	img := stdimage.NewRGBA(stdimage.Rect(0, 0, w, h))
+	for y := range h {
+		for x := range w {
+			img.SetRGBA(x, y, color.RGBA{R: 40, G: 160, B: 200, A: 255})
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("png.Encode: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func buildTestPageFixture(t *testing.T, entries []struct {
+	name      string
+	data      []byte
+	encrypted bool
+}) *storage.AuthorizedAssetFile {
+	t.Helper()
+	root := t.TempDir()
+	path := filepath.Join(root, "fixture.cbz")
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for _, e := range entries {
+		hdr := &zip.FileHeader{Name: e.name, Method: zip.Store}
+		if e.encrypted {
+			hdr.Flags |= 0x1
+		}
+		w, err := zw.CreateHeader(hdr)
+		if err != nil {
+			t.Fatalf("zip CreateHeader %s: %v", e.name, err)
+		}
+		if _, err := w.Write(e.data); err != nil {
+			t.Fatalf("zip Write %s: %v", e.name, err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("zip Close: %v", err)
+	}
+	if err := os.WriteFile(path, buf.Bytes(), 0o600); err != nil {
+		t.Fatalf("write fixture cbz: %v", err)
+	}
+	digest, err := scanner.PartialFingerprint(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	if err != nil {
+		t.Fatalf("PartialFingerprint: %v", err)
+	}
+	return &storage.AuthorizedAssetFile{
+		AssetID:       "ast-1",
+		VolumeID:      "vol-1",
+		RootPathBytes: []byte(root),
+		RootState:     string(domain.LibraryRootStateOnline),
+		RelPathBytes:  []byte("fixture.cbz"),
+		FileSize:      int64(buf.Len()),
+		Format:        domain.MediaFormatCBZ,
+		DigestKind:    domain.DigestKindXXH364Partial,
+		Digest:        digest,
+		PageCount:     len(entries),
+	}
+}
+
+func TestPageService_SharedConversionDedupQueueTimeoutAndCancel(t *testing.T) {
+	jpg1 := makeTestJPEGBytes(t, 12, 16)
+	jpg2 := makeTestJPEGBytes(t, 14, 18)
+	jpg3 := makeTestJPEGBytes(t, 16, 20)
+	pngOut := makeTestPNGBytes(t, 12, 16)
+
+	file := buildTestPageFixture(t, []struct {
+		name      string
+		data      []byte
+		encrypted bool
+	}{
+		{"001.jpg", jpg1, false},
+		{"002.jpg", jpg2, false},
+		{"003.jpg", jpg3, false},
+	})
+
+	var calls atomic.Int32
+	started := make(chan int, 8)
+	release := make(chan struct{})
+	svc, err := NewPageService(stubPageReadTx{file: file}, PageServiceOptions{
+		ConvertWorkers:      1,
+		ConvertMaxQueueSize: 1,
+		ConvertWaitTimeout:  200 * time.Millisecond,
+		ConvertFunc: func(ctx context.Context, _ *storage.AuthorizedAssetFile, pageNum int, _ string, _ int64) ([]byte, int, int, error) {
+			calls.Add(1)
+			started <- pageNum
+			select {
+			case <-release:
+				return pngOut, 12, 16, nil
+			case <-ctx.Done():
+				return nil, 0, 0, ctx.Err()
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewPageService: %v", err)
+	}
+
+	// Raw reads succeed even before the conversion pool is started.
+	raw, err := svc.OpenVolumePage(context.Background(), testPagePrincipal(), "vol-1", 1, app.PageReadOptions{})
+	if err != nil {
+		t.Fatalf("raw read before Start failed: %v", err)
+	}
+	rawBytes, _ := io.ReadAll(raw.Body)
+	_ = raw.Body.Close()
+	if !bytes.Equal(rawBytes, jpg1) {
+		t.Fatalf("raw read bytes mismatch")
+	}
+
+	// Conversion fails closed with ErrServiceBusy before Start.
+	if _, err := svc.OpenVolumePage(context.Background(), testPagePrincipal(), "vol-1", 1, app.PageReadOptions{Convert: "png"}); !errors.Is(err, app.ErrServiceBusy) {
+		t.Fatalf("convert before Start = %v, want ErrServiceBusy", err)
+	}
+
+	ctx := t.Context()
+	if err := svc.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer svc.Stop()
+
+	// 1. Caller A cancels while Caller B joins the same shared conversion; single worker runs once and Caller B succeeds.
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	var errA, errB error
+	var streamB *app.PageStream
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, errA = svc.OpenVolumePage(cancelCtx, testPagePrincipal(), "vol-1", 1, app.PageReadOptions{Convert: "png"})
+	}()
+	// Wait until worker started page 1.
+	if got := <-started; got != 1 {
+		t.Fatalf("expected worker to start page 1, got %d", got)
+	}
+	go func() {
+		defer wg.Done()
+		streamB, errB = svc.OpenVolumePage(context.Background(), testPagePrincipal(), "vol-1", 1, app.PageReadOptions{Convert: "png"})
+	}()
+	time.Sleep(30 * time.Millisecond)
+	cancel()
+	time.Sleep(30 * time.Millisecond)
+	close(release)
+	wg.Wait()
+
+	if !errors.Is(errA, context.Canceled) {
+		t.Errorf("canceled caller err = %v, want context.Canceled", errA)
+	}
+	if errB != nil || streamB == nil {
+		t.Fatalf("shared waiter failed: stream=%v err=%v", streamB, errB)
+	}
+	gotB, _ := io.ReadAll(streamB.Body)
+	_ = streamB.Body.Close()
+	if !bytes.Equal(gotB, pngOut) {
+		t.Fatalf("shared waiter got wrong converted bytes")
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("expected 1 shared conversion call, got %d", calls.Load())
+	}
+
+	// Second call hits shared LRU cache without invoking ConvertFunc again.
+	cached, err := svc.OpenVolumePage(context.Background(), testPagePrincipal(), "vol-1", 1, app.PageReadOptions{Convert: "png"})
+	if err != nil {
+		t.Fatalf("cached conversion failed: %v", err)
+	}
+	_ = cached.Body.Close()
+	if calls.Load() != 1 {
+		t.Fatalf("expected cache hit (still 1 call), got %d", calls.Load())
+	}
+
+	// 2. Bounded workers (1) + queue (1) + timeout: page 2 occupies worker, page 3 fills queue, page 2 timeout returns ErrServiceBusy.
+	release2 := make(chan struct{})
+	svc.convertFunc = func(ctx context.Context, _ *storage.AuthorizedAssetFile, pageNum int, _ string, _ int64) ([]byte, int, int, error) {
+		started <- pageNum
+		select {
+		case <-release2:
+			return pngOut, 12, 16, nil
+		case <-ctx.Done():
+			return nil, 0, 0, ctx.Err()
+		}
+	}
+
+	errCh2 := make(chan error, 1)
+	go func() {
+		_, err := svc.OpenVolumePage(context.Background(), testPagePrincipal(), "vol-1", 2, app.PageReadOptions{Convert: "png"})
+		errCh2 <- err
+	}()
+	if got := <-started; got != 2 {
+		t.Fatalf("expected page 2 to occupy worker, got %d", got)
+	}
+
+	// Fill the single queue slot with page 3.
+	errCh3 := make(chan error, 1)
+	go func() {
+		_, err := svc.OpenVolumePage(context.Background(), testPagePrincipal(), "vol-1", 3, app.PageReadOptions{Convert: "png"})
+		errCh3 <- err
+	}()
+	time.Sleep(25 * time.Millisecond)
+
+	// Wait for page 2 caller to time out cleanly with ErrServiceBusy.
+	if err := <-errCh2; !errors.Is(err, app.ErrServiceBusy) {
+		t.Fatalf("timed-out conversion = %v, want ErrServiceBusy", err)
+	}
+	// Raw page read still succeeds immediately while conversion pool is busy!
+	rawWhileBusy, err := svc.OpenVolumePage(context.Background(), testPagePrincipal(), "vol-1", 2, app.PageReadOptions{})
+	if err != nil {
+		t.Fatalf("raw read while conversion pool busy failed: %v", err)
+	}
+	_ = rawWhileBusy.Body.Close()
+
+	close(release2)
+	if err3 := <-errCh3; err3 != nil && !errors.Is(err3, app.ErrServiceBusy) {
+		t.Fatalf("queued conversion err = %v, want nil or ErrServiceBusy", err3)
+	}
+}
+
+func TestPageService_SharedSniffingAndConditionalValidation(t *testing.T) {
+	misnamedPNG := makeTestPNGBytes(t, 10, 14)
+	jxlStub := []byte{0xFF, 0x0A, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C}
+	file := buildTestPageFixture(t, []struct {
+		name      string
+		data      []byte
+		encrypted bool
+	}{
+		{"001.jpg", misnamedPNG, false},
+		{"002.jxl", jxlStub, false},
+		{"003.jpg", makeTestJPEGBytes(t, 8, 8), true},
+	})
+
+	var convCalls atomic.Int32
+	svc, err := NewPageService(stubPageReadTx{file: file}, PageServiceOptions{
+		ConvertFunc: func(context.Context, *storage.AuthorizedAssetFile, int, string, int64) ([]byte, int, int, error) {
+			convCalls.Add(1)
+			return misnamedPNG, 10, 14, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewPageService: %v", err)
+	}
+
+	// Manifest and image delivery agree on sniffed media type (image/png) and dimensions (10x14).
+	manifest, err := svc.ListVolumePages(context.Background(), testPagePrincipal(), "vol-1")
+	if err != nil {
+		t.Fatalf("ListVolumePages: %v", err)
+	}
+	if len(manifest) != 3 {
+		t.Fatalf("manifest len = %d, want 3", len(manifest))
+	}
+	if manifest[0].MediaType != "image/png" || manifest[0].Width == nil || *manifest[0].Width != 10 || manifest[0].Height == nil || *manifest[0].Height != 14 {
+		t.Fatalf("manifest[0] = %+v, want image/png 10x14", manifest[0])
+	}
+	stream, err := svc.OpenVolumePage(context.Background(), testPagePrincipal(), "vol-1", 1, app.PageReadOptions{})
+	if err != nil {
+		t.Fatalf("OpenVolumePage(1): %v", err)
+	}
+	gotBytes, _ := io.ReadAll(stream.Body)
+	_ = stream.Body.Close()
+	if stream.MediaType != manifest[0].MediaType || !bytes.Equal(gotBytes, misnamedPNG) {
+		t.Fatalf("image response mismatched manifest or bytes: ct=%q want=%q", stream.MediaType, manifest[0].MediaType)
+	}
+
+	// Valid conditional revalidation returns NotModified without invoking conversion.
+	reval, err := svc.OpenVolumePage(context.Background(), testPagePrincipal(), "vol-1", 1, app.PageReadOptions{
+		IfNoneMatch: stream.ETag,
+	})
+	if err != nil || !reval.NotModified || convCalls.Load() != 0 {
+		t.Fatalf("valid revalidation = (%+v, %v), convCalls=%d", reval, err, convCalls.Load())
+	}
+
+	// Unsupported conversion with If-None-Match: * MUST return ErrUnsupportedMediaType (415), NOT 304.
+	if _, err := svc.OpenVolumePage(context.Background(), testPagePrincipal(), "vol-1", 2, app.PageReadOptions{
+		Convert:     "png",
+		IfNoneMatch: "*",
+	}); !errors.Is(err, app.ErrUnsupportedMediaType) {
+		t.Fatalf("jxl convert=png with If-None-Match:* = %v, want ErrUnsupportedMediaType", err)
+	}
+
+	// Encrypted/unopenable archive entry with If-None-Match: * MUST return ErrNotFound (404), NOT 304.
+	if _, err := svc.OpenVolumePage(context.Background(), testPagePrincipal(), "vol-1", 3, app.PageReadOptions{
+		IfNoneMatch: "*",
+	}); !errors.Is(err, app.ErrNotFound) {
+		t.Fatalf("encrypted entry with If-None-Match:* = %v, want ErrNotFound", err)
+	}
+
+	// Out-of-range page with If-None-Match: * MUST return ErrNotFound (404), NOT 304.
+	if _, err := svc.OpenVolumePage(context.Background(), testPagePrincipal(), "vol-1", 99, app.PageReadOptions{
+		IfNoneMatch: "*",
+	}); !errors.Is(err, app.ErrNotFound) {
+		t.Fatalf("out-of-range with If-None-Match:* = %v, want ErrNotFound", err)
+	}
+}

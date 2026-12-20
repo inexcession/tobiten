@@ -2,6 +2,7 @@ package library
 
 import (
 	"bytes"
+	"container/list"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -12,9 +13,12 @@ import (
 	"image/jpeg"
 	"image/png"
 	"io"
+	"log/slog"
 	"os"
+	"runtime/debug"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/image/bmp"
@@ -33,6 +37,17 @@ import (
 
 var _ app.PageService = (*PageService)(nil)
 
+const (
+	// DefaultPageConvertWorkers is the default bounded worker count for page PNG conversion (ADR-0009 §3).
+	DefaultPageConvertWorkers = 2
+	// DefaultPageConvertMaxQueueSize is the default maximum number of queued page conversions.
+	DefaultPageConvertMaxQueueSize = 16
+	// DefaultPageConvertWaitTimeout is the default maximum caller wait time for a page conversion.
+	DefaultPageConvertWaitTimeout = 5 * time.Second
+	// DefaultPageConvertCacheMaxBytes bounds the in-memory shared converted-page LRU cache.
+	DefaultPageConvertCacheMaxBytes = int64(64 << 20)
+)
+
 // PageReadAtCloser is the read-only random-access handle used to open archives for page streaming.
 type PageReadAtCloser interface {
 	io.ReaderAt
@@ -43,28 +58,154 @@ type pageStatReadAtCloser interface {
 	Stat() (os.FileInfo, error)
 }
 
-// PageServiceOptions configures optional dependencies for PageService.
+// PageServiceOptions configures optional dependencies and bounded conversion limits for PageService.
 type PageServiceOptions struct {
-	Formats           *container.FormatRegistry
-	OpenFile          func(ctx context.Context, rawPath []byte) (PageReadAtCloser, error)
-	MaxPixels         int64
-	MaxPreflightBytes int64
+	Formats              *container.FormatRegistry
+	OpenFile             func(ctx context.Context, rawPath []byte) (PageReadAtCloser, error)
+	MaxPixels            int64
+	MaxPreflightBytes    int64
+	ConvertWorkers       int
+	ConvertMaxQueueSize  int
+	ConvertWaitTimeout   time.Duration
+	ConvertCacheMaxBytes int64
+	ConvertFunc          func(ctx context.Context, file *storage.AuthorizedAssetFile, pageNumber int, srcCodec string, preflightLimit int64) ([]byte, int, int, error)
 }
 
-// PageService implements app.PageService with authorized asset selection and
-// zero-temp-file streaming (ADR-0006 §5, ADR-0009, ADR-0018 S5).
+type pageConvertKey struct {
+	assetID         string
+	digestKind      domain.DigestKind
+	digest          string
+	fileSize        int64
+	modTimeUnixNano int64
+	pageNumber      int
+	targetFormat    string
+}
+
+type pageConvertResult struct {
+	data   []byte
+	width  int
+	height int
+}
+
+type pageConvertCacheEntry struct {
+	key    pageConvertKey
+	result pageConvertResult
+}
+
+type pageConvertTask struct {
+	key    pageConvertKey
+	done   chan struct{}
+	result pageConvertResult
+	err    error
+	runFn  func(ctx context.Context) (pageConvertResult, error)
+}
+
+type pageConvertCache struct {
+	maxBytes   int64
+	totalBytes int64
+	entries    map[pageConvertKey]*list.Element
+	order      *list.List
+}
+
+func newPageConvertCache(maxBytes int64) *pageConvertCache {
+	return &pageConvertCache{
+		maxBytes: maxBytes,
+		entries:  make(map[pageConvertKey]*list.Element),
+		order:    list.New(),
+	}
+}
+
+func (c *pageConvertCache) clear() {
+	clear(c.entries)
+	c.order.Init()
+	c.totalBytes = 0
+}
+
+func (c *pageConvertCache) get(key pageConvertKey) (pageConvertResult, bool) {
+	if c == nil || c.maxBytes <= 0 {
+		return pageConvertResult{}, false
+	}
+	elem, ok := c.entries[key]
+	if !ok {
+		return pageConvertResult{}, false
+	}
+	c.order.MoveToFront(elem)
+	return elem.Value.(*pageConvertCacheEntry).result, true
+}
+
+func (c *pageConvertCache) put(key pageConvertKey, res pageConvertResult) {
+	if c == nil || c.maxBytes <= 0 {
+		return
+	}
+	sz := int64(len(res.data))
+	if sz > c.maxBytes {
+		return
+	}
+	if elem, ok := c.entries[key]; ok {
+		old := elem.Value.(*pageConvertCacheEntry)
+		c.totalBytes -= int64(len(old.result.data))
+		old.result = res
+		c.totalBytes += sz
+		c.order.MoveToFront(elem)
+	} else {
+		entry := &pageConvertCacheEntry{key: key, result: res}
+		c.entries[key] = c.order.PushFront(entry)
+		c.totalBytes += sz
+	}
+	for c.totalBytes > c.maxBytes {
+		oldest := c.order.Back()
+		if oldest == nil {
+			break
+		}
+		oe := oldest.Value.(*pageConvertCacheEntry)
+		c.totalBytes -= int64(len(oe.result.data))
+		delete(c.entries, oe.key)
+		c.order.Remove(oldest)
+	}
+}
+
+// PageService implements app.PageService with authorized asset selection,
+// zero-temp-file raw streaming, and bounded shared PNG conversion (ADR-0006 §5, ADR-0009, ADR-0018 S5).
 type PageService struct {
-	readTx            storage.ReadTransactor
-	formats           *container.FormatRegistry
-	openFile          func(ctx context.Context, rawPath []byte) (PageReadAtCloser, error)
-	maxPixels         int64
-	maxPreflightBytes int64
+	readTx               storage.ReadTransactor
+	formats              *container.FormatRegistry
+	openFile             func(ctx context.Context, rawPath []byte) (PageReadAtCloser, error)
+	maxPixels            int64
+	maxPreflightBytes    int64
+	convertWorkers       int
+	convertMaxQueueSize  int
+	convertWaitTimeout   time.Duration
+	convertCacheMaxBytes int64
+	convertFunc          func(ctx context.Context, file *storage.AuthorizedAssetFile, pageNumber int, srcCodec string, preflightLimit int64) ([]byte, int, int, error)
+
+	mu        sync.Mutex
+	cond      *sync.Cond
+	running   bool
+	closed    bool
+	genCancel context.CancelFunc
+	stopAfter func() bool
+	inflight  map[pageConvertKey]*pageConvertTask
+	queue     []*pageConvertTask
+	cache     *pageConvertCache
+	wg        sync.WaitGroup
 }
 
 // NewPageService constructs a PageService backed by readTx and opts.
 func NewPageService(readTx storage.ReadTransactor, opts PageServiceOptions) (*PageService, error) {
 	if readTx == nil {
 		return nil, errors.New("page service read transactor cannot be nil")
+	}
+	if opts.ConvertWorkers < 0 {
+		return nil, errors.New("page service convert workers cannot be negative")
+	}
+	if opts.ConvertMaxQueueSize < 0 {
+		return nil, errors.New("page service convert queue size cannot be negative")
+	}
+	if opts.ConvertWaitTimeout < 0 {
+		return nil, errors.New("page service convert wait timeout cannot be negative")
+	}
+	if opts.ConvertCacheMaxBytes < 0 {
+		return nil, errors.New("page service convert cache max bytes cannot be negative")
 	}
 	formats := opts.Formats
 	if formats == nil {
@@ -90,17 +231,281 @@ func NewPageService(readTx storage.ReadTransactor, opts PageServiceOptions) (*Pa
 	if maxPreflight <= 0 {
 		maxPreflight = tobitenimage.DefaultMaxPreflightBytes
 	}
-	return &PageService{
-		readTx:            readTx,
-		formats:           formats,
-		openFile:          openFn,
-		maxPixels:         maxPixels,
-		maxPreflightBytes: maxPreflight,
-	}, nil
+	workers := opts.ConvertWorkers
+	if workers == 0 {
+		workers = DefaultPageConvertWorkers
+	}
+	maxQueue := opts.ConvertMaxQueueSize
+	if maxQueue == 0 {
+		maxQueue = DefaultPageConvertMaxQueueSize
+	}
+	waitTimeout := opts.ConvertWaitTimeout
+	if waitTimeout == 0 {
+		waitTimeout = DefaultPageConvertWaitTimeout
+	}
+	cacheMaxBytes := opts.ConvertCacheMaxBytes
+	if cacheMaxBytes == 0 {
+		cacheMaxBytes = DefaultPageConvertCacheMaxBytes
+	}
+	svc := &PageService{
+		readTx:               readTx,
+		formats:              formats,
+		openFile:             openFn,
+		maxPixels:            maxPixels,
+		maxPreflightBytes:    maxPreflight,
+		convertWorkers:       workers,
+		convertMaxQueueSize:  maxQueue,
+		convertWaitTimeout:   waitTimeout,
+		convertCacheMaxBytes: cacheMaxBytes,
+		convertFunc:          opts.ConvertFunc,
+		inflight:             make(map[pageConvertKey]*pageConvertTask),
+		cache:                newPageConvertCache(cacheMaxBytes),
+	}
+	svc.cond = sync.NewCond(&svc.mu)
+	return svc, nil
+}
+
+// Start launches the bounded worker pool used for explicit page format conversions.
+// Raw unconverted page reads do not require the conversion pool.
+func (s *PageService) Start(ctx context.Context) error {
+	if s == nil {
+		return fmt.Errorf("%w: page conversion pool unavailable", app.ErrServiceBusy)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.running {
+		return errors.New("page conversion pool already running")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	genCtx, genCancel := context.WithCancel(ctx)
+	s.genCancel = genCancel
+	s.closed = false
+	s.running = true
+	s.inflight = make(map[pageConvertKey]*pageConvertTask)
+	s.queue = nil
+	s.cache.clear()
+	s.stopAfter = context.AfterFunc(genCtx, func() {
+		s.mu.Lock()
+		s.closeQueueLocked()
+		s.mu.Unlock()
+	})
+	for range s.convertWorkers {
+		s.wg.Add(1)
+		go s.runConvertWorker(genCtx)
+	}
+	return nil
+}
+
+// Stop cancels pending page conversion work and waits for all active workers to exit.
+func (s *PageService) Stop() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	if !s.running {
+		s.mu.Unlock()
+		return
+	}
+	cancel := s.genCancel
+	stopAfter := s.stopAfter
+	s.closeQueueLocked()
+	s.mu.Unlock()
+
+	if stopAfter != nil {
+		stopAfter()
+	}
+	if cancel != nil {
+		cancel()
+	}
+	s.wg.Wait()
+
+	s.mu.Lock()
+	s.running = false
+	s.genCancel = nil
+	s.stopAfter = nil
+	s.mu.Unlock()
+}
+
+func (s *PageService) closeQueueLocked() {
+	s.closed = true
+	for _, task := range s.queue {
+		if s.inflight[task.key] == task {
+			delete(s.inflight, task.key)
+		}
+		task.err = fmt.Errorf("%w: page conversion pool closed", app.ErrServiceBusy)
+		close(task.done)
+	}
+	s.queue = nil
+	s.cond.Broadcast()
+}
+
+func (s *PageService) runConvertWorker(genCtx context.Context) {
+	defer s.wg.Done()
+	for {
+		s.mu.Lock()
+		for len(s.queue) == 0 && !s.closed && genCtx.Err() == nil {
+			s.cond.Wait()
+		}
+		if s.closed || genCtx.Err() != nil {
+			s.mu.Unlock()
+			return
+		}
+		task := s.queue[0]
+		s.queue[0] = nil
+		s.queue = s.queue[1:]
+		if len(s.queue) == 0 {
+			s.queue = nil
+		}
+		s.mu.Unlock()
+
+		s.executeConvertTask(genCtx, task)
+	}
+}
+
+func (s *PageService) executeConvertTask(genCtx context.Context, task *pageConvertTask) {
+	var res pageConvertResult
+	err := fmt.Errorf("%w: page conversion aborted", app.ErrServiceBusy)
+	defer func() {
+		if rec := recover(); rec != nil {
+			slog.Error("page conversion worker panicked",
+				slog.String("asset_id", task.key.assetID),
+				slog.Int("page_number", task.key.pageNumber),
+				slog.Any("panic", rec),
+				slog.String("stack", string(debug.Stack())),
+			)
+			res = pageConvertResult{}
+			err = fmt.Errorf("page conversion worker panicked: %v", rec)
+		}
+		s.mu.Lock()
+		if err == nil && genCtx.Err() == nil {
+			s.cache.put(task.key, res)
+		}
+		task.result = res
+		task.err = err
+		if s.inflight[task.key] == task {
+			delete(s.inflight, task.key)
+		}
+		close(task.done)
+		s.mu.Unlock()
+	}()
+
+	if err = genCtx.Err(); err != nil {
+		return
+	}
+	res, err = task.runFn(genCtx)
+}
+
+func (s *PageService) runBoundedConversion(
+	ctx context.Context,
+	key pageConvertKey,
+	runFn func(ctx context.Context) (pageConvertResult, error),
+) (pageConvertResult, error) {
+	s.mu.Lock()
+	if s.closed || !s.running {
+		s.mu.Unlock()
+		return pageConvertResult{}, fmt.Errorf("%w: page conversion pool not running", app.ErrServiceBusy)
+	}
+	if cached, ok := s.cache.get(key); ok {
+		s.mu.Unlock()
+		return cached, nil
+	}
+	task, exists := s.inflight[key]
+	if !exists {
+		if len(s.queue) >= s.convertMaxQueueSize {
+			s.mu.Unlock()
+			return pageConvertResult{}, fmt.Errorf("%w: page conversion queue is full", app.ErrServiceBusy)
+		}
+		task = &pageConvertTask{
+			key:   key,
+			done:  make(chan struct{}),
+			runFn: runFn,
+		}
+		s.inflight[key] = task
+		s.queue = append(s.queue, task)
+		s.cond.Signal()
+	}
+	s.mu.Unlock()
+
+	select {
+	case <-task.done:
+		return task.result, task.err
+	default:
+	}
+
+	timer := time.NewTimer(s.convertWaitTimeout)
+	defer timer.Stop()
+
+	select {
+	case <-task.done:
+		return task.result, task.err
+	case <-timer.C:
+		select {
+		case <-task.done:
+			return task.result, task.err
+		default:
+		}
+		return pageConvertResult{}, fmt.Errorf("%w: page conversion wait timed out", app.ErrServiceBusy)
+	case <-ctx.Done():
+		select {
+		case <-task.done:
+			return task.result, task.err
+		default:
+		}
+		return pageConvertResult{}, ctx.Err()
+	}
+}
+
+type sniffedPage struct {
+	codec     string
+	mediaType string
+	width     *int
+	height    *int
+	cfgErr    error
+	replay    io.Reader
+}
+
+// sniffAndProbePage shares bounded magic-byte sniffing and header dimension probing
+// between the page manifest and image delivery endpoints so both report the same mediaType.
+func sniffAndProbePage(rc io.Reader, entry container.Entry, preflightBudget int64, needReplay bool) (sniffedPage, error) {
+	sniffed, replay, sniffErr := tobitenimage.SniffReaderBounded(rc, preflightBudget)
+	if sniffErr != nil && !errors.Is(sniffErr, tobitenimage.ErrPreflightLimitExceeded) {
+		return sniffedPage{}, sniffErr
+	}
+	if replay == nil {
+		replay = rc
+	}
+	srcCodec := string(sniffed)
+	if srcCodec == "" {
+		srcCodec = container.PageCodec(entry.NameBytes)
+	}
+	sp := sniffedPage{
+		codec:     srcCodec,
+		mediaType: pageMediaType(srcCodec),
+		replay:    replay,
+	}
+	if canDecodePageCodec(srcCodec) {
+		var cfg stdimage.Config
+		if needReplay {
+			cfg, sp.replay, sp.cfgErr = probePageDimensionsReplay(replay, srcCodec, preflightBudget)
+		} else {
+			cfg, sp.cfgErr = probePageDimensions(replay, srcCodec, preflightBudget)
+		}
+		if sp.cfgErr == nil && cfg.Width > 0 && cfg.Height > 0 {
+			w, h := cfg.Width, cfg.Height
+			sp.width, sp.height = &w, &h
+		}
+	}
+	return sp, nil
 }
 
 // ListVolumePages resolves the authorized selected asset for volumeID (ADR-0018 S5)
-// and returns its 1-based page manifest in natural reading order.
+// and returns its 1-based page manifest in natural reading order using the same
+// bounded sniffing and dimension probing as OpenVolumePage.
 func (s *PageService) ListVolumePages(ctx context.Context, principal *domain.Principal, volumeID string) ([]app.PageEntry, error) {
 	if err := validateReadPrincipal(principal); err != nil {
 		return nil, err
@@ -130,24 +535,22 @@ func (s *PageService) ListVolumePages(ctx context.Context, principal *domain.Pri
 	}()
 
 	pages := cr.Pages()
+	preflightBudget := tobitenimage.EffectivePreflightBytes(s.maxPreflightBytes)
 	out := make([]app.PageEntry, len(pages))
 	for i, entry := range pages {
-		codec := container.PageCodec(entry.NameBytes)
+		mediaType := pageMediaType(container.PageCodec(entry.NameBytes))
 		var w, h *int
-		if canDecodePageCodec(codec) {
-			if rc, openErr := cr.Open(entry.Index); openErr == nil {
-				cfg, cfgErr := probePageDimensions(rc, codec, s.maxPreflightBytes)
-				_ = rc.Close()
-				if cfgErr == nil && cfg.Width > 0 && cfg.Height > 0 {
-					width, height := cfg.Width, cfg.Height
-					w, h = &width, &height
-				}
+		if rc, openErr := cr.Open(entry.Index); openErr == nil {
+			if sp, sniffErr := sniffAndProbePage(rc, entry, preflightBudget, false); sniffErr == nil {
+				mediaType = sp.mediaType
+				w, h = sp.width, sp.height
 			}
+			_ = rc.Close()
 		}
 		out[i] = app.PageEntry{
 			Number:    i + 1,
 			FileName:  entry.Name,
-			MediaType: pageMediaType(codec),
+			MediaType: mediaType,
 			Width:     w,
 			Height:    h,
 			SizeBytes: entry.Size,
@@ -157,7 +560,8 @@ func (s *PageService) ListVolumePages(ctx context.Context, principal *domain.Pri
 }
 
 // OpenVolumePage resolves the authorized selected asset for volumeID (ADR-0018 S5),
-// locates 1-based pageNumber, and streams bytes as stored unless opts.Convert requests PNG conversion.
+// validates the requested page representation (including conversion support before 304),
+// and streams bytes as stored unless opts.Convert requests bounded PNG conversion.
 // Page reads never mutate reading progress (KOMGA-ADAPTER §6).
 func (s *PageService) OpenVolumePage(
 	ctx context.Context,
@@ -198,19 +602,7 @@ func (s *PageService) OpenVolumePage(
 	}
 	entry := pages[pageNumber-1]
 
-	etag := computePageETag(file, pageNumber, convert, modTime)
-	if etagMatchesIfNoneMatch(opts.IfNoneMatch, etag) {
-		closeAll()
-		return &app.PageStream{
-			AssetID:     file.AssetID,
-			PageNumber:  pageNumber,
-			FileName:    entry.Name,
-			ETag:        etag,
-			NotModified: true,
-		}, nil
-	}
-
-	stream, err := s.buildPageStream(ctx, file, entry, pageNumber, convert, etag, f, cr)
+	stream, err := s.buildPageStream(ctx, file, entry, pageNumber, convert, opts.IfNoneMatch, modTime, f, cr)
 	if err != nil {
 		closeAll()
 		return nil, err
@@ -241,7 +633,8 @@ func (s *PageService) buildPageStream(
 	entry container.Entry,
 	pageNumber int,
 	convert string,
-	etag string,
+	ifNoneMatch string,
+	modTime time.Time,
 	f PageReadAtCloser,
 	cr container.ContainerReader,
 ) (*app.PageStream, error) {
@@ -251,35 +644,73 @@ func (s *PageService) buildPageStream(
 	}
 
 	preflightBudget := tobitenimage.EffectivePreflightBytes(s.maxPreflightBytes)
-	sniffed, replay, sniffErr := tobitenimage.SniffReaderBounded(rc, preflightBudget)
-	if sniffErr != nil && !errors.Is(sniffErr, tobitenimage.ErrPreflightLimitExceeded) {
+	sp, sniffErr := sniffAndProbePage(rc, entry, preflightBudget, true)
+	if sniffErr != nil {
 		_ = rc.Close()
 		return nil, fmt.Errorf("%w: read page %d: %v", app.ErrNotFound, pageNumber, sniffErr)
 	}
-	if replay == nil {
-		replay = rc
-	}
 
-	extCodec := container.PageCodec(entry.NameBytes)
-	srcCodec := string(sniffed)
-	if srcCodec == "" {
-		srcCodec = extCodec
-	}
-	mediaType := pageMediaType(srcCodec)
-
-	// Convert to PNG when explicitly requested and the stored format is not already PNG.
-	if convert == string(tobitenimage.CodecPNG) && !strings.EqualFold(srcCodec, string(tobitenimage.CodecPNG)) {
-		if !canDecodePageCodec(srcCodec) {
+	needsConversion := convert == string(tobitenimage.CodecPNG) && !strings.EqualFold(sp.codec, string(tobitenimage.CodecPNG))
+	if needsConversion {
+		if !canDecodePageCodec(sp.codec) {
 			_ = rc.Close()
-			return nil, fmt.Errorf("%w: cannot convert %s to png", app.ErrUnsupportedMediaType, srcCodec)
+			return nil, fmt.Errorf("%w: cannot convert %s to png", app.ErrUnsupportedMediaType, sp.codec)
 		}
-		pngBytes, w, h, convErr := s.convertPageToPNG(ctx, replay, srcCodec, preflightBudget)
+		if err := validateConvertibleHeader(sp, s.maxPixels); err != nil {
+			_ = rc.Close()
+			return nil, err
+		}
+	}
+
+	etag := computePageETag(file, pageNumber, convert, modTime)
+	if etagMatchesIfNoneMatch(ifNoneMatch, etag) {
 		_ = rc.Close()
+		_ = cr.Close()
+		_ = f.Close()
+		return &app.PageStream{
+			AssetID:     file.AssetID,
+			PageNumber:  pageNumber,
+			FileName:    entry.Name,
+			ETag:        etag,
+			NotModified: true,
+		}, nil
+	}
+
+	if needsConversion {
+		// Release the caller's open archive handle before queuing/awaiting bounded worker execution.
+		_ = rc.Close()
+		_ = cr.Close()
+		_ = f.Close()
+
+		key := pageConvertKey{
+			assetID:         file.AssetID,
+			digestKind:      file.DigestKind,
+			digest:          file.Digest,
+			fileSize:        file.FileSize,
+			modTimeUnixNano: modTime.UTC().UnixNano(),
+			pageNumber:      pageNumber,
+			targetFormat:    convert,
+		}
+		res, convErr := s.runBoundedConversion(ctx, key, func(workerCtx context.Context) (pageConvertResult, error) {
+			var (
+				pngBytes []byte
+				w, h     int
+				err      error
+			)
+			if s.convertFunc != nil {
+				pngBytes, w, h, err = s.convertFunc(workerCtx, file, pageNumber, sp.codec, preflightBudget)
+			} else {
+				pngBytes, w, h, err = s.convertVolumePageFromDisk(workerCtx, file, pageNumber, sp.codec, preflightBudget)
+			}
+			if err != nil {
+				return pageConvertResult{}, err
+			}
+			return pageConvertResult{data: pngBytes, width: w, height: h}, nil
+		})
 		if convErr != nil {
 			return nil, convErr
 		}
-		_ = cr.Close()
-		_ = f.Close()
+		w, h := res.width, res.height
 		return &app.PageStream{
 			AssetID:    file.AssetID,
 			PageNumber: pageNumber,
@@ -287,42 +718,70 @@ func (s *PageService) buildPageStream(
 			MediaType:  tobitenimage.CodecPNG.ContentType(),
 			Width:      &w,
 			Height:     &h,
-			SizeBytes:  int64(len(pngBytes)),
+			SizeBytes:  int64(len(res.data)),
 			ETag:       etag,
 			Converted:  true,
-			Body:       io.NopCloser(bytes.NewReader(pngBytes)),
+			Body:       io.NopCloser(bytes.NewReader(res.data)),
 		}, nil
-	}
-
-	// Stream bytes as stored; probe dimensions using a bounded replay prefix so bytes remain untouched.
-	var w, h *int
-	streamReader := replay
-	if canDecodePageCodec(srcCodec) {
-		cfg, peekedReader, cfgErr := probePageDimensionsReplay(replay, srcCodec, preflightBudget)
-		streamReader = peekedReader
-		if cfgErr == nil && cfg.Width > 0 && cfg.Height > 0 {
-			width, height := cfg.Width, cfg.Height
-			w, h = &width, &height
-		}
 	}
 
 	return &app.PageStream{
 		AssetID:    file.AssetID,
 		PageNumber: pageNumber,
 		FileName:   entry.Name,
-		MediaType:  mediaType,
-		Width:      w,
-		Height:     h,
+		MediaType:  sp.mediaType,
+		Width:      sp.width,
+		Height:     sp.height,
 		SizeBytes:  entry.Size,
 		ETag:       etag,
 		Converted:  false,
 		Body: &pageStreamBody{
-			r:  streamReader,
+			r:  sp.replay,
 			rc: rc,
 			cr: cr,
 			f:  f,
 		},
 	}, nil
+}
+
+func validateConvertibleHeader(sp sniffedPage, maxPixels int64) error {
+	if errors.Is(sp.cfgErr, tobitenimage.ErrPreflightLimitExceeded) {
+		return fmt.Errorf("%w: page header exceeds limit", app.ErrUnsupportedMediaType)
+	}
+	if sp.cfgErr != nil || sp.width == nil || sp.height == nil || *sp.width <= 0 || *sp.height <= 0 {
+		return fmt.Errorf("%w: unreadable %s image", app.ErrUnsupportedMediaType, sp.codec)
+	}
+	if tobitenimage.ExceedsPixelLimit(*sp.width, *sp.height, maxPixels) {
+		return fmt.Errorf("%w: page dimensions %dx%d exceed limit", app.ErrUnsupportedMediaType, *sp.width, *sp.height)
+	}
+	return nil
+}
+
+func (s *PageService) convertVolumePageFromDisk(
+	ctx context.Context,
+	file *storage.AuthorizedAssetFile,
+	pageNumber int,
+	srcCodec string,
+	preflightLimit int64,
+) ([]byte, int, int, error) {
+	f, cr, _, err := s.openVerifiedArchive(ctx, file)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	defer func() {
+		_ = cr.Close()
+		_ = f.Close()
+	}()
+	pages := cr.Pages()
+	if pageNumber < 1 || pageNumber > len(pages) {
+		return nil, 0, 0, app.ErrNotFound
+	}
+	rc, err := cr.Open(pages[pageNumber-1].Index)
+	if err != nil {
+		return nil, 0, 0, classifyPageArchiveError(err)
+	}
+	defer func() { _ = rc.Close() }()
+	return s.convertPageToPNG(ctx, rc, srcCodec, preflightLimit)
 }
 
 func (s *PageService) selectAuthorizedAsset(

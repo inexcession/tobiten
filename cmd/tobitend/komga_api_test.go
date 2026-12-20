@@ -66,6 +66,10 @@ func TestDaemonKomgaBrowseAuthAndVisibility(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newDaemonServices: %v", err)
 	}
+	if err := daemonSvcs.pages.Start(ctx); err != nil {
+		t.Fatalf("pages.Start: %v", err)
+	}
+	defer daemonSvcs.pages.Stop()
 	reg := BuildRegistryWithServices(cfg, daemonSvcs.app)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -434,6 +438,10 @@ func TestDaemonKomgaSeriesBooksEndpoint(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newDaemonServices: %v", err)
 	}
+	if err := daemonSvcs.pages.Start(ctx); err != nil {
+		t.Fatalf("pages.Start: %v", err)
+	}
+	defer daemonSvcs.pages.Stop()
 	reg := BuildRegistryWithServices(cfg, daemonSvcs.app)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -653,6 +661,10 @@ func TestDaemonKomgaOverlappingBasePathCredentialScoping(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newDaemonServices: %v", err)
 	}
+	if err := daemonSvcs.pages.Start(ctx); err != nil {
+		t.Fatalf("pages.Start: %v", err)
+	}
+	defer daemonSvcs.pages.Stop()
 	reg := BuildRegistryWithServices(cfg, daemonSvcs.app)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -896,6 +908,10 @@ func TestDaemonKomgaBookPagesAndDelivery(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newDaemonServices: %v", err)
 	}
+	if err := daemonSvcs.pages.Start(ctx); err != nil {
+		t.Fatalf("pages.Start: %v", err)
+	}
+	defer daemonSvcs.pages.Stop()
 	reg := BuildRegistryWithServices(cfg, daemonSvcs.app)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -1016,11 +1032,15 @@ func TestDaemonKomgaBookPagesAndDelivery(t *testing.T) {
 		t.Fatalf("manifest len = %d, want 4 (%+v)", len(manifest), manifest)
 	}
 	wantNames := []string{"page1.jpg", "page2.png", "page3.jxl", "page10.jpg"}
-	wantTypes := []string{"image/jpeg", "image/png", "image/jxl", "image/jpeg"}
+	// page10.jpg holds PNG bytes; shared sniffing guarantees manifest and image response both advertise image/png.
+	wantTypes := []string{"image/jpeg", "image/png", "image/jxl", "image/png"}
 	for i := range wantNames {
 		if manifest[i].Number != i+1 || manifest[i].FileName != wantNames[i] || manifest[i].MediaType != wantTypes[i] {
 			t.Errorf("manifest[%d] = %+v, want number=%d fileName=%q mediaType=%q", i, manifest[i], i+1, wantNames[i], wantTypes[i])
 		}
+	}
+	if manifest[3].Width == nil || *manifest[3].Width != 10 || manifest[3].Height == nil || *manifest[3].Height != 14 {
+		t.Errorf("page 4 (misnamed PNG) dims = (%v, %v), want (10, 14)", manifest[3].Width, manifest[3].Height)
 	}
 	if manifest[0].Width == nil || *manifest[0].Width != 12 || manifest[0].Height == nil || *manifest[0].Height != 18 {
 		t.Errorf("page 1 dims = (%v, %v), want (12, 18)", manifest[0].Width, manifest[0].Height)
@@ -1072,6 +1092,10 @@ func TestDaemonKomgaBookPagesAndDelivery(t *testing.T) {
 	p3ConvResp, _ := doReq(http.MethodGet, "/comics/komga/api/v1/books/vol-p-multi/pages/3?convert=png", nil)
 	if p3ConvResp.StatusCode != http.StatusUnsupportedMediaType {
 		t.Fatalf("page 3 JXL convert=png = %d, want 415", p3ConvResp.StatusCode)
+	}
+	p3ConvCondResp, _ := doReq(http.MethodGet, "/comics/komga/api/v1/books/vol-p-multi/pages/3?convert=png", map[string]string{"If-None-Match": "*"})
+	if p3ConvCondResp.StatusCode != http.StatusUnsupportedMediaType {
+		t.Fatalf("page 3 JXL convert=png with If-None-Match:* = %d, want 415", p3ConvCondResp.StatusCode)
 	}
 
 	// 7. Out-of-range and bad page numbers.

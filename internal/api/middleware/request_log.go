@@ -86,6 +86,27 @@ func RequestLogger(logger *slog.Logger) func(http.Handler) http.Handler {
 				statusCode:     http.StatusOK,
 			}
 
+			defer func() {
+				if recVal := recover(); recVal != nil {
+					if recVal == http.ErrAbortHandler {
+						duration := time.Since(start)
+						path := r.URL.Path
+						if path == "" {
+							path = "/"
+						}
+						logger.ErrorContext(r.Context(), "http request aborted",
+							slog.String("method", r.Method),
+							slog.String("path", path),
+							slog.Int("status", rec.statusCode),
+							logging.Duration(duration),
+							slog.Int64("bytes", rec.bytesWritten),
+							slog.String("remote_addr", r.RemoteAddr),
+						)
+					}
+					panic(recVal)
+				}
+			}()
+
 			next.ServeHTTP(rec, r)
 
 			duration := time.Since(start)
