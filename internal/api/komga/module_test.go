@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"mime"
 	"mime/multipart"
 	"net/http"
@@ -37,6 +38,7 @@ type fakeLibraryService struct {
 	lastVolumeFilter  app.VolumeFilter
 	lastSeriesIDsCall []string
 	listSeriesCalls   int
+	listVolumesCalls  int
 }
 
 func (f *fakeLibraryService) ListLibraries(_ context.Context, _ *domain.Principal, filter app.LibraryFilter) (*app.LibraryPage, error) {
@@ -105,6 +107,7 @@ func (f *fakeLibraryService) GetSeries(_ context.Context, _ *domain.Principal, i
 }
 
 func (f *fakeLibraryService) ListVolumes(_ context.Context, _ *domain.Principal, filter app.VolumeFilter) (*app.VolumePage, error) {
+	f.listVolumesCalls++
 	f.lastVolumeFilter = filter
 	var filtered []app.Volume
 	for _, v := range f.volumes {
@@ -2776,5 +2779,283 @@ func TestKomgaUnknownRangeDiagnosticsAndHumanNumberLabel(t *testing.T) {
 		if got := rec.Header().Get(komga.DiagnosticHeader); got != komga.DiagnosticMixedUnknownChapterRangeUnrepresentable {
 			t.Fatalf("GET %s unrepresentable diagnostic header = %q, want %q", target, got, komga.DiagnosticMixedUnknownChapterRangeUnrepresentable)
 		}
+	}
+}
+
+type flushRecordingWriter struct {
+	header      http.Header
+	buf         bytes.Buffer
+	statusCode  int
+	wroteHeader bool
+	writeCount  int
+	flushCount  int
+	diagAtWrite string
+}
+
+func newFlushRecordingWriter() *flushRecordingWriter {
+	return &flushRecordingWriter{header: make(http.Header)}
+}
+
+func (w *flushRecordingWriter) Header() http.Header { return w.header }
+
+func (w *flushRecordingWriter) WriteHeader(code int) {
+	if w.wroteHeader {
+		return
+	}
+	w.wroteHeader = true
+	w.statusCode = code
+}
+
+func (w *flushRecordingWriter) Write(p []byte) (int, error) {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
+	if w.writeCount == 0 {
+		w.diagAtWrite = w.header.Get(komga.DiagnosticHeader)
+	}
+	w.writeCount++
+	return w.buf.Write(p)
+}
+
+func (w *flushRecordingWriter) Flush() {
+	w.flushCount++
+}
+
+func TestKomgaPaginationBoundsOverflowAndStreaming(t *testing.T) {
+	now := time.Date(2026, 12, 22, 0, 0, 0, 0, time.UTC)
+	ser1 := "ser-1"
+	const seriesCount = 5
+	const bookCount = 4
+	lib := &fakeLibraryService{
+		libraries: []app.Library{{ID: "lib-1", Name: "Manga", State: "ONLINE", CreatedAt: now}},
+		series:    make([]app.Series, seriesCount),
+		volumes:   make([]app.Volume, bookCount),
+		counts:    map[string]app.SeriesBookCounts{},
+	}
+	for i := range seriesCount {
+		id := fmt.Sprintf("ser-%d", i+1)
+		lib.series[i] = app.Series{
+			ID:        id,
+			LibraryID: "lib-1",
+			Title:     fmt.Sprintf("Series %d", i+1),
+			TitleSort: fmt.Sprintf("Series %02d", i+1),
+			Status:    "ONGOING",
+			CreatedAt: now,
+			UpdatedAt: now,
+		}
+	}
+	for i := range bookCount {
+		pos := float64(i + 1)
+		lib.volumes[i] = app.Volume{
+			ID:                fmt.Sprintf("vol-%d", i+1),
+			LibraryID:         "lib-1",
+			SeriesID:          &ser1,
+			SeriesMemberships: []app.SeriesMembership{{SeriesID: ser1, IsPrimary: true, Kind: "SERIES", Position: &pos}},
+			Number:            &pos,
+			NumberSort:        pos,
+			PageCount:         10,
+			AssetCount:        1,
+			CreatedAt:         now,
+			UpdatedAt:         now,
+		}
+	}
+
+	srv := newTestServer(t, "http://localhost:8080/comics", lib, &fakeCurationService{}, &fakeKomgaSessionSvc{token: "tok"})
+	h := srv.Handler()
+	doReq := func(method, target, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		var rdr io.Reader
+		if body != "" {
+			rdr = strings.NewReader(body)
+		}
+		req := httptest.NewRequest(method, target, rdr)
+		req.Header.Set("Authorization", basicHeader())
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. First, middle, exact-fit final, and first empty page past end on books (4 items, size=2).
+	for _, tc := range []struct {
+		page      int
+		wantLen   int
+		wantFirst bool
+		wantLast  bool
+		wantEmpty bool
+		wantIDs   []string
+	}{
+		{page: 0, wantLen: 2, wantFirst: true, wantLast: false, wantEmpty: false, wantIDs: []string{"vol-1", "vol-2"}},
+		{page: 1, wantLen: 2, wantFirst: false, wantLast: true, wantEmpty: false, wantIDs: []string{"vol-3", "vol-4"}},
+		{page: 2, wantLen: 0, wantFirst: false, wantLast: true, wantEmpty: true, wantIDs: nil},
+	} {
+		rec := doReq(http.MethodGet, fmt.Sprintf("/comics/komga/api/v1/series/ser-1/books?page=%d&size=2", tc.page), "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("books page=%d status = %d, body=%s", tc.page, rec.Code, rec.Body.String())
+		}
+		var pg komga.SpringPage[komga.BookDto]
+		if err := json.Unmarshal(rec.Body.Bytes(), &pg); err != nil {
+			t.Fatalf("decode books page=%d: %v", tc.page, err)
+		}
+		if len(pg.Content) != tc.wantLen || pg.NumberOfElements != tc.wantLen || pg.TotalElements != bookCount || pg.TotalPages != 2 ||
+			pg.First != tc.wantFirst || pg.Last != tc.wantLast || pg.Empty != tc.wantEmpty || pg.Number != tc.page || pg.Size != 2 ||
+			pg.Pageable.Offset != int64(tc.page*2) {
+			t.Fatalf("books page=%d envelope mismatch: %+v", tc.page, pg)
+		}
+		for i, wantID := range tc.wantIDs {
+			if pg.Content[i].ID != wantID {
+				t.Fatalf("books page=%d content[%d] = %q, want %q", tc.page, i, pg.Content[i].ID, wantID)
+			}
+		}
+	}
+
+	// 2. First, later, final (partial), and first empty page past end on series (5 items, size=2).
+	for _, tc := range []struct {
+		page      int
+		wantLen   int
+		wantFirst bool
+		wantLast  bool
+		wantEmpty bool
+		wantIDs   []string
+	}{
+		{page: 0, wantLen: 2, wantFirst: true, wantLast: false, wantEmpty: false, wantIDs: []string{"ser-1", "ser-2"}},
+		{page: 1, wantLen: 2, wantFirst: false, wantLast: false, wantEmpty: false, wantIDs: []string{"ser-3", "ser-4"}},
+		{page: 2, wantLen: 1, wantFirst: false, wantLast: true, wantEmpty: false, wantIDs: []string{"ser-5"}},
+		{page: 3, wantLen: 0, wantFirst: false, wantLast: true, wantEmpty: true, wantIDs: nil},
+	} {
+		rec := doReq(http.MethodPost, fmt.Sprintf("/comics/komga/api/v1/series/list?page=%d&size=2", tc.page), `{}`)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("series page=%d status = %d, body=%s", tc.page, rec.Code, rec.Body.String())
+		}
+		var pg komga.SpringPage[komga.SeriesDto]
+		if err := json.Unmarshal(rec.Body.Bytes(), &pg); err != nil {
+			t.Fatalf("decode series page=%d: %v", tc.page, err)
+		}
+		if len(pg.Content) != tc.wantLen || pg.TotalElements != seriesCount || pg.TotalPages != 3 ||
+			pg.First != tc.wantFirst || pg.Last != tc.wantLast || pg.Empty != tc.wantEmpty || pg.Number != tc.page {
+			t.Fatalf("series page=%d envelope mismatch: %+v", tc.page, pg)
+		}
+		for i, wantID := range tc.wantIDs {
+			if pg.Content[i].ID != wantID {
+				t.Fatalf("series page=%d content[%d] = %q, want %q", tc.page, i, pg.Content[i].ID, wantID)
+			}
+		}
+	}
+
+	// 3. Hard maximum cap clamping for both large and overflowing size values.
+	for _, sizeVal := range []string{"9999", "999999999999999999999999"} {
+		for _, route := range []struct {
+			method string
+			path   string
+			body   string
+			check  func() int
+		}{
+			{http.MethodGet, "/comics/komga/api/v1/series?size=" + sizeVal, "", func() int { return lib.lastSeriesFilter.Limit }},
+			{http.MethodPost, "/comics/komga/api/v1/series/list?size=" + sizeVal, `{}`, func() int { return lib.lastSeriesFilter.Limit }},
+			{http.MethodGet, "/comics/komga/api/v1/books?size=" + sizeVal, "", func() int { return lib.lastVolumeFilter.Limit }},
+			{http.MethodPost, "/comics/komga/api/v1/books/list?size=" + sizeVal, `{}`, func() int { return lib.lastVolumeFilter.Limit }},
+			{http.MethodGet, "/comics/komga/api/v1/series/ser-1/books?size=" + sizeVal, "", func() int { return lib.lastVolumeFilter.Limit }},
+		} {
+			rec := doReq(route.method, route.path, route.body)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("%s %s status = %d, body=%s", route.method, route.path, rec.Code, rec.Body.String())
+			}
+			if got := route.check(); got != app.MaxLibraryPageLimit {
+				t.Fatalf("%s %s limit = %d, want %d", route.method, route.path, got, app.MaxLibraryPageLimit)
+			}
+		}
+	}
+
+	// 4. Last valid page passes exact offset; overflowing/wraparound pages return 400 without querying storage.
+	const testSize = 4
+	lastValidPage := math.MaxInt32 / testSize
+	firstInvalidPage := lastValidPage + 1
+
+	lib.listSeriesCalls = 0
+	okRec := doReq(http.MethodGet, fmt.Sprintf("/comics/komga/api/v1/series?page=%d&size=%d", lastValidPage, testSize), "")
+	if okRec.Code != http.StatusOK || lib.listSeriesCalls != 1 || lib.lastSeriesFilter.Offset != lastValidPage*testSize {
+		t.Fatalf("last valid page = (%d, calls=%d, offset=%d), want (200, 1, %d)",
+			okRec.Code, lib.listSeriesCalls, lib.lastSeriesFilter.Offset, lastValidPage*testSize)
+	}
+
+	lib.listSeriesCalls = 0
+	lib.listVolumesCalls = 0
+	for _, route := range []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodGet, "/comics/komga/api/v1/series", ""},
+		{http.MethodPost, "/comics/komga/api/v1/series/list", `{}`},
+		{http.MethodGet, "/comics/komga/api/v1/books", ""},
+		{http.MethodPost, "/comics/komga/api/v1/books/list", `{}`},
+		{http.MethodGet, "/comics/komga/api/v1/series/ser-1/books", ""},
+		{http.MethodGet, "/comics/komga/api/v1/collections", ""},
+		{http.MethodGet, "/comics/komga/api/v1/readlists", ""},
+	} {
+		for _, query := range []string{
+			fmt.Sprintf("?page=%d&size=%d", firstInvalidPage, testSize),
+			"?page=4611686018427387904&size=4",
+			"?page=999999999999999999999999&size=20",
+			"?page=999999999999999999999999&size=0",
+		} {
+			rec := doReq(route.method, route.path+query, route.body)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("%s %s%s status = %d, want 400 (body=%s)", route.method, route.path, query, rec.Code, rec.Body.String())
+			}
+		}
+	}
+	if lib.listSeriesCalls != 0 || lib.listVolumesCalls != 0 {
+		t.Fatalf("overflowing page queried storage: seriesCalls=%d volumeCalls=%d", lib.listSeriesCalls, lib.listVolumesCalls)
+	}
+
+	// 5. unpaged=true streams incrementally with flushes, preserves diagnostic header, honors HEAD, and enforces cap.
+	const bigTotal = app.MaxLibraryPageLimit + 5
+	lib.series[0].Diagnostics = &app.SeriesDiagnostics{MixedUnknownChapterRange: true}
+	lib.volumes = make([]app.Volume, bigTotal)
+	for i := range bigTotal {
+		pos := float64(i + 1)
+		lib.volumes[i] = app.Volume{
+			ID:                fmt.Sprintf("vol-%03d", i+1),
+			LibraryID:         "lib-1",
+			SeriesID:          &ser1,
+			SeriesMemberships: []app.SeriesMembership{{SeriesID: ser1, IsPrimary: true, Kind: "SERIES", Position: &pos}},
+			Number:            &pos,
+			NumberSort:        pos,
+			PageCount:         10,
+			AssetCount:        1,
+			CreatedAt:         now,
+			UpdatedAt:         now,
+		}
+	}
+
+	fw := newFlushRecordingWriter()
+	streamReq := httptest.NewRequest(http.MethodGet, "/comics/komga/api/v1/series/ser-1/books?unpaged=true&media_status=READY&deleted=false", nil)
+	streamReq.Header.Set("Authorization", basicHeader())
+	h.ServeHTTP(fw, streamReq)
+	if fw.statusCode != http.StatusOK {
+		t.Fatalf("stream unpaged status = %d, body=%s", fw.statusCode, fw.buf.String())
+	}
+	if fw.flushCount < 2 || fw.writeCount < app.MaxLibraryPageLimit {
+		t.Fatalf("expected incremental streaming writes/flushes, got writeCount=%d flushCount=%d", fw.writeCount, fw.flushCount)
+	}
+	if fw.diagAtWrite != komga.DiagnosticMixedUnknownChapterRange {
+		t.Fatalf("diagnostic header at first write = %q, want %q", fw.diagAtWrite, komga.DiagnosticMixedUnknownChapterRange)
+	}
+	var streamedPage komga.SpringPage[komga.BookDto]
+	if err := json.Unmarshal(fw.buf.Bytes(), &streamedPage); err != nil {
+		t.Fatalf("unmarshal streamed unpaged response: %v", err)
+	}
+	if len(streamedPage.Content) != app.MaxLibraryPageLimit || streamedPage.Size != app.MaxLibraryPageLimit ||
+		streamedPage.NumberOfElements != app.MaxLibraryPageLimit || streamedPage.TotalElements != bigTotal ||
+		!streamedPage.First || streamedPage.Last || !streamedPage.Pageable.Unpaged || streamedPage.Pageable.Paged ||
+		streamedPage.Empty {
+		t.Fatalf("unexpected streamed capped page: len=%d size=%d noe=%d total=%d first=%v last=%v unpaged=%v paged=%v empty=%v",
+			len(streamedPage.Content), streamedPage.Size, streamedPage.NumberOfElements, streamedPage.TotalElements,
+			streamedPage.First, streamedPage.Last, streamedPage.Pageable.Unpaged, streamedPage.Pageable.Paged, streamedPage.Empty)
+	}
+
+	headRec := doReq(http.MethodHead, "/comics/komga/api/v1/series/ser-1/books?unpaged=true&media_status=READY&deleted=false", "")
+	if headRec.Code != http.StatusOK || headRec.Body.Len() != 0 {
+		t.Fatalf("HEAD unpaged = (%d, len=%d), want (200, 0)", headRec.Code, headRec.Body.Len())
 	}
 }

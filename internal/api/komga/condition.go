@@ -2,6 +2,9 @@ package komga
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
 	"net/url"
 	"strconv"
 	"strings"
@@ -191,37 +194,88 @@ func unescapeLuceneSearch(raw string) string {
 type komgaPaging struct {
 	page    int
 	size    int
+	offset  int
 	unpaged bool
 	zero    bool
 }
 
-func parseKomgaPaging(vals url.Values) komgaPaging {
-	p := komgaPaging{
-		page: 0,
-		size: defaultKomgaPageSize,
+func parsePageParam(vals url.Values) (int, error) {
+	raw := strings.TrimSpace(vals.Get("page"))
+	if raw == "" {
+		return 0, nil
 	}
+	n, err := strconv.Atoi(raw)
+	if err != nil {
+		if errors.Is(err, strconv.ErrRange) && !strings.HasPrefix(raw, "-") {
+			return 0, fmt.Errorf("%w: page out of range", app.ErrInvalidInput)
+		}
+		return 0, nil
+	}
+	if n < 0 {
+		return 0, nil
+	}
+	return n, nil
+}
+
+func parseSizeParam(vals url.Values, allowZero bool) (size int, explicit, zero bool) {
+	raw := strings.TrimSpace(vals.Get("size"))
+	if raw == "" {
+		return defaultKomgaPageSize, false, false
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil {
+		if errors.Is(err, strconv.ErrRange) && !strings.HasPrefix(raw, "-") {
+			return app.MaxLibraryPageLimit, true, false
+		}
+		return defaultKomgaPageSize, false, false
+	}
+	if n == 0 && allowZero {
+		return 0, true, true
+	}
+	if n > 0 {
+		return min(n, app.MaxLibraryPageLimit), true, false
+	}
+	return defaultKomgaPageSize, false, false
+}
+
+func computePageOffset(page, size int) (int, error) {
+	if int64(page) > int64(math.MaxInt32)/int64(size) {
+		return 0, fmt.Errorf("%w: page offset out of range", app.ErrInvalidInput)
+	}
+	return page * size, nil
+}
+
+func parseKomgaPaging(vals url.Values) (komgaPaging, error) {
 	if raw := strings.TrimSpace(vals.Get("unpaged")); strings.EqualFold(raw, "true") {
-		p.unpaged = true
-		p.page = 0
-		p.size = app.MaxLibraryPageLimit
-		return p
+		return komgaPaging{
+			page:    0,
+			size:    app.MaxLibraryPageLimit,
+			offset:  0,
+			unpaged: true,
+		}, nil
 	}
-	if raw := strings.TrimSpace(vals.Get("page")); raw != "" {
-		if n, err := strconv.Atoi(raw); err == nil && n >= 0 {
-			p.page = n
-		}
+	page, err := parsePageParam(vals)
+	if err != nil {
+		return komgaPaging{}, err
 	}
-	if raw := strings.TrimSpace(vals.Get("size")); raw != "" {
-		if n, err := strconv.Atoi(raw); err == nil && n >= 0 {
-			if n == 0 {
-				p.size = 0
-				p.zero = true
-			} else {
-				p.size = min(n, app.MaxLibraryPageLimit)
-			}
-		}
+	size, _, zero := parseSizeParam(vals, true)
+	if zero {
+		return komgaPaging{
+			page:   0,
+			size:   0,
+			offset: 0,
+			zero:   true,
+		}, nil
 	}
-	return p
+	offset, err := computePageOffset(page, size)
+	if err != nil {
+		return komgaPaging{}, err
+	}
+	return komgaPaging{
+		page:   page,
+		size:   size,
+		offset: offset,
+	}, nil
 }
 
 func parseLibraryIDsParam(vals url.Values) []string {

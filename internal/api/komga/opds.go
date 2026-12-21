@@ -3,9 +3,7 @@ package komga
 import (
 	"bytes"
 	"encoding/xml"
-	"errors"
 	"fmt"
-	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -136,37 +134,21 @@ func isValidXMLChar(r rune) bool {
 }
 
 func parseOPDSPaging(vals url.Values) (opdsPaging, error) {
-	pg := opdsPaging{
-		page: 0,
-		size: defaultKomgaPageSize,
+	page, err := parsePageParam(vals)
+	if err != nil {
+		return opdsPaging{}, err
 	}
-	if raw := strings.TrimSpace(vals.Get("page")); raw != "" {
-		n, err := strconv.Atoi(raw)
-		if err != nil {
-			if errors.Is(err, strconv.ErrRange) && !strings.HasPrefix(raw, "-") {
-				return opdsPaging{}, fmt.Errorf("%w: page out of range", app.ErrInvalidInput)
-			}
-		} else if n >= 0 {
-			pg.page = n
-		}
+	size, explicitSize, _ := parseSizeParam(vals, false)
+	offset, err := computePageOffset(page, size)
+	if err != nil {
+		return opdsPaging{}, err
 	}
-	if raw := strings.TrimSpace(vals.Get("size")); raw != "" {
-		n, err := strconv.Atoi(raw)
-		if err != nil {
-			if errors.Is(err, strconv.ErrRange) && !strings.HasPrefix(raw, "-") {
-				pg.size = app.MaxLibraryPageLimit
-				pg.explicitSize = true
-			}
-		} else if n > 0 {
-			pg.size = min(n, app.MaxLibraryPageLimit)
-			pg.explicitSize = true
-		}
-	}
-	if int64(pg.page) > int64(math.MaxInt32)/int64(pg.size) {
-		return opdsPaging{}, fmt.Errorf("%w: page offset out of range", app.ErrInvalidInput)
-	}
-	pg.offset = pg.page * pg.size
-	return pg, nil
+	return opdsPaging{
+		page:         page,
+		size:         size,
+		offset:       offset,
+		explicitSize: explicitSize,
+	}, nil
 }
 
 func opdsPageURL(ub *api.URLBuilder, path string, pg opdsPaging, page int, search string) string {

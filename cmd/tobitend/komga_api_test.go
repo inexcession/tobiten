@@ -3851,3 +3851,224 @@ func TestDaemonKomgaMixedAndVolumeOnlyNumberingAndWatermarks(t *testing.T) {
 		}
 	})
 }
+
+func TestDaemonKomgaPaginationBoundariesAndAuth(t *testing.T) {
+	db := testdb.NewMigrated(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	cfg, err := config.Load(nil, config.WithoutEnvFile(), config.WithEnviron([]string{
+		"TOBITEN_STORAGE_MODE=postgres",
+		"TOBITEN_DATABASE_URL=" + db.URL,
+		"TOBITEN_BASE_URL=http://localhost:8080/comics",
+		"TOBITEN_LOG_FORMAT=json",
+	}))
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	userRepo := postgres.NewUserRepository(db.Pool)
+	discardLogger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	setup, err := bootstrap.NewSetup(ctx, userRepo, discardLogger, "http://localhost:8080/comics/api/v1/auth/setup")
+	if err != nil {
+		t.Fatalf("bootstrap.NewSetup: %v", err)
+	}
+	defer setup.Close()
+
+	daemonSvcs, err := newDaemonServices(db.Pool, cfg, setup, userRepo)
+	if err != nil {
+		t.Fatalf("newDaemonServices: %v", err)
+	}
+	if err := daemonSvcs.pages.Start(ctx); err != nil {
+		t.Fatalf("pages.Start: %v", err)
+	}
+	defer daemonSvcs.pages.Stop()
+	reg := BuildRegistryWithServices(cfg, daemonSvcs.app)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	srv, err := api.NewServer(api.ServerOptions{
+		Config:   cfg,
+		Logger:   discardLogger,
+		Listener: ln,
+		Registry: reg,
+	})
+	if err != nil {
+		_ = ln.Close()
+		t.Fatalf("api.NewServer: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	pool := db.Pool
+	mustExec := func(sql string, args ...any) {
+		t.Helper()
+		if _, err := pool.Exec(ctx, sql, args...); err != nil {
+			t.Fatalf("exec %s: %v", sql, err)
+		}
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	user := createTestUserWithPassword(ctx, t, userRepo, "pgreader", "pg-pass-123", domain.RoleReaderID)
+	mustExec(`INSERT INTO labels (id, name, scope) VALUES ('lbl-pg-nsfw', 'nsfw', 'SERVER')`)
+	mustExec(`INSERT INTO user_label_policies (user_id, label_id, effect) VALUES ($1, 'lbl-pg-nsfw', 'RESTRICT')`, user.ID)
+
+	mustExec(`INSERT INTO libraries (id, name, mode, resolver_chain, metadata_precedence, default_cover_policy, created_at) VALUES ('lib-pg', 'PG Lib', 'VIRTUAL', ARRAY['metadata','folder','filename'], 'EMBEDDED_OVER_ONLINE', 'FIRST', $1)`, now)
+	mustExec(`INSERT INTO library_roots (id, library_id, path_bytes, path_display, path_match, state) VALUES ('root-pg', 'lib-pg', convert_to('/tmp/pg-lib', 'UTF8'), '/tmp/pg-lib', '/tmp/pg-lib', 'ONLINE')`)
+
+	// 5 visible series + 1 restricted series hidden from pgreader.
+	for i := 1; i <= 5; i++ {
+		id := fmt.Sprintf("ser-pg-%d", i)
+		title := fmt.Sprintf("Alpha %02d", i)
+		mustExec(`INSERT INTO series (id, library_id, title, title_sort, status, genres, tags, created_at, updated_at) VALUES ($1, 'lib-pg', $2, $3, 'ONGOING', ARRAY[]::text[], ARRAY[]::text[], $4, $4)`,
+			id, title, strings.ToLower(title), now.Add(time.Duration(i)*time.Minute))
+	}
+	mustExec(`INSERT INTO series (id, library_id, title, title_sort, status, genres, tags, created_at, updated_at) VALUES ('ser-pg-hidden', 'lib-pg', 'Alpha 00 Hidden', 'alpha 00 hidden', 'ONGOING', ARRAY[]::text[], ARRAY[]::text[], $1, $1)`, now)
+	mustExec(`INSERT INTO item_labels (label_id, item_type, item_id) VALUES ('lbl-pg-nsfw', 'SERIES', 'ser-pg-hidden')`)
+
+	// Inside ser-pg-1: 4 visible books + 1 restricted-only book + 1 truly missing book.
+	for i := 1; i <= 4; i++ {
+		vid := fmt.Sprintf("vol-pg-%d", i)
+		aid := fmt.Sprintf("ast-pg-%d", i)
+		rel := fmt.Sprintf("Alpha 01 v%02d.cbz", i)
+		mustExec(`INSERT INTO volumes (id, library_id, kind, number, title, page_count, created_at, updated_at) VALUES ($1, 'lib-pg', 'VOLUME', $2, '', 10, $3, $3)`, vid, float64(i), now)
+		mustExec(`INSERT INTO series_memberships (series_id, volume_id, is_primary, kind, position, source) VALUES ('ser-pg-1', $1, true, 'VOLUME', $2, 'RESOLVER')`, vid, float64(i))
+		mustExec(`INSERT INTO media_assets (id, volume_id, library_root_id, rel_path_bytes, rel_path_display, rel_path_match, file_size, file_mtime, format, page_count, created_at, updated_at) VALUES ($1, $2, 'root-pg', convert_to($3, 'UTF8'), $3, lower($3), 100, $4, 'CBZ', 10, $4, $4)`, aid, vid, rel, now)
+	}
+	mustExec(`INSERT INTO volumes (id, library_id, kind, number, title, page_count, created_at, updated_at) VALUES ('vol-pg-restr', 'lib-pg', 'VOLUME', 5, '', 10, $1, $1)`, now)
+	mustExec(`INSERT INTO series_memberships (series_id, volume_id, is_primary, kind, position, source) VALUES ('ser-pg-1', 'vol-pg-restr', true, 'VOLUME', 5, 'RESOLVER')`)
+	mustExec(`INSERT INTO media_assets (id, volume_id, library_root_id, rel_path_bytes, rel_path_display, rel_path_match, file_size, file_mtime, format, page_count, created_at, updated_at) VALUES ('ast-pg-restr', 'vol-pg-restr', 'root-pg', convert_to('Hidden.cbz', 'UTF8'), 'Hidden.cbz', 'hidden.cbz', 100, $1, 'CBZ', 10, $1, $1)`, now)
+	mustExec(`INSERT INTO item_labels (label_id, item_type, item_id) VALUES ('lbl-pg-nsfw', 'ASSET', 'ast-pg-restr')`)
+	mustExec(`INSERT INTO volumes (id, library_id, kind, number, title, page_count, created_at, updated_at) VALUES ('vol-pg-miss', 'lib-pg', 'VOLUME', 6, '', 0, $1, $1)`, now)
+	mustExec(`INSERT INTO series_memberships (series_id, volume_id, is_primary, kind, position, source) VALUES ('ser-pg-1', 'vol-pg-miss', true, 'VOLUME', 6, 'RESOLVER')`)
+
+	authHdr := komgaBasicHeader("pgreader", "pg-pass-123")
+	client := ts.Client()
+	doReq := func(method, target, body string) (*http.Response, []byte) {
+		t.Helper()
+		var rdr io.Reader
+		if body != "" {
+			rdr = strings.NewReader(body)
+		}
+		req, err := http.NewRequestWithContext(ctx, method, ts.URL+target, rdr)
+		if err != nil {
+			t.Fatalf("NewRequest %s %s: %v", method, target, err)
+		}
+		req.Header.Set("Authorization", authHdr)
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", method, target, err)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp, raw
+	}
+
+	// Series pagination across GET, POST, and native /api/v1/series excludes restricted series from totals and pages.
+	var seenSeries []string
+	for page := range 4 {
+		var sp komga.SpringPage[komga.SeriesDto]
+		resp, raw := doReq(http.MethodPost, fmt.Sprintf("/comics/komga/api/v1/series/list?page=%d&size=2&sort=metadata.titleSort,asc", page), `{}`)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("POST series/list page=%d = %d (%s)", page, resp.StatusCode, raw)
+		}
+		if err := json.Unmarshal(raw, &sp); err != nil {
+			t.Fatalf("unmarshal series page=%d: %v", page, err)
+		}
+		if sp.TotalElements != 5 || sp.TotalPages != 3 {
+			t.Fatalf("series page=%d totals = (%d, %d), want (5, 3)", page, sp.TotalElements, sp.TotalPages)
+		}
+		if page == 3 && (!sp.Empty || !sp.Last || sp.First || len(sp.Content) != 0) {
+			t.Fatalf("series empty boundary page=3 = %+v", sp)
+		}
+		if page == 2 && (sp.Empty || !sp.Last || sp.First || len(sp.Content) != 1) {
+			t.Fatalf("series final page=2 = %+v", sp)
+		}
+		for _, s := range sp.Content {
+			seenSeries = append(seenSeries, s.ID)
+		}
+	}
+	wantSeries := []string{"ser-pg-1", "ser-pg-2", "ser-pg-3", "ser-pg-4", "ser-pg-5"}
+	if !slices.Equal(seenSeries, wantSeries) {
+		t.Fatalf("POST series/list IDs = %v, want %v", seenSeries, wantSeries)
+	}
+
+	var natSeries app.SeriesPage
+	natResp, natRaw := doReq(http.MethodGet, "/comics/api/v1/series?limit=999&offset=0", "")
+	if natResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET native series = %d (%s)", natResp.StatusCode, natRaw)
+	}
+	if err := json.Unmarshal(natRaw, &natSeries); err != nil {
+		t.Fatalf("unmarshal native series: %v", err)
+	}
+	if natSeries.TotalCount != 5 || natSeries.Limit != app.MaxLibraryPageLimit || len(natSeries.Items) != 5 {
+		t.Fatalf("native series cap/auth mismatch: total=%d limit=%d len=%d", natSeries.TotalCount, natSeries.Limit, len(natSeries.Items))
+	}
+
+	// Books pagination excludes restricted-only and missing books from totals and pages.
+	var seenBooks []string
+	for page := range 3 {
+		var bp komga.SpringPage[komga.BookDto]
+		resp, raw := doReq(http.MethodGet, fmt.Sprintf("/comics/komga/api/v1/series/ser-pg-1/books?page=%d&size=2&media_status=READY&deleted=false", page), "")
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET series books page=%d = %d (%s)", page, resp.StatusCode, raw)
+		}
+		if err := json.Unmarshal(raw, &bp); err != nil {
+			t.Fatalf("unmarshal books page=%d: %v", page, err)
+		}
+		if bp.TotalElements != 4 || bp.TotalPages != 2 {
+			t.Fatalf("books page=%d totals = (%d, %d), want (4, 2)", page, bp.TotalElements, bp.TotalPages)
+		}
+		if page == 1 && (bp.Empty || !bp.Last || bp.First || len(bp.Content) != 2) {
+			t.Fatalf("books exact-fit final page=1 = %+v", bp)
+		}
+		if page == 2 && (!bp.Empty || !bp.Last || bp.First || len(bp.Content) != 0) {
+			t.Fatalf("books empty boundary page=2 = %+v", bp)
+		}
+		for _, b := range bp.Content {
+			seenBooks = append(seenBooks, b.ID)
+		}
+	}
+	wantBooks := []string{"vol-pg-1", "vol-pg-2", "vol-pg-3", "vol-pg-4"}
+	if !slices.Equal(seenBooks, wantBooks) {
+		t.Fatalf("series books IDs = %v, want %v", seenBooks, wantBooks)
+	}
+
+	// Overflowing page returns 400 on Komga REST and OPDS, and overflowing size clamps cleanly.
+	for _, target := range []string{
+		"/comics/komga/api/v1/series?page=4611686018427387904&size=4",
+		"/comics/komga/api/v1/series/ser-pg-1/books?page=200000000&size=20",
+		"/comics/komga/opds/v1.2/series?page=4611686018427387904&size=4",
+	} {
+		resp, raw := doReq(http.MethodGet, target, "")
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("GET %s = %d (%s), want 400", target, resp.StatusCode, raw)
+		}
+	}
+
+	// OPDS series feed preserves base path, excludes hidden series, and handles final -> empty boundary links.
+	opdsFinalResp, opdsFinalRaw := doReq(http.MethodGet, "/comics/komga/opds/v1.2/series?page=2&size=2", "")
+	if opdsFinalResp.StatusCode != http.StatusOK {
+		t.Fatalf("OPDS final page = %d (%s)", opdsFinalResp.StatusCode, opdsFinalRaw)
+	}
+	opdsFinalStr := string(opdsFinalRaw)
+	if !strings.Contains(opdsFinalStr, "http://localhost:8080/comics/komga/opds/v1.2/series") ||
+		strings.Contains(opdsFinalStr, `rel="next"`) ||
+		!strings.Contains(opdsFinalStr, `rel="previous"`) ||
+		strings.Contains(opdsFinalStr, "ser-pg-hidden") {
+		t.Fatalf("unexpected OPDS final page XML: %s", opdsFinalStr)
+	}
+
+	opdsPastResp, opdsPastRaw := doReq(http.MethodGet, "/comics/komga/opds/v1.2/series?page=3&size=2", "")
+	if opdsPastResp.StatusCode != http.StatusOK {
+		t.Fatalf("OPDS past-end page = %d (%s)", opdsPastResp.StatusCode, opdsPastRaw)
+	}
+	opdsPastStr := string(opdsPastRaw)
+	if strings.Contains(opdsPastStr, "<entry>") ||
+		strings.Contains(opdsPastStr, `rel="next"`) ||
+		!strings.Contains(opdsPastStr, `page=2`) {
+		t.Fatalf("unexpected OPDS empty boundary page XML: %s", opdsPastStr)
+	}
+}

@@ -251,7 +251,11 @@ func (m *Module) handleEmptyPage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	vals := parseRawQuery(r)
-	pg := parseKomgaPaging(vals)
+	pg, err := parseKomgaPaging(vals)
+	if err != nil {
+		middleware.WriteAppError(w, r, err)
+		return
+	}
 	writeJSON(w, r, http.StatusOK, emptySpringPage[any](pg.page, pg.size, pg.unpaged))
 }
 
@@ -322,7 +326,11 @@ func (m *Module) serveSeriesPage(
 	search string,
 	deleted *bool,
 ) {
-	pg := parseKomgaPaging(vals)
+	pg, err := parseKomgaPaging(vals)
+	if err != nil {
+		middleware.WriteAppError(w, r, err)
+		return
+	}
 	sortFields, sorted := parseSeriesSort(vals)
 
 	// Series are never soft-deleted in M1B/M1; deleted=true returns a valid empty page.
@@ -332,7 +340,7 @@ func (m *Module) serveSeriesPage(
 	}
 
 	reqLimit := pg.size
-	reqOffset := pg.page * pg.size
+	reqOffset := pg.offset
 	if pg.zero {
 		reqLimit = 1
 		reqOffset = 0
@@ -365,6 +373,12 @@ func (m *Module) serveSeriesPage(
 		return
 	}
 
+	if pg.unpaged {
+		streamSpringPage(w, r, page.Items, page.TotalCount, pg, sorted, func(s app.Series) SeriesDto {
+			return seriesToDTO(s, countsByID[s.ID])
+		})
+		return
+	}
 	content := make([]SeriesDto, 0, len(page.Items))
 	for _, s := range page.Items {
 		content = append(content, seriesToDTO(s, countsByID[s.ID]))
@@ -435,7 +449,11 @@ func (m *Module) handleGetSeriesBooks(w http.ResponseWriter, r *http.Request) {
 	}
 
 	vals := parseRawQuery(r)
-	pg := parseKomgaPaging(vals)
+	pg, err := parseKomgaPaging(vals)
+	if err != nil {
+		middleware.WriteAppError(w, r, err)
+		return
+	}
 	sortFields, sorted := parseBookSort(vals)
 	deleted := parseDeletedParam(vals)
 	avail, empty := resolveBookAvailability(vals, deleted)
@@ -445,7 +463,7 @@ func (m *Module) handleGetSeriesBooks(w http.ResponseWriter, r *http.Request) {
 	}
 
 	reqLimit := pg.size
-	reqOffset := pg.page * pg.size
+	reqOffset := pg.offset
 	if pg.zero {
 		reqLimit = 1
 		reqOffset = 0
@@ -471,11 +489,17 @@ func (m *Module) handleGetSeriesBooks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	setSeriesDiagnosticHeader(w, ser)
+	if pg.unpaged {
+		streamSpringPage(w, r, page.Items, page.TotalCount, pg, sorted, func(v app.Volume) BookDto {
+			return bookToDTO(v, ser.Title)
+		})
+		return
+	}
 	content := make([]BookDto, 0, len(page.Items))
 	for _, v := range page.Items {
 		content = append(content, bookToDTO(v, ser.Title))
 	}
-	setSeriesDiagnosticHeader(w, ser)
 	writeJSON(w, r, http.StatusOK, newSpringPage(content, page.TotalCount, pg.page, pg.size, pg.unpaged, sorted))
 }
 
@@ -637,14 +661,18 @@ func (m *Module) serveBooksPage(
 	search string,
 	deleted *bool,
 ) {
-	pg := parseKomgaPaging(vals)
+	pg, err := parseKomgaPaging(vals)
+	if err != nil {
+		middleware.WriteAppError(w, r, err)
+		return
+	}
 	sortFields, sorted := parseBookSort(vals)
 
 	onlyMissing := deleted != nil && *deleted
 	excludeMissing := !onlyMissing
 
 	reqLimit := pg.size
-	reqOffset := pg.page * pg.size
+	reqOffset := pg.offset
 	if pg.zero {
 		reqLimit = 1
 		reqOffset = 0
@@ -676,13 +704,20 @@ func (m *Module) serveBooksPage(
 		return
 	}
 
-	content := make([]BookDto, 0, len(page.Items))
-	for _, v := range page.Items {
+	mapBook := func(v app.Volume) BookDto {
 		var st string
 		if v.SeriesID != nil {
 			st = titles[*v.SeriesID]
 		}
-		content = append(content, bookToDTO(v, st))
+		return bookToDTO(v, st)
+	}
+	if pg.unpaged {
+		streamSpringPage(w, r, page.Items, page.TotalCount, pg, sorted, mapBook)
+		return
+	}
+	content := make([]BookDto, 0, len(page.Items))
+	for _, v := range page.Items {
+		content = append(content, mapBook(v))
 	}
 	writeJSON(w, r, http.StatusOK, newSpringPage(content, page.TotalCount, pg.page, pg.size, pg.unpaged, sorted))
 }
@@ -1347,6 +1382,79 @@ func decodeRequiredJSONBody(w http.ResponseWriter, r *http.Request, dst any) err
 		return errors.New("unexpected trailing json data")
 	}
 	return nil
+}
+
+const springPageStreamFlushInterval = 16
+
+// streamSpringPage writes a Spring Page JSON envelope incrementally without buffering a
+// full slice of mapped DTOs in memory (ADR-0020 §7, KOMGA-ADAPTER §3).
+func streamSpringPage[In any, Out any](
+	w http.ResponseWriter,
+	r *http.Request,
+	items []In,
+	totalElements int64,
+	pg komgaPaging,
+	sorted bool,
+	mapItem func(In) Out,
+) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	if r.Method == http.MethodHead {
+		return
+	}
+	rc := http.NewResponseController(w)
+	writeChunk := func(b []byte) bool {
+		n, err := w.Write(b)
+		if err != nil {
+			slog.DebugContext(r.Context(), "komga page stream write stopped",
+				slog.String("path", r.URL.Path),
+				slog.Any("error", err),
+			)
+			return false
+		}
+		if n != len(b) {
+			slog.ErrorContext(r.Context(), "komga page stream short write",
+				slog.String("path", r.URL.Path),
+			)
+			panic(http.ErrAbortHandler)
+		}
+		return true
+	}
+	if !writeChunk([]byte(`{"content":[`)) {
+		return
+	}
+	for i, item := range items {
+		if i > 0 && !writeChunk([]byte{','}) {
+			return
+		}
+		encoded, err := json.Marshal(mapItem(item))
+		if err != nil {
+			slog.ErrorContext(r.Context(), "komga page stream marshal failed",
+				slog.String("path", r.URL.Path),
+				slog.Any("error", err),
+			)
+			panic(http.ErrAbortHandler)
+		}
+		if !writeChunk(encoded) {
+			return
+		}
+		if (i+1)%springPageStreamFlushInterval == 0 {
+			_ = rc.Flush()
+		}
+	}
+	meta := newSpringPageMeta(len(items), totalElements, pg.page, pg.size, pg.unpaged, sorted)
+	trailer, err := json.Marshal(meta)
+	if err != nil || len(trailer) < 2 {
+		slog.ErrorContext(r.Context(), "komga page stream metadata marshal failed",
+			slog.String("path", r.URL.Path),
+			slog.Any("error", err),
+		)
+		panic(http.ErrAbortHandler)
+	}
+	if !writeChunk([]byte("],")) || !writeChunk(trailer[1:]) || !writeChunk([]byte{'\n'}) {
+		return
+	}
+	_ = rc.Flush()
 }
 
 func writeJSON(w http.ResponseWriter, r *http.Request, status int, v any) {

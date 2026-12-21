@@ -268,10 +268,20 @@ func newSortDto(sorted bool) SortDto {
 	}
 }
 
-func newSpringPage[T any](content []T, totalElements int64, page, size int, unpaged, sorted bool) SpringPage[T] {
-	if content == nil {
-		content = []T{}
-	}
+type springPageMeta struct {
+	Pageable         PageableDto `json:"pageable"`
+	TotalElements    int64       `json:"totalElements"`
+	TotalPages       int64       `json:"totalPages"`
+	Last             bool        `json:"last"`
+	First            bool        `json:"first"`
+	Number           int         `json:"number"`
+	Size             int         `json:"size"`
+	NumberOfElements int         `json:"numberOfElements"`
+	Sort             SortDto     `json:"sort"`
+	Empty            bool        `json:"empty"`
+}
+
+func newSpringPageMeta(itemCount int, totalElements int64, page, size int, unpaged, sorted bool) springPageMeta {
 	sortMeta := newSortDto(sorted)
 
 	var totalPages int64
@@ -283,13 +293,13 @@ func newSpringPage[T any](content []T, totalElements int64, page, size int, unpa
 	switch {
 	case unpaged:
 		effectivePage = 0
-		effectiveSize = len(content)
+		effectiveSize = itemCount
 		offset = 0
 		if totalElements > 0 {
 			totalPages = 1
 		}
 		first = true
-		last = int64(len(content)) >= totalElements
+		last = int64(itemCount) >= totalElements
 	case size == 0:
 		effectivePage = 0
 		effectiveSize = 0
@@ -308,8 +318,7 @@ func newSpringPage[T any](content []T, totalElements int64, page, size int, unpa
 		last = totalPages == 0 || int64(page) >= totalPages-1
 	}
 
-	return SpringPage[T]{
-		Content: content,
+	return springPageMeta{
 		Pageable: PageableDto{
 			PageNumber: effectivePage,
 			PageSize:   effectiveSize,
@@ -324,9 +333,29 @@ func newSpringPage[T any](content []T, totalElements int64, page, size int, unpa
 		First:            first,
 		Number:           effectivePage,
 		Size:             effectiveSize,
-		NumberOfElements: len(content),
+		NumberOfElements: itemCount,
 		Sort:             sortMeta,
-		Empty:            len(content) == 0,
+		Empty:            itemCount == 0,
+	}
+}
+
+func newSpringPage[T any](content []T, totalElements int64, page, size int, unpaged, sorted bool) SpringPage[T] {
+	if content == nil {
+		content = []T{}
+	}
+	m := newSpringPageMeta(len(content), totalElements, page, size, unpaged, sorted)
+	return SpringPage[T]{
+		Content:          content,
+		Pageable:         m.Pageable,
+		TotalElements:    m.TotalElements,
+		TotalPages:       m.TotalPages,
+		Last:             m.Last,
+		First:            m.First,
+		Number:           m.Number,
+		Size:             m.Size,
+		NumberOfElements: m.NumberOfElements,
+		Sort:             m.Sort,
+		Empty:            m.Empty,
 	}
 }
 
