@@ -300,11 +300,11 @@ func (s *ReadingService) GetSeriesProgressSummary(ctx context.Context, principal
 		if err != nil {
 			return err
 		}
-		books, err := catRepo.ListSeriesTrackerBooks(ctx, catalogueReadScope(principal), trimmedSeriesID)
+		snap, err := catRepo.ListSeriesTrackerBooks(ctx, catalogueReadScope(principal), trimmedSeriesID)
 		if err != nil {
 			return mapServiceError(err)
 		}
-		out = computeSeriesProgressSummary(books)
+		out = computeSeriesProgressSummary(snap.Books, snap.Numbering)
 		return nil
 	})
 	if err != nil {
@@ -347,28 +347,26 @@ func (s *ReadingService) ApplySeriesWatermark(ctx context.Context, principal *do
 		if err := progRepo.AcquireUserSeriesProgressLock(ctx, principal.User.ID, seriesID); err != nil {
 			return mapServiceError(err)
 		}
-		books, err := catRepo.ListSeriesTrackerBooks(ctx, scope, seriesID)
+		snap, err := catRepo.ListSeriesTrackerBooks(ctx, scope, seriesID)
 		if err != nil {
 			return mapServiceError(err)
 		}
-		initialNumbering := resolveSeriesNumbering(books)
-		locked, err := lockWatermarkBooks(ctx, progRepo, principal.User.ID, books, initialNumbering, req.LastBookNumberSortRead)
+		locked, err := lockWatermarkBooks(ctx, progRepo, principal.User.ID, snap.Books, snap.Numbering, req.LastBookNumberSortRead)
 		if err != nil || len(locked) == 0 {
 			return err
 		}
 		// Re-read books after acquiring volume locks so each row reflects committed state
 		// and any volume moved out of this series concurrently is excluded.
-		books, err = catRepo.ListSeriesTrackerBooks(ctx, scope, seriesID)
+		snap, err = catRepo.ListSeriesTrackerBooks(ctx, scope, seriesID)
 		if err != nil {
 			return mapServiceError(err)
 		}
-		lockedNumbering := resolveSeriesNumbering(books)
-		n, err := s.applyWatermarkToLockedBooks(ctx, catRepo, progRepo, eventRepo, principal.User.ID, scope, books, lockedNumbering, locked, req.LastBookNumberSortRead, source, reqDevice, now)
+		n, err := s.applyWatermarkToLockedBooks(ctx, catRepo, progRepo, eventRepo, principal.User.ID, scope, snap.Books, snap.Numbering, locked, req.LastBookNumberSortRead, source, reqDevice, now)
 		if err != nil {
 			return err
 		}
-		if n > 0 && lockedNumbering.IsMixed && lockedNumbering.HasUnknownRangeVolumes {
-			if err := s.appendSeriesRangeAmbiguousEvent(ctx, eventRepo, seriesID, books, lockedNumbering); err != nil {
+		if n > 0 && snap.Numbering.IsMixed && snap.Numbering.HasUnknownRangeVolumes {
+			if err := s.appendSeriesRangeAmbiguousEvent(ctx, eventRepo, seriesID, snap.Books, snap.Numbering); err != nil {
 				return err
 			}
 		}
@@ -415,9 +413,15 @@ func (s *ReadingService) applyWatermarkToLockedBooks(
 }
 
 func needsWatermarkCompletion(book storage.SeriesTrackerBook, numbering domain.SeriesNumberingContext, watermark float64) bool {
+	// Watermark <= 0 matches Komga/Mihon's initial tracker-binding sentinel ("nothing read yet"),
+	// so it never completes unread books (including chapters at 0). Zero-numbered items and
+	// unrepresentable unknown-range volumes remain eligible for explicit per-book completion.
+	if watermark <= 0 {
+		return false
+	}
 	ns, band := trackerBookNumberSortWithBand(book, numbering)
 	// Never auto-complete unknown-range volumes whose band cannot be represented
-	// distinctly at Mihon's 3-decimal precision (e.g., chapter at <= 0.001 or > capacity).
+	// distinctly at Mihon's 3-decimal precision (e.g., chapter at <= 0.001, 0.0014, or > capacity).
 	// Per-book PATCH read-progress remains available for explicit individual completion.
 	if band == domain.NumberSortBandUnknownRangeUnrepresentable {
 		return false
@@ -436,6 +440,9 @@ func lockWatermarkBooks(
 	numbering domain.SeriesNumberingContext,
 	watermark float64,
 ) (map[string]bool, error) {
+	if watermark <= 0 {
+		return nil, nil
+	}
 	var lockIDs []string
 	for _, book := range books {
 		ns, band := trackerBookNumberSortWithBand(book, numbering)
@@ -820,77 +827,6 @@ func trackerBookHasKnownRange(b storage.SeriesTrackerBook) bool {
 		b.ChapterRangeSource.IsValid() && *b.ChapterStart <= *b.ChapterEnd
 }
 
-// resolveSeriesNumbering uses the repository-supplied full authorized primary-member
-// context when present (so missing/unusable authorized chapters affect numbering
-// identically across catalogue and tracker paths), falling back to computing from
-// books for standalone unit-test callers that construct SeriesTrackerBook slices directly.
-func resolveSeriesNumbering(books []storage.SeriesTrackerBook) domain.SeriesNumberingContext {
-	for i := range books {
-		if books[i].HasNumbering {
-			return books[i].Numbering
-		}
-	}
-	return computeSeriesNumbering(books)
-}
-
-func computeSeriesNumbering(books []storage.SeriesTrackerBook) domain.SeriesNumberingContext {
-	type unknownEntry struct {
-		id  string
-		pos float64
-	}
-	var (
-		isMixed    bool
-		minChPos   *float64
-		unknowns   []unknownEntry
-		unknownIDs []string
-	)
-	for _, b := range books {
-		pos := 0.0
-		if b.PrimaryPosition != nil {
-			pos = *b.PrimaryPosition
-		} else if b.Number != nil {
-			pos = *b.Number
-		}
-		if b.Kind == domain.VolumeKindChapter {
-			isMixed = true
-			if minChPos == nil || pos < *minChPos {
-				cp := pos
-				minChPos = &cp
-			}
-			continue
-		}
-		if !trackerBookHasKnownRange(b) {
-			unknowns = append(unknowns, unknownEntry{id: b.VolumeID, pos: pos})
-			unknownIDs = append(unknownIDs, b.VolumeID)
-		}
-	}
-	if !isMixed {
-		return domain.SeriesNumberingContext{}
-	}
-	slices.SortFunc(unknowns, func(a, b unknownEntry) int {
-		if c := cmp.Compare(a.pos, b.pos); c != 0 {
-			return c
-		}
-		return cmp.Compare(a.id, b.id)
-	})
-	ranks := make(map[string]int, len(unknowns))
-	for i, u := range unknowns {
-		ranks[u.id] = i + 1
-	}
-	slices.Sort(unknownIDs)
-	capacity := domain.UnknownRangeBandCapacity(minChPos)
-	return domain.SeriesNumberingContext{
-		IsMixed:                     true,
-		MinChapterPosition:          minChPos,
-		HasUnknownRangeVolumes:      len(unknowns) > 0,
-		UnknownRangeCount:           len(unknowns),
-		BandCapacity:                capacity,
-		UnknownRangeUnrepresentable: len(unknowns) > 0 && (capacity <= 0 || len(unknowns) > capacity),
-		UnknownRangeRanks:           ranks,
-		UnknownRangeVolumeIDs:       unknownIDs,
-	}
-}
-
 func trackerBookNumberSortWithBand(b storage.SeriesTrackerBook, numbering domain.SeriesNumberingContext) (float64, string) {
 	return domain.ComputeBookNumberSort(
 		b.VolumeID,
@@ -909,11 +845,14 @@ func trackerBookNumberSort(b storage.SeriesTrackerBook, numbering domain.SeriesN
 	return ns
 }
 
-func computeSeriesProgressSummary(books []storage.SeriesTrackerBook) app.SeriesProgressSummary {
-	if len(books) == 0 {
-		return app.SeriesProgressSummary{}
+func computeSeriesProgressSummary(books []storage.SeriesTrackerBook, numbering domain.SeriesNumberingContext) app.SeriesProgressSummary {
+	summary := app.SeriesProgressSummary{
+		HasUnknownRangeVolumes:      numbering.IsMixed && numbering.HasUnknownRangeVolumes,
+		UnknownRangeUnrepresentable: numbering.IsMixed && numbering.HasUnknownRangeVolumes && numbering.UnknownRangeUnrepresentable,
 	}
-	numbering := resolveSeriesNumbering(books)
+	if len(books) == 0 {
+		return summary
+	}
 	sorted := slices.Clone(books)
 	slices.SortFunc(sorted, func(a, b storage.SeriesTrackerBook) int {
 		if c := cmp.Compare(trackerBookNumberSort(a, numbering), trackerBookNumberSort(b, numbering)); c != 0 {
@@ -930,11 +869,7 @@ func computeSeriesProgressSummary(books []storage.SeriesTrackerBook) app.SeriesP
 		return cmp.Compare(a.VolumeID, b.VolumeID)
 	})
 
-	summary := app.SeriesProgressSummary{
-		MaxNumberSort:               trackerBookNumberSort(sorted[0], numbering),
-		HasUnknownRangeVolumes:      numbering.IsMixed && numbering.HasUnknownRangeVolumes,
-		UnknownRangeUnrepresentable: numbering.IsMixed && numbering.HasUnknownRangeVolumes && numbering.UnknownRangeUnrepresentable,
-	}
+	summary.MaxNumberSort = trackerBookNumberSort(sorted[0], numbering)
 	continuous := true
 	for _, b := range sorted {
 		ns, band := trackerBookNumberSortWithBand(b, numbering)

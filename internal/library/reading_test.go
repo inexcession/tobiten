@@ -148,9 +148,23 @@ func TestComputeSeriesProgressSummary(t *testing.T) {
 	t.Parallel()
 
 	t.Run("empty series", func(t *testing.T) {
-		got := computeSeriesProgressSummary(nil)
+		got := computeSeriesProgressSummary(nil, domain.SeriesNumberingContext{})
 		if got != (app.SeriesProgressSummary{}) {
 			t.Fatalf("got %+v, want zero summary", got)
+		}
+	})
+
+	t.Run("empty eligible books preserves mixed diagnostics", func(t *testing.T) {
+		minCh := 0.0
+		got := computeSeriesProgressSummary(nil, domain.SeriesNumberingContext{
+			IsMixed:                     true,
+			MinChapterPosition:          &minCh,
+			HasUnknownRangeVolumes:      true,
+			UnknownRangeCount:           1,
+			UnknownRangeUnrepresentable: true,
+		})
+		if got.BooksCount != 0 || !got.HasUnknownRangeVolumes || !got.UnknownRangeUnrepresentable {
+			t.Fatalf("got %+v, want zero books with mixed + unrepresentable diagnostics", got)
 		}
 	})
 
@@ -162,7 +176,7 @@ func TestComputeSeriesProgressSummary(t *testing.T) {
 			{VolumeID: "v3", PrimaryPosition: f64Ptr(3), Progress: &domain.ReadingProgress{Completed: true}},
 			{VolumeID: "v4", PrimaryPosition: f64Ptr(4), Progress: nil},
 		}
-		got := computeSeriesProgressSummary(books)
+		got := computeSeriesProgressSummary(books, domain.SeriesNumberingContext{})
 		want := app.SeriesProgressSummary{
 			BooksCount:                   5,
 			BooksReadCount:               3,
@@ -181,7 +195,7 @@ func TestComputeSeriesProgressSummary(t *testing.T) {
 			{VolumeID: "v1", PrimaryPosition: f64Ptr(1)},
 			{VolumeID: "v5", Number: f64Ptr(5)},
 		}
-		got := computeSeriesProgressSummary(books)
+		got := computeSeriesProgressSummary(books, domain.SeriesNumberingContext{})
 		want := app.SeriesProgressSummary{
 			BooksCount:                   2,
 			BooksUnreadCount:             2,
@@ -198,7 +212,7 @@ func TestComputeSeriesProgressSummary(t *testing.T) {
 			{VolumeID: "v1", PrimaryPosition: f64Ptr(1), Progress: nil},
 			{VolumeID: "v2", PrimaryPosition: f64Ptr(2), Progress: &domain.ReadingProgress{Completed: true}},
 		}
-		got := computeSeriesProgressSummary(books)
+		got := computeSeriesProgressSummary(books, domain.SeriesNumberingContext{})
 		want := app.SeriesProgressSummary{
 			BooksCount:                   2,
 			BooksReadCount:               1,
@@ -219,13 +233,22 @@ func TestComputeSeriesProgressSummary(t *testing.T) {
 			{VolumeID: "v-unk-b", Kind: domain.VolumeKindVolume, PrimaryPosition: f64Ptr(3), Number: f64Ptr(3)},
 			{VolumeID: "c11", Kind: domain.VolumeKindChapter, PrimaryPosition: f64Ptr(11), Number: f64Ptr(11)},
 		}
-		gotMixed := computeSeriesProgressSummary(mixedBooks)
+		minCh11 := 11.0
+		nctx := domain.SeriesNumberingContext{
+			IsMixed:                true,
+			MinChapterPosition:     &minCh11,
+			HasUnknownRangeVolumes: true,
+			UnknownRangeCount:      2,
+			BandCapacity:           999,
+			UnknownRangeRanks:      map[string]int{"v-unk-a": 1, "v-unk-b": 2},
+			UnknownRangeVolumeIDs:  []string{"v-unk-a", "v-unk-b"},
+		}
+		gotMixed := computeSeriesProgressSummary(mixedBooks, nctx)
 		if !gotMixed.HasUnknownRangeVolumes || gotMixed.UnknownRangeUnrepresentable || gotMixed.BooksCount != 4 || gotMixed.MaxNumberSort != 11 || gotMixed.LastReadContinuousNumberSort != 0 {
 			t.Fatalf("mixed summary = %+v, want representable ambiguous mixed with max=11", gotMixed)
 		}
 
 		// Exact 3-decimal values prevent downward rounding and neighbor collisions.
-		nctx := computeSeriesNumbering(mixedBooks)
 		unkANum := trackerBookNumberSort(mixedBooks[1], nctx)
 		unkBNum := trackerBookNumberSort(mixedBooks[2], nctx)
 		if unkANum != 0.001 || unkBNum != 0.002 {
@@ -235,7 +258,7 @@ func TestComputeSeriesProgressSummary(t *testing.T) {
 			t.Fatalf("watermark 0.001 should complete only unk-a, not unk-b")
 		}
 		mixedBooks[1].Progress = &domain.ReadingProgress{Completed: true}
-		gotAfterUnkA := computeSeriesProgressSummary(mixedBooks)
+		gotAfterUnkA := computeSeriesProgressSummary(mixedBooks, nctx)
 		if gotAfterUnkA.LastReadContinuousNumberSort != 0.001 || gotAfterUnkA.BooksReadCount != 1 || gotAfterUnkA.BooksUnreadCount != 3 {
 			t.Fatalf("after completing v-unk-a = %+v, want continuous=0.001 read=1 unread=3", gotAfterUnkA)
 		}
@@ -252,10 +275,10 @@ func TestComputeSeriesProgressSummary(t *testing.T) {
 			UnknownRangeVolumeIDs:  []string{"mv1", "mv2"},
 		}
 		missingChBooks := []storage.SeriesTrackerBook{
-			{VolumeID: "mv1", Kind: domain.VolumeKindVolume, PrimaryPosition: f64Ptr(1), Number: f64Ptr(1), HasNumbering: true, Numbering: precomputed, UnknownRangeRank: 1},
-			{VolumeID: "mv2", Kind: domain.VolumeKindVolume, PrimaryPosition: f64Ptr(2), Number: f64Ptr(2), HasNumbering: true, Numbering: precomputed, UnknownRangeRank: 2},
+			{VolumeID: "mv1", Kind: domain.VolumeKindVolume, PrimaryPosition: f64Ptr(1), Number: f64Ptr(1), UnknownRangeRank: 1},
+			{VolumeID: "mv2", Kind: domain.VolumeKindVolume, PrimaryPosition: f64Ptr(2), Number: f64Ptr(2), UnknownRangeRank: 2},
 		}
-		gotMissing := computeSeriesProgressSummary(missingChBooks)
+		gotMissing := computeSeriesProgressSummary(missingChBooks, precomputed)
 		if !gotMissing.HasUnknownRangeVolumes || gotMissing.MaxNumberSort != 0.002 {
 			t.Fatalf("missing-chapter tracker summary = %+v, want mixed max=0.002", gotMissing)
 		}
@@ -263,21 +286,49 @@ func TestComputeSeriesProgressSummary(t *testing.T) {
 			t.Fatalf("missing-chapter watermark 0.001 should complete mv1 only")
 		}
 
-		// Chapter at 0 marks unknown-range band unrepresentable so initial PUT 0.0 skips it safely.
+		// Chapter at 0 marks unknown-range band unrepresentable so initial PUT 0.0 skips BOTH volume and chapter 0.
+		minCh0 := 0.0
+		zCtx := domain.SeriesNumberingContext{
+			IsMixed:                     true,
+			MinChapterPosition:          &minCh0,
+			HasUnknownRangeVolumes:      true,
+			UnknownRangeCount:           1,
+			BandCapacity:                domain.UnknownRangeBandCapacity(&minCh0),
+			UnknownRangeUnrepresentable: true,
+			UnknownRangeRanks:           map[string]int{"z-unk": 1},
+			UnknownRangeVolumeIDs:       []string{"z-unk"},
+		}
 		zeroBooks := []storage.SeriesTrackerBook{
-			{VolumeID: "z-unk", Kind: domain.VolumeKindVolume, PrimaryPosition: f64Ptr(1), Number: f64Ptr(1)},
+			{VolumeID: "z-unk", Kind: domain.VolumeKindVolume, PrimaryPosition: f64Ptr(1), Number: f64Ptr(1), UnknownRangeRank: 1},
 			{VolumeID: "z-c0", Kind: domain.VolumeKindChapter, PrimaryPosition: f64Ptr(0), Number: f64Ptr(0)},
 		}
-		zCtx := resolveSeriesNumbering(zeroBooks)
-		if !zCtx.UnknownRangeUnrepresentable {
-			t.Fatalf("expected UnknownRangeUnrepresentable for chapter at 0, got %+v", zCtx)
+		if needsWatermarkCompletion(zeroBooks[0], zCtx, 0.0) || needsWatermarkCompletion(zeroBooks[1], zCtx, 0.0) || needsWatermarkCompletion(zeroBooks[0], zCtx, 0.5) {
+			t.Fatalf("initial PUT 0.0 must skip both unrepresentable volume and chapter 0, and 0.5 must skip unrepresentable volume")
 		}
-		if needsWatermarkCompletion(zeroBooks[0], zCtx, 0.0) || needsWatermarkCompletion(zeroBooks[0], zCtx, 0.5) {
-			t.Fatalf("unrepresentable unknown-range volume must not complete via watermark (including PUT 0.0)")
-		}
-		gotZeroSum := computeSeriesProgressSummary(zeroBooks)
+		gotZeroSum := computeSeriesProgressSummary(zeroBooks, zCtx)
 		if !gotZeroSum.UnknownRangeUnrepresentable {
 			t.Fatalf("expected summary.UnknownRangeUnrepresentable=true, got %+v", gotZeroSum)
+		}
+
+		// Chapter at 0.0014 leaves zero slots below its client-converted 0.001, avoiding collision.
+		minCh0014 := 0.0014
+		fracCap := domain.UnknownRangeBandCapacity(&minCh0014)
+		fCtx := domain.SeriesNumberingContext{
+			IsMixed:                     true,
+			MinChapterPosition:          &minCh0014,
+			HasUnknownRangeVolumes:      true,
+			UnknownRangeCount:           1,
+			BandCapacity:                fracCap,
+			UnknownRangeUnrepresentable: fracCap <= 0,
+			UnknownRangeRanks:           map[string]int{"f-unk": 1},
+			UnknownRangeVolumeIDs:       []string{"f-unk"},
+		}
+		fracBooks := []storage.SeriesTrackerBook{
+			{VolumeID: "f-unk", Kind: domain.VolumeKindVolume, PrimaryPosition: f64Ptr(1), Number: f64Ptr(1), UnknownRangeRank: 1},
+			{VolumeID: "f-c", Kind: domain.VolumeKindChapter, PrimaryPosition: f64Ptr(0.0014), Number: f64Ptr(0.0014)},
+		}
+		if !fCtx.UnknownRangeUnrepresentable || needsWatermarkCompletion(fracBooks[0], fCtx, 0.001) {
+			t.Fatalf("chapter 0.0014 must mark unknown volume unrepresentable and skip PUT 0.001, ctx=%+v", fCtx)
 		}
 
 		// Volume-only series with coverage on some volumes remains non-mixed with ordinary positions.
@@ -286,7 +337,7 @@ func TestComputeSeriesProgressSummary(t *testing.T) {
 			{VolumeID: "v2", Kind: domain.VolumeKindVolume, PrimaryPosition: f64Ptr(2)},
 			{VolumeID: "v5", Kind: domain.VolumeKindVolume, PrimaryPosition: f64Ptr(5)},
 		}
-		gotVolOnly := computeSeriesProgressSummary(volOnlyPartial)
+		gotVolOnly := computeSeriesProgressSummary(volOnlyPartial, domain.SeriesNumberingContext{})
 		if gotVolOnly.HasUnknownRangeVolumes || gotVolOnly.MaxNumberSort != 5 {
 			t.Fatalf("volume-only partial summary = %+v, want non-ambiguous with max=5", gotVolOnly)
 		}

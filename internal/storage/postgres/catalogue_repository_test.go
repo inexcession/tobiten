@@ -870,12 +870,12 @@ func enforceListSeriesTrackerBooks(t *testing.T, ec *catalogueEnforcementCtx) {
 	})
 
 	// Verify per-user progress isolation and exclusion of restricted/trashed volumes in sKids.
-	adminBooks, err := ec.repo.ListSeriesTrackerBooks(ec.ctx, storage.CatalogueReadScope{Principal: ec.admin, IncludeTrashed: true}, ec.cat.sKids)
+	adminSnap, err := ec.repo.ListSeriesTrackerBooks(ec.ctx, storage.CatalogueReadScope{Principal: ec.admin, IncludeTrashed: true}, ec.cat.sKids)
 	if err != nil {
 		t.Fatalf("admin ListSeriesTrackerBooks(sKids): %v", err)
 	}
 	var sawAdminKidsProg bool
-	for _, b := range adminBooks {
+	for _, b := range adminSnap.Books {
 		if b.VolumeID == ec.cat.vTrashedInKids {
 			t.Fatalf("ListSeriesTrackerBooks must exclude trashed volume %s even with IncludeTrashed", b.VolumeID)
 		}
@@ -887,26 +887,26 @@ func enforceListSeriesTrackerBooks(t *testing.T, ec *catalogueEnforcementCtx) {
 		}
 	}
 	if !sawAdminKidsProg {
-		t.Fatalf("expected vInKids in admin sKids tracker books: %+v", adminBooks)
+		t.Fatalf("expected vInKids in admin sKids tracker books: %+v", adminSnap.Books)
 	}
 
 	// Verify secondary membership exclusion on sClean.
-	cleanBooks, err := ec.repo.ListSeriesTrackerBooks(ec.ctx, storage.CatalogueReadScope{Principal: ec.reader}, ec.cat.sClean)
+	cleanSnap, err := ec.repo.ListSeriesTrackerBooks(ec.ctx, storage.CatalogueReadScope{Principal: ec.reader}, ec.cat.sClean)
 	if err != nil {
 		t.Fatalf("reader ListSeriesTrackerBooks(sClean): %v", err)
 	}
-	for _, b := range cleanBooks {
+	for _, b := range cleanSnap.Books {
 		if b.VolumeID == ec.cat.vInKidsAndClean {
 			t.Fatalf("ListSeriesTrackerBooks leaked secondary member %s into sClean", b.VolumeID)
 		}
 	}
 
-	timmyBooks, err := ec.repo.ListSeriesTrackerBooks(ec.ctx, storage.CatalogueReadScope{Principal: ec.timmy}, ec.cat.sKids)
+	timmySnap, err := ec.repo.ListSeriesTrackerBooks(ec.ctx, storage.CatalogueReadScope{Principal: ec.timmy}, ec.cat.sKids)
 	if err != nil {
 		t.Fatalf("timmy ListSeriesTrackerBooks(sKids): %v", err)
 	}
 	var sawTimmyKids bool
-	for _, b := range timmyBooks {
+	for _, b := range timmySnap.Books {
 		if b.VolumeID == ec.cat.vInKidsVolRestricted || b.VolumeID == ec.cat.vTrashedInKids {
 			t.Fatalf("timmy leaked restricted/trashed volume %s in sKids", b.VolumeID)
 		}
@@ -918,7 +918,7 @@ func enforceListSeriesTrackerBooks(t *testing.T, ec *catalogueEnforcementCtx) {
 		}
 	}
 	if !sawTimmyKids {
-		t.Fatalf("expected vInKids in timmy sKids tracker books: %+v", timmyBooks)
+		t.Fatalf("expected vInKids in timmy sKids tracker books: %+v", timmySnap.Books)
 	}
 
 	// Verify zero-page and digest-less-only volumes are excluded while a volume with an unusable preferred asset + usable alternate stays included.
@@ -947,15 +947,49 @@ func enforceListSeriesTrackerBooks(t *testing.T, ec *catalogueEnforcementCtx) {
 			t.Fatalf("setup tracker eligibility fixture: %v", err)
 		}
 	}
-	eligBooks, err := ec.repo.ListSeriesTrackerBooks(ec.ctx, storage.CatalogueReadScope{Principal: ec.reader}, tmpSer)
+	eligSnap, err := ec.repo.ListSeriesTrackerBooks(ec.ctx, storage.CatalogueReadScope{Principal: ec.reader}, tmpSer)
 	if err != nil {
 		t.Fatalf("reader ListSeriesTrackerBooks(tmpSer): %v", err)
 	}
-	if len(eligBooks) != 1 || eligBooks[0].VolumeID != vAlt {
-		t.Fatalf("tracker eligibility books = %+v, want only [%s] (excluding zero-page=%s and digest-less=%s)", eligBooks, vAlt, vZero, vNoDig)
+	if len(eligSnap.Books) != 1 || eligSnap.Books[0].VolumeID != vAlt {
+		t.Fatalf("tracker eligibility books = %+v, want only [%s] (excluding zero-page=%s and digest-less=%s)", eligSnap.Books, vAlt, vZero, vNoDig)
 	}
 	if _, err := ec.cat.tdb.Exec(ec.ctx, `UPDATE volumes SET preferred_asset_id = NULL WHERE id = $1`, vAlt); err != nil {
 		t.Fatalf("clear preferred_asset_id: %v", err)
+	}
+
+	// Verify ListVolumes shares one read-only SeriesNumberingContext pointer per series,
+	// and ListSeriesTrackerBooks preserves Numbering even when zero books are trackable.
+	mixSer := ec.cat.mustCreateSeries(ec.ctx, t, "Shared Numbering Context Series")
+	mv1 := ec.cat.mustCreateVolume(ec.ctx, t, "Mix Unk 1", []string{mixSer})
+	mv2 := ec.cat.mustCreateVolume(ec.ctx, t, "Mix Unk 2", []string{mixSer})
+	mc10 := ec.cat.mustCreateVolume(ec.ctx, t, "Mix Ch 10", []string{mixSer})
+	t.Cleanup(func() {
+		_, _ = ec.cat.tdb.Exec(context.Background(), `DELETE FROM volumes WHERE id = ANY($1::text[])`, []string{mv1, mv2, mc10})
+		_, _ = ec.cat.tdb.Exec(context.Background(), `DELETE FROM series WHERE id = $1`, mixSer)
+	})
+	if _, err := ec.cat.tdb.Exec(ec.ctx, `UPDATE volumes SET kind = 'CHAPTER', number = 10 WHERE id = $1`, mc10); err != nil {
+		t.Fatalf("mark mc10 chapter: %v", err)
+	}
+	mixVols, err := ec.repo.ListVolumes(ec.ctx, storage.CatalogueReadScope{Principal: ec.reader}, storage.VolumeReadFilter{SeriesID: mixSer})
+	if err != nil {
+		t.Fatalf("ListVolumes(mixSer): %v", err)
+	}
+	if len(mixVols) != 3 || mixVols[0].SeriesNumbering == nil {
+		t.Fatalf("expected 3 volumes with SeriesNumbering, got %d", len(mixVols))
+	}
+	if mixVols[0].SeriesNumbering != mixVols[1].SeriesNumbering || mixVols[1].SeriesNumbering != mixVols[2].SeriesNumbering {
+		t.Fatalf("expected volumes in %s to share one SeriesNumbering pointer", mixSer)
+	}
+	emptySnap, err := ec.repo.ListSeriesTrackerBooks(ec.ctx, storage.CatalogueReadScope{Principal: ec.reader}, mixSer)
+	if err != nil {
+		t.Fatalf("ListSeriesTrackerBooks(mixSer): %v", err)
+	}
+	if len(emptySnap.Books) != 0 {
+		t.Fatalf("expected zero trackable books in mixSer, got %+v", emptySnap.Books)
+	}
+	if !emptySnap.Numbering.IsMixed || !emptySnap.Numbering.HasUnknownRangeVolumes || emptySnap.Numbering.UnknownRangeCount != 2 {
+		t.Fatalf("expected mixed numbering preserved on empty tracker snapshot, got %+v", emptySnap.Numbering)
 	}
 }
 

@@ -59,6 +59,8 @@ type SeriesBookCounts struct {
 
 // SeriesTrackerBook represents one authorized, available primary-member book of a series
 // paired with the requesting principal's reading progress row (if any).
+// Series-level numbering lives once on SeriesTrackerSnapshot.Numbering; each row carries
+// only its own UnknownRangeRank.
 type SeriesTrackerBook struct {
 	VolumeID           string
 	LibraryID          string
@@ -69,11 +71,16 @@ type SeriesTrackerBook struct {
 	ChapterEnd         *float64
 	ChapterRangeSource *domain.ChapterRangeSource
 	Progress           *domain.ReadingProgress
-	// HasNumbering reports that Numbering was populated from the series' full
-	// authorized primary-member set rather than only trackable rows.
-	HasNumbering     bool
-	Numbering        domain.SeriesNumberingContext
-	UnknownRangeRank int
+	UnknownRangeRank   int
+}
+
+// SeriesTrackerSnapshot pairs one series' authorized primary-member numbering context
+// with its trackable (asset with pages and current digest) primary-member books.
+// Carrying Numbering once per series keeps memory O(N+U) instead of O(N*U) and preserves
+// mixed-range diagnostics even when zero books are currently trackable.
+type SeriesTrackerSnapshot struct {
+	Books     []SeriesTrackerBook
+	Numbering domain.SeriesNumberingContext
 }
 
 // ReadingProgressReadFilter specifies optional filtering and pagination for reading-progress queries.
@@ -242,7 +249,7 @@ type CatalogueRepository interface {
 	GetReadingProgress(ctx context.Context, scope CatalogueReadScope, volumeID string) (*domain.ReadingProgress, error)
 	ListReadingProgress(ctx context.Context, scope CatalogueReadScope, filter ReadingProgressReadFilter) ([]domain.ReadingProgress, error)
 	CountReadingProgress(ctx context.Context, scope CatalogueReadScope, filter ReadingProgressReadFilter) (int64, error)
-	ListSeriesTrackerBooks(ctx context.Context, scope CatalogueReadScope, seriesID string) ([]SeriesTrackerBook, error)
+	ListSeriesTrackerBooks(ctx context.Context, scope CatalogueReadScope, seriesID string) (SeriesTrackerSnapshot, error)
 
 	BrowseFolder(ctx context.Context, scope CatalogueReadScope, filter FolderBrowseFilter) (*FolderBrowseResult, error)
 }

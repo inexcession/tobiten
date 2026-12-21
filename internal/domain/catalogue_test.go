@@ -502,18 +502,48 @@ func TestVolumeChapterRangeAndMemberships(t *testing.T) {
 			t.Fatalf("positions 135/136 = (%v, %v), want exact (0.135, 0.136)", v135, v136)
 		}
 
-		// Band capacity boundaries.
+		// Band capacity boundaries (including 3dp floor for fractional chapters).
+		minCh0014 := 0.0014
+		minCh0019 := 0.0019
+		minCh0024 := 0.0024
+		minCh029 := 0.29
+		minCh09999 := 0.9999
 		if got := UnknownRangeBandCapacity(&minChHalf); got != 499 {
 			t.Fatalf("capacity(0.5) = %d, want 499", got)
 		}
+		if got := UnknownRangeBandCapacity(&minCh029); got != 289 {
+			t.Fatalf("capacity(0.29) = %d, want 289", got)
+		}
+		if got := UnknownRangeBandCapacity(&minCh09999); got != 998 {
+			t.Fatalf("capacity(0.9999) = %d, want 998", got)
+		}
+		if got := UnknownRangeBandCapacity(&minCh0024); got != 1 {
+			t.Fatalf("capacity(0.0024) = %d, want 1", got)
+		}
 		if got := UnknownRangeBandCapacity(&minChTwoSteps); got != 1 {
 			t.Fatalf("capacity(0.002) = %d, want 1", got)
+		}
+		if got := UnknownRangeBandCapacity(&minCh0019); got != 0 {
+			t.Fatalf("capacity(0.0019) = %d, want 0", got)
+		}
+		if got := UnknownRangeBandCapacity(&minCh0014); got != 0 {
+			t.Fatalf("capacity(0.0014) = %d, want 0", got)
 		}
 		if got := UnknownRangeBandCapacity(&minChStep); got != 0 {
 			t.Fatalf("capacity(0.001) = %d, want 0", got)
 		}
 		if got := UnknownRangeBandCapacity(&minCh0); got != 0 {
 			t.Fatalf("capacity(0) = %d, want 0", got)
+		}
+
+		// Unrepresentable: chapter at 0.0014 rounds/truncates to 0.001 in Mihon.
+		fracCtx := SeriesNumberingContext{
+			IsMixed: true, MinChapterPosition: &minCh0014, HasUnknownRangeVolumes: true,
+			UnknownRangeCount: 1, BandCapacity: 0, UnknownRangeUnrepresentable: true,
+		}
+		f1, fb1 := ComputeBookNumberSort("f1", VolumeKindVolume, floatPtr(1), nil, nil, false, 1, fracCtx)
+		if fb1 != NumberSortBandUnknownRangeUnrepresentable || !(0 < f1 && f1 < minCh0014) {
+			t.Fatalf("minChapter=0.0014 = (%v, %q), want (0 < x < 0.0014, %q)", f1, fb1, NumberSortBandUnknownRangeUnrepresentable)
 		}
 
 		// Unrepresentable: chapter at 0 (initial PUT 0.0 must not match representable band).

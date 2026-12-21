@@ -3459,16 +3459,66 @@ func TestDaemonKomgaMixedAndVolumeOnlyNumberingAndWatermarks(t *testing.T) {
 		if putZero.StatusCode != http.StatusNoContent {
 			t.Fatalf("PUT 0.0 on ser-zero = %d, want 204", putZero.StatusCode)
 		}
-		if got := completedIDs("ser-zero"); slices.Contains(got, "z-unk") {
-			t.Fatalf("PUT 0.0 completed unrepresentable unknown-range volume z-unk: %v", got)
+		if got := completedIDs("ser-zero"); len(got) != 0 {
+			t.Fatalf("PUT 0.0 completed books on ser-zero (must skip both z-unk and chapter z-c0): %v", got)
 		}
-		// Per-book PATCH still completes z-unk explicitly.
+		// Per-book PATCH still completes both z-unk and chapter z-c0 explicitly.
 		patchUnk := doJSON(http.MethodPatch, "/comics/komga/api/v1/books/z-unk/read-progress", readerAuth, `{"page":3,"completed":true}`, nil)
 		if patchUnk.StatusCode != http.StatusNoContent {
 			t.Fatalf("PATCH z-unk completed = %d, want 204", patchUnk.StatusCode)
 		}
-		if got := completedIDs("ser-zero"); !slices.Contains(got, "z-unk") {
-			t.Fatalf("expected z-unk completed after explicit PATCH, got %v", got)
+		patchCh0 := doJSON(http.MethodPatch, "/comics/komga/api/v1/books/z-c0/read-progress", readerAuth, `{"page":3,"completed":true}`, nil)
+		if patchCh0.StatusCode != http.StatusNoContent {
+			t.Fatalf("PATCH z-c0 completed = %d, want 204", patchCh0.StatusCode)
+		}
+		if got := completedIDs("ser-zero"); !slices.Equal(got, []string{"z-c0", "z-unk"}) {
+			t.Fatalf("expected [z-c0 z-unk] completed after explicit PATCH, got %v", got)
+		}
+	})
+
+	// Finding 1b & 3b regressions:
+	// - Chapter at 0.0014 leaves zero 3-decimal slots below its client-converted 0.001 value,
+	//   so unknown volumes are diagnosed unrepresentable and skipped on PUT 0.001.
+	// - Empty eligible tracker result still preserves mixed-range diagnostic headers.
+	t.Run("fractional_chapter_0014_and_empty_eligible_tracker_diag", func(t *testing.T) {
+		mustExec(`INSERT INTO series (id, library_id, title, title_sort, status, genres, tags, created_at, updated_at) VALUES ('ser-frac', 'lib-rng', 'Frac Chapter Mixed', 'Frac Chapter Mixed', 'ONGOING', ARRAY[]::text[], ARRAY[]::text[], $1, $1)`, now)
+		seedBook("ser-frac", "f-unk", "VOLUME", 1, 1, nil, nil, nil, "")
+		seedBook("ser-frac", "f-c0014", "CHAPTER", 0.0014, 0.0014, nil, nil, nil, "")
+
+		var fBooks komga.SpringPage[komga.BookDto]
+		fBooksResp := doJSON(http.MethodGet, "/comics/komga/api/v1/series/ser-frac/books?sort=metadata.numberSort,asc", readerAuth, "", &fBooks)
+		if fBooksResp.Header.Get(komga.DiagnosticHeader) != komga.DiagnosticMixedUnknownChapterRangeUnrepresentable {
+			t.Fatalf("ser-frac books header = %q, want %q", fBooksResp.Header.Get(komga.DiagnosticHeader), komga.DiagnosticMixedUnknownChapterRangeUnrepresentable)
+		}
+		if len(fBooks.Content) != 2 || fBooks.Content[0].ID != "f-unk" || fBooks.Content[1].ID != "f-c0014" || !(fBooks.Content[0].Metadata.NumberSort < 0.0014) {
+			t.Fatalf("ser-frac order = %+v, want f-unk (<0.0014) before f-c0014", fBooks.Content)
+		}
+		fSumResp := doJSON(http.MethodGet, "/comics/komga/api/v2/series/ser-frac/read-progress/tachiyomi", readerAuth, "", nil)
+		if fSumResp.Header.Get(komga.DiagnosticHeader) != komga.DiagnosticMixedUnknownChapterRangeUnrepresentable {
+			t.Fatalf("ser-frac tracker header = %q, want %q", fSumResp.Header.Get(komga.DiagnosticHeader), komga.DiagnosticMixedUnknownChapterRangeUnrepresentable)
+		}
+		putFrac := doJSON(http.MethodPut, "/comics/komga/api/v2/series/ser-frac/read-progress/tachiyomi", readerAuth, `{"lastBookNumberSortRead":0.001}`, nil)
+		if putFrac.StatusCode != http.StatusNoContent {
+			t.Fatalf("PUT 0.001 on ser-frac = %d, want 204", putFrac.StatusCode)
+		}
+		if got := completedIDs("ser-frac"); len(got) != 0 {
+			t.Fatalf("PUT 0.001 completed books on ser-frac (collision risk): %v", got)
+		}
+		if pResp := doJSON(http.MethodPatch, "/comics/komga/api/v1/books/f-unk/read-progress", readerAuth, `{"page":3,"completed":true}`, nil); pResp.StatusCode != http.StatusNoContent {
+			t.Fatalf("PATCH f-unk completed = %d, want 204", pResp.StatusCode)
+		}
+
+		// Empty eligible tracker result (all authorized members missing) still emits diagnostic.
+		mustExec(`INSERT INTO series (id, library_id, title, title_sort, status, genres, tags, created_at, updated_at) VALUES ('ser-empty-trk', 'lib-rng', 'Empty Eligible Mixed', 'Empty Eligible Mixed', 'ONGOING', ARRAY[]::text[], ARRAY[]::text[], $1, $1)`, now)
+		mustExec(`INSERT INTO volumes (id, library_id, kind, number, title, page_count, created_at, updated_at) VALUES ('em-unk', 'lib-rng', 'VOLUME', 1, 'em-unk', 0, $1, $1), ('em-c10', 'lib-rng', 'CHAPTER', 10, 'em-c10', 0, $1, $1)`, now)
+		mustExec(`INSERT INTO series_memberships (series_id, volume_id, is_primary, kind, position, source) VALUES ('ser-empty-trk', 'em-unk', true, 'SERIES', 1, 'MANUAL'), ('ser-empty-trk', 'em-c10', true, 'SERIES', 10, 'MANUAL')`)
+		var emptySum komga.TachiyomiReadProgressV2Dto
+		emResp := doJSON(http.MethodGet, "/comics/komga/api/v2/series/ser-empty-trk/read-progress/tachiyomi", readerAuth, "", &emptySum)
+		if emResp.StatusCode != http.StatusOK || emResp.Header.Get(komga.DiagnosticHeader) != komga.DiagnosticMixedUnknownChapterRange {
+			t.Fatalf("ser-empty-trk tracker = (%d, diag=%q), want (200, %q)", emResp.StatusCode, emResp.Header.Get(komga.DiagnosticHeader), komga.DiagnosticMixedUnknownChapterRange)
+		}
+		if emptySum.BooksCount != 0 {
+			t.Fatalf("ser-empty-trk booksCount = %d, want 0", emptySum.BooksCount)
 		}
 	})
 
@@ -3608,6 +3658,91 @@ func TestDaemonKomgaMixedAndVolumeOnlyNumberingAndWatermarks(t *testing.T) {
 				}
 				if len(descPage.Content) != 2 || descPage.Content[0].ID != "sb-c11" || descPage.Content[1].ID != "sb-v1-known" {
 					t.Fatalf("%s desc page 0 = %+v, want [sb-c11, sb-v1-known]", mode, descPage.Content)
+				}
+			})
+		}
+	})
+
+	// Finding 2b regression: ALLOW reader sees a book via an allowed secondary series while
+	// its primary series is outside ALLOW. Both the primary sort value and tie-break must
+	// ignore the invisible primary membership and fall back to intrinsic v.number across pages.
+	t.Run("books_sort_hidden_primary_allow_reader_across_pages", func(t *testing.T) {
+		allowRoot := t.TempDir()
+		mustExec(`INSERT INTO libraries (id, name, mode, resolver_chain, metadata_precedence, default_cover_policy, created_at) VALUES ('lib-allow-sort', 'Allow Sort Library', 'VIRTUAL', ARRAY['metadata','folder','filename'], 'EMBEDDED_OVER_ONLINE', 'FIRST', $1)`, now)
+		mustExec(`INSERT INTO library_roots (id, library_id, path_bytes, path_display, path_match, state) VALUES ('root-allow-sort', 'lib-allow-sort', convert_to($1, 'UTF8'), $1, lower($1), 'ONLINE')`, allowRoot)
+		allowUser := createTestUserWithPassword(ctx, t, userRepo, "sortallow", "allow-pass-123", domain.RoleRestrictedReaderID)
+		mustExec(`INSERT INTO labels (id, name, scope) VALUES ('lbl-sort-allow', 'sort-allow', 'SERVER')`)
+		mustExec(`INSERT INTO user_label_policies (user_id, label_id, effect) VALUES ($1, 'lbl-sort-allow', 'ALLOW')`, allowUser.ID)
+		allowAuth := komgaBasicHeader("sortallow", "allow-pass-123")
+
+		mustExec(`INSERT INTO series (id, library_id, title, title_sort, status, genres, tags, created_at, updated_at) VALUES
+			('ser-sh-hidden', 'lib-allow-sort', 'Hidden Primary', 'Hidden Primary', 'ONGOING', ARRAY[]::text[], ARRAY[]::text[], $1, $1),
+			('ser-sh-allowed', 'lib-allow-sort', 'Allowed Secondary', 'Allowed Secondary', 'ONGOING', ARRAY[]::text[], ARRAY[]::text[], $1, $1)`, now)
+		mustExec(`INSERT INTO item_labels (label_id, item_type, item_id) VALUES ('lbl-sort-allow', 'SERIES', 'ser-sh-allowed')`)
+
+		seedAllowBook := func(volID, kind string, num float64) {
+			t.Helper()
+			fname := volID + ".cbz"
+			mustExec(`INSERT INTO volumes (id, library_id, kind, number, title, page_count, created_at, updated_at) VALUES ($1, 'lib-allow-sort', $2, $3, $1, 3, $4, $4)`,
+				volID, kind, num, now)
+			mustExec(`INSERT INTO media_assets (id, volume_id, library_root_id, rel_path_bytes, rel_path_display, rel_path_match, file_size, file_mtime, format, page_count, created_at, updated_at) VALUES ($1, $2, 'root-allow-sort', convert_to($3, 'UTF8'), $3, lower($3), 100, $4, 'CBZ', 3, $4, $4)`,
+				"ast-"+volID, volID, fname, now)
+			mustExec(`INSERT INTO asset_digests (asset_id, kind, value, is_current, reason, recorded_at) VALUES ($1, 'XXH3_64_PARTIAL', $2, true, 'SCAN', $3)`,
+				"ast-"+volID, fmt.Sprintf("%016x", 12000+int(num*10)+len(volID)), now)
+		}
+		// Hidden primary series is mixed and assigns position 100 to sec-hidden-prim (intrinsic number 1).
+		seedAllowBook("sh-hid-c10", "CHAPTER", 10)
+		mustExec(`INSERT INTO series_memberships (series_id, volume_id, is_primary, kind, position, source) VALUES ('ser-sh-hidden', 'sh-hid-c10', true, 'SERIES', 10, 'MANUAL')`)
+		seedAllowBook("sec-hidden-prim", "VOLUME", 1)
+		mustExec(`INSERT INTO series_memberships (series_id, volume_id, is_primary, kind, position, source) VALUES
+			('ser-sh-hidden', 'sec-hidden-prim', true, 'SERIES', 100, 'MANUAL'),
+			('ser-sh-allowed', 'sec-hidden-prim', false, 'SERIES', 2, 'MANUAL')`)
+		// Standalone tie-break control at number 1: with invisible primary pos nulled, tie-break uses id ASC
+		// ('sb-tie-b' < 'sec-hidden-prim'), NOT leaked membership_position 100 ahead of NULL.
+		seedAllowBook("sb-tie-b", "VOLUME", 1)
+		mustExec(`INSERT INTO item_labels (label_id, item_type, item_id) VALUES ('lbl-sort-allow', 'VOLUME', 'sb-tie-b')`)
+		// Allowed primary control at position 3 and standalone at 5.
+		seedAllowBook("sb-allow-ctrl", "VOLUME", 3)
+		mustExec(`INSERT INTO series_memberships (series_id, volume_id, is_primary, kind, position, source) VALUES ('ser-sh-allowed', 'sb-allow-ctrl', true, 'SERIES', 3, 'MANUAL')`)
+		seedAllowBook("sb-allow-st5", "VOLUME", 5)
+		mustExec(`INSERT INTO item_labels (label_id, item_type, item_id) VALUES ('lbl-sort-allow', 'VOLUME', 'sb-allow-st5')`)
+
+		wantAscIDs := []string{"sb-tie-b", "sec-hidden-prim", "sb-allow-ctrl", "sb-allow-st5"}
+		wantAscSorts := []float64{1, 1, 3, 5}
+		wantDescIDs := []string{"sb-allow-st5", "sb-allow-ctrl", "sb-tie-b", "sec-hidden-prim"}
+		postBody := `{"condition":{"allOf":[{"libraryId":{"operator":"is","value":"lib-allow-sort"}},{"deleted":{"operator":"isFalse"}}]}}`
+
+		for _, mode := range []string{"GET", "POST"} {
+			t.Run(mode, func(t *testing.T) {
+				var ascIDs, descIDs []string
+				var ascSorts []float64
+				for page := 0; page < 2; page++ {
+					var p komga.SpringPage[komga.BookDto]
+					if mode == "GET" {
+						doJSON(http.MethodGet, fmt.Sprintf("/comics/komga/api/v1/books?library_id=lib-allow-sort&sort=metadata.numberSort,asc&page=%d&size=2", page), allowAuth, "", &p)
+					} else {
+						doJSON(http.MethodPost, fmt.Sprintf("/comics/komga/api/v1/books/list?sort=metadata.numberSort,asc&page=%d&size=2", page), allowAuth, postBody, &p)
+					}
+					for _, b := range p.Content {
+						ascIDs = append(ascIDs, b.ID)
+						ascSorts = append(ascSorts, b.Metadata.NumberSort)
+					}
+
+					var dp komga.SpringPage[komga.BookDto]
+					if mode == "GET" {
+						doJSON(http.MethodGet, fmt.Sprintf("/comics/komga/api/v1/books?library_id=lib-allow-sort&sort=metadata.numberSort,desc&page=%d&size=2", page), allowAuth, "", &dp)
+					} else {
+						doJSON(http.MethodPost, fmt.Sprintf("/comics/komga/api/v1/books/list?sort=metadata.numberSort,desc&page=%d&size=2", page), allowAuth, postBody, &dp)
+					}
+					for _, b := range dp.Content {
+						descIDs = append(descIDs, b.ID)
+					}
+				}
+				if !slices.Equal(ascIDs, wantAscIDs) || !slices.Equal(ascSorts, wantAscSorts) {
+					t.Fatalf("%s allow asc paged order = (%v, %v), want (%v, %v)", mode, ascIDs, ascSorts, wantAscIDs, wantAscSorts)
+				}
+				if !slices.Equal(descIDs, wantDescIDs) {
+					t.Fatalf("%s allow desc paged order = %v, want %v", mode, descIDs, wantDescIDs)
 				}
 			})
 		}

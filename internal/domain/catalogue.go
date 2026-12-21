@@ -140,7 +140,9 @@ type SeriesNumberingContext struct {
 }
 
 // UnknownRangeBandCapacity returns the number of distinct positive 3-decimal
-// values strictly below min(1.0, minChapterPos) available for unknown-range volumes.
+// values strictly below both min(1.0, minChapterPos) and a conservative 3-decimal
+// floor of minChapterPos (so e.g. a chapter at 0.0014 that Mihon formats as 0.001
+// yields capacity 0 and never collides with unknown-range slot 0.001).
 // When minChapterPos <= 0.001, zero slots exist above Mihon's initial PUT 0.0.
 func UnknownRangeBandCapacity(minChapterPos *float64) int {
 	if minChapterPos == nil || *minChapterPos >= 1.0 {
@@ -150,11 +152,17 @@ func UnknownRangeBandCapacity(minChapterPos *float64) int {
 		return 0
 	}
 	scaled := *minChapterPos * 1000.0
+	rounded := math.Round(scaled)
+	if rounded/1000.0 == *minChapterPos {
+		return max(0, min(UnknownRangeBandMaxUnits, int(rounded)-1))
+	}
 	k := int(math.Floor(scaled))
 	if float64(k)/1000.0 >= *minChapterPos {
 		k--
 	}
-	return max(0, min(UnknownRangeBandMaxUnits, k))
+	// Reserve the chapter's 3-decimal floor slot so client-converted chapter numbers
+	// (truncation or half-even/half-up rounding) remain strictly above every band slot.
+	return max(0, min(UnknownRangeBandMaxUnits, k-1))
 }
 
 // ComputeBookNumberSort returns the coverage-derived numberSort per ADR-0020 §5
@@ -256,8 +264,8 @@ type Series struct {
 	ExternalIDs      map[string]any `json:"external_ids"`
 	TotalVolumes     *int           `json:"total_volumes,omitempty"`
 	ReleaseYear      *int           `json:"release_year,omitempty"`
-	// Numbering holds authorized, primary-membership-scoped numbering diagnostics
-	// populated by read queries for API diagnostics without altering domain JSON.
+	// Numbering holds a read-only, per-series shared authorized, primary-membership-scoped
+	// numbering context populated by read queries for API diagnostics without altering domain JSON.
 	Numbering *SeriesNumberingContext `json:"-"`
 	CreatedAt time.Time               `json:"created_at"`
 	UpdatedAt time.Time               `json:"updated_at"`
@@ -502,8 +510,8 @@ type Volume struct {
 	// SelectedAssetDigest holds the current digest of the preferred selected asset
 	// populated by read queries for exact vs approximate locator readback; never serialized.
 	SelectedAssetDigest *LocatorDigest `json:"-"`
-	// SeriesNumbering holds authorized primary-series mixed/unknown-range facts
-	// populated by read queries for ADR-0020 §5 numberSort derivation; never serialized.
+	// SeriesNumbering holds a read-only, per-series shared authorized primary-series
+	// mixed/unknown-range context populated by read queries for ADR-0020 §5 numberSort derivation; never serialized.
 	SeriesNumbering *SeriesNumberingContext `json:"-"`
 	ExternalIDs     map[string]any          `json:"external_ids"`
 	LockedFields    FieldLocks              `json:"locked_fields"`

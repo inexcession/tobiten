@@ -36,11 +36,13 @@ const (
 		       v.preferred_asset_id, v.external_ids, v.locked_fields, v.created_at, v.updated_at
 		FROM volumes v`
 
+	authorizedPrimaryPosSQL = `CASE WHEN s_f.id IS NOT NULL THEN sm_f.position END`
+
 	derivedNumberSortSQL = `CASE
-		WHEN NOT COALESCE(sn_f.is_mixed, FALSE) OR v.kind = 'CHAPTER' THEN COALESCE(sm_f.position, v.number, 0)
+		WHEN NOT COALESCE(sn_f.is_mixed, FALSE) OR v.kind = 'CHAPTER' THEN COALESCE(` + authorizedPrimaryPosSQL + `, v.number, 0)
 		WHEN v.chapter_start IS NOT NULL AND v.chapter_end IS NOT NULL AND v.chapter_range_source IS NOT NULL THEN v.chapter_end
 		WHEN sn_f.min_ch_pos <= 0.001::double precision THEN
-			sn_f.min_ch_pos - 1.0::double precision / (CASE WHEN COALESCE(sm_f.position, v.number, 0) >= 0 THEN COALESCE(sm_f.position, v.number, 0) + 1.0::double precision ELSE 1.0::double precision / (1.0::double precision - COALESCE(sm_f.position, v.number, 0)) END)
+			sn_f.min_ch_pos - 1.0::double precision / (CASE WHEN COALESCE(` + authorizedPrimaryPosSQL + `, v.number, 0) >= 0 THEN COALESCE(` + authorizedPrimaryPosSQL + `, v.number, 0) + 1.0::double precision ELSE 1.0::double precision / (1.0::double precision - COALESCE(` + authorizedPrimaryPosSQL + `, v.number, 0)) END)
 		WHEN sn_f.unknown_count > sn_f.band_capacity THEN
 			LEAST(1.0::double precision, sn_f.min_ch_pos) * (COALESCE(sn_rk.rk, 1)::double precision / (sn_f.unknown_count::double precision + 1.0::double precision))
 		ELSE
@@ -51,7 +53,7 @@ const (
 		SELECT v.id, v.library_id, v.kind, v.number, v.chapter_start, v.chapter_end,
 		       v.chapter_range_source, v.title, v.summary, v.release_date, v.page_count,
 		       v.preferred_asset_id, v.external_ids, v.locked_fields, v.created_at, v.updated_at,
-		       sm_f.position AS membership_position,
+		       ` + authorizedPrimaryPosSQL + ` AS membership_position,
 		       ` + derivedNumberSortSQL + ` AS derived_number_sort
 		FROM volumes v`
 
@@ -799,7 +801,8 @@ func (r *CatalogueRepository) populateVolumeSeriesNumbering(
 			continue
 		}
 		if nctx, found := numberingBySeries[sid]; found {
-			volumes[i].SeriesNumbering = cloneSeriesNumbering(nctx)
+			// Share one read-only context pointer per series (O(U) instead of O(N*U)).
+			volumes[i].SeriesNumbering = nctx
 		}
 	}
 	return nil
@@ -819,24 +822,6 @@ func collectPrimarySeriesIDs(volumes []domain.Volume) []string {
 		}
 	}
 	return ids
-}
-
-func cloneSeriesNumbering(nctx domain.SeriesNumberingContext) *domain.SeriesNumberingContext {
-	cp := nctx
-	if nctx.MinChapterPosition != nil {
-		mp := *nctx.MinChapterPosition
-		cp.MinChapterPosition = &mp
-	}
-	if nctx.UnknownRangeRanks != nil {
-		cp.UnknownRangeRanks = make(map[string]int, len(nctx.UnknownRangeRanks))
-		for k, v := range nctx.UnknownRangeRanks {
-			cp.UnknownRangeRanks[k] = v
-		}
-	}
-	if nctx.UnknownRangeVolumeIDs != nil {
-		cp.UnknownRangeVolumeIDs = slices.Clone(nctx.UnknownRangeVolumeIDs)
-	}
-	return &cp
 }
 
 func (r *CatalogueRepository) populateSeriesNumberingWithPredicate(
@@ -868,7 +853,7 @@ func (r *CatalogueRepository) populateSeriesNumberingWithPredicate(
 	}
 	for i := range series {
 		if nctx, ok := numberingBySeries[series[i].ID]; ok {
-			series[i].Numbering = cloneSeriesNumbering(nctx)
+			series[i].Numbering = nctx
 		}
 	}
 	return nil
@@ -885,8 +870,8 @@ func (r *CatalogueRepository) loadSeriesNumberingBySeriesIDs(
 	ctx context.Context,
 	pred *LabelPredicate,
 	seriesIDs []string,
-) (map[string]domain.SeriesNumberingContext, error) {
-	out := make(map[string]domain.SeriesNumberingContext, len(seriesIDs))
+) (map[string]*domain.SeriesNumberingContext, error) {
+	out := make(map[string]*domain.SeriesNumberingContext, len(seriesIDs))
 	if len(seriesIDs) == 0 {
 		return out, nil
 	}
@@ -938,7 +923,8 @@ func (r *CatalogueRepository) loadSeriesNumberingBySeriesIDs(
 		return nil, mapPgError(err)
 	}
 	for seriesID, members := range bySeries {
-		out[seriesID] = buildSeriesNumberingContext(members)
+		nctx := buildSeriesNumberingContext(members)
+		out[seriesID] = &nctx
 	}
 	return out, nil
 }
@@ -1725,23 +1711,25 @@ func (r *CatalogueRepository) CountReadingProgress(ctx context.Context, scope st
 }
 
 // ListSeriesTrackerBooks returns all visible, available, non-trashed primary-member books
-// of seriesID paired with the requesting principal's reading progress row (when present).
+// of seriesID paired with the requesting principal's reading progress row (when present),
+// alongside the single authorized primary-member SeriesNumberingContext for seriesID
+// (preserved even when zero books are currently trackable).
 // Returns storage.ErrNotFound when seriesID is missing, restricted, trashed, or unallowed.
-func (r *CatalogueRepository) ListSeriesTrackerBooks(ctx context.Context, scope storage.CatalogueReadScope, seriesID string) ([]storage.SeriesTrackerBook, error) {
+func (r *CatalogueRepository) ListSeriesTrackerBooks(ctx context.Context, scope storage.CatalogueReadScope, seriesID string) (storage.SeriesTrackerSnapshot, error) {
 	readableScope := scope
 	readableScope.IncludeTrashed = false
 	pred, err := r.loadPredicate(ctx, readableScope)
 	if err != nil {
-		return nil, err
+		return storage.SeriesTrackerSnapshot{}, err
 	}
 	if _, err := r.getSeriesWithPredicate(ctx, pred, seriesID); err != nil {
-		return nil, err
+		return storage.SeriesTrackerSnapshot{}, err
 	}
 	userID := principalUserID(readableScope)
 	args := []any{seriesID, userID}
 	assetFrag, err := pred.AssetFragment("a_trk", len(args)+1)
 	if err != nil {
-		return nil, fmt.Errorf("building asset label predicate for series tracker books: %w", err)
+		return storage.SeriesTrackerSnapshot{}, fmt.Errorf("building asset label predicate for series tracker books: %w", err)
 	}
 	args = append(args, assetFrag.Args...)
 	rows, err := r.guard.query(ctx, pred, guardedQuerySpec{
@@ -1766,7 +1754,7 @@ func (r *CatalogueRepository) ListSeriesTrackerBooks(ctx context.Context, scope 
 		orderBy: " ORDER BY COALESCE(sm.position, v.number, 0) ASC, COALESCE(rp.completed, FALSE) ASC, v.id ASC",
 	})
 	if err != nil {
-		return nil, err
+		return storage.SeriesTrackerSnapshot{}, err
 	}
 	defer rows.Close()
 
@@ -1775,29 +1763,33 @@ func (r *CatalogueRepository) ListSeriesTrackerBooks(ctx context.Context, scope 
 		item, err := scanSeriesTrackerBookRow(rows)
 		if err != nil {
 			rows.Close()
-			return nil, err
+			return storage.SeriesTrackerSnapshot{}, err
 		}
 		out = append(out, item)
 	}
 	err = rows.Err()
 	rows.Close()
 	if err != nil {
-		return nil, mapPgError(err)
+		return storage.SeriesTrackerSnapshot{}, mapPgError(err)
 	}
 
 	numberingBySeries, err := r.loadSeriesNumberingBySeriesIDs(ctx, pred, []string{seriesID})
 	if err != nil {
-		return nil, err
+		return storage.SeriesTrackerSnapshot{}, err
 	}
-	seriesNumbering := numberingBySeries[seriesID]
+	var seriesNumbering domain.SeriesNumberingContext
+	if nctx := numberingBySeries[seriesID]; nctx != nil {
+		seriesNumbering = *nctx
+	}
 	for i := range out {
-		out[i].HasNumbering = true
-		out[i].Numbering = *cloneSeriesNumbering(seriesNumbering)
 		if seriesNumbering.UnknownRangeRanks != nil {
 			out[i].UnknownRangeRank = seriesNumbering.UnknownRangeRanks[out[i].VolumeID]
 		}
 	}
-	return out, nil
+	return storage.SeriesTrackerSnapshot{
+		Books:     out,
+		Numbering: seriesNumbering,
+	}, nil
 }
 
 func scanSeriesTrackerBookRow(row pgx.Row) (storage.SeriesTrackerBook, error) {
@@ -2037,7 +2029,7 @@ func buildVolumeOrderBy(sort []storage.SortField, alias string, withSeries bool)
 				if alias == "e" {
 					parts = append(parts, fmt.Sprintf("e.derived_number_sort %s, e.membership_position %s NULLS LAST, e.number %s NULLS LAST", dir, dir, dir))
 				} else {
-					parts = append(parts, fmt.Sprintf("(%s) %s, sm_f.position %s NULLS LAST, %s.number %s NULLS LAST", derivedNumberSortSQL, dir, dir, alias, dir))
+					parts = append(parts, fmt.Sprintf("(%s) %s, %s %s NULLS LAST, %s.number %s NULLS LAST", derivedNumberSortSQL, dir, authorizedPrimaryPosSQL, dir, alias, dir))
 				}
 			} else {
 				parts = append(parts, fmt.Sprintf("%s.number %s NULLS LAST", alias, dir))
@@ -2049,7 +2041,7 @@ func buildVolumeOrderBy(sort []storage.SortField, alias string, withSeries bool)
 			if alias == "e" {
 				return "e.derived_number_sort ASC, e.membership_position ASC NULLS LAST, e.number ASC NULLS LAST, e.id ASC"
 			}
-			return fmt.Sprintf("(%s) ASC, sm_f.position ASC NULLS LAST, %s.number ASC NULLS LAST, %s.id ASC", derivedNumberSortSQL, alias, alias)
+			return fmt.Sprintf("(%s) ASC, %s ASC NULLS LAST, %s.number ASC NULLS LAST, %s.id ASC", derivedNumberSortSQL, authorizedPrimaryPosSQL, alias, alias)
 		}
 		return fmt.Sprintf("%s.created_at ASC, %s.id ASC", alias, alias)
 	}
@@ -2135,9 +2127,9 @@ func appendSeriesNumberingJoin(numPred *LabelPredicate, baseSelect string, args 
 		       CASE
 		           WHEN agg.min_ch_pos IS NULL OR agg.min_ch_pos >= 1.0::double precision THEN 999
 		           WHEN agg.min_ch_pos <= 0.001::double precision THEN 0
-		           WHEN floor(agg.min_ch_pos * 1000.0::double precision) / 1000.0::double precision >= agg.min_ch_pos
-		               THEN GREATEST(0, LEAST(999, floor(agg.min_ch_pos * 1000.0::double precision)::int - 1))
-		           ELSE GREATEST(0, LEAST(999, floor(agg.min_ch_pos * 1000.0::double precision)::int))
+		           WHEN (round((agg.min_ch_pos * 1000.0::double precision)::numeric) / 1000.0::numeric)::double precision = agg.min_ch_pos
+		               THEN GREATEST(0, LEAST(999, round((agg.min_ch_pos * 1000.0::double precision)::numeric)::int - 1))
+		           ELSE GREATEST(0, LEAST(999, floor(agg.min_ch_pos * 1000.0::double precision)::int - 1))
 		       END AS band_capacity
 		FROM (
 			SELECT COALESCE(BOOL_OR(v_ch.kind = 'CHAPTER'), FALSE) AS is_mixed,
