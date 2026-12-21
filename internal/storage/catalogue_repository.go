@@ -69,6 +69,11 @@ type SeriesTrackerBook struct {
 	ChapterEnd         *float64
 	ChapterRangeSource *domain.ChapterRangeSource
 	Progress           *domain.ReadingProgress
+	// HasNumbering reports that Numbering was populated from the series' full
+	// authorized primary-member set rather than only trackable rows.
+	HasNumbering     bool
+	Numbering        domain.SeriesNumberingContext
+	UnknownRangeRank int
 }
 
 // ReadingProgressReadFilter specifies optional filtering and pagination for reading-progress queries.

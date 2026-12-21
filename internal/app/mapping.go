@@ -91,6 +91,7 @@ func SeriesFromDomain(s domain.Series) Series {
 	if s.Numbering != nil && s.Numbering.IsMixed && s.Numbering.HasUnknownRangeVolumes {
 		diagnostics = &SeriesDiagnostics{
 			MixedUnknownChapterRange: true,
+			PrecisionExhausted:       s.Numbering.UnknownRangeUnrepresentable,
 			Code:                     string(domain.EventSeriesRangeAmbiguous),
 		}
 	}
@@ -132,7 +133,7 @@ func VolumeFromDomain(v domain.Volume) Volume {
 		title = *v.Title
 	}
 
-	primaryPos, numberSort, numberSortBand, chapterRangeSource, seriesHasUnknownRange := computeVolumeNumberingProjection(v)
+	primaryPos, numberSort, numberSortBand, chapterRangeSource, seriesHasUnknownRange, seriesUnknownUnrep := computeVolumeNumberingProjection(v)
 
 	pageCount := 0
 	var selectedAssetID string
@@ -207,36 +208,37 @@ func VolumeFromDomain(v domain.Volume) Volume {
 	})
 
 	return Volume{
-		ID:                    v.ID,
-		LibraryID:             v.LibraryID,
-		SeriesID:              seriesID,
-		SeriesMemberships:     memberships,
-		Kind:                  string(v.Kind),
-		Number:                cloneFloat64Ptr(v.Number),
-		ChapterStart:          cloneFloat64Ptr(v.ChapterStart),
-		ChapterEnd:            cloneFloat64Ptr(v.ChapterEnd),
-		ChapterRangeSource:    chapterRangeSource,
-		Title:                 title,
-		Summary:               cloneStringPtr(v.Summary),
-		ReleaseDate:           cloneTimePtr(v.ReleaseDate),
-		NumberSort:            numberSort,
-		NumberSortBand:        numberSortBand,
-		PageCount:             pageCount,
-		AssetCount:            len(v.AvailableAssets()),
-		PreferredAssetID:      cloneStringPtr(v.PreferredAssetID),
-		IsMissing:             v.IsMissing(),
-		CreatedAt:             v.CreatedAt,
-		UpdatedAt:             v.UpdatedAt,
-		SelectedAssetFileSize: selectedSize,
-		SelectedAssetFormat:   selectedFormat,
-		SelectedAssetName:     selectedName,
-		PrimaryPosition:       primaryPos,
-		SeriesHasUnknownRange: seriesHasUnknownRange,
-		ReadProgress:          readProgress,
+		ID:                           v.ID,
+		LibraryID:                    v.LibraryID,
+		SeriesID:                     seriesID,
+		SeriesMemberships:            memberships,
+		Kind:                         string(v.Kind),
+		Number:                       cloneFloat64Ptr(v.Number),
+		ChapterStart:                 cloneFloat64Ptr(v.ChapterStart),
+		ChapterEnd:                   cloneFloat64Ptr(v.ChapterEnd),
+		ChapterRangeSource:           chapterRangeSource,
+		Title:                        title,
+		Summary:                      cloneStringPtr(v.Summary),
+		ReleaseDate:                  cloneTimePtr(v.ReleaseDate),
+		NumberSort:                   numberSort,
+		NumberSortBand:               numberSortBand,
+		PageCount:                    pageCount,
+		AssetCount:                   len(v.AvailableAssets()),
+		PreferredAssetID:             cloneStringPtr(v.PreferredAssetID),
+		IsMissing:                    v.IsMissing(),
+		CreatedAt:                    v.CreatedAt,
+		UpdatedAt:                    v.UpdatedAt,
+		SelectedAssetFileSize:        selectedSize,
+		SelectedAssetFormat:          selectedFormat,
+		SelectedAssetName:            selectedName,
+		PrimaryPosition:              primaryPos,
+		SeriesHasUnknownRange:        seriesHasUnknownRange,
+		SeriesUnknownUnrepresentable: seriesUnknownUnrep,
+		ReadProgress:                 readProgress,
 	}
 }
 
-func computeVolumeNumberingProjection(v domain.Volume) (*float64, float64, *string, *string, bool) {
+func computeVolumeNumberingProjection(v domain.Volume) (*float64, float64, *string, *string, bool, bool) {
 	var primaryPos *float64
 	if pm, ok := v.PrimaryMembership(); ok {
 		primaryPos = cloneFloat64Ptr(pm.Position)
@@ -245,25 +247,28 @@ func computeVolumeNumberingProjection(v domain.Volume) (*float64, float64, *stri
 	if v.SeriesNumbering != nil {
 		numbering = *v.SeriesNumbering
 	}
-	numberSort, inUnknownBand := domain.ComputeBookNumberSort(
+	numberSort, band := domain.ComputeBookNumberSort(
+		v.ID,
 		v.Kind,
 		primaryPos,
 		v.Number,
 		v.ChapterEnd,
 		v.HasKnownChapterRange(),
+		0,
 		numbering,
 	)
 	var numberSortBand *string
-	if inUnknownBand {
-		band := domain.NumberSortBandUnknownRange
-		numberSortBand = &band
+	if band != "" {
+		b := band
+		numberSortBand = &b
 	}
 	var chapterRangeSource *string
 	if v.HasKnownChapterRange() && v.ChapterRangeSource != nil {
 		src := string(*v.ChapterRangeSource)
 		chapterRangeSource = &src
 	}
-	return primaryPos, numberSort, numberSortBand, chapterRangeSource, numbering.IsMixed && numbering.HasUnknownRangeVolumes
+	hasUnknown := numbering.IsMixed && numbering.HasUnknownRangeVolumes
+	return primaryPos, numberSort, numberSortBand, chapterRangeSource, hasUnknown, hasUnknown && numbering.UnknownRangeUnrepresentable
 }
 
 func lastSlashIndex(s string) int {

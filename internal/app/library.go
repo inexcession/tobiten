@@ -46,6 +46,7 @@ type Library struct {
 // SeriesDiagnostics exposes authenticated numbering/coverage diagnostics before M5 dashboard UI (ADR-0020 §5, M1-AC21).
 type SeriesDiagnostics struct {
 	MixedUnknownChapterRange bool   `json:"mixed_unknown_chapter_range"`
+	PrecisionExhausted       bool   `json:"precision_exhausted,omitempty"`
 	Code                     string `json:"code,omitempty"`
 }
 
@@ -109,11 +110,12 @@ type Volume struct {
 
 	// SelectedAsset* fields expose metadata from the same authorized manifestation selected
 	// per ADR-0018 S5 for compatibility adapters (e.g. Komga) without changing the native REST JSON shape.
-	SelectedAssetFileSize int64    `json:"-"`
-	SelectedAssetFormat   string   `json:"-"`
-	SelectedAssetName     string   `json:"-"`
-	PrimaryPosition       *float64 `json:"-"`
-	SeriesHasUnknownRange bool     `json:"-"`
+	SelectedAssetFileSize        int64    `json:"-"`
+	SelectedAssetFormat          string   `json:"-"`
+	SelectedAssetName            string   `json:"-"`
+	PrimaryPosition              *float64 `json:"-"`
+	SeriesHasUnknownRange        bool     `json:"-"`
+	SeriesUnknownUnrepresentable bool     `json:"-"`
 	// ReadProgress exposes the requesting user's translated reading progress for the
 	// selected manifestation to compatibility adapters without altering native JSON.
 	ReadProgress *ReadingProgress `json:"-"`

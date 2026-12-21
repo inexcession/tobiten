@@ -220,21 +220,64 @@ func TestComputeSeriesProgressSummary(t *testing.T) {
 			{VolumeID: "c11", Kind: domain.VolumeKindChapter, PrimaryPosition: f64Ptr(11), Number: f64Ptr(11)},
 		}
 		gotMixed := computeSeriesProgressSummary(mixedBooks)
-		if !gotMixed.HasUnknownRangeVolumes || gotMixed.BooksCount != 4 || gotMixed.MaxNumberSort != 11 || gotMixed.LastReadContinuousNumberSort != 0 {
-			t.Fatalf("mixed summary = %+v, want ambiguous mixed with max=11", gotMixed)
+		if !gotMixed.HasUnknownRangeVolumes || gotMixed.UnknownRangeUnrepresentable || gotMixed.BooksCount != 4 || gotMixed.MaxNumberSort != 11 || gotMixed.LastReadContinuousNumberSort != 0 {
+			t.Fatalf("mixed summary = %+v, want representable ambiguous mixed with max=11", gotMixed)
 		}
 
-		// Completing only v-unk-a advances continuous watermark to its band value without completing v-unk-b, v1, or c11.
+		// Exact 3-decimal values prevent downward rounding and neighbor collisions.
 		nctx := computeSeriesNumbering(mixedBooks)
 		unkANum := trackerBookNumberSort(mixedBooks[1], nctx)
 		unkBNum := trackerBookNumberSort(mixedBooks[2], nctx)
-		if !(0 < unkANum && unkANum < unkBNum && unkBNum < 10) {
-			t.Fatalf("unexpected ordering: unkA=%v unkB=%v v1=10", unkANum, unkBNum)
+		if unkANum != 0.001 || unkBNum != 0.002 {
+			t.Fatalf("unexpected exact 3-decimal values: unkA=%v unkB=%v, want (0.001, 0.002)", unkANum, unkBNum)
+		}
+		if !needsWatermarkCompletion(mixedBooks[1], nctx, 0.001) || needsWatermarkCompletion(mixedBooks[2], nctx, 0.001) {
+			t.Fatalf("watermark 0.001 should complete only unk-a, not unk-b")
 		}
 		mixedBooks[1].Progress = &domain.ReadingProgress{Completed: true}
 		gotAfterUnkA := computeSeriesProgressSummary(mixedBooks)
-		if gotAfterUnkA.LastReadContinuousNumberSort != unkANum || gotAfterUnkA.BooksReadCount != 1 || gotAfterUnkA.BooksUnreadCount != 3 {
-			t.Fatalf("after completing v-unk-a = %+v, want continuous=%v read=1 unread=3", gotAfterUnkA, unkANum)
+		if gotAfterUnkA.LastReadContinuousNumberSort != 0.001 || gotAfterUnkA.BooksReadCount != 1 || gotAfterUnkA.BooksUnreadCount != 3 {
+			t.Fatalf("after completing v-unk-a = %+v, want continuous=0.001 read=1 unread=3", gotAfterUnkA)
+		}
+
+		// Precomputed repository context with a missing chapter not present in books keeps mixed semantics.
+		minCh10 := 10.0
+		precomputed := domain.SeriesNumberingContext{
+			IsMixed:                true,
+			MinChapterPosition:     &minCh10,
+			HasUnknownRangeVolumes: true,
+			UnknownRangeCount:      2,
+			BandCapacity:           999,
+			UnknownRangeRanks:      map[string]int{"mv1": 1, "mv2": 2},
+			UnknownRangeVolumeIDs:  []string{"mv1", "mv2"},
+		}
+		missingChBooks := []storage.SeriesTrackerBook{
+			{VolumeID: "mv1", Kind: domain.VolumeKindVolume, PrimaryPosition: f64Ptr(1), Number: f64Ptr(1), HasNumbering: true, Numbering: precomputed, UnknownRangeRank: 1},
+			{VolumeID: "mv2", Kind: domain.VolumeKindVolume, PrimaryPosition: f64Ptr(2), Number: f64Ptr(2), HasNumbering: true, Numbering: precomputed, UnknownRangeRank: 2},
+		}
+		gotMissing := computeSeriesProgressSummary(missingChBooks)
+		if !gotMissing.HasUnknownRangeVolumes || gotMissing.MaxNumberSort != 0.002 {
+			t.Fatalf("missing-chapter tracker summary = %+v, want mixed max=0.002", gotMissing)
+		}
+		if !needsWatermarkCompletion(missingChBooks[0], precomputed, 0.001) || needsWatermarkCompletion(missingChBooks[1], precomputed, 0.001) {
+			t.Fatalf("missing-chapter watermark 0.001 should complete mv1 only")
+		}
+
+		// Chapter at 0 marks unknown-range band unrepresentable so initial PUT 0.0 skips it safely.
+		zeroBooks := []storage.SeriesTrackerBook{
+			{VolumeID: "z-unk", Kind: domain.VolumeKindVolume, PrimaryPosition: f64Ptr(1), Number: f64Ptr(1)},
+			{VolumeID: "z-c0", Kind: domain.VolumeKindChapter, PrimaryPosition: f64Ptr(0), Number: f64Ptr(0)},
+		}
+		zCtx := resolveSeriesNumbering(zeroBooks)
+		if !zCtx.UnknownRangeUnrepresentable {
+			t.Fatalf("expected UnknownRangeUnrepresentable for chapter at 0, got %+v", zCtx)
+		}
+		if needsWatermarkCompletion(zeroBooks[0], zCtx, 0.0) || needsWatermarkCompletion(zeroBooks[0], zCtx, 0.5) {
+			t.Fatalf("unrepresentable unknown-range volume must not complete via watermark (including PUT 0.0)")
+		}
+		gotZeroSum := computeSeriesProgressSummary(zeroBooks)
+		if !gotZeroSum.UnknownRangeUnrepresentable {
+			t.Fatalf("expected summary.UnknownRangeUnrepresentable=true, got %+v", gotZeroSum)
 		}
 
 		// Volume-only series with coverage on some volumes remains non-mixed with ordinary positions.

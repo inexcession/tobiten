@@ -2756,4 +2756,25 @@ func TestKomgaUnknownRangeDiagnosticsAndHumanNumberLabel(t *testing.T) {
 	if book.Metadata.Number != "31" || book.Metadata.NumberSort != 0.76190476 {
 		t.Fatalf("book numbering = (number=%q, numberSort=%v), want (31, 0.76190476)", book.Metadata.Number, book.Metadata.NumberSort)
 	}
+
+	// Unrepresentable unknown-range band surfaces the unrepresentable diagnostic header across all four endpoints.
+	lib.series[len(lib.series)-1].Diagnostics.PrecisionExhausted = true
+	unrepBand := domain.NumberSortBandUnknownRangeUnrepresentable
+	lib.volumes[len(lib.volumes)-1].NumberSortBand = &unrepBand
+	lib.volumes[len(lib.volumes)-1].SeriesUnknownUnrepresentable = true
+	readSvc.summary["ser-amb"].UnknownRangeUnrepresentable = true
+	for _, target := range []string{
+		"/komga/api/v1/series/ser-amb",
+		"/komga/api/v1/series/ser-amb/books",
+		"/komga/api/v1/books/vol-amb-unk",
+		"/komga/api/v2/series/ser-amb/read-progress/tachiyomi",
+	} {
+		rec := doGet(target)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s (unrepresentable) = %d", target, rec.Code)
+		}
+		if got := rec.Header().Get(komga.DiagnosticHeader); got != komga.DiagnosticMixedUnknownChapterRangeUnrepresentable {
+			t.Fatalf("GET %s unrepresentable diagnostic header = %q, want %q", target, got, komga.DiagnosticMixedUnknownChapterRangeUnrepresentable)
+		}
+	}
 }

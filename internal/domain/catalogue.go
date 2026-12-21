@@ -109,36 +109,72 @@ func (p CoverPolicy) IsValid() bool {
 }
 
 // NumberSortBandUnknownRange identifies mixed-series volumes placed in the
-// unknown-range band strictly below all chapters (ADR-0020 §5, KOMGA-ADAPTER §5).
+// representable 3-decimal unknown-range band strictly below all chapters (ADR-0020 §5, KOMGA-ADAPTER §5).
 const NumberSortBandUnknownRange = "UNKNOWN_RANGE"
 
+// NumberSortBandUnknownRangeUnrepresentable identifies mixed-series volumes whose
+// unknown-range band cannot be represented distinctly at Mihon's 3-decimal chapter
+// precision strictly inside (0, minChapterPos). Watermark writes skip these volumes
+// safely rather than over-completing neighbors or triggering on initial PUT 0.0.
+const NumberSortBandUnknownRangeUnrepresentable = "UNKNOWN_RANGE_UNREPRESENTABLE"
+
 const (
-	// UnknownRangeBandScale controls the monotonic mapping of primary positions
-	// into the unknown-range band so common positions stay well separated in float32.
-	UnknownRangeBandScale = 10.0
-	// UnknownRangeBandMaxCeiling caps the unknown-range band below 1.0 when all
-	// chapter members sit above position 1.0.
-	UnknownRangeBandMaxCeiling = 1.0
+	// UnknownRangeBandStep matches Mihon v0.21.3's 3-decimal chapter-number formatting
+	// so emitted band values round-trip identically without rounding loss or collisions.
+	UnknownRangeBandStep = 0.001
+	// UnknownRangeBandMaxUnits is the maximum count of distinct 3-decimal slots in (0, 1.0).
+	UnknownRangeBandMaxUnits = 999
 )
 
 // SeriesNumberingContext captures authorized, primary-membership-scoped facts
 // for a series needed to compute ADR-0020 §5 coverage-derived numberSort values.
 type SeriesNumberingContext struct {
-	IsMixed                bool
-	MinChapterPosition     *float64
-	HasUnknownRangeVolumes bool
+	IsMixed                     bool
+	MinChapterPosition          *float64
+	HasUnknownRangeVolumes      bool
+	UnknownRangeCount           int
+	BandCapacity                int
+	UnknownRangeUnrepresentable bool
+	UnknownRangeRanks           map[string]int
+	UnknownRangeVolumeIDs       []string
+}
+
+// UnknownRangeBandCapacity returns the number of distinct positive 3-decimal
+// values strictly below min(1.0, minChapterPos) available for unknown-range volumes.
+// When minChapterPos <= 0.001, zero slots exist above Mihon's initial PUT 0.0.
+func UnknownRangeBandCapacity(minChapterPos *float64) int {
+	if minChapterPos == nil || *minChapterPos >= 1.0 {
+		return UnknownRangeBandMaxUnits
+	}
+	if *minChapterPos <= UnknownRangeBandStep {
+		return 0
+	}
+	scaled := *minChapterPos * 1000.0
+	k := int(math.Floor(scaled))
+	if float64(k)/1000.0 >= *minChapterPos {
+		k--
+	}
+	return max(0, min(UnknownRangeBandMaxUnits, k))
 }
 
 // ComputeBookNumberSort returns the coverage-derived numberSort per ADR-0020 §5
-// and KOMGA-ADAPTER §5, plus whether the book was placed in the unknown-range band.
+// and KOMGA-ADAPTER §5, plus the band identifier ("" when not in the unknown-range band).
+//
+// For representable mixed series (minChapterPos > 0.001 and unknownCount <= capacity),
+// unknown-range volumes receive exact 3-decimal ordinal slots k/1000.0 strictly inside
+// (0, min(1.0, minChapterPos)) ordered by (primary position, volume ID).
+// When the band cannot be represented distinctly at 3 decimal places, ordering stays
+// strictly below all chapters and returns NumberSortBandUnknownRangeUnrepresentable.
 func ComputeBookNumberSort(
+	volumeID string,
 	kind VolumeKind,
 	primaryPos *float64,
 	number *float64,
 	chapterEnd *float64,
 	hasKnownRange bool,
+	unknownRank int,
 	ctx SeriesNumberingContext,
-) (float64, bool) {
+) (float64, string) {
 	basePos := 0.0
 	if primaryPos != nil {
 		basePos = *primaryPos
@@ -146,32 +182,52 @@ func ComputeBookNumberSort(
 		basePos = *number
 	}
 	if !ctx.IsMixed || kind == VolumeKindChapter {
-		return basePos, false
+		return basePos, ""
 	}
 	if hasKnownRange && chapterEnd != nil {
-		return *chapterEnd, false
+		return *chapterEnd, ""
 	}
-	return UnknownRangeBandNumberSort(basePos, ctx.MinChapterPosition), true
+	rank := unknownRank
+	if rank <= 0 && ctx.UnknownRangeRanks != nil {
+		rank = ctx.UnknownRangeRanks[volumeID]
+	}
+	capacity := ctx.BandCapacity
+	if capacity == 0 && !ctx.UnknownRangeUnrepresentable && ctx.MinChapterPosition == nil {
+		capacity = UnknownRangeBandMaxUnits
+	} else if ctx.MinChapterPosition != nil && !ctx.UnknownRangeUnrepresentable && capacity == 0 {
+		capacity = UnknownRangeBandCapacity(ctx.MinChapterPosition)
+	}
+	unrepresentable := ctx.UnknownRangeUnrepresentable || capacity <= 0 || (ctx.UnknownRangeCount > 0 && ctx.UnknownRangeCount > capacity) || rank > capacity
+	if unrepresentable {
+		return UnrepresentableUnknownRangeBandNumberSort(basePos, rank, ctx.UnknownRangeCount, ctx.MinChapterPosition), NumberSortBandUnknownRangeUnrepresentable
+	}
+	if rank <= 0 {
+		rank = 1
+	}
+	return float64(rank) / 1000.0, NumberSortBandUnknownRange
 }
 
-// UnknownRangeBandNumberSort maps a volume's primary position into a strictly
-// increasing band below all chapter members in a mixed series (ADR-0020 §5).
-// Matches the SQL expression in internal/storage/postgres/catalogue_repository.go.
-func UnknownRangeBandNumberSort(pos float64, minChapterPos *float64) float64 {
+// UnrepresentableUnknownRangeBandNumberSort preserves deterministic ordering
+// strictly below all chapters when 3-decimal watermark slots cannot represent the band.
+// Matches the fallback branches in internal/storage/postgres/catalogue_repository.go.
+func UnrepresentableUnknownRangeBandNumberSort(pos float64, rank, unknownCount int, minChapterPos *float64) float64 {
 	var u float64
 	if pos >= 0 {
 		u = pos + 1.0
 	} else {
 		u = 1.0 / (1.0 - pos)
 	}
-	if minChapterPos != nil && *minChapterPos <= 0 {
+	if minChapterPos != nil && *minChapterPos <= UnknownRangeBandStep {
 		return *minChapterPos - 1.0/u
 	}
-	ceiling := UnknownRangeBandMaxCeiling
+	ceiling := 1.0
 	if minChapterPos != nil && *minChapterPos > 0 && *minChapterPos < ceiling {
 		ceiling = *minChapterPos
 	}
-	return ceiling * (u / (u + UnknownRangeBandScale))
+	if rank > 0 && unknownCount > 0 {
+		return ceiling * (float64(rank) / float64(unknownCount+1))
+	}
+	return ceiling * (u / (u + 10.0))
 }
 
 // Series represents a logical series or distinct edition of a franchise (ADR-0008 §2, ADR-0019).

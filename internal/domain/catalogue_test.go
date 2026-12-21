@@ -2,7 +2,9 @@ package domain
 
 import (
 	"errors"
+	"fmt"
 	"math"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -429,67 +431,117 @@ func TestVolumeChapterRangeAndMemberships(t *testing.T) {
 		}
 	})
 
-	t.Run("coverage-derived numberSort and unknown-range band", func(t *testing.T) {
+	t.Run("coverage-derived numberSort and 3-decimal unknown-range band", func(t *testing.T) {
 		minCh301 := 301.0
 		minCh0 := 0.0
+		minChStep := 0.001
+		minChTwoSteps := 0.002
+		minChHalf := 0.5
 		mixed := SeriesNumberingContext{
 			IsMixed:                true,
 			MinChapterPosition:     &minCh301,
 			HasUnknownRangeVolumes: true,
+			UnknownRangeCount:      999,
+			BandCapacity:           UnknownRangeBandCapacity(&minCh301),
 		}
 		volOnly := SeriesNumberingContext{IsMixed: false}
 
 		// Volume-only always emits primary position even when chapterEnd is present.
-		ns, band := ComputeBookNumberSort(VolumeKindVolume, floatPtr(2), floatPtr(2), floatPtr(20), true, volOnly)
-		if ns != 2 || band {
-			t.Fatalf("volume-only with known range = (%v, %v), want (2, false)", ns, band)
+		ns, band := ComputeBookNumberSort("v2", VolumeKindVolume, floatPtr(2), floatPtr(2), floatPtr(20), true, 0, volOnly)
+		if ns != 2 || band != "" {
+			t.Fatalf("volume-only with known range = (%v, %q), want (2, \"\")", ns, band)
 		}
-		ns, band = ComputeBookNumberSort(VolumeKindVolume, floatPtr(5), floatPtr(5), nil, false, volOnly)
-		if ns != 5 || band {
-			t.Fatalf("volume-only unknown range = (%v, %v), want (5, false)", ns, band)
+		ns, band = ComputeBookNumberSort("v5", VolumeKindVolume, floatPtr(5), floatPtr(5), nil, false, 0, volOnly)
+		if ns != 5 || band != "" {
+			t.Fatalf("volume-only unknown range = (%v, %q), want (5, \"\")", ns, band)
 		}
 
 		// Mixed series: known volume emits chapterEnd, chapter emits primary position.
-		ns, band = ComputeBookNumberSort(VolumeKindVolume, floatPtr(30), floatPtr(30), floatPtr(300), true, mixed)
-		if ns != 300 || band {
-			t.Fatalf("mixed known volume = (%v, %v), want (300, false)", ns, band)
+		ns, band = ComputeBookNumberSort("v30", VolumeKindVolume, floatPtr(30), floatPtr(30), floatPtr(300), true, 0, mixed)
+		if ns != 300 || band != "" {
+			t.Fatalf("mixed known volume = (%v, %q), want (300, \"\")", ns, band)
 		}
-		ns, band = ComputeBookNumberSort(VolumeKindChapter, floatPtr(305), floatPtr(305), nil, false, mixed)
-		if ns != 305 || band {
-			t.Fatalf("mixed chapter = (%v, %v), want (305, false)", ns, band)
+		ns, band = ComputeBookNumberSort("c305", VolumeKindChapter, floatPtr(305), floatPtr(305), nil, false, 0, mixed)
+		if ns != 305 || band != "" {
+			t.Fatalf("mixed chapter = (%v, %q), want (305, \"\")", ns, band)
 		}
 
-		// Mixed series unknown-range band is strictly positive, monotonic, below all chapters,
-		// and preserves float32 ordering across positions 0..1000 (Mihon/Komga Float precision).
+		// Every representable slot 1..999 round-trips losslessly through float32 + %.3f
+		// (matching Mihon v0.21.3's 3-decimal chapter-number formatting).
 		prev := 0.0
-		for p := 0; p <= 1000; p++ {
-			pos := float64(p)
-			cur, inBand := ComputeBookNumberSort(VolumeKindVolume, &pos, &pos, nil, false, mixed)
-			if !inBand {
-				t.Fatalf("pos=%d expected inUnknownBand=true", p)
+		for rank := 1; rank <= UnknownRangeBandMaxUnits; rank++ {
+			pos := float64(rank)
+			cur, gotBand := ComputeBookNumberSort(fmt.Sprintf("v%d", rank), VolumeKindVolume, &pos, &pos, nil, false, rank, mixed)
+			if gotBand != NumberSortBandUnknownRange {
+				t.Fatalf("rank=%d band = %q, want %q", rank, gotBand, NumberSortBandUnknownRange)
 			}
-			if cur <= 0 || cur >= minCh301 || cur >= 1.0 {
-				t.Fatalf("pos=%d band value %v outside (0, min(1, %v))", p, cur, minCh301)
+			formatted := fmt.Sprintf("%.3f", float32(cur))
+			roundTripped, err := strconv.ParseFloat(formatted, 64)
+			if err != nil {
+				t.Fatalf("rank=%d parse %.3f: %v", rank, cur, err)
 			}
-			if float32(cur) <= float32(prev) {
-				t.Fatalf("pos=%d float32 band value %v not strictly greater than prev %v", p, float32(cur), float32(prev))
+			if roundTripped != cur {
+				t.Fatalf("rank=%d did not round-trip at 3dp: emitted=%v formatted=%q parsed=%v", rank, cur, formatted, roundTripped)
+			}
+			if !(prev < cur && cur < 1.0 && cur < minCh301) {
+				t.Fatalf("rank=%d ordering broken: prev=%v cur=%v", rank, prev, cur)
 			}
 			prev = cur
 		}
 
-		// Edge case: chapter at position <= 0 keeps unknown-range band strictly below minChapter.
-		zeroCtx := SeriesNumberingContext{IsMixed: true, MinChapterPosition: &minCh0, HasUnknownRangeVolumes: true}
-		u1, _ := ComputeBookNumberSort(VolumeKindVolume, floatPtr(1), nil, nil, false, zeroCtx)
-		u2, _ := ComputeBookNumberSort(VolumeKindVolume, floatPtr(2), nil, nil, false, zeroCtx)
-		if !(u1 < u2 && u2 < 0) {
-			t.Fatalf("minChapter=0 band ordering = (%v, %v), want u1 < u2 < 0", u1, u2)
+		// Review regression: position 4 does not round down, and positions 135 & 136 do not collide.
+		pos4, b4 := ComputeBookNumberSort("v4", VolumeKindVolume, floatPtr(4), floatPtr(4), nil, false, 1, SeriesNumberingContext{
+			IsMixed: true, MinChapterPosition: &minCh301, HasUnknownRangeVolumes: true, UnknownRangeCount: 1, BandCapacity: 999,
+		})
+		if b4 != NumberSortBandUnknownRange || pos4 != 0.001 {
+			t.Fatalf("single unknown pos=4 = (%v, %q), want (0.001, %q)", pos4, b4, NumberSortBandUnknownRange)
 		}
-		// Negative positions stay strictly increasing.
-		neg1 := UnknownRangeBandNumberSort(-5, &minCh301)
-		neg2 := UnknownRangeBandNumberSort(-1, &minCh301)
-		pos0 := UnknownRangeBandNumberSort(0, &minCh301)
-		if !(0 < neg1 && neg1 < neg2 && neg2 < pos0 && pos0 < 1.0) {
-			t.Fatalf("negative pos band ordering = (%v, %v, %v)", neg1, neg2, pos0)
+		v135, _ := ComputeBookNumberSort("v135", VolumeKindVolume, floatPtr(135), floatPtr(135), nil, false, 135, mixed)
+		v136, _ := ComputeBookNumberSort("v136", VolumeKindVolume, floatPtr(136), floatPtr(136), nil, false, 136, mixed)
+		if v135 != 0.135 || v136 != 0.136 || !(v135 < v136) {
+			t.Fatalf("positions 135/136 = (%v, %v), want exact (0.135, 0.136)", v135, v136)
+		}
+
+		// Band capacity boundaries.
+		if got := UnknownRangeBandCapacity(&minChHalf); got != 499 {
+			t.Fatalf("capacity(0.5) = %d, want 499", got)
+		}
+		if got := UnknownRangeBandCapacity(&minChTwoSteps); got != 1 {
+			t.Fatalf("capacity(0.002) = %d, want 1", got)
+		}
+		if got := UnknownRangeBandCapacity(&minChStep); got != 0 {
+			t.Fatalf("capacity(0.001) = %d, want 0", got)
+		}
+		if got := UnknownRangeBandCapacity(&minCh0); got != 0 {
+			t.Fatalf("capacity(0) = %d, want 0", got)
+		}
+
+		// Unrepresentable: chapter at 0 (initial PUT 0.0 must not match representable band).
+		zeroCtx := SeriesNumberingContext{
+			IsMixed: true, MinChapterPosition: &minCh0, HasUnknownRangeVolumes: true,
+			UnknownRangeCount: 2, BandCapacity: 0, UnknownRangeUnrepresentable: true,
+		}
+		u1, ub1 := ComputeBookNumberSort("u1", VolumeKindVolume, floatPtr(1), nil, nil, false, 1, zeroCtx)
+		u2, ub2 := ComputeBookNumberSort("u2", VolumeKindVolume, floatPtr(2), nil, nil, false, 2, zeroCtx)
+		if ub1 != NumberSortBandUnknownRangeUnrepresentable || ub2 != NumberSortBandUnknownRangeUnrepresentable {
+			t.Fatalf("minChapter=0 bands = (%q, %q), want %q", ub1, ub2, NumberSortBandUnknownRangeUnrepresentable)
+		}
+		if !(u1 < u2 && u2 < 0) {
+			t.Fatalf("minChapter=0 ordering = (%v, %v), want u1 < u2 < 0", u1, u2)
+		}
+
+		// Unrepresentable: 1000 unknown-range volumes exceed 999 3-decimal slots.
+		overflowCtx := SeriesNumberingContext{
+			IsMixed: true, MinChapterPosition: &minCh301, HasUnknownRangeVolumes: true,
+			UnknownRangeCount: 1000, BandCapacity: 999, UnknownRangeUnrepresentable: true,
+		}
+		o1, ob1 := ComputeBookNumberSort("o1", VolumeKindVolume, floatPtr(1), nil, nil, false, 1, overflowCtx)
+		o1000, ob1000 := ComputeBookNumberSort("o1000", VolumeKindVolume, floatPtr(1000), nil, nil, false, 1000, overflowCtx)
+		if ob1 != NumberSortBandUnknownRangeUnrepresentable || ob1000 != NumberSortBandUnknownRangeUnrepresentable {
+			t.Fatalf("overflow bands = (%q, %q), want %q", ob1, ob1000, NumberSortBandUnknownRangeUnrepresentable)
+		}
+		if !(0 < o1 && o1 < o1000 && o1000 < 1.0) {
+			t.Fatalf("overflow ordering = (%v, %v), want 0 < o1 < o1000 < 1.0", o1, o1000)
 		}
 	})
 

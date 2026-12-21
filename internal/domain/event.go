@@ -144,6 +144,7 @@ type SeriesRangeAmbiguousPayloadV1 struct {
 	UnknownRangeVolumeIDs   []string `json:"unknown_range_volume_ids"`
 	UnknownRangeVolumeCount int      `json:"unknown_range_volume_count"`
 	Band                    string   `json:"band"`
+	PrecisionExhausted      bool     `json:"precision_exhausted,omitempty"`
 }
 
 // ProgressUpdatedPayloadV1 is the version 1 payload for progress.updated domain events (ADR-0018 S3, S4).

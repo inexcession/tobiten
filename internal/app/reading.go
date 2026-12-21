@@ -53,7 +53,8 @@ type SeriesProgressSummary struct {
 	// HasUnknownRangeVolumes indicates a mixed series containing volume-kind members
 	// without known chapter coverage (ADR-0020 §5); exposed via adapter headers rather
 	// than altering Komga's TachiyomiReadProgressV2Dto JSON body.
-	HasUnknownRangeVolumes bool `json:"-"`
+	HasUnknownRangeVolumes      bool `json:"-"`
+	UnknownRangeUnrepresentable bool `json:"-"`
 }
 
 // ApplySeriesWatermarkRequest defines parameters for marking permitted books read through

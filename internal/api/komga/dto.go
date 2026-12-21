@@ -504,7 +504,7 @@ func bookToDTO(v app.Volume, seriesTitle string) BookDto {
 	switch {
 	case v.Number != nil:
 		numLabel = formatNumberLabel(*v.Number)
-	case v.NumberSortBand != nil && *v.NumberSortBand == domain.NumberSortBandUnknownRange && v.PrimaryPosition != nil:
+	case v.NumberSortBand != nil && (*v.NumberSortBand == domain.NumberSortBandUnknownRange || *v.NumberSortBand == domain.NumberSortBandUnknownRangeUnrepresentable) && v.PrimaryPosition != nil:
 		numLabel = formatNumberLabel(*v.PrimaryPosition)
 	case v.NumberSort != 0:
 		numLabel = formatNumberLabel(v.NumberSort)

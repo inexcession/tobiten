@@ -379,10 +379,17 @@ const (
 	// DiagnosticMixedUnknownChapterRange marks a mixed series containing volume-kind
 	// members without known chapter coverage placed in the unknown-range band.
 	DiagnosticMixedUnknownChapterRange = "mixed-series-unknown-chapter-range"
+	// DiagnosticMixedUnknownChapterRangeUnrepresentable marks a mixed series whose
+	// unknown-range band cannot be represented distinctly at 3-decimal chapter precision.
+	DiagnosticMixedUnknownChapterRangeUnrepresentable = "mixed-series-unknown-chapter-range-unrepresentable"
 )
 
 func setSeriesDiagnosticHeader(w http.ResponseWriter, ser *app.Series) {
 	if ser != nil && ser.Diagnostics != nil && ser.Diagnostics.MixedUnknownChapterRange {
+		if ser.Diagnostics.PrecisionExhausted {
+			w.Header().Set(DiagnosticHeader, DiagnosticMixedUnknownChapterRangeUnrepresentable)
+			return
+		}
 		w.Header().Set(DiagnosticHeader, DiagnosticMixedUnknownChapterRange)
 	}
 }
@@ -515,7 +522,11 @@ func (m *Module) handleGetSeriesTachiyomiProgress(w http.ResponseWriter, r *http
 		return
 	}
 	if summary.HasUnknownRangeVolumes {
-		w.Header().Set(DiagnosticHeader, DiagnosticMixedUnknownChapterRange)
+		if summary.UnknownRangeUnrepresentable {
+			w.Header().Set(DiagnosticHeader, DiagnosticMixedUnknownChapterRangeUnrepresentable)
+		} else {
+			w.Header().Set(DiagnosticHeader, DiagnosticMixedUnknownChapterRange)
+		}
 	}
 	writeJSON(w, r, http.StatusOK, seriesProgressToTachiyomiV2DTO(*summary))
 }
@@ -710,7 +721,11 @@ func (m *Module) handleGetBook(w http.ResponseWriter, r *http.Request) {
 		st = titles[*vol.SeriesID]
 	}
 	if vol.SeriesHasUnknownRange {
-		w.Header().Set(DiagnosticHeader, DiagnosticMixedUnknownChapterRange)
+		if vol.SeriesUnknownUnrepresentable {
+			w.Header().Set(DiagnosticHeader, DiagnosticMixedUnknownChapterRangeUnrepresentable)
+		} else {
+			w.Header().Set(DiagnosticHeader, DiagnosticMixedUnknownChapterRange)
+		}
 	}
 	writeJSON(w, r, http.StatusOK, bookToDTO(*vol, st))
 }
