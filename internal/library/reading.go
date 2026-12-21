@@ -411,8 +411,8 @@ func needsWatermarkCompletion(book storage.SeriesTrackerBook, watermark float64)
 }
 
 // lockWatermarkBooks acquires (userID, volumeID) advisory locks in ascending volume ID
-// order so overlapping per-book mutations and watermarks serialize cleanly even when a
-// rescan changes a volume's primary series membership.
+// order for every eligible book at or below watermark (including books already complete
+// in the first snapshot) so a volume reopened concurrently cannot slip past the watermark.
 func lockWatermarkBooks(
 	ctx context.Context,
 	progRepo storage.ReadingProgressRepository,
@@ -422,7 +422,7 @@ func lockWatermarkBooks(
 ) (map[string]bool, error) {
 	var lockIDs []string
 	for _, book := range books {
-		if needsWatermarkCompletion(book, watermark) {
+		if trackerBookNumberSort(book) <= watermark {
 			lockIDs = append(lockIDs, book.VolumeID)
 		}
 	}
