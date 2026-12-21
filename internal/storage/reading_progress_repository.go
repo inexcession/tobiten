@@ -13,6 +13,11 @@ type ReadingProgressRepository interface {
 	// (userID, seriesID) so concurrent progress/watermark updates serialize cleanly.
 	AcquireUserSeriesProgressLock(ctx context.Context, userID, seriesID string) error
 
+	// AcquireUserVolumeProgressLock acquires a transaction-scoped advisory lock on
+	// (userID, volumeID) so concurrent per-book and series watermark updates serialize
+	// cleanly even when a rescan moves the volume between primary series.
+	AcquireUserVolumeProgressLock(ctx context.Context, userID, volumeID string) error
+
 	// UpsertReadingProgress validates and inserts or updates progress keyed by
 	// (UserID, VolumeID), updating *progress with the persisted row.
 	UpsertReadingProgress(ctx context.Context, progress *domain.ReadingProgress) error

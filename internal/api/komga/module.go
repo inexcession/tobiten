@@ -534,6 +534,10 @@ func (m *Module) handlePatchBookReadProgress(w http.ResponseWriter, r *http.Requ
 		writeJSON(w, r, http.StatusBadRequest, map[string]string{"error": "page or completed is required"})
 		return
 	}
+	if body.Page == nil && body.Completed != nil && !*body.Completed {
+		writeJSON(w, r, http.StatusBadRequest, map[string]string{"error": "page is required when completed is false"})
+		return
+	}
 	req := app.UpdateProgressRequest{
 		VolumeID:  id,
 		Completed: body.Completed,
@@ -561,7 +565,7 @@ func (m *Module) handleDeleteBookReadProgress(w http.ResponseWriter, r *http.Req
 	if !ok {
 		return
 	}
-	if err := reading.MarkAsUnread(r.Context(), p, id); err != nil {
+	if err := reading.MarkAsUnreadWithSource(r.Context(), p, id, "KOMGA"); err != nil {
 		middleware.WriteAppError(w, r, err)
 		return
 	}

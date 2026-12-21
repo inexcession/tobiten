@@ -67,6 +67,7 @@ type ReadingService interface {
 	UpdateProgress(ctx context.Context, principal *domain.Principal, req UpdateProgressRequest) (*ReadingProgress, error)
 	MarkAsRead(ctx context.Context, principal *domain.Principal, volumeID string) (*ReadingProgress, error)
 	MarkAsUnread(ctx context.Context, principal *domain.Principal, volumeID string) error
+	MarkAsUnreadWithSource(ctx context.Context, principal *domain.Principal, volumeID, source string) error
 	GetSeriesProgressSummary(ctx context.Context, principal *domain.Principal, seriesID string) (*SeriesProgressSummary, error)
 	ApplySeriesWatermark(ctx context.Context, principal *domain.Principal, req ApplySeriesWatermarkRequest) error
 }

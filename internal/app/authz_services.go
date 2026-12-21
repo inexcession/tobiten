@@ -266,6 +266,16 @@ func (s *authorizingReadingService) MarkAsUnread(ctx context.Context, principal 
 	return s.next.MarkAsUnread(ctx, principal, volumeID)
 }
 
+func (s *authorizingReadingService) MarkAsUnreadWithSource(ctx context.Context, principal *domain.Principal, volumeID, source string) error {
+	if err := RequireAllPermissions(principal, domain.PermissionLibraryRead, domain.PermissionProgressWrite); err != nil {
+		return err
+	}
+	if s.next == nil {
+		return ErrNotImplemented
+	}
+	return s.next.MarkAsUnreadWithSource(ctx, principal, volumeID, source)
+}
+
 func (s *authorizingReadingService) GetSeriesProgressSummary(ctx context.Context, principal *domain.Principal, seriesID string) (*SeriesProgressSummary, error) {
 	return AuthorizeValue(principal, domain.PermissionLibraryRead, func() (*SeriesProgressSummary, error) {
 		if s.next == nil {

@@ -1050,6 +1050,9 @@ func enforceGetAuthorizedAssetFile(t *testing.T, ec *catalogueEnforcementCtx) {
 		ON CONFLICT (asset_id, kind, value) DO UPDATE SET is_current = true`, ec.cat.aKidsClean); err != nil {
 		t.Fatalf("seed asset_digests for aKidsClean: %v", err)
 	}
+	t.Cleanup(func() {
+		_, _ = ec.cat.tdb.Exec(context.Background(), `DELETE FROM asset_digests WHERE asset_id = $1 AND value = '0123456789abcdef'`, ec.cat.aKidsClean)
+	})
 	file, err := ec.repo.GetAuthorizedAssetFile(ec.ctx, storage.CatalogueReadScope{Principal: ec.timmy}, ec.cat.aKidsClean)
 	if err != nil {
 		t.Fatalf("timmy GetAuthorizedAssetFile(aKidsClean) err: %v", err)

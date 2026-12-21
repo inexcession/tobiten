@@ -1816,29 +1816,39 @@ func TestDaemonKomgaBookReadProgress(t *testing.T) {
 		t.Fatalf("restricted-only PATCH = %d, want 404", restrPatch.StatusCode)
 	}
 
-	// 4. Exact 1-based PATCH round-trip on oldest asset (ast-pb1-old, 10p): page 1, page 4, page 10.
+	// 4. Exact 1-based PATCH round-trip on oldest asset (ast-pb1-old, 10p):
+	//    - page-only final page (10) on unread book marks completed=true
+	//    - page-only earlier page (4) on completed book clears completed=false
+	//    - completion-only completed=false is rejected with 400
+	//    - explicit page+completed still honored
+	badCompOnly, _ := doReq(http.MethodPatch, "/komga/api/v1/books/vol-pb-1/read-progress", `{"completed":false}`, sessCookie, nil)
+	if badCompOnly.StatusCode != http.StatusBadRequest {
+		t.Fatalf("PATCH completion-only false = %d, want 400", badCompOnly.StatusCode)
+	}
 	for _, tc := range []struct {
-		page int
-		done bool
+		body     string
+		wantPage int
+		wantDone bool
 	}{
-		{1, false},
-		{4, false},
-		{10, true},
+		{`{"page":1,"completed":false}`, 1, false},
+		{`{"page":10}`, 10, true},
+		{`{"page":4}`, 4, false},
+		{`{"page":10,"completed":true}`, 10, true},
 	} {
-		resp, body := doReq(http.MethodPatch, "/komga/api/v1/books/vol-pb-1/read-progress", fmt.Sprintf(`{"page":%d,"completed":%v}`, tc.page, tc.done), sessCookie, nil)
+		resp, body := doReq(http.MethodPatch, "/komga/api/v1/books/vol-pb-1/read-progress", tc.body, sessCookie, nil)
 		if resp.StatusCode != http.StatusNoContent {
-			t.Fatalf("PATCH page=%d = %d, body=%s", tc.page, resp.StatusCode, string(body))
+			t.Fatalf("PATCH %s = %d, body=%s", tc.body, resp.StatusCode, string(body))
 		}
 		bResp, bBody := doReq(http.MethodGet, "/komga/api/v1/books/vol-pb-1", "", sessCookie, nil)
 		if bResp.StatusCode != http.StatusOK {
-			t.Fatalf("GET book after page=%d = %d", tc.page, bResp.StatusCode)
+			t.Fatalf("GET book after %s = %d", tc.body, bResp.StatusCode)
 		}
 		var dto komga.BookDto
 		if err := json.Unmarshal(bBody, &dto); err != nil {
 			t.Fatalf("unmarshal book dto: %v", err)
 		}
-		if dto.Media.PagesCount != 10 || dto.ReadProgress == nil || dto.ReadProgress.Page != tc.page || dto.ReadProgress.Completed != tc.done {
-			t.Fatalf("book dto after page=%d = pages:%d rp:%+v", tc.page, dto.Media.PagesCount, dto.ReadProgress)
+		if dto.Media.PagesCount != 10 || dto.ReadProgress == nil || dto.ReadProgress.Page != tc.wantPage || dto.ReadProgress.Completed != tc.wantDone {
+			t.Fatalf("book dto after %s = pages:%d rp:%+v, want page:%d done:%v", tc.body, dto.Media.PagesCount, dto.ReadProgress, tc.wantPage, tc.wantDone)
 		}
 	}
 
@@ -1848,8 +1858,8 @@ func TestDaemonKomgaBookReadProgress(t *testing.T) {
 		t.Fatalf("retry PATCH = %d, want 204", respRetry.StatusCode)
 	}
 	_ = db.QueryRow(ctx, `SELECT COUNT(*) FROM domain_events WHERE kind = 'progress.updated'`).Scan(&evCount)
-	if evCount != 3 {
-		t.Fatalf("events after 3 writes + retry = %d, want 3", evCount)
+	if evCount != 4 {
+		t.Fatalf("events after 4 writes + retry = %d, want 4", evCount)
 	}
 
 	// Other reader still sees readProgress: null.
@@ -1948,6 +1958,14 @@ func TestDaemonKomgaBookReadProgress(t *testing.T) {
 	if evAfterDel != evBeforeBrowse+1 {
 		t.Fatalf("DELETE events = %d, want %d", evAfterDel, evBeforeBrowse+1)
 	}
+	// Verify DELETE event carries KOMGA source.
+	var delSource string
+	if err := db.QueryRow(ctx, `SELECT payload->>'source' FROM domain_events WHERE kind = 'progress.updated' AND aggregate_id = 'vol-pb-1' ORDER BY id DESC LIMIT 1`).Scan(&delSource); err != nil {
+		t.Fatalf("query DELETE event source: %v", err)
+	}
+	if delSource != "KOMGA" {
+		t.Fatalf("DELETE progress.updated source = %q, want KOMGA", delSource)
+	}
 	// Retry DELETE emits 0 new events.
 	delRetry, _ := doReq(http.MethodDelete, "/komga/api/v1/books/vol-pb-1/read-progress", "", sessCookie, nil)
 	if delRetry.StatusCode != http.StatusNoContent {
@@ -1977,5 +1995,90 @@ func TestDaemonKomgaBookReadProgress(t *testing.T) {
 	_ = json.Unmarshal(trkAfterBody, &trkAfter)
 	if trkAfter.BooksReadCount != 0 || trkAfter.BooksUnreadCount != 2 || trkAfter.LastReadContinuousNumberSort != 0 {
 		t.Fatalf("unexpected tracker after DELETE: %+v", trkAfter)
+	}
+
+	// 6. Preferred asset alignment across DTO, manifest, page delivery, PATCH, and tracker:
+	//    (a) preferred 10-page CBZ with NO current digest + usable 5-page alternate -> all serve/bind 5-page alternate
+	//    (b) preferred 0-page CBZ + usable 5-page alternate -> all serve/bind 5-page alternate
+	//    (c) volume with ONLY a digest-less CBZ -> PATCH returns explicit 409 Conflict
+	makeCBZ("nodig-10.cbz", 10)
+	makeCBZ("an-alt.cbz", 5)
+	makeCBZ("zero-0.cbz", 0)
+	makeCBZ("az-alt.cbz", 5)
+	makeCBZ("on-only.cbz", 10)
+	mustExec(`INSERT INTO volumes (id, library_id, kind, number, title, page_count, created_at, updated_at) VALUES
+		('vol-align-nodig', 'lib-pb', 'VOLUME', 4, 'NoDig Preferred', 10, $1, $1),
+		('vol-align-zero', 'lib-pb', 'VOLUME', 5, 'Zero Preferred', 0, $1, $1),
+		('vol-only-nodig', 'lib-pb', 'VOLUME', 6, 'Only NoDig', 10, $1, $1)`, now)
+	mustExec(`INSERT INTO media_assets (id, volume_id, library_root_id, rel_path_bytes, rel_path_display, rel_path_match, file_size, file_mtime, format, page_count, created_at, updated_at) VALUES
+		('ast-an-pref', 'vol-align-nodig', 'root-pb', convert_to('nodig-10.cbz', 'UTF8'), 'nodig-10.cbz', 'nodig-10.cbz', $1, $6, 'CBZ', 10, $7, $7),
+		('ast-an-alt', 'vol-align-nodig', 'root-pb', convert_to('an-alt.cbz', 'UTF8'), 'an-alt.cbz', 'an-alt.cbz', $2, $6, 'CBZ', 5, $6, $6),
+		('ast-az-pref', 'vol-align-zero', 'root-pb', convert_to('zero-0.cbz', 'UTF8'), 'zero-0.cbz', 'zero-0.cbz', $3, $6, 'CBZ', 0, $7, $7),
+		('ast-az-alt', 'vol-align-zero', 'root-pb', convert_to('az-alt.cbz', 'UTF8'), 'az-alt.cbz', 'az-alt.cbz', $4, $6, 'CBZ', 5, $6, $6),
+		('ast-on-only', 'vol-only-nodig', 'root-pb', convert_to('on-only.cbz', 'UTF8'), 'on-only.cbz', 'on-only.cbz', $5, $6, 'CBZ', 10, $6, $6)`,
+		assets["nodig-10.cbz"].size, assets["an-alt.cbz"].size, assets["zero-0.cbz"].size, assets["az-alt.cbz"].size, assets["on-only.cbz"].size, now, now.Add(-time.Hour))
+	mustExec(`UPDATE volumes SET preferred_asset_id = 'ast-an-pref' WHERE id = 'vol-align-nodig'`)
+	mustExec(`UPDATE volumes SET preferred_asset_id = 'ast-az-pref' WHERE id = 'vol-align-zero'`)
+	mustExec(`INSERT INTO asset_digests (asset_id, kind, value, is_current, reason, recorded_at) VALUES
+		('ast-an-alt', 'XXH3_64_PARTIAL', $1, true, 'SCAN', $3),
+		('ast-az-alt', 'XXH3_64_PARTIAL', $2, true, 'SCAN', $3)`,
+		assets["an-alt.cbz"].digest, assets["az-alt.cbz"].digest, now)
+
+	for _, tc := range []struct {
+		volID     string
+		wantAsset string
+	}{
+		{"vol-align-nodig", "ast-an-alt"},
+		{"vol-align-zero", "ast-az-alt"},
+	} {
+		bResp, bBody := doReq(http.MethodGet, "/komga/api/v1/books/"+tc.volID, "", sessCookie, nil)
+		if bResp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s = %d", tc.volID, bResp.StatusCode)
+		}
+		var bDTO komga.BookDto
+		_ = json.Unmarshal(bBody, &bDTO)
+		if bDTO.Media.PagesCount != 5 {
+			t.Fatalf("%s BookDto pagesCount = %d, want 5", tc.volID, bDTO.Media.PagesCount)
+		}
+		pResp, pBody := doReq(http.MethodGet, "/komga/api/v1/books/"+tc.volID+"/pages", "", sessCookie, nil)
+		if pResp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s/pages = %d", tc.volID, pResp.StatusCode)
+		}
+		var pages []komga.PageDto
+		_ = json.Unmarshal(pBody, &pages)
+		if len(pages) != 5 {
+			t.Fatalf("%s manifest pages = %d, want 5", tc.volID, len(pages))
+		}
+		pgResp, _ := doReq(http.MethodGet, "/komga/api/v1/books/"+tc.volID+"/pages/1", "", sessCookie, nil)
+		if pgResp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s/pages/1 = %d, want 200", tc.volID, pgResp.StatusCode)
+		}
+		// Out-of-bounds against served 5-page alternate fails with 400.
+		oobResp, _ := doReq(http.MethodPatch, "/komga/api/v1/books/"+tc.volID+"/read-progress", `{"page":6}`, sessCookie, nil)
+		if oobResp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("PATCH %s page 6 = %d, want 400", tc.volID, oobResp.StatusCode)
+		}
+		// Page-only final page (5) binds to the served 5-page alternate with completed=true.
+		okResp, _ := doReq(http.MethodPatch, "/komga/api/v1/books/"+tc.volID+"/read-progress", `{"page":5}`, sessCookie, nil)
+		if okResp.StatusCode != http.StatusNoContent {
+			t.Fatalf("PATCH %s page 5 = %d, want 204", tc.volID, okResp.StatusCode)
+		}
+		var gotAsset string
+		var gotPage, gotPC int
+		var gotDone bool
+		if err := db.QueryRow(ctx, `SELECT locator->>'asset_id', (locator->>'page')::int, (locator->>'page_count')::int, completed FROM reading_progress WHERE user_id = $1 AND volume_id = $2`, reader.ID, tc.volID).Scan(&gotAsset, &gotPage, &gotPC, &gotDone); err != nil {
+			t.Fatalf("query %s row: %v", tc.volID, err)
+		}
+		if gotAsset != tc.wantAsset || gotPage != 4 || gotPC != 5 || !gotDone {
+			t.Fatalf("%s row = (asset=%s page=%d/%d done=%v), want (%s 4/5 true)", tc.volID, gotAsset, gotPage, gotPC, gotDone, tc.wantAsset)
+		}
+	}
+
+	// Only digest-less CBZ -> explicit 409 Conflict on both page write and completion-only write.
+	for _, body := range []string{`{"page":1}`, `{"completed":true}`} {
+		cResp, _ := doReq(http.MethodPatch, "/komga/api/v1/books/vol-only-nodig/read-progress", body, sessCookie, nil)
+		if cResp.StatusCode != http.StatusConflict {
+			t.Fatalf("PATCH vol-only-nodig %s = %d, want 409", body, cResp.StatusCode)
+		}
 	}
 }

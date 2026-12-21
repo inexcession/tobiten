@@ -1211,19 +1211,20 @@ func TestKomgaPageStream_ErrorAbortAndCancelDistinction(t *testing.T) {
 }
 
 type fakeReadingService struct {
-	mu            sync.Mutex
-	summary       map[string]*app.SeriesProgressSummary
-	volumes       map[string]bool
-	getErr        error
-	putErr        error
-	updateErr     error
-	deleteErr     error
-	lastReq       app.ApplySeriesWatermarkRequest
-	lastUpdateReq app.UpdateProgressRequest
-	lastDeleteVol string
-	putHits       int
-	updateHits    int
-	deleteHits    int
+	mu               sync.Mutex
+	summary          map[string]*app.SeriesProgressSummary
+	volumes          map[string]bool
+	getErr           error
+	putErr           error
+	updateErr        error
+	deleteErr        error
+	lastReq          app.ApplySeriesWatermarkRequest
+	lastUpdateReq    app.UpdateProgressRequest
+	lastDeleteVol    string
+	lastDeleteSource string
+	putHits          int
+	updateHits       int
+	deleteHits       int
 }
 
 func (f *fakeReadingService) GetProgress(context.Context, *domain.Principal, string) (*app.ReadingProgress, error) {
@@ -1245,11 +1246,15 @@ func (f *fakeReadingService) UpdateProgress(_ context.Context, _ *domain.Princip
 func (f *fakeReadingService) MarkAsRead(context.Context, *domain.Principal, string) (*app.ReadingProgress, error) {
 	return nil, app.ErrNotImplemented
 }
-func (f *fakeReadingService) MarkAsUnread(_ context.Context, _ *domain.Principal, volumeID string) error {
+func (f *fakeReadingService) MarkAsUnread(ctx context.Context, p *domain.Principal, volumeID string) error {
+	return f.MarkAsUnreadWithSource(ctx, p, volumeID, "REST")
+}
+func (f *fakeReadingService) MarkAsUnreadWithSource(_ context.Context, _ *domain.Principal, volumeID, source string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.deleteHits++
 	f.lastDeleteVol = volumeID
+	f.lastDeleteSource = source
 	if f.deleteErr != nil {
 		return f.deleteErr
 	}
@@ -1514,8 +1519,8 @@ func TestKomgaBookReadProgress_Contract(t *testing.T) {
 		t.Fatalf("unexpected completion-only req: %+v", readSvc.lastUpdateReq)
 	}
 
-	// 4. Invalid bodies return 400.
-	for _, bad := range []string{``, `{}`, `{"page":0}`, `{"page":-3}`, `{"page":null}`, `{"page":null,"completed":null}`, `not-json`, `{"completed":true} trailing`} {
+	// 4. Invalid bodies return 400 (including completion-only completed:false).
+	for _, bad := range []string{``, `{}`, `{"completed":false}`, `{"page":null,"completed":false}`, `{"page":0}`, `{"page":-3}`, `{"page":null}`, `{"page":null,"completed":null}`, `not-json`, `{"completed":true} trailing`} {
 		r := httptest.NewRequest(http.MethodPatch, "/komga/api/v1/books/vol-1/read-progress", strings.NewReader(bad))
 		r.Header.Set("Authorization", basicHeader())
 		w := httptest.NewRecorder()
@@ -1541,13 +1546,13 @@ func TestKomgaBookReadProgress_Contract(t *testing.T) {
 		t.Errorf("DELETE missing = %d, want 404", mDelW.Code)
 	}
 
-	// 6. DELETE calls MarkAsUnread and returns 204.
+	// 6. DELETE calls MarkAsUnreadWithSource with source "KOMGA" and returns 204.
 	delReq := httptest.NewRequest(http.MethodDelete, "/komga/api/v1/books/vol-1/read-progress", nil)
 	delReq.Header.Set("Authorization", basicHeader())
 	delRec := httptest.NewRecorder()
 	h.ServeHTTP(delRec, delReq)
-	if delRec.Code != http.StatusNoContent || readSvc.lastDeleteVol != "vol-1" {
-		t.Fatalf("DELETE vol-1 = (%d, %q), want (204, vol-1)", delRec.Code, readSvc.lastDeleteVol)
+	if delRec.Code != http.StatusNoContent || readSvc.lastDeleteVol != "vol-1" || readSvc.lastDeleteSource != "KOMGA" {
+		t.Fatalf("DELETE vol-1 = (%d, %q, %q), want (204, vol-1, KOMGA)", delRec.Code, readSvc.lastDeleteVol, readSvc.lastDeleteSource)
 	}
 
 	// 7. Cross-site browser PATCH/DELETE rejected with 403.

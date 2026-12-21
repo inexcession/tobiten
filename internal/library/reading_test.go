@@ -576,13 +576,48 @@ func TestReadingService_PerBookLifecyclePreferenceRollbackAndOverlap(t *testing.
 		t.Fatalf("zero-page volume = %v, want ErrConflict", err)
 	}
 
-	// 2. Set page 10 (10/39 ≈ 0.2564) while keeping completed=true (omitted completed preserves volume-level completion).
+	// 2. Set page 10 (10/39 ≈ 0.2564) with explicit completed=true, then verify page-only completion rules:
+	//    - omitted completed on earlier page (10 < 39) clears completion to false
+	//    - omitted completed on final page (39 == 39) sets completion to true
+	tTrue := true
 	if _, err := svc.UpdateProgress(ctx, p1, app.UpdateProgressRequest{
+		VolumeID:  "vol-pb-1",
+		Completed: &tTrue,
+		Locator:   app.Locator{Type: "page", Page: 10},
+		Source:    "KOMGA",
+	}); err != nil {
+		t.Fatalf("UpdateProgress explicit completed=true: %v", err)
+	}
+	pageOnlyEarly, err := svc.UpdateProgress(ctx, p1, app.UpdateProgressRequest{
 		VolumeID: "vol-pb-1",
 		Locator:  app.Locator{Type: "page", Page: 10},
 		Source:   "KOMGA",
+	})
+	if err != nil {
+		t.Fatalf("UpdateProgress page-only earlier page: %v", err)
+	}
+	if pageOnlyEarly.Completed {
+		t.Fatalf("expected earlier page-only update to set completed=false, got %+v", pageOnlyEarly)
+	}
+	pageOnlyLast, err := svc.UpdateProgress(ctx, p1, app.UpdateProgressRequest{
+		VolumeID: "vol-pb-1",
+		Locator:  app.Locator{Type: "page", Page: 39},
+		Source:   "KOMGA",
+	})
+	if err != nil {
+		t.Fatalf("UpdateProgress page-only last page: %v", err)
+	}
+	if !pageOnlyLast.Completed {
+		t.Fatalf("expected final page-only update to set completed=true, got %+v", pageOnlyLast)
+	}
+	// Restore page 10 with explicit completed=true for the variant-translation checks below.
+	if _, err := svc.UpdateProgress(ctx, p1, app.UpdateProgressRequest{
+		VolumeID:  "vol-pb-1",
+		Completed: &tTrue,
+		Locator:   app.Locator{Type: "page", Page: 10},
+		Source:    "KOMGA",
 	}); err != nil {
-		t.Fatalf("UpdateProgress omitted completed: %v", err)
+		t.Fatalf("UpdateProgress restore page 10 completed=true: %v", err)
 	}
 	evBeforeRead := countEvents("vol-pb-1")
 
@@ -618,9 +653,10 @@ func TestReadingService_PerBookLifecyclePreferenceRollbackAndOverlap(t *testing.
 	}
 	// Replace digest on ast-pb-new after explicit write against ast-pb-new -> new digest triggers approximate readback.
 	if _, err := svc.UpdateProgress(ctx, p1, app.UpdateProgressRequest{
-		VolumeID: "vol-pb-1",
-		Locator:  app.Locator{Type: "page", Page: 20},
-		Source:   "KOMGA",
+		VolumeID:  "vol-pb-1",
+		Completed: &tTrue,
+		Locator:   app.Locator{Type: "page", Page: 20},
+		Source:    "KOMGA",
 	}); err != nil {
 		t.Fatalf("UpdateProgress on ast-pb-new: %v", err)
 	}
@@ -721,15 +757,22 @@ func TestReadingService_PerBookLifecyclePreferenceRollbackAndOverlap(t *testing.
 		}
 	}
 
-	// Valid MarkAsUnread removes only p1's row and emits 1 event; retry emits 0.
-	if err := svc.MarkAsUnread(ctx, p1, "vol-pb-2"); err != nil {
-		t.Fatalf("MarkAsUnread vol-pb-2: %v", err)
+	// Valid MarkAsUnreadWithSource removes only p1's row and emits 1 KOMGA event; retry emits 0.
+	if err := svc.MarkAsUnreadWithSource(ctx, p1, "vol-pb-2", "KOMGA"); err != nil {
+		t.Fatalf("MarkAsUnreadWithSource vol-pb-2: %v", err)
 	}
-	if err := svc.MarkAsUnread(ctx, p1, "vol-pb-2"); err != nil {
-		t.Fatalf("retry MarkAsUnread vol-pb-2: %v", err)
+	if err := svc.MarkAsUnreadWithSource(ctx, p1, "vol-pb-2", "KOMGA"); err != nil {
+		t.Fatalf("retry MarkAsUnreadWithSource vol-pb-2: %v", err)
 	}
 	if countEvents("vol-pb-2") != 3 {
 		t.Fatalf("expected 3 events on vol-pb-2 (p1 read, p2 page 3, p1 unread), got %d", countEvents("vol-pb-2"))
+	}
+	var unreadSrc string
+	if err := db.QueryRow(ctx, `SELECT payload->>'source' FROM domain_events WHERE kind = 'progress.updated' AND aggregate_id = 'vol-pb-2' ORDER BY id DESC LIMIT 1`).Scan(&unreadSrc); err != nil {
+		t.Fatalf("query unread event source: %v", err)
+	}
+	if unreadSrc != "KOMGA" {
+		t.Fatalf("unread event source = %q, want KOMGA", unreadSrc)
 	}
 	if p2Prog, err := svc.GetProgress(ctx, p2, "vol-pb-2"); err != nil || p2Prog.Locator.Page != 3 {
 		t.Fatalf("p2 progress disturbed: (%+v, %v)", p2Prog, err)
@@ -771,5 +814,232 @@ func TestReadingService_PerBookLifecyclePreferenceRollbackAndOverlap(t *testing.
 	}
 	if !finalDone {
 		t.Fatalf("expected vol-pb-2 completed after overlapping watermark + page update")
+	}
+}
+
+type hookTransactor struct {
+	base           storage.Transactor
+	onVolumeLock   func(userID, volumeID string)
+	onAfterVolLock func(userID, volumeID string)
+	onAfterUpsert  func(volID string)
+}
+
+func (h *hookTransactor) WithTx(ctx context.Context, fn func(tx storage.Tx) error) error {
+	return h.base.WithTx(ctx, func(tx storage.Tx) error {
+		return fn(&hookTx{Tx: tx, parent: h})
+	})
+}
+
+func (h *hookTransactor) WithReadCommittedTx(ctx context.Context, fn func(tx storage.Tx) error) error {
+	return h.base.WithReadCommittedTx(ctx, func(tx storage.Tx) error {
+		return fn(&hookTx{Tx: tx, parent: h})
+	})
+}
+
+type hookTx struct {
+	storage.Tx
+	parent *hookTransactor
+}
+
+func (t *hookTx) ReadingProgress() storage.ReadingProgressRepository {
+	return &hookProgressRepo{ReadingProgressRepository: t.Tx.ReadingProgress(), parent: t.parent}
+}
+
+type hookProgressRepo struct {
+	storage.ReadingProgressRepository
+	parent *hookTransactor
+}
+
+func (r *hookProgressRepo) AcquireUserVolumeProgressLock(ctx context.Context, userID, volumeID string) error {
+	if r.parent.onVolumeLock != nil {
+		r.parent.onVolumeLock(userID, volumeID)
+	}
+	err := r.ReadingProgressRepository.AcquireUserVolumeProgressLock(ctx, userID, volumeID)
+	if err == nil && r.parent.onAfterVolLock != nil {
+		r.parent.onAfterVolLock(userID, volumeID)
+	}
+	return err
+}
+
+func (r *hookProgressRepo) UpsertReadingProgress(ctx context.Context, progress *domain.ReadingProgress) error {
+	err := r.ReadingProgressRepository.UpsertReadingProgress(ctx, progress)
+	if err == nil && r.parent.onAfterUpsert != nil {
+		r.parent.onAfterUpsert(progress.VolumeID)
+	}
+	return err
+}
+
+func TestReadingService_OverlapAcrossPrimaryMembershipMove(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	db := testdb.NewMigrated(t)
+	now := time.Date(2026, 12, 21, 13, 0, 0, 0, time.UTC)
+	mustExec := func(sql string, args ...any) {
+		t.Helper()
+		if _, err := db.Exec(ctx, sql, args...); err != nil {
+			t.Fatalf("exec failed: %v\n%s", err, sql)
+		}
+	}
+
+	userRepo := postgres.NewUserRepository(db.Pool)
+	u := &domain.User{ID: "u-mv", Username: "mvreader", CreatedAt: now, UpdatedAt: now}
+	if err := userRepo.CreateUser(ctx, u); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	readerRole, _ := domain.BuiltInRoleByID(domain.RoleReaderID)
+	p := domain.NewPrincipal(*u, []domain.Role{readerRole}, domain.CredentialKindPassword, "c-mv", nil)
+
+	mustExec(`INSERT INTO libraries (id, name, mode, resolver_chain, metadata_precedence, default_cover_policy, created_at) VALUES ('lib-mv', 'Manga', 'VIRTUAL', ARRAY['metadata','folder','filename'], 'EMBEDDED_OVER_ONLINE', 'FIRST', $1)`, now)
+	mustExec(`INSERT INTO library_roots (id, library_id, path_bytes, path_display, path_match, state) VALUES ('root-mv', 'lib-mv', convert_to('/comics', 'UTF8'), '/comics', '/comics', 'ONLINE')`)
+	mustExec(`INSERT INTO series (id, library_id, title, title_sort, status, genres, tags, created_at, updated_at) VALUES
+		('ser-mv-a', 'lib-mv', 'Series A', 'Series A', 'ONGOING', ARRAY[]::text[], ARRAY[]::text[], $1, $1),
+		('ser-mv-b', 'lib-mv', 'Series B', 'Series B', 'ONGOING', ARRAY[]::text[], ARRAY[]::text[], $1, $1)`, now)
+	mustExec(`INSERT INTO volumes (id, library_id, kind, number, title, page_count, created_at, updated_at) VALUES ('vol-mv', 'lib-mv', 'VOLUME', 1, 'MV1', 20, $1, $1)`, now)
+	mustExec(`INSERT INTO series_memberships (series_id, volume_id, is_primary, kind, position, source) VALUES ('ser-mv-a', 'vol-mv', true, 'VOLUME', 1, 'RESOLVER')`)
+	mustExec(`INSERT INTO media_assets (id, volume_id, library_root_id, rel_path_bytes, rel_path_display, rel_path_match, file_size, file_mtime, format, page_count, created_at, updated_at) VALUES ('ast-mv', 'vol-mv', 'root-mv', convert_to('mv.cbz', 'UTF8'), 'mv.cbz', 'mv.cbz', 100, $1, 'CBZ', 20, $1, $1)`, now)
+	mustExec(`INSERT INTO asset_digests (asset_id, kind, value, is_current, reason, recorded_at) VALUES ('ast-mv', 'XXH3_64_PARTIAL', '1234567890abcdef', true, 'SCAN', $1)`, now)
+
+	baseTx := postgres.NewTransactor(db.Pool)
+
+	// Scenario 1: UpdateProgress acquires (u, vol-mv) while vol-mv is in ser-mv-a.
+	// Before UpdateProgress commits, rescan moves vol-mv to ser-mv-b and ApplySeriesWatermark(ser-mv-b) starts.
+	// Because both serialize on (u, vol-mv), watermark waits for UpdateProgress and preserves page 3 while marking completed=true.
+	pbLocked := make(chan struct{})
+	releasePB := make(chan struct{})
+	wmEntered := make(chan struct{})
+	pbTx := &hookTransactor{
+		base: baseTx,
+		onAfterVolLock: func(_, volID string) {
+			if volID == "vol-mv" {
+				close(pbLocked)
+				<-releasePB
+			}
+		},
+	}
+	wmTx := &hookTransactor{
+		base: baseTx,
+		onVolumeLock: func(_, volID string) {
+			if volID == "vol-mv" {
+				close(wmEntered)
+			}
+		},
+	}
+	pbSvc, err := NewReadingService(pbTx, baseTx, ReadingServiceOptions{Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatalf("NewReadingService pb: %v", err)
+	}
+	wmSvc, err := NewReadingService(wmTx, baseTx, ReadingServiceOptions{Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatalf("NewReadingService wm: %v", err)
+	}
+
+	pbErr := make(chan error, 1)
+	go func() {
+		_, err := pbSvc.UpdateProgress(ctx, p, app.UpdateProgressRequest{
+			VolumeID: "vol-mv",
+			Locator:  app.Locator{Type: "page", Page: 3},
+			Source:   "KOMGA",
+		})
+		pbErr <- err
+	}()
+	<-pbLocked
+
+	// Simulate rescan changing primary membership from ser-mv-a to ser-mv-b.
+	mustExec(`DELETE FROM series_memberships WHERE volume_id = 'vol-mv'`)
+	mustExec(`INSERT INTO series_memberships (series_id, volume_id, is_primary, kind, position, source) VALUES ('ser-mv-b', 'vol-mv', true, 'VOLUME', 1, 'RESOLVER')`)
+
+	wmErr := make(chan error, 1)
+	go func() {
+		wmErr <- wmSvc.ApplySeriesWatermark(ctx, p, app.ApplySeriesWatermarkRequest{
+			SeriesID:               "ser-mv-b",
+			LastBookNumberSortRead: 1,
+			Source:                 "KOMGA",
+		})
+	}()
+	<-wmEntered
+	// Give the watermark goroutine time to block on pg_advisory_xact_lock, then release per-book update.
+	time.Sleep(50 * time.Millisecond)
+	close(releasePB)
+
+	if err := <-pbErr; err != nil {
+		t.Fatalf("UpdateProgress during move: %v", err)
+	}
+	if err := <-wmErr; err != nil {
+		t.Fatalf("ApplySeriesWatermark(ser-mv-b) during move: %v", err)
+	}
+
+	var gotPage int
+	var gotDone bool
+	var gotProg float64
+	if err := db.QueryRow(ctx, `SELECT (locator->>'page')::int, completed, total_progression FROM reading_progress WHERE user_id = $1 AND volume_id = 'vol-mv'`, u.ID).Scan(&gotPage, &gotDone, &gotProg); err != nil {
+		t.Fatalf("query final row: %v", err)
+	}
+	if !gotDone || gotPage != 3 {
+		t.Fatalf("final row = (page=%d, completed=%v), want (page=3, completed=true) preserving per-book position", gotPage, gotDone)
+	}
+	assertApproxFloat(t, "final total_progression", gotProg, 3.0/19.0)
+
+	// Verify exactly 2 progress.updated events in serial order: page 3 incomplete, then page 3 completed.
+	rows, err := db.Query(ctx, `SELECT (payload->'locator'->>'page')::int, (payload->>'completed')::bool FROM domain_events WHERE kind = 'progress.updated' AND aggregate_id = 'vol-mv' ORDER BY id ASC`)
+	if err != nil {
+		t.Fatalf("query events: %v", err)
+	}
+	defer rows.Close()
+	type evSummary struct {
+		page int
+		done bool
+	}
+	var evs []evSummary
+	for rows.Next() {
+		var s evSummary
+		if err := rows.Scan(&s.page, &s.done); err != nil {
+			t.Fatalf("scan event: %v", err)
+		}
+		evs = append(evs, s)
+	}
+	if len(evs) != 2 || evs[0] != (evSummary{3, false}) || evs[1] != (evSummary{3, true}) {
+		t.Fatalf("events = %+v, want [{3 false} {3 true}]", evs)
+	}
+
+	// Scenario 2: ApplySeriesWatermark(ser-mv-b) reads vol-mv, pauses before volume lock while rescan moves vol-mv back to ser-mv-a.
+	// Reset progress first so any stale write would be visible.
+	mustExec(`DELETE FROM reading_progress WHERE volume_id = 'vol-mv'`)
+	mustExec(`DELETE FROM domain_events WHERE aggregate_id = 'vol-mv'`)
+	wmPaused := make(chan struct{})
+	wmResume := make(chan struct{})
+	staleTx := &hookTransactor{
+		base: baseTx,
+		onVolumeLock: func(_, volID string) {
+			if volID == "vol-mv" {
+				close(wmPaused)
+				<-wmResume
+			}
+		},
+	}
+	staleSvc, err := NewReadingService(staleTx, baseTx, ReadingServiceOptions{Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatalf("NewReadingService stale: %v", err)
+	}
+	staleErr := make(chan error, 1)
+	go func() {
+		staleErr <- staleSvc.ApplySeriesWatermark(ctx, p, app.ApplySeriesWatermarkRequest{
+			SeriesID:               "ser-mv-b",
+			LastBookNumberSortRead: 1,
+			Source:                 "KOMGA",
+		})
+	}()
+	<-wmPaused
+	mustExec(`DELETE FROM series_memberships WHERE volume_id = 'vol-mv'`)
+	mustExec(`INSERT INTO series_memberships (series_id, volume_id, is_primary, kind, position, source) VALUES ('ser-mv-a', 'vol-mv', true, 'VOLUME', 1, 'RESOLVER')`)
+	close(wmResume)
+	if err := <-staleErr; err != nil {
+		t.Fatalf("stale watermark: %v", err)
+	}
+	var staleRows, staleEvs int
+	_ = db.QueryRow(ctx, `SELECT COUNT(*) FROM reading_progress WHERE volume_id = 'vol-mv'`).Scan(&staleRows)
+	_ = db.QueryRow(ctx, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = 'vol-mv'`).Scan(&staleEvs)
+	if staleRows != 0 || staleEvs != 0 {
+		t.Fatalf("watermark mutated moved-out volume: rows=%d events=%d", staleRows, staleEvs)
 	}
 }

@@ -46,6 +46,26 @@ func (r *ReadingProgressRepository) AcquireUserSeriesProgressLock(ctx context.Co
 	return mapPgError(r.q.AcquireUserSeriesProgressLock(ctx, key))
 }
 
+// AcquireUserVolumeProgressLock acquires a transaction-scoped advisory lock on
+// (userID, volumeID) so concurrent per-book and series watermark updates serialize
+// cleanly even when a rescan changes the volume's primary series membership.
+func (r *ReadingProgressRepository) AcquireUserVolumeProgressLock(ctx context.Context, userID, volumeID string) error {
+	if r == nil || r.q == nil {
+		return errors.New("reading progress repository is not initialized")
+	}
+	if r.scope == nil {
+		return storage.ErrTransactionRequired
+	}
+	if strings.TrimSpace(userID) == "" {
+		return domain.ErrEmptyUserID
+	}
+	if strings.TrimSpace(volumeID) == "" {
+		return domain.ErrEmptyVolumeID
+	}
+	key := userID + ":" + volumeID
+	return mapPgError(r.q.AcquireUserVolumeProgressLock(ctx, key))
+}
+
 // UpsertReadingProgress validates and inserts or updates progress keyed by
 // (UserID, VolumeID), updating *progress with the persisted row.
 func (r *ReadingProgressRepository) UpsertReadingProgress(ctx context.Context, progress *domain.ReadingProgress) error {

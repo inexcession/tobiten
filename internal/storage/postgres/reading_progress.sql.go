@@ -22,6 +22,18 @@ func (q *Queries) AcquireUserSeriesProgressLock(ctx context.Context, progressKey
 	return err
 }
 
+const acquireUserVolumeProgressLock = `-- name: AcquireUserVolumeProgressLock :exec
+SELECT pg_advisory_xact_lock(
+    1380995155,
+    hashtext($1::text)
+)
+`
+
+func (q *Queries) AcquireUserVolumeProgressLock(ctx context.Context, volumeKey string) error {
+	_, err := q.db.Exec(ctx, acquireUserVolumeProgressLock, volumeKey)
+	return err
+}
+
 const deleteReadingProgress = `-- name: DeleteReadingProgress :execrows
 DELETE FROM reading_progress
 WHERE user_id = $1 AND volume_id = $2

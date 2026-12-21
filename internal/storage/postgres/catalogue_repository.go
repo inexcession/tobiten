@@ -664,8 +664,29 @@ func (r *CatalogueRepository) populateVolumeAssociationsWithPredicate(ctx contex
 		return err
 	}
 
-	selectedAssetIDs := make([]string, 0, len(volumes))
-	chosenByVol := make(map[string]string, len(volumes))
+	allAssetIDs := make([]string, 0, len(volumes))
+	for _, list := range readableAssetsByVol {
+		for i := range list {
+			allAssetIDs = append(allAssetIDs, list[i].ID)
+		}
+	}
+	var digestsByAssetID map[string]domain.LocatorDigest
+	if len(allAssetIDs) > 0 {
+		digestPred := pred
+		if pred.IncludesTrashed() {
+			readableScope := scope
+			readableScope.IncludeTrashed = false
+			digestPred, err = r.loadPredicate(ctx, readableScope)
+			if err != nil {
+				return err
+			}
+		}
+		digestsByAssetID, err = r.listCurrentAssetDigestsByAssetIDsWithPredicate(ctx, digestPred, allAssetIDs)
+		if err != nil {
+			return err
+		}
+	}
+
 	for i := range volumes {
 		v := &volumes[i]
 		rp := progressByVol[v.ID]
@@ -673,34 +694,16 @@ func (r *CatalogueRepository) populateVolumeAssociationsWithPredicate(ctx contex
 		if rp != nil {
 			locAssetID = rp.Locator.AssetID
 		}
-		chosenID := populateSingleVolumeAssociations(
+		populateSingleVolumeAssociations(
 			v,
 			membershipsByVol[v.ID],
 			assetsByVol[v.ID],
 			readableAssetsByVol[v.ID],
+			digestsByAssetID,
 			locAssetID,
 			rp,
 			pred.IncludesTrashed(),
 		)
-		if rp != nil && chosenID != "" {
-			chosenByVol[v.ID] = chosenID
-			selectedAssetIDs = append(selectedAssetIDs, chosenID)
-		}
-	}
-	if len(selectedAssetIDs) > 0 {
-		digestsByAssetID, err := r.listCurrentAssetDigestsByAssetIDsWithPredicate(ctx, pred, selectedAssetIDs)
-		if err != nil {
-			return err
-		}
-		for i := range volumes {
-			v := &volumes[i]
-			if chosenID, ok := chosenByVol[v.ID]; ok {
-				if d, ok := digestsByAssetID[chosenID]; ok {
-					cp := d
-					v.SelectedAssetDigest = &cp
-				}
-			}
-		}
 	}
 	return nil
 }
@@ -724,21 +727,26 @@ func populateSingleVolumeAssociations(
 	memberships []domain.SeriesMembership,
 	assets []domain.MediaAsset,
 	readableAssets []domain.MediaAsset,
+	digestsByAssetID map[string]domain.LocatorDigest,
 	locatorAssetID string,
 	progress *domain.ReadingProgress,
 	markTrashed bool,
-) string {
+) {
 	if memberships == nil {
 		memberships = []domain.SeriesMembership{}
 	}
 	if assets == nil {
 		assets = []domain.MediaAsset{}
 	}
-	if markTrashed {
-		for j := range assets {
-			if !hasAuthorizedAssetID(readableAssets, assets[j].ID) {
-				assets[j].Trashed = true
-			}
+	for j := range assets {
+		if markTrashed && !hasAuthorizedAssetID(readableAssets, assets[j].ID) {
+			assets[j].Trashed = true
+		}
+		if d, ok := digestsByAssetID[assets[j].ID]; ok {
+			cp := d
+			assets[j].ResolvedDigest = &cp
+		} else {
+			assets[j].ResolvedDigest = nil
 		}
 	}
 	v.Memberships = memberships
@@ -763,14 +771,17 @@ func populateSingleVolumeAssociations(
 		v.ReadingProgress = nil
 	}
 	v.SelectedAssetDigest = nil
-	if chosen, ok := v.SelectPreferredAsset(v.LocatorAssetID, func(a domain.MediaAsset) bool {
+	if chosen, ok := v.SelectServedAsset(v.LocatorAssetID, func(a domain.MediaAsset) bool {
 		return a.IsAvailable() && !a.Trashed
 	}); ok && chosen != nil {
 		v.PageCount = chosen.PageCount
-		return chosen.ID
+		if chosen.ResolvedDigest != nil {
+			cp := *chosen.ResolvedDigest
+			v.SelectedAssetDigest = &cp
+		}
+		return
 	}
 	v.PageCount = 0
-	return ""
 }
 
 func hasAuthorizedAssetID(assets []domain.MediaAsset, assetID string) bool {
@@ -1000,6 +1011,13 @@ func (r *CatalogueRepository) SelectPreferredAssetFileForVolume(ctx context.Cont
 	}
 	if len(files) == 0 {
 		return nil, storage.ErrNotFound
+	}
+	for i := range files {
+		d := domain.LocatorDigest{Kind: files[i].DigestKind, Value: files[i].Digest}
+		if files[i].PageCount > 0 && d.Validate() == nil {
+			chosen := files[i]
+			return &chosen, nil
+		}
 	}
 	chosen := files[0]
 	return &chosen, nil

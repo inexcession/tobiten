@@ -37,6 +37,9 @@ func TestReadingProgressRepository_UpsertAndLock(t *testing.T) {
 	if err := poolRepo.AcquireUserSeriesProgressLock(ctx, user.ID, "ser-1"); !errors.Is(err, storage.ErrTransactionRequired) {
 		t.Fatalf("non-tx AcquireUserSeriesProgressLock = %v, want ErrTransactionRequired", err)
 	}
+	if err := poolRepo.AcquireUserVolumeProgressLock(ctx, user.ID, "vol-rp1"); !errors.Is(err, storage.ErrTransactionRequired) {
+		t.Fatalf("non-tx AcquireUserVolumeProgressLock = %v, want ErrTransactionRequired", err)
+	}
 
 	// Invalid locator (missing asset_id) is rejected by UpsertReadingProgress.
 	p0 := 0
@@ -66,6 +69,15 @@ func TestReadingProgressRepository_UpsertAndLock(t *testing.T) {
 			t.Fatalf("empty series lock = %v, want ErrEmptySeriesID", err)
 		}
 		if err := rpRepo.AcquireUserSeriesProgressLock(ctx, user.ID, "ser-1"); err != nil {
+			return err
+		}
+		if err := rpRepo.AcquireUserVolumeProgressLock(ctx, "", "vol-rp1"); !errors.Is(err, domain.ErrEmptyUserID) {
+			t.Fatalf("empty user volume lock = %v, want ErrEmptyUserID", err)
+		}
+		if err := rpRepo.AcquireUserVolumeProgressLock(ctx, user.ID, ""); !errors.Is(err, domain.ErrEmptyVolumeID) {
+			t.Fatalf("empty volume lock = %v, want ErrEmptyVolumeID", err)
+		}
+		if err := rpRepo.AcquireUserVolumeProgressLock(ctx, user.ID, "vol-rp1"); err != nil {
 			return err
 		}
 		rp := &domain.ReadingProgress{

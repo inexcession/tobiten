@@ -279,12 +279,17 @@ func (s *StubReadingService) MarkAsRead(ctx context.Context, p *domain.Principal
 }
 
 func (s *StubReadingService) MarkAsUnread(ctx context.Context, p *domain.Principal, volumeID string) error {
+	return s.MarkAsUnreadWithSource(ctx, p, volumeID, "REST")
+}
+
+func (s *StubReadingService) MarkAsUnreadWithSource(ctx context.Context, p *domain.Principal, volumeID, source string) error {
 	completed := false
 	_, err := s.UpdateProgress(ctx, p, UpdateProgressRequest{
 		VolumeID:         volumeID,
 		Completed:        &completed,
 		TotalProgression: 0.0,
 		Locator:          Locator{Type: "page", Page: 1},
+		Source:           source,
 	})
 	return err
 }

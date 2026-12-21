@@ -97,6 +97,11 @@ func (s *spyReadingService) MarkAsUnread(context.Context, *domain.Principal, str
 	return nil
 }
 
+func (s *spyReadingService) MarkAsUnreadWithSource(context.Context, *domain.Principal, string, string) error {
+	s.writeCalls++
+	return nil
+}
+
 func (s *spyReadingService) GetSeriesProgressSummary(context.Context, *domain.Principal, string) (*SeriesProgressSummary, error) {
 	s.readCalls++
 	return &SeriesProgressSummary{BooksCount: 1, BooksUnreadCount: 1, MaxNumberSort: 1}, nil
@@ -1092,6 +1097,9 @@ func TestAuthorizingReadingService_PerBookPermissions(t *testing.T) {
 	if err := svc.MarkAsUnread(ctx, nil, "vol-1"); !errors.Is(err, ErrUnauthorized) {
 		t.Fatalf("MarkAsUnread(nil) = %v, want ErrUnauthorized", err)
 	}
+	if err := svc.MarkAsUnreadWithSource(ctx, nil, "vol-1", "KOMGA"); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("MarkAsUnreadWithSource(nil) = %v, want ErrUnauthorized", err)
+	}
 
 	readerRole := builtInRoleByID(t, domain.RoleReaderID)
 	readOnlyPAT := domain.NewPrincipal(testUser("u-read-pat"), []domain.Role{readerRole}, domain.CredentialKindPAT, "c-pat-r", []domain.PATScope{domain.ScopeRead})
@@ -1103,6 +1111,9 @@ func TestAuthorizingReadingService_PerBookPermissions(t *testing.T) {
 	}
 	if err := svc.MarkAsUnread(ctx, readOnlyPAT, "vol-1"); !errors.Is(err, ErrForbidden) {
 		t.Fatalf("MarkAsUnread(readOnlyPAT) = %v, want ErrForbidden", err)
+	}
+	if err := svc.MarkAsUnreadWithSource(ctx, readOnlyPAT, "vol-1", "KOMGA"); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("MarkAsUnreadWithSource(readOnlyPAT) = %v, want ErrForbidden", err)
 	}
 
 	writeOnlyRole := domain.Role{
@@ -1120,6 +1131,9 @@ func TestAuthorizingReadingService_PerBookPermissions(t *testing.T) {
 	if err := svc.MarkAsUnread(ctx, writeOnlyUser, "vol-1"); !errors.Is(err, ErrForbidden) {
 		t.Fatalf("MarkAsUnread(writeOnlyUser) = %v, want ErrForbidden", err)
 	}
+	if err := svc.MarkAsUnreadWithSource(ctx, writeOnlyUser, "vol-1", "KOMGA"); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("MarkAsUnreadWithSource(writeOnlyUser) = %v, want ErrForbidden", err)
+	}
 
 	progressPAT := domain.NewPrincipal(testUser("u-prog-pat"), []domain.Role{readerRole}, domain.CredentialKindPAT, "c-pat-w", []domain.PATScope{domain.ScopeProgressWrite})
 	if _, err := svc.UpdateProgress(ctx, progressPAT, req); err != nil {
@@ -1131,8 +1145,11 @@ func TestAuthorizingReadingService_PerBookPermissions(t *testing.T) {
 	if err := svc.MarkAsUnread(ctx, progressPAT, "vol-1"); err != nil {
 		t.Fatalf("MarkAsUnread(progressPAT) = %v, want nil", err)
 	}
+	if err := svc.MarkAsUnreadWithSource(ctx, progressPAT, "vol-1", "KOMGA"); err != nil {
+		t.Fatalf("MarkAsUnreadWithSource(progressPAT) = %v, want nil", err)
+	}
 
-	if spy.writeCalls != 3 {
-		t.Fatalf("delegate writeCalls = %d, want 3", spy.writeCalls)
+	if spy.writeCalls != 4 {
+		t.Fatalf("delegate writeCalls = %d, want 4", spy.writeCalls)
 	}
 }

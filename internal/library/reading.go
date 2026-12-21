@@ -208,8 +208,14 @@ func (s *ReadingService) MarkAsRead(ctx context.Context, principal *domain.Princ
 }
 
 // MarkAsUnread deletes the calling principal's progress row for a visible volume and
-// emits progress.updated in the same transaction when a row is removed.
+// emits progress.updated attributed to REST in the same transaction when a row is removed.
 func (s *ReadingService) MarkAsUnread(ctx context.Context, principal *domain.Principal, volumeID string) error {
+	return s.MarkAsUnreadWithSource(ctx, principal, volumeID, "REST")
+}
+
+// MarkAsUnreadWithSource deletes the calling principal's progress row for a visible volume and
+// emits progress.updated attributed to source in the same transaction when a row is removed.
+func (s *ReadingService) MarkAsUnreadWithSource(ctx context.Context, principal *domain.Principal, volumeID, source string) error {
 	if err := validateReadPrincipal(principal); err != nil {
 		return err
 	}
@@ -219,6 +225,10 @@ func (s *ReadingService) MarkAsUnread(ctx context.Context, principal *domain.Pri
 	trimmedVolID := strings.TrimSpace(volumeID)
 	if trimmedVolID == "" {
 		return fmt.Errorf("%w: volume id is required", app.ErrInvalidInput)
+	}
+	evSource := strings.TrimSpace(source)
+	if evSource == "" {
+		evSource = "REST"
 	}
 	scope := catalogueReadScope(principal)
 	deleted := false
@@ -255,7 +265,7 @@ func (s *ReadingService) MarkAsUnread(ctx context.Context, principal *domain.Pri
 			Locator:          loc,
 			TotalProgression: 0.0,
 			Completed:        false,
-			Source:           "REST",
+			Source:           evSource,
 		}); err != nil {
 			return err
 		}
@@ -341,21 +351,21 @@ func (s *ReadingService) ApplySeriesWatermark(ctx context.Context, principal *do
 		if err != nil {
 			return mapServiceError(err)
 		}
-		for _, book := range books {
-			if trackerBookNumberSort(book) > req.LastBookNumberSortRead {
-				continue
-			}
-			if book.Progress != nil && book.Progress.Completed {
-				continue
-			}
-			changed, err := s.markTrackerBookCompleted(ctx, catRepo, progRepo, eventRepo, principal.User.ID, scope, book, source, reqDevice, now)
-			if err != nil {
-				return err
-			}
-			if changed {
-				changedCount++
-			}
+		locked, err := lockWatermarkBooks(ctx, progRepo, principal.User.ID, books, req.LastBookNumberSortRead)
+		if err != nil || len(locked) == 0 {
+			return err
 		}
+		// Re-read books after acquiring volume locks so each row reflects committed state
+		// and any volume moved out of this series concurrently is excluded.
+		books, err = catRepo.ListSeriesTrackerBooks(ctx, scope, seriesID)
+		if err != nil {
+			return mapServiceError(err)
+		}
+		n, err := s.applyWatermarkToLockedBooks(ctx, catRepo, progRepo, eventRepo, principal.User.ID, scope, books, locked, req.LastBookNumberSortRead, source, reqDevice, now)
+		if err != nil {
+			return err
+		}
+		changedCount = n
 		return nil
 	})
 	if err != nil {
@@ -365,6 +375,70 @@ func (s *ReadingService) ApplySeriesWatermark(ctx context.Context, principal *do
 		s.notifyEventsAppended()
 	}
 	return nil
+}
+
+func (s *ReadingService) applyWatermarkToLockedBooks(
+	ctx context.Context,
+	catRepo storage.CatalogueRepository,
+	progRepo storage.ReadingProgressRepository,
+	eventRepo storage.EventRepository,
+	userID string,
+	scope storage.CatalogueReadScope,
+	books []storage.SeriesTrackerBook,
+	locked map[string]bool,
+	watermark float64,
+	source, reqDevice string,
+	now time.Time,
+) (int, error) {
+	changedCount := 0
+	for _, book := range books {
+		if !locked[book.VolumeID] || !needsWatermarkCompletion(book, watermark) {
+			continue
+		}
+		changed, err := s.markTrackerBookCompleted(ctx, catRepo, progRepo, eventRepo, userID, scope, book, source, reqDevice, now)
+		if err != nil {
+			return 0, err
+		}
+		if changed {
+			changedCount++
+		}
+	}
+	return changedCount, nil
+}
+
+func needsWatermarkCompletion(book storage.SeriesTrackerBook, watermark float64) bool {
+	return trackerBookNumberSort(book) <= watermark && (book.Progress == nil || !book.Progress.Completed)
+}
+
+// lockWatermarkBooks acquires (userID, volumeID) advisory locks in ascending volume ID
+// order so overlapping per-book mutations and watermarks serialize cleanly even when a
+// rescan changes a volume's primary series membership.
+func lockWatermarkBooks(
+	ctx context.Context,
+	progRepo storage.ReadingProgressRepository,
+	userID string,
+	books []storage.SeriesTrackerBook,
+	watermark float64,
+) (map[string]bool, error) {
+	var lockIDs []string
+	for _, book := range books {
+		if needsWatermarkCompletion(book, watermark) {
+			lockIDs = append(lockIDs, book.VolumeID)
+		}
+	}
+	if len(lockIDs) == 0 {
+		return nil, nil
+	}
+	slices.Sort(lockIDs)
+	lockIDs = slices.Compact(lockIDs)
+	locked := make(map[string]bool, len(lockIDs))
+	for _, volID := range lockIDs {
+		if err := progRepo.AcquireUserVolumeProgressLock(ctx, userID, volID); err != nil {
+			return nil, mapServiceError(err)
+		}
+		locked[volID] = true
+	}
+	return locked, nil
 }
 
 func (s *ReadingService) markTrackerBookCompleted(
@@ -471,11 +545,9 @@ func lockVisibleVolumeForProgress(
 	if len(vols) == 0 {
 		return nil, nil, app.ErrNotFound
 	}
-	lockKey := "volume:" + volumeID
-	if pm, ok := vols[0].PrimaryMembership(); ok && strings.TrimSpace(pm.SeriesID) != "" {
-		lockKey = pm.SeriesID
-	}
-	if err := progRepo.AcquireUserSeriesProgressLock(ctx, scope.Principal.User.ID, lockKey); err != nil {
+	// Always lock on (userID, volumeID) so serialization with series watermarks
+	// holds even when a rescan moves the volume to a different primary series.
+	if err := progRepo.AcquireUserVolumeProgressLock(ctx, scope.Principal.User.ID, volumeID); err != nil {
 		return nil, nil, mapServiceError(err)
 	}
 	// Re-read visibility, existing progress, and authorized assets after acquiring the lock
@@ -596,11 +668,9 @@ func applyPageUpdate(
 		return nil, false, fmt.Errorf("%w: page %d out of range for %d-page asset", app.ErrInvalidInput, page+1, served.PageCount)
 	}
 	newProg := domain.FractionForPage(page, served.PageCount)
-	newCompleted := false
+	newCompleted := page >= served.PageCount-1
 	if completedReq != nil {
 		newCompleted = *completedReq
-	} else if existing != nil {
-		newCompleted = existing.Completed
 	}
 	device := resolveProgressDevice(reqDevice, existing)
 	if existing != nil &&

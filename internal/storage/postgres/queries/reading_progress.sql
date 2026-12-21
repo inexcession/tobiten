@@ -4,6 +4,12 @@ SELECT pg_advisory_xact_lock(
     hashtext(sqlc.arg(progress_key)::text)
 );
 
+-- name: AcquireUserVolumeProgressLock :exec
+SELECT pg_advisory_xact_lock(
+    1380995155,
+    hashtext(sqlc.arg(volume_key)::text)
+);
+
 -- name: UpsertReadingProgress :one
 INSERT INTO reading_progress (
     user_id,

@@ -578,6 +578,21 @@ func (v *Volume) SelectPreferredAsset(locatorAssetID string, isEligible func(Med
 	return best, true
 }
 
+// SelectServedAsset returns the highest-ranked eligible asset usable for locator
+// binding (PageCount > 0 and valid CurrentDigest), falling back to the highest-ranked
+// eligible asset when no asset has both pages and a current digest.
+func (v *Volume) SelectServedAsset(locatorAssetID string, isEligible func(MediaAsset) bool) (*MediaAsset, bool) {
+	if isEligible == nil {
+		return nil, false
+	}
+	if chosen, ok := v.SelectPreferredAsset(locatorAssetID, func(a MediaAsset) bool {
+		return isEligible(a) && a.PageCount > 0 && a.ResolvedDigest != nil && a.ResolvedDigest.Validate() == nil
+	}); ok && chosen != nil {
+		return chosen, true
+	}
+	return v.SelectPreferredAsset(locatorAssetID, isEligible)
+}
+
 func compareAssetOrder(a, b MediaAsset) int {
 	if !a.CreatedAt.Equal(b.CreatedAt) {
 		if a.CreatedAt.Before(b.CreatedAt) {
@@ -717,9 +732,12 @@ type MediaAsset struct {
 	RetiredAt       *time.Time       `json:"retired_at,omitempty"`
 	// Trashed marks manifestations excluded by marked_for_deletion when loaded in an
 	// IncludeTrashed admin scope so readable page-count selection skips them; never serialized.
-	Trashed   bool      `json:"-"`
-	CreatedAt time.Time `json:"created_at"`
-	UpdatedAt time.Time `json:"updated_at"`
+	Trashed bool `json:"-"`
+	// ResolvedDigest holds the asset's current digest populated by read queries for
+	// locator eligibility and served-asset alignment; never serialized.
+	ResolvedDigest *LocatorDigest `json:"-"`
+	CreatedAt      time.Time      `json:"created_at"`
+	UpdatedAt      time.Time      `json:"updated_at"`
 }
 
 // Validate checks MediaAsset invariants aligned with the database schema and ADR-0003.
