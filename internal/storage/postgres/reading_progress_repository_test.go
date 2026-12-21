@@ -94,6 +94,31 @@ func TestReadingProgressRepository_UpsertAndLock(t *testing.T) {
 		if !rp.Completed || rp.TotalProgression != 1.0 || rp.Locator.Page == nil || *rp.Locator.Page != 12 {
 			t.Fatalf("unexpected updated row: %+v", rp)
 		}
+
+		// Delete another user's non-existent row returns false and leaves user's row intact.
+		otherDeleted, err := rpRepo.DeleteReadingProgress(ctx, "other-user", "vol-rp1")
+		if err != nil {
+			return err
+		}
+		if otherDeleted {
+			t.Fatalf("expected DeleteReadingProgress for other user to return false")
+		}
+
+		// Delete user's row returns true; retry returns false.
+		deleted, err := rpRepo.DeleteReadingProgress(ctx, user.ID, "vol-rp1")
+		if err != nil {
+			return err
+		}
+		if !deleted {
+			t.Fatalf("expected DeleteReadingProgress to return true")
+		}
+		deletedAgain, err := rpRepo.DeleteReadingProgress(ctx, user.ID, "vol-rp1")
+		if err != nil {
+			return err
+		}
+		if deletedAgain {
+			t.Fatalf("expected repeated DeleteReadingProgress to return false")
+		}
 		return nil
 	}); err != nil {
 		t.Fatalf("tx failed: %v", err)

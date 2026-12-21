@@ -22,8 +22,10 @@ func f64Ptr(v float64) *float64 { return &v }
 type failingTransactor struct {
 	base            storage.Transactor
 	failUpsertOnHit int64
+	failDeleteOnHit int64
 	failAppendOnHit int64
 	upsertHits      atomic.Int64
+	deleteHits      atomic.Int64
 	appendHits      atomic.Int64
 	errToReturn     error
 }
@@ -63,6 +65,13 @@ func (r *failingProgressRepo) UpsertReadingProgress(ctx context.Context, progres
 		return r.parent.errToReturn
 	}
 	return r.ReadingProgressRepository.UpsertReadingProgress(ctx, progress)
+}
+
+func (r *failingProgressRepo) DeleteReadingProgress(ctx context.Context, userID, volumeID string) (bool, error) {
+	if r.parent.failDeleteOnHit > 0 && r.parent.deleteHits.Add(1) == r.parent.failDeleteOnHit {
+		return false, r.parent.errToReturn
+	}
+	return r.ReadingProgressRepository.DeleteReadingProgress(ctx, userID, volumeID)
 }
 
 type failingEventRepo struct {
@@ -420,5 +429,347 @@ func TestReadingService_ApplySeriesWatermark_PositionPreservationEligibilityAndR
 	_ = db.QueryRow(ctx, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = 'vol-elig-2'`).Scan(&e2Events)
 	if e2Rows != 0 || e2Events != 0 {
 		t.Fatalf("zero-page volume vol-elig-2 leaked progress rows=%d events=%d", e2Rows, e2Events)
+	}
+}
+
+func TestReadingService_PerBookLifecyclePreferenceRollbackAndOverlap(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	db := testdb.NewMigrated(t)
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	mustExec := func(sql string, args ...any) {
+		t.Helper()
+		if _, err := db.Exec(ctx, sql, args...); err != nil {
+			t.Fatalf("exec failed: %v\n%s", err, sql)
+		}
+	}
+
+	userRepo := postgres.NewUserRepository(db.Pool)
+	u1 := &domain.User{ID: "u-pb-1", Username: "pbreader1", CreatedAt: now, UpdatedAt: now}
+	u2 := &domain.User{ID: "u-pb-2", Username: "pbreader2", CreatedAt: now, UpdatedAt: now}
+	if err := userRepo.CreateUser(ctx, u1); err != nil {
+		t.Fatalf("CreateUser u1: %v", err)
+	}
+	if err := userRepo.CreateUser(ctx, u2); err != nil {
+		t.Fatalf("CreateUser u2: %v", err)
+	}
+	readerRole, _ := domain.BuiltInRoleByID(domain.RoleReaderID)
+	p1 := domain.NewPrincipal(*u1, []domain.Role{readerRole}, domain.CredentialKindPassword, "c-pb-1", nil)
+	p2 := domain.NewPrincipal(*u2, []domain.Role{readerRole}, domain.CredentialKindPassword, "c-pb-2", nil)
+
+	mustExec(`INSERT INTO libraries (id, name, mode, resolver_chain, metadata_precedence, default_cover_policy, created_at) VALUES ('lib-pb', 'Manga', 'VIRTUAL', ARRAY['metadata','folder','filename'], 'EMBEDDED_OVER_ONLINE', 'FIRST', $1)`, now)
+	mustExec(`INSERT INTO library_roots (id, library_id, path_bytes, path_display, path_match, state) VALUES ('root-pb', 'lib-pb', convert_to('/comics', 'UTF8'), '/comics', '/comics', 'ONLINE')`)
+	mustExec(`INSERT INTO labels (id, name, scope) VALUES ('lbl-pb-r', 'restricted', 'SERVER')`)
+	mustExec(`INSERT INTO user_label_policies (user_id, label_id, effect) VALUES ($1, 'lbl-pb-r', 'RESTRICT')`, u1.ID)
+	mustExec(`INSERT INTO series (id, library_id, title, title_sort, status, genres, tags, created_at, updated_at) VALUES ('ser-pb', 'lib-pb', 'Per Book', 'Per Book', 'ONGOING', ARRAY[]::text[], ARRAY[]::text[], $1, $1)`, now)
+	mustExec(`INSERT INTO volumes (id, library_id, kind, number, title, page_count, created_at, updated_at) VALUES
+		('vol-pb-1', 'lib-pb', 'VOLUME', 1, 'PB1', 40, $1, $1),
+		('vol-pb-2', 'lib-pb', 'VOLUME', 2, 'PB2', 20, $1, $1),
+		('vol-pb-zero', 'lib-pb', 'VOLUME', 3, 'PB Zero', 0, $1, $1),
+		('vol-pb-ar', 'lib-pb', 'VOLUME', 4, 'PB Restricted Only', 10, $1, $1)`, now)
+	mustExec(`INSERT INTO series_memberships (series_id, volume_id, is_primary, kind, position, source) VALUES
+		('ser-pb', 'vol-pb-1', true, 'VOLUME', 1, 'RESOLVER'),
+		('ser-pb', 'vol-pb-2', true, 'VOLUME', 2, 'RESOLVER'),
+		('ser-pb', 'vol-pb-zero', true, 'VOLUME', 3, 'RESOLVER'),
+		('ser-pb', 'vol-pb-ar', true, 'VOLUME', 4, 'RESOLVER')`)
+	mustExec(`INSERT INTO media_assets (id, volume_id, library_root_id, rel_path_bytes, rel_path_display, rel_path_match, file_size, file_mtime, format, page_count, created_at, updated_at) VALUES
+		('ast-pb-old', 'vol-pb-1', 'root-pb', convert_to('pb1-old.cbz', 'UTF8'), 'pb1-old.cbz', 'pb1-old.cbz', 100, $1, 'CBZ', 40, $2, $2),
+		('ast-pb-new', 'vol-pb-1', 'root-pb', convert_to('pb1-new.cbz', 'UTF8'), 'pb1-new.cbz', 'pb1-new.cbz', 100, $1, 'CBZ', 80, $1, $1),
+		('ast-pb-2', 'vol-pb-2', 'root-pb', convert_to('pb2.cbz', 'UTF8'), 'pb2.cbz', 'pb2.cbz', 100, $1, 'CBZ', 20, $1, $1),
+		('ast-pb-zero', 'vol-pb-zero', 'root-pb', convert_to('pb-zero.cbz', 'UTF8'), 'pb-zero.cbz', 'pb-zero.cbz', 100, $1, 'CBZ', 0, $1, $1),
+		('ast-pb-ar', 'vol-pb-ar', 'root-pb', convert_to('pb-ar.cbz', 'UTF8'), 'pb-ar.cbz', 'pb-ar.cbz', 100, $1, 'CBZ', 10, $1, $1)`, now, now.Add(-time.Hour))
+	mustExec(`INSERT INTO asset_digests (asset_id, kind, value, is_current, reason, recorded_at) VALUES
+		('ast-pb-old', 'XXH3_64_PARTIAL', '1111000000000001', true, 'SCAN', $1),
+		('ast-pb-new', 'XXH3_64_PARTIAL', '2222000000000002', true, 'SCAN', $1),
+		('ast-pb-2', 'XXH3_64_PARTIAL', '3333000000000003', true, 'SCAN', $1),
+		('ast-pb-zero', 'XXH3_64_PARTIAL', '4444000000000004', true, 'SCAN', $1),
+		('ast-pb-ar', 'XXH3_64_PARTIAL', '5555000000000005', true, 'SCAN', $1)`, now)
+	mustExec(`INSERT INTO item_labels (label_id, item_type, item_id) VALUES ('lbl-pb-r', 'ASSET', 'ast-pb-ar')`)
+
+	transactor := postgres.NewTransactor(db.Pool)
+	svc, err := NewReadingService(transactor, transactor, ReadingServiceOptions{Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatalf("NewReadingService: %v", err)
+	}
+
+	countEvents := func(volID string) int {
+		t.Helper()
+		var n int
+		if err := db.QueryRow(ctx, `SELECT COUNT(*) FROM domain_events WHERE kind = 'progress.updated' AND aggregate_id = $1`, volID).Scan(&n); err != nil {
+			t.Fatalf("count events %s: %v", volID, err)
+		}
+		return n
+	}
+
+	// 1. First, middle, last page exact round-trips on oldest asset (ast-pb-old, 40p).
+	for _, tc := range []struct {
+		page int
+		done bool
+		prog float64
+	}{
+		{0, false, 0.0},
+		{10, false, 10.0 / 39.0},
+		{39, true, 1.0},
+	} {
+		done := tc.done
+		got, err := svc.UpdateProgress(ctx, p1, app.UpdateProgressRequest{
+			VolumeID:  "vol-pb-1",
+			Completed: &done,
+			Locator:   app.Locator{Type: "page", Page: tc.page},
+			Source:    "KOMGA",
+		})
+		if err != nil {
+			t.Fatalf("UpdateProgress page=%d: %v", tc.page, err)
+		}
+		if got.Locator.AssetID != "ast-pb-old" || got.Locator.Page != tc.page || got.Locator.PageCount != 40 || got.Completed != tc.done {
+			t.Fatalf("UpdateProgress page=%d got %+v", tc.page, got)
+		}
+		assertApproxFloat(t, "total_progression", got.TotalProgression, tc.prog)
+
+		readBack, err := svc.GetProgress(ctx, p1, "vol-pb-1")
+		if err != nil {
+			t.Fatalf("GetProgress page=%d: %v", tc.page, err)
+		}
+		if readBack.Locator.AssetID != "ast-pb-old" || readBack.Locator.Page != tc.page || readBack.Completed != tc.done {
+			t.Fatalf("GetProgress mismatch for page=%d: %+v", tc.page, readBack)
+		}
+	}
+	if got := countEvents("vol-pb-1"); got != 3 {
+		t.Fatalf("expected 3 events after 3 distinct page writes, got %d", got)
+	}
+
+	// Retry last page is a no-op (no duplicate event).
+	tDone := true
+	if _, err := svc.UpdateProgress(ctx, p1, app.UpdateProgressRequest{
+		VolumeID:  "vol-pb-1",
+		Completed: &tDone,
+		Locator:   app.Locator{Type: "page", Page: 39},
+		Source:    "KOMGA",
+	}); err != nil {
+		t.Fatalf("retry UpdateProgress: %v", err)
+	}
+	if got := countEvents("vol-pb-1"); got != 3 {
+		t.Fatalf("expected retry to emit 0 events, got total %d", got)
+	}
+
+	// Out-of-range page rejected; restricted-only -> ErrNotFound; zero-page -> ErrConflict.
+	if _, err := svc.UpdateProgress(ctx, p1, app.UpdateProgressRequest{
+		VolumeID: "vol-pb-1",
+		Locator:  app.Locator{Type: "page", Page: 40},
+		Source:   "KOMGA",
+	}); !errors.Is(err, app.ErrInvalidInput) {
+		t.Fatalf("out-of-range page = %v, want ErrInvalidInput", err)
+	}
+	if _, err := svc.UpdateProgress(ctx, p1, app.UpdateProgressRequest{
+		VolumeID: "vol-pb-ar",
+		Locator:  app.Locator{Type: "page", Page: 0},
+		Source:   "KOMGA",
+	}); !errors.Is(err, app.ErrNotFound) {
+		t.Fatalf("restricted-only volume = %v, want ErrNotFound", err)
+	}
+	if _, err := svc.UpdateProgress(ctx, p1, app.UpdateProgressRequest{
+		VolumeID: "vol-pb-zero",
+		Locator:  app.Locator{Type: "page", Page: 0},
+		Source:   "KOMGA",
+	}); !errors.Is(err, app.ErrConflict) {
+		t.Fatalf("zero-page volume = %v, want ErrConflict", err)
+	}
+
+	// 2. Set page 10 (10/39 ≈ 0.2564) while keeping completed=true (omitted completed preserves volume-level completion).
+	if _, err := svc.UpdateProgress(ctx, p1, app.UpdateProgressRequest{
+		VolumeID: "vol-pb-1",
+		Locator:  app.Locator{Type: "page", Page: 10},
+		Source:   "KOMGA",
+	}); err != nil {
+		t.Fatalf("UpdateProgress omitted completed: %v", err)
+	}
+	evBeforeRead := countEvents("vol-pb-1")
+
+	// Manual preference switches served variant to ast-pb-new (80p); GetProgress translates approximately
+	// without mutating DB row or emitting events.
+	mustExec(`UPDATE volumes SET preferred_asset_id = 'ast-pb-new' WHERE id = 'vol-pb-1'`)
+	approx, err := svc.GetProgress(ctx, p1, "vol-pb-1")
+	if err != nil {
+		t.Fatalf("GetProgress after preferred switch: %v", err)
+	}
+	wantApprox := domain.PageForFraction(10.0/39.0, 80)
+	if approx.Locator.AssetID != "ast-pb-new" || approx.Locator.PageCount != 80 || approx.Locator.Page != wantApprox || !approx.Completed {
+		t.Fatalf("approx after preferred switch = %+v, want asset=ast-pb-new page=%d/80 completed=true", approx, wantApprox)
+	}
+	if countEvents("vol-pb-1") != evBeforeRead {
+		t.Fatalf("GetProgress emitted event during readback")
+	}
+	var dbAsset string
+	_ = db.QueryRow(ctx, `SELECT locator->>'asset_id' FROM reading_progress WHERE user_id = $1 AND volume_id = 'vol-pb-1'`, u1.ID).Scan(&dbAsset)
+	if dbAsset != "ast-pb-old" {
+		t.Fatalf("GetProgress mutated DB locator asset_id to %q, want ast-pb-old", dbAsset)
+	}
+
+	// Restricting ast-pb-old keeps preferred ast-pb-new; clearing preferred still selects ast-pb-new and never leaks ast-pb-old.
+	mustExec(`UPDATE volumes SET preferred_asset_id = NULL WHERE id = 'vol-pb-1'`)
+	mustExec(`INSERT INTO item_labels (label_id, item_type, item_id) VALUES ('lbl-pb-r', 'ASSET', 'ast-pb-old')`)
+	afterRestrict, err := svc.GetProgress(ctx, p1, "vol-pb-1")
+	if err != nil {
+		t.Fatalf("GetProgress after restrict: %v", err)
+	}
+	if afterRestrict.Locator.AssetID != "ast-pb-new" || afterRestrict.Locator.Page != wantApprox || !afterRestrict.Completed {
+		t.Fatalf("afterRestrict = %+v, want asset=ast-pb-new page=%d completed=true", afterRestrict, wantApprox)
+	}
+	// Replace digest on ast-pb-new after explicit write against ast-pb-new -> new digest triggers approximate readback.
+	if _, err := svc.UpdateProgress(ctx, p1, app.UpdateProgressRequest{
+		VolumeID: "vol-pb-1",
+		Locator:  app.Locator{Type: "page", Page: 20},
+		Source:   "KOMGA",
+	}); err != nil {
+		t.Fatalf("UpdateProgress on ast-pb-new: %v", err)
+	}
+	mustExec(`UPDATE asset_digests SET is_current = FALSE WHERE asset_id = 'ast-pb-new'`)
+	mustExec(`INSERT INTO asset_digests (asset_id, kind, value, is_current, reason, recorded_at) VALUES ('ast-pb-new', 'XXH3_64_PARTIAL', '9999000000000009', true, 'REPACK', $1)`, now.Add(time.Minute))
+	evBeforeDigestRead := countEvents("vol-pb-1")
+	afterDigest, err := svc.GetProgress(ctx, p1, "vol-pb-1")
+	if err != nil {
+		t.Fatalf("GetProgress after digest change: %v", err)
+	}
+	if afterDigest.Locator.AssetID != "ast-pb-new" || afterDigest.Locator.AssetDigest != "XXH3_64_PARTIAL:9999000000000009" || !afterDigest.Completed {
+		t.Fatalf("afterDigest = %+v", afterDigest)
+	}
+	if countEvents("vol-pb-1") != evBeforeDigestRead {
+		t.Fatalf("GetProgress after digest change emitted event")
+	}
+
+	// 3. Rollback on UpdateProgress and MarkAsUnread failures.
+	sentinel := errors.New("boom")
+	for _, tc := range []struct {
+		name string
+		tx   *failingTransactor
+		op   func(s *ReadingService) error
+	}{
+		{
+			name: "UpdateProgress upsert failure",
+			tx:   &failingTransactor{base: transactor, failUpsertOnHit: 1, errToReturn: sentinel},
+			op: func(s *ReadingService) error {
+				_, err := s.UpdateProgress(ctx, p1, app.UpdateProgressRequest{
+					VolumeID: "vol-pb-2",
+					Locator:  app.Locator{Type: "page", Page: 5},
+					Source:   "KOMGA",
+				})
+				return err
+			},
+		},
+		{
+			name: "UpdateProgress outbox failure",
+			tx:   &failingTransactor{base: transactor, failAppendOnHit: 1, errToReturn: sentinel},
+			op: func(s *ReadingService) error {
+				_, err := s.UpdateProgress(ctx, p1, app.UpdateProgressRequest{
+					VolumeID: "vol-pb-2",
+					Locator:  app.Locator{Type: "page", Page: 5},
+					Source:   "KOMGA",
+				})
+				return err
+			},
+		},
+	} {
+		var notified atomic.Int32
+		failSvc, err := NewReadingService(tc.tx, transactor, ReadingServiceOptions{Now: func() time.Time { return now }})
+		if err != nil {
+			t.Fatalf("NewReadingService(%s): %v", tc.name, err)
+		}
+		failSvc.SetOnEventsAppended(func() { notified.Add(1) })
+		if err := tc.op(failSvc); !errors.Is(err, sentinel) {
+			t.Fatalf("%s = %v, want sentinel", tc.name, err)
+		}
+		var rows int
+		_ = db.QueryRow(ctx, `SELECT COUNT(*) FROM reading_progress WHERE volume_id = 'vol-pb-2'`).Scan(&rows)
+		if rows != 0 || countEvents("vol-pb-2") != 0 || notified.Load() != 0 {
+			t.Fatalf("%s leaked state: rows=%d events=%d notified=%d", tc.name, rows, countEvents("vol-pb-2"), notified.Load())
+		}
+	}
+
+	// MarkAsRead + MarkAsUnread rollback tests on vol-pb-2.
+	if _, err := svc.MarkAsRead(ctx, p1, "vol-pb-2"); err != nil {
+		t.Fatalf("MarkAsRead vol-pb-2: %v", err)
+	}
+	// Other reader's row on vol-pb-2 stays untouched.
+	if _, err := svc.UpdateProgress(ctx, p2, app.UpdateProgressRequest{
+		VolumeID: "vol-pb-2",
+		Locator:  app.Locator{Type: "page", Page: 3},
+		Source:   "KOMGA",
+	}); err != nil {
+		t.Fatalf("u2 UpdateProgress vol-pb-2: %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		tx   *failingTransactor
+	}{
+		{"MarkAsUnread delete failure", &failingTransactor{base: transactor, failDeleteOnHit: 1, errToReturn: sentinel}},
+		{"MarkAsUnread outbox failure", &failingTransactor{base: transactor, failAppendOnHit: 1, errToReturn: sentinel}},
+	} {
+		var notified atomic.Int32
+		failSvc, err := NewReadingService(tc.tx, transactor, ReadingServiceOptions{Now: func() time.Time { return now }})
+		if err != nil {
+			t.Fatalf("NewReadingService(%s): %v", tc.name, err)
+		}
+		failSvc.SetOnEventsAppended(func() { notified.Add(1) })
+		if err := failSvc.MarkAsUnread(ctx, p1, "vol-pb-2"); !errors.Is(err, sentinel) {
+			t.Fatalf("%s = %v, want sentinel", tc.name, err)
+		}
+		var rows int
+		_ = db.QueryRow(ctx, `SELECT COUNT(*) FROM reading_progress WHERE user_id = $1 AND volume_id = 'vol-pb-2'`, u1.ID).Scan(&rows)
+		if rows != 1 || countEvents("vol-pb-2") != 2 || notified.Load() != 0 {
+			t.Fatalf("%s leaked state: rows=%d events=%d notified=%d", tc.name, rows, countEvents("vol-pb-2"), notified.Load())
+		}
+	}
+
+	// Valid MarkAsUnread removes only p1's row and emits 1 event; retry emits 0.
+	if err := svc.MarkAsUnread(ctx, p1, "vol-pb-2"); err != nil {
+		t.Fatalf("MarkAsUnread vol-pb-2: %v", err)
+	}
+	if err := svc.MarkAsUnread(ctx, p1, "vol-pb-2"); err != nil {
+		t.Fatalf("retry MarkAsUnread vol-pb-2: %v", err)
+	}
+	if countEvents("vol-pb-2") != 3 {
+		t.Fatalf("expected 3 events on vol-pb-2 (p1 read, p2 page 3, p1 unread), got %d", countEvents("vol-pb-2"))
+	}
+	if p2Prog, err := svc.GetProgress(ctx, p2, "vol-pb-2"); err != nil || p2Prog.Locator.Page != 3 {
+		t.Fatalf("p2 progress disturbed: (%+v, %v)", p2Prog, err)
+	}
+
+	// 4. Overlapping per-book UpdateProgress + series watermark serialize cleanly on (user, series).
+	var wg sync.WaitGroup
+	errCh := make(chan error, 6)
+	for range 3 {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_, err := svc.UpdateProgress(ctx, p1, app.UpdateProgressRequest{
+				VolumeID: "vol-pb-2",
+				Locator:  app.Locator{Type: "page", Page: 4},
+				Source:   "KOMGA",
+			})
+			errCh <- err
+		}()
+		go func() {
+			defer wg.Done()
+			errCh <- svc.ApplySeriesWatermark(ctx, p1, app.ApplySeriesWatermarkRequest{
+				SeriesID:               "ser-pb",
+				LastBookNumberSortRead: 2,
+				Source:                 "KOMGA",
+			})
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for e := range errCh {
+		if e != nil {
+			t.Fatalf("concurrent overlap failed: %v", e)
+		}
+	}
+	var finalDone bool
+	if err := db.QueryRow(ctx, `SELECT completed FROM reading_progress WHERE user_id = $1 AND volume_id = 'vol-pb-2'`, u1.ID).Scan(&finalDone); err != nil {
+		t.Fatalf("query final vol-pb-2: %v", err)
+	}
+	if !finalDone {
+		t.Fatalf("expected vol-pb-2 completed after overlapping watermark + page update")
 	}
 }

@@ -233,3 +233,94 @@ func (p *ReadingProgress) Validate() error {
 	}
 	return p.Locator.ValidateRecorded()
 }
+
+// IsValidProgression reports whether p is a finite fraction in [0.0, 1.0].
+func IsValidProgression(p float64) bool {
+	return !math.IsNaN(p) && !math.IsInf(p, 0) && p >= 0.0 && p <= 1.0
+}
+
+// PageForFraction maps a progression fraction in [0.0, 1.0] to a 0-based page index
+// within pageCount pages, clamping to [0, pageCount-1].
+func PageForFraction(fraction float64, pageCount int) int {
+	if pageCount <= 1 || fraction <= 0 {
+		return 0
+	}
+	if fraction >= 1 {
+		return pageCount - 1
+	}
+	p := int(math.Round(fraction * float64(pageCount-1)))
+	return min(max(p, 0), pageCount-1)
+}
+
+// FractionForPage maps a 0-based page index within pageCount pages to a symmetric
+// progression fraction in [0.0, 1.0] (0 -> 0.0, last -> 1.0).
+func FractionForPage(page, pageCount int) float64 {
+	if pageCount <= 1 {
+		return 1.0
+	}
+	if page <= 0 {
+		return 0.0
+	}
+	if page >= pageCount-1 {
+		return 1.0
+	}
+	return float64(page) / float64(pageCount-1)
+}
+
+// CloneLocator returns a deep copy of l with all pointer fields cloned.
+func CloneLocator(l Locator) Locator {
+	out := l
+	if l.AssetDigest != nil {
+		d := *l.AssetDigest
+		out.AssetDigest = &d
+	}
+	if l.Page != nil {
+		p := *l.Page
+		out.Page = &p
+	}
+	if l.PageCount != nil {
+		pc := *l.PageCount
+		out.PageCount = &pc
+	}
+	if l.Progression != nil {
+		prog := *l.Progression
+		out.Progression = &prog
+	}
+	if l.CFI != nil {
+		cfi := *l.CFI
+		out.CFI = &cfi
+	}
+	return out
+}
+
+// ResolvePageProgressForAsset returns the 0-based readback page for rp against the
+// served asset and digest (ADR-0018 S4). It returns exact=true only when rp's recorded
+// locator matches the served asset ID, current digest, and valid page range; otherwise
+// it falls back to rp.TotalProgression mapped onto servedPageCount.
+func ResolvePageProgressForAsset(rp *ReadingProgress, servedAssetID string, servedDigest *LocatorDigest, servedPageCount int) (int, bool) {
+	if rp == nil {
+		return 0, false
+	}
+	if servedAssetID != "" && servedPageCount > 0 && servedDigest != nil && servedDigest.Validate() == nil {
+		if rp.Locator.ValidateRecorded() == nil &&
+			rp.Locator.MatchesAsset(servedAssetID, &AssetDigest{
+				Kind:  servedDigest.Kind,
+				Value: servedDigest.Value,
+			}) &&
+			rp.Locator.Type == LocatorTypePage &&
+			rp.Locator.Page != nil &&
+			*rp.Locator.Page < servedPageCount {
+			return *rp.Locator.Page, true
+		}
+		if IsValidProgression(rp.TotalProgression) {
+			return PageForFraction(rp.TotalProgression, servedPageCount), false
+		}
+	}
+	if servedPageCount > 0 && IsValidProgression(rp.TotalProgression) {
+		return PageForFraction(rp.TotalProgression, servedPageCount), false
+	}
+	if rp.Locator.Type == LocatorTypePage && rp.Locator.Page != nil && *rp.Locator.Page >= 0 {
+		return *rp.Locator.Page, false
+	}
+	return 0, false
+}

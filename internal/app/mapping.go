@@ -132,17 +132,50 @@ func VolumeFromDomain(v domain.Volume) Volume {
 	}
 
 	pageCount := 0
+	var selectedAssetID string
 	var selectedSize int64
 	var selectedFormat, selectedName string
 	if chosen, ok := v.SelectPreferredAsset(v.LocatorAssetID, func(a domain.MediaAsset) bool {
 		return a.IsAvailable() && !a.Trashed
 	}); ok && chosen != nil {
+		selectedAssetID = chosen.ID
 		pageCount = chosen.PageCount
 		selectedSize = chosen.FileSize
 		selectedFormat = string(chosen.Format)
 		selectedName = chosen.RelPathDisplay
 		if idx := max(lastSlashIndex(selectedName), lastBackslashIndex(selectedName)); idx >= 0 && idx+1 < len(selectedName) {
 			selectedName = selectedName[idx+1:]
+		}
+	}
+
+	var readProgress *ReadingProgress
+	if v.ReadingProgress != nil {
+		rp := v.ReadingProgress
+		resolvedPage, _ := domain.ResolvePageProgressForAsset(rp, selectedAssetID, v.SelectedAssetDigest, pageCount)
+		var device string
+		if rp.Device != nil {
+			device = *rp.Device
+		}
+		loc := Locator{
+			Type: string(domain.LocatorTypePage),
+			Page: resolvedPage,
+		}
+		if selectedAssetID != "" && pageCount > 0 {
+			loc.AssetID = selectedAssetID
+			loc.PageCount = pageCount
+			if v.SelectedAssetDigest != nil && v.SelectedAssetDigest.Validate() == nil {
+				loc.AssetDigest = v.SelectedAssetDigest.String()
+			}
+		}
+		readProgress = &ReadingProgress{
+			UserID:           rp.UserID,
+			VolumeID:         rp.VolumeID,
+			Completed:        rp.Completed,
+			TotalProgression: rp.TotalProgression,
+			Locator:          loc,
+			Device:           device,
+			Source:           rp.Source,
+			UpdatedAt:        rp.UpdatedAt,
 		}
 	}
 
@@ -187,6 +220,7 @@ func VolumeFromDomain(v domain.Volume) Volume {
 		SelectedAssetFileSize: selectedSize,
 		SelectedAssetFormat:   selectedFormat,
 		SelectedAssetName:     selectedName,
+		ReadProgress:          readProgress,
 	}
 }
 

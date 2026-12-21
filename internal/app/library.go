@@ -103,6 +103,9 @@ type Volume struct {
 	SelectedAssetFileSize int64  `json:"-"`
 	SelectedAssetFormat   string `json:"-"`
 	SelectedAssetName     string `json:"-"`
+	// ReadProgress exposes the requesting user's translated reading progress for the
+	// selected manifestation to compatibility adapters without altering native JSON.
+	ReadProgress *ReadingProgress `json:"-"`
 }
 
 // FolderEntry represents one immediate child folder or available file in a library folder listing (ADR-0019 §4).

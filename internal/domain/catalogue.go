@@ -370,13 +370,19 @@ type Volume struct {
 	PreferredAssetID   *string             `json:"preferred_asset_id,omitempty"`
 	// LocatorAssetID holds the requesting user's reading-progress locator asset ID
 	// populated by read queries for ADR-0018 S5 preference resolution; never serialized.
-	LocatorAssetID string             `json:"-"`
-	ExternalIDs    map[string]any     `json:"external_ids"`
-	LockedFields   FieldLocks         `json:"locked_fields"`
-	Memberships    []SeriesMembership `json:"memberships,omitempty"`
-	Assets         []MediaAsset       `json:"assets,omitempty"`
-	CreatedAt      time.Time          `json:"created_at"`
-	UpdatedAt      time.Time          `json:"updated_at"`
+	LocatorAssetID string `json:"-"`
+	// ReadingProgress holds the requesting user's reading progress row populated by
+	// read queries for adapter DTO readback without altering native JSON; never serialized.
+	ReadingProgress *ReadingProgress `json:"-"`
+	// SelectedAssetDigest holds the current digest of the preferred selected asset
+	// populated by read queries for exact vs approximate locator readback; never serialized.
+	SelectedAssetDigest *LocatorDigest     `json:"-"`
+	ExternalIDs         map[string]any     `json:"external_ids"`
+	LockedFields        FieldLocks         `json:"locked_fields"`
+	Memberships         []SeriesMembership `json:"memberships,omitempty"`
+	Assets              []MediaAsset       `json:"assets,omitempty"`
+	CreatedAt           time.Time          `json:"created_at"`
+	UpdatedAt           time.Time          `json:"updated_at"`
 }
 
 // Validate checks Volume invariants aligned with the database schema and ADR-0008.

@@ -1211,25 +1211,52 @@ func TestKomgaPageStream_ErrorAbortAndCancelDistinction(t *testing.T) {
 }
 
 type fakeReadingService struct {
-	mu      sync.Mutex
-	summary map[string]*app.SeriesProgressSummary
-	getErr  error
-	putErr  error
-	lastReq app.ApplySeriesWatermarkRequest
-	putHits int
+	mu            sync.Mutex
+	summary       map[string]*app.SeriesProgressSummary
+	volumes       map[string]bool
+	getErr        error
+	putErr        error
+	updateErr     error
+	deleteErr     error
+	lastReq       app.ApplySeriesWatermarkRequest
+	lastUpdateReq app.UpdateProgressRequest
+	lastDeleteVol string
+	putHits       int
+	updateHits    int
+	deleteHits    int
 }
 
 func (f *fakeReadingService) GetProgress(context.Context, *domain.Principal, string) (*app.ReadingProgress, error) {
 	return nil, app.ErrNotImplemented
 }
-func (f *fakeReadingService) UpdateProgress(context.Context, *domain.Principal, app.UpdateProgressRequest) (*app.ReadingProgress, error) {
-	return nil, app.ErrNotImplemented
+func (f *fakeReadingService) UpdateProgress(_ context.Context, _ *domain.Principal, req app.UpdateProgressRequest) (*app.ReadingProgress, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.updateHits++
+	f.lastUpdateReq = req
+	if f.updateErr != nil {
+		return nil, f.updateErr
+	}
+	if f.volumes != nil && !f.volumes[req.VolumeID] {
+		return nil, app.ErrNotFound
+	}
+	return &app.ReadingProgress{VolumeID: req.VolumeID}, nil
 }
 func (f *fakeReadingService) MarkAsRead(context.Context, *domain.Principal, string) (*app.ReadingProgress, error) {
 	return nil, app.ErrNotImplemented
 }
-func (f *fakeReadingService) MarkAsUnread(context.Context, *domain.Principal, string) error {
-	return app.ErrNotImplemented
+func (f *fakeReadingService) MarkAsUnread(_ context.Context, _ *domain.Principal, volumeID string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.deleteHits++
+	f.lastDeleteVol = volumeID
+	if f.deleteErr != nil {
+		return f.deleteErr
+	}
+	if f.volumes != nil && !f.volumes[volumeID] {
+		return app.ErrNotFound
+	}
+	return nil
 }
 func (f *fakeReadingService) GetSeriesProgressSummary(_ context.Context, _ *domain.Principal, seriesID string) (*app.SeriesProgressSummary, error) {
 	f.mu.Lock()
@@ -1375,5 +1402,178 @@ func TestKomgaSeriesTachiyomiProgress_Contract(t *testing.T) {
 	hRO.ServeHTTP(wRO, rRO)
 	if wRO.Code != http.StatusForbidden {
 		t.Errorf("read-only PUT = %d, want 403", wRO.Code)
+	}
+}
+
+func TestKomgaBookReadProgress_Contract(t *testing.T) {
+	lib, cur, ks := seedFixture()
+	ts := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+	lib.volumes[0].ReadProgress = &app.ReadingProgress{
+		UserID:           "u-reader",
+		VolumeID:         lib.volumes[0].ID,
+		Completed:        true,
+		TotalProgression: 0.5,
+		Locator: app.Locator{
+			Type:      "page",
+			Page:      9,
+			PageCount: 20,
+		},
+		Device:    "mihon",
+		Source:    "KOMGA",
+		UpdatedAt: ts,
+	}
+	readSvc := &fakeReadingService{
+		volumes: map[string]bool{"vol-1": true},
+	}
+
+	makeServer := func(p *domain.Principal) *api.Server {
+		reg := module.NewRegistry()
+		_ = reg.Register(api.NewSystemModule())
+		_ = reg.Register(komga.NewModule(&app.Services{
+			Library:      lib,
+			Curation:     cur,
+			KomgaSession: ks,
+			Reading:      readSvc,
+		}, komga.Options{
+			Authenticators: []module.Authenticator{&staticBasicAuth{principal: p}},
+		}))
+		srv, err := api.NewServer(api.ServerOptions{
+			Config:   &config.Config{Host: "127.0.0.1", Port: 0, BaseURL: "http://localhost:8080"},
+			Registry: reg,
+		})
+		if err != nil {
+			t.Fatalf("NewServer: %v", err)
+		}
+		return srv
+	}
+
+	h := makeServer(readerPrincipal()).Handler()
+
+	// 1. GET book DTO includes 1-based readProgress when present and explicit null when absent.
+	bookReq := httptest.NewRequest(http.MethodGet, "/komga/api/v1/books/"+lib.volumes[0].ID, nil)
+	bookReq.Header.Set("Authorization", basicHeader())
+	bookRec := httptest.NewRecorder()
+	h.ServeHTTP(bookRec, bookReq)
+	if bookRec.Code != http.StatusOK {
+		t.Fatalf("GET book with progress = %d, body=%s", bookRec.Code, bookRec.Body.String())
+	}
+	var rawBook map[string]any
+	if err := json.Unmarshal(bookRec.Body.Bytes(), &rawBook); err != nil {
+		t.Fatalf("unmarshal book: %v", err)
+	}
+	rpMap, ok := rawBook["readProgress"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected readProgress object, got %#v", rawBook["readProgress"])
+	}
+	if int(rpMap["page"].(float64)) != 10 || rpMap["completed"] != true || rpMap["deviceName"] != "mihon" {
+		t.Fatalf("unexpected readProgress DTO: %+v", rpMap)
+	}
+	for _, key := range []string{"page", "completed", "readDate", "created", "lastModified", "deviceId", "deviceName"} {
+		if _, exists := rpMap[key]; !exists {
+			t.Errorf("readProgress DTO missing field %q", key)
+		}
+	}
+
+	bookNullReq := httptest.NewRequest(http.MethodGet, "/komga/api/v1/books/"+lib.volumes[1].ID, nil)
+	bookNullReq.Header.Set("Authorization", basicHeader())
+	bookNullRec := httptest.NewRecorder()
+	h.ServeHTTP(bookNullRec, bookNullReq)
+	if bookNullRec.Code != http.StatusOK {
+		t.Fatalf("GET book without progress = %d, body=%s", bookNullRec.Code, bookNullRec.Body.String())
+	}
+	var rawNull map[string]any
+	if err := json.Unmarshal(bookNullRec.Body.Bytes(), &rawNull); err != nil {
+		t.Fatalf("unmarshal book without progress: %v", err)
+	}
+	val, exists := rawNull["readProgress"]
+	if !exists || val != nil {
+		t.Fatalf("expected explicit readProgress: null, got exists=%v val=%#v", exists, val)
+	}
+
+	// 2. PATCH converts 1-based page to 0-based locator, accepts unknown fields, returns 204.
+	patchReq := httptest.NewRequest(http.MethodPatch, "/komga/api/v1/books/vol-1/read-progress", strings.NewReader(`{"page":5,"completed":false,"extra":1}`))
+	patchReq.Header.Set("Authorization", basicHeader())
+	patchRec := httptest.NewRecorder()
+	h.ServeHTTP(patchRec, patchReq)
+	if patchRec.Code != http.StatusNoContent {
+		t.Fatalf("PATCH page = %d, body=%s", patchRec.Code, patchRec.Body.String())
+	}
+	if readSvc.lastUpdateReq.VolumeID != "vol-1" || readSvc.lastUpdateReq.Source != "KOMGA" || readSvc.lastUpdateReq.Locator.Type != "page" || readSvc.lastUpdateReq.Locator.Page != 4 || readSvc.lastUpdateReq.Completed == nil || *readSvc.lastUpdateReq.Completed {
+		t.Fatalf("unexpected UpdateProgress req: %+v", readSvc.lastUpdateReq)
+	}
+
+	// 3. Completion-only PATCH leaves Locator.Type empty and passes Completed pointer.
+	compReq := httptest.NewRequest(http.MethodPatch, "/komga/api/v1/books/vol-1/read-progress", strings.NewReader(`{"completed":true}`))
+	compReq.Header.Set("Authorization", basicHeader())
+	compRec := httptest.NewRecorder()
+	h.ServeHTTP(compRec, compReq)
+	if compRec.Code != http.StatusNoContent {
+		t.Fatalf("PATCH completed-only = %d, body=%s", compRec.Code, compRec.Body.String())
+	}
+	if readSvc.lastUpdateReq.Locator.Type != "" || readSvc.lastUpdateReq.Completed == nil || !*readSvc.lastUpdateReq.Completed {
+		t.Fatalf("unexpected completion-only req: %+v", readSvc.lastUpdateReq)
+	}
+
+	// 4. Invalid bodies return 400.
+	for _, bad := range []string{``, `{}`, `{"page":0}`, `{"page":-3}`, `{"page":null}`, `{"page":null,"completed":null}`, `not-json`, `{"completed":true} trailing`} {
+		r := httptest.NewRequest(http.MethodPatch, "/komga/api/v1/books/vol-1/read-progress", strings.NewReader(bad))
+		r.Header.Set("Authorization", basicHeader())
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != http.StatusBadRequest {
+			t.Errorf("PATCH body %q = %d, want 400", bad, w.Code)
+		}
+	}
+
+	// 5. Missing book returns 404 on PATCH and DELETE.
+	mPatch := httptest.NewRequest(http.MethodPatch, "/komga/api/v1/books/missing/read-progress", strings.NewReader(`{"completed":true}`))
+	mPatch.Header.Set("Authorization", basicHeader())
+	mPatchW := httptest.NewRecorder()
+	h.ServeHTTP(mPatchW, mPatch)
+	if mPatchW.Code != http.StatusNotFound {
+		t.Errorf("PATCH missing = %d, want 404", mPatchW.Code)
+	}
+	mDel := httptest.NewRequest(http.MethodDelete, "/komga/api/v1/books/missing/read-progress", nil)
+	mDel.Header.Set("Authorization", basicHeader())
+	mDelW := httptest.NewRecorder()
+	h.ServeHTTP(mDelW, mDel)
+	if mDelW.Code != http.StatusNotFound {
+		t.Errorf("DELETE missing = %d, want 404", mDelW.Code)
+	}
+
+	// 6. DELETE calls MarkAsUnread and returns 204.
+	delReq := httptest.NewRequest(http.MethodDelete, "/komga/api/v1/books/vol-1/read-progress", nil)
+	delReq.Header.Set("Authorization", basicHeader())
+	delRec := httptest.NewRecorder()
+	h.ServeHTTP(delRec, delReq)
+	if delRec.Code != http.StatusNoContent || readSvc.lastDeleteVol != "vol-1" {
+		t.Fatalf("DELETE vol-1 = (%d, %q), want (204, vol-1)", delRec.Code, readSvc.lastDeleteVol)
+	}
+
+	// 7. Cross-site browser PATCH/DELETE rejected with 403.
+	for _, m := range []string{http.MethodPatch, http.MethodDelete} {
+		r := httptest.NewRequest(m, "/komga/api/v1/books/vol-1/read-progress", strings.NewReader(`{"completed":true}`))
+		r.Header.Set("Authorization", basicHeader())
+		r.Header.Set("Origin", "https://evil.example")
+		r.Header.Set("Sec-Fetch-Site", "cross-site")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != http.StatusForbidden {
+			t.Errorf("cross-site %s = %d, want 403", m, w.Code)
+		}
+	}
+
+	// 8. Read-only role gets 403 on PATCH (before body decode) and DELETE.
+	readOnlyRole := domain.Role{ID: "r-ro", Name: "ReadOnly", Permissions: []domain.Permission{domain.PermissionLibraryRead}}
+	roPrincipal := domain.NewPrincipal(domain.User{ID: "u-ro", Username: "reader"}, []domain.Role{readOnlyRole}, domain.CredentialKindPassword, "c-ro", nil)
+	hRO := makeServer(roPrincipal).Handler()
+	for _, m := range []string{http.MethodPatch, http.MethodDelete} {
+		r := httptest.NewRequest(m, "/komga/api/v1/books/vol-1/read-progress", strings.NewReader(`invalid-body`))
+		r.Header.Set("Authorization", basicHeader())
+		w := httptest.NewRecorder()
+		hRO.ServeHTTP(w, r)
+		if w.Code != http.StatusForbidden {
+			t.Errorf("read-only %s = %d, want 403", m, w.Code)
+		}
 	}
 }

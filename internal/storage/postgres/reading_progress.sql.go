@@ -22,6 +22,24 @@ func (q *Queries) AcquireUserSeriesProgressLock(ctx context.Context, progressKey
 	return err
 }
 
+const deleteReadingProgress = `-- name: DeleteReadingProgress :execrows
+DELETE FROM reading_progress
+WHERE user_id = $1 AND volume_id = $2
+`
+
+type DeleteReadingProgressParams struct {
+	UserID   string
+	VolumeID string
+}
+
+func (q *Queries) DeleteReadingProgress(ctx context.Context, arg DeleteReadingProgressParams) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteReadingProgress, arg.UserID, arg.VolumeID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const upsertReadingProgress = `-- name: UpsertReadingProgress :one
 INSERT INTO reading_progress (
     user_id,

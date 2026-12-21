@@ -16,4 +16,8 @@ type ReadingProgressRepository interface {
 	// UpsertReadingProgress validates and inserts or updates progress keyed by
 	// (UserID, VolumeID), updating *progress with the persisted row.
 	UpsertReadingProgress(ctx context.Context, progress *domain.ReadingProgress) error
+
+	// DeleteReadingProgress deletes the progress row keyed by (userID, volumeID),
+	// returning true if a row was deleted.
+	DeleteReadingProgress(ctx context.Context, userID, volumeID string) (bool, error)
 }

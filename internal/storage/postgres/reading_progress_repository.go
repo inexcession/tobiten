@@ -96,3 +96,25 @@ func (r *ReadingProgressRepository) UpsertReadingProgress(ctx context.Context, p
 	*progress = out
 	return nil
 }
+
+// DeleteReadingProgress deletes the progress row keyed by (userID, volumeID),
+// returning true if a row was deleted.
+func (r *ReadingProgressRepository) DeleteReadingProgress(ctx context.Context, userID, volumeID string) (bool, error) {
+	if r == nil || r.q == nil {
+		return false, errors.New("reading progress repository is not initialized")
+	}
+	if strings.TrimSpace(userID) == "" {
+		return false, domain.ErrEmptyUserID
+	}
+	if strings.TrimSpace(volumeID) == "" {
+		return false, domain.ErrEmptyVolumeID
+	}
+	affected, err := r.q.DeleteReadingProgress(ctx, DeleteReadingProgressParams{
+		UserID:   userID,
+		VolumeID: volumeID,
+	})
+	if err != nil {
+		return false, mapPgError(err)
+	}
+	return affected > 0, nil
+}

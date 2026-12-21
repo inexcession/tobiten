@@ -150,25 +150,42 @@ type BookMetadataDto struct {
 	LinksLock       bool        `json:"linksLock"`
 }
 
+// ReadProgressDto matches Komga book.readProgress JSON shape (KOMGA-ADAPTER §6).
+type ReadProgressDto struct {
+	Page         int    `json:"page"`
+	Completed    bool   `json:"completed"`
+	ReadDate     string `json:"readDate"`
+	Created      string `json:"created"`
+	LastModified string `json:"lastModified"`
+	DeviceID     string `json:"deviceId"`
+	DeviceName   string `json:"deviceName"`
+}
+
+// ReadProgressUpdateDto matches Komga PATCH /api/v1/books/{id}/read-progress (KOMGA-ADAPTER §6).
+type ReadProgressUpdateDto struct {
+	Page      *int  `json:"page"`
+	Completed *bool `json:"completed"`
+}
+
 // BookDto matches Komga /api/v1/books DTOs.
 type BookDto struct {
-	ID               string          `json:"id"`
-	SeriesID         string          `json:"seriesId"`
-	SeriesTitle      string          `json:"seriesTitle"`
-	LibraryID        string          `json:"libraryId"`
-	Name             string          `json:"name"`
-	URL              string          `json:"url"`
-	Number           float64         `json:"number"`
-	Created          string          `json:"created"`
-	LastModified     string          `json:"lastModified"`
-	FileLastModified string          `json:"fileLastModified"`
-	SizeBytes        int64           `json:"sizeBytes"`
-	Size             string          `json:"size"`
-	Media            MediaDto        `json:"media"`
-	Metadata         BookMetadataDto `json:"metadata"`
-	ReadProgress     any             `json:"readProgress"`
-	Deleted          bool            `json:"deleted"`
-	Oneshot          bool            `json:"oneshot"`
+	ID               string           `json:"id"`
+	SeriesID         string           `json:"seriesId"`
+	SeriesTitle      string           `json:"seriesTitle"`
+	LibraryID        string           `json:"libraryId"`
+	Name             string           `json:"name"`
+	URL              string           `json:"url"`
+	Number           float64          `json:"number"`
+	Created          string           `json:"created"`
+	LastModified     string           `json:"lastModified"`
+	FileLastModified string           `json:"fileLastModified"`
+	SizeBytes        int64            `json:"sizeBytes"`
+	Size             string           `json:"size"`
+	Media            MediaDto         `json:"media"`
+	Metadata         BookMetadataDto  `json:"metadata"`
+	ReadProgress     *ReadProgressDto `json:"readProgress"`
+	Deleted          bool             `json:"deleted"`
+	Oneshot          bool             `json:"oneshot"`
 }
 
 // CollectionDto is the Komga collection DTO (empty pages returned in M1).
@@ -572,8 +589,25 @@ func bookToDTO(v app.Volume, seriesTitle string) BookDto {
 			Links:           []any{},
 			LinksLock:       false,
 		},
-		ReadProgress: nil,
+		ReadProgress: volumeProgressToDTO(v.ReadProgress),
 		Deleted:      v.IsMissing,
 		Oneshot:      oneshot,
+	}
+}
+
+func volumeProgressToDTO(rp *app.ReadingProgress) *ReadProgressDto {
+	if rp == nil {
+		return nil
+	}
+	page := max(rp.Locator.Page+1, 1)
+	ts := formatTimestamp(rp.UpdatedAt)
+	return &ReadProgressDto{
+		Page:         page,
+		Completed:    rp.Completed,
+		ReadDate:     ts,
+		Created:      ts,
+		LastModified: ts,
+		DeviceID:     "",
+		DeviceName:   rp.Device,
 	}
 }

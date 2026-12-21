@@ -26,3 +26,7 @@ ON CONFLICT (user_id, volume_id) DO UPDATE SET
     completed = EXCLUDED.completed,
     updated_at = EXCLUDED.updated_at
 RETURNING user_id, volume_id, locator, total_progression, device, source, completed, updated_at;
+
+-- name: DeleteReadingProgress :execrows
+DELETE FROM reading_progress
+WHERE user_id = $1 AND volume_id = $2;

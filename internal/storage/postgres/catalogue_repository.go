@@ -659,21 +659,48 @@ func (r *CatalogueRepository) populateVolumeAssociationsWithPredicate(ctx contex
 			return err
 		}
 	}
-	locatorByVol, err := r.listLocatorAssetIDsByVolumeIDsWithPredicate(ctx, pred, principalUserID(scope), volumeIDs)
+	progressByVol, err := r.listReadingProgressByVolumeIDsWithPredicate(ctx, pred, principalUserID(scope), volumeIDs)
 	if err != nil {
 		return err
 	}
 
+	selectedAssetIDs := make([]string, 0, len(volumes))
+	chosenByVol := make(map[string]string, len(volumes))
 	for i := range volumes {
 		v := &volumes[i]
-		populateSingleVolumeAssociations(
+		rp := progressByVol[v.ID]
+		var locAssetID string
+		if rp != nil {
+			locAssetID = rp.Locator.AssetID
+		}
+		chosenID := populateSingleVolumeAssociations(
 			v,
 			membershipsByVol[v.ID],
 			assetsByVol[v.ID],
 			readableAssetsByVol[v.ID],
-			locatorByVol[v.ID],
+			locAssetID,
+			rp,
 			pred.IncludesTrashed(),
 		)
+		if rp != nil && chosenID != "" {
+			chosenByVol[v.ID] = chosenID
+			selectedAssetIDs = append(selectedAssetIDs, chosenID)
+		}
+	}
+	if len(selectedAssetIDs) > 0 {
+		digestsByAssetID, err := r.listCurrentAssetDigestsByAssetIDsWithPredicate(ctx, pred, selectedAssetIDs)
+		if err != nil {
+			return err
+		}
+		for i := range volumes {
+			v := &volumes[i]
+			if chosenID, ok := chosenByVol[v.ID]; ok {
+				if d, ok := digestsByAssetID[chosenID]; ok {
+					cp := d
+					v.SelectedAssetDigest = &cp
+				}
+			}
+		}
 	}
 	return nil
 }
@@ -698,8 +725,9 @@ func populateSingleVolumeAssociations(
 	assets []domain.MediaAsset,
 	readableAssets []domain.MediaAsset,
 	locatorAssetID string,
+	progress *domain.ReadingProgress,
 	markTrashed bool,
-) {
+) string {
 	if memberships == nil {
 		memberships = []domain.SeriesMembership{}
 	}
@@ -723,13 +751,26 @@ func populateSingleVolumeAssociations(
 	} else {
 		v.LocatorAssetID = ""
 	}
+	if progress != nil {
+		cp := *progress
+		cp.Locator = domain.CloneLocator(progress.Locator)
+		if progress.Device != nil {
+			d := *progress.Device
+			cp.Device = &d
+		}
+		v.ReadingProgress = &cp
+	} else {
+		v.ReadingProgress = nil
+	}
+	v.SelectedAssetDigest = nil
 	if chosen, ok := v.SelectPreferredAsset(v.LocatorAssetID, func(a domain.MediaAsset) bool {
 		return a.IsAvailable() && !a.Trashed
 	}); ok && chosen != nil {
 		v.PageCount = chosen.PageCount
-	} else {
-		v.PageCount = 0
+		return chosen.ID
 	}
+	v.PageCount = 0
+	return ""
 }
 
 func hasAuthorizedAssetID(assets []domain.MediaAsset, assetID string) bool {
@@ -1198,6 +1239,78 @@ func (r *CatalogueRepository) listAuthorizedAssetCandidatesByVolumeIDsWithPredic
 		ctx, &r.guard, pred, selectAuthorizedAssetFileColumns, volumeIDs, scanAuthorizedAssetFileRow,
 		func(f *storage.AuthorizedAssetFile) string { return f.VolumeID },
 	)
+}
+
+func (r *CatalogueRepository) listReadingProgressByVolumeIDsWithPredicate(
+	ctx context.Context,
+	pred *LabelPredicate,
+	userID string,
+	volumeIDs []string,
+) (map[string]*domain.ReadingProgress, error) {
+	if userID == "" || len(volumeIDs) == 0 {
+		return nil, nil
+	}
+	rows, err := queryList(ctx, &r.guard, pred, guardedQuerySpec{
+		selectFrom: selectReadingProgressColumns,
+		whereParts: []string{"rp.user_id = $1", "rp.volume_id = ANY($2::text[])"},
+		args:       []any{userID, volumeIDs},
+		predicates: []predicateClause{{alias: "rp", fragmentFn: (*LabelPredicate).ReadingProgressFragment}},
+	}, scanReadingProgressRow)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]*domain.ReadingProgress, len(rows))
+	for i := range rows {
+		cp := rows[i]
+		out[cp.VolumeID] = &cp
+	}
+	return out, nil
+}
+
+func (r *CatalogueRepository) listCurrentAssetDigestsByAssetIDsWithPredicate(
+	ctx context.Context,
+	pred *LabelPredicate,
+	assetIDs []string,
+) (map[string]domain.LocatorDigest, error) {
+	if len(assetIDs) == 0 {
+		return nil, nil
+	}
+	rows, err := r.guard.query(ctx, pred, guardedQuerySpec{
+		selectFrom: `SELECT DISTINCT ON (a.id) a.id, d.kind, d.value
+			FROM media_assets a
+			JOIN asset_digests d ON d.asset_id = a.id`,
+		whereParts: []string{
+			"a.id = ANY($1::text[])",
+			"a.missing_since IS NULL",
+			"a.retired_at IS NULL",
+			"d.is_current = TRUE",
+			"btrim(d.kind) <> ''",
+			"btrim(d.value) <> ''",
+		},
+		args:       []any{assetIDs},
+		predicates: []predicateClause{{alias: "a", fragmentFn: (*LabelPredicate).AssetFragment}},
+		orderBy:    " ORDER BY a.id ASC, (d.kind = 'XXH3_64_PARTIAL') DESC, d.recorded_at DESC, d.kind ASC",
+	})
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make(map[string]domain.LocatorDigest, len(assetIDs))
+	for rows.Next() {
+		var assetID, kind, val string
+		if err := rows.Scan(&assetID, &kind, &val); err != nil {
+			return nil, mapPgError(err)
+		}
+		out[assetID] = domain.LocatorDigest{
+			Kind:  domain.DigestKind(kind),
+			Value: val,
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, mapPgError(err)
+	}
+	return out, nil
 }
 
 func (r *CatalogueRepository) listLocatorAssetIDsByVolumeIDsWithPredicate(

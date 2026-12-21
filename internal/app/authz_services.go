@@ -237,30 +237,33 @@ func (s *authorizingReadingService) GetProgress(ctx context.Context, principal *
 }
 
 func (s *authorizingReadingService) UpdateProgress(ctx context.Context, principal *domain.Principal, req UpdateProgressRequest) (*ReadingProgress, error) {
-	return AuthorizeValue(principal, domain.PermissionProgressWrite, func() (*ReadingProgress, error) {
-		if s.next == nil {
-			return nil, ErrNotImplemented
-		}
-		return s.next.UpdateProgress(ctx, principal, req)
-	})
+	if err := RequireAllPermissions(principal, domain.PermissionLibraryRead, domain.PermissionProgressWrite); err != nil {
+		return nil, err
+	}
+	if s.next == nil {
+		return nil, ErrNotImplemented
+	}
+	return s.next.UpdateProgress(ctx, principal, req)
 }
 
 func (s *authorizingReadingService) MarkAsRead(ctx context.Context, principal *domain.Principal, volumeID string) (*ReadingProgress, error) {
-	return AuthorizeValue(principal, domain.PermissionProgressWrite, func() (*ReadingProgress, error) {
-		if s.next == nil {
-			return nil, ErrNotImplemented
-		}
-		return s.next.MarkAsRead(ctx, principal, volumeID)
-	})
+	if err := RequireAllPermissions(principal, domain.PermissionLibraryRead, domain.PermissionProgressWrite); err != nil {
+		return nil, err
+	}
+	if s.next == nil {
+		return nil, ErrNotImplemented
+	}
+	return s.next.MarkAsRead(ctx, principal, volumeID)
 }
 
 func (s *authorizingReadingService) MarkAsUnread(ctx context.Context, principal *domain.Principal, volumeID string) error {
-	return Authorize(principal, domain.PermissionProgressWrite, func() error {
-		if s.next == nil {
-			return ErrNotImplemented
-		}
-		return s.next.MarkAsUnread(ctx, principal, volumeID)
-	})
+	if err := RequireAllPermissions(principal, domain.PermissionLibraryRead, domain.PermissionProgressWrite); err != nil {
+		return err
+	}
+	if s.next == nil {
+		return ErrNotImplemented
+	}
+	return s.next.MarkAsUnread(ctx, principal, volumeID)
 }
 
 func (s *authorizingReadingService) GetSeriesProgressSummary(ctx context.Context, principal *domain.Principal, seriesID string) (*SeriesProgressSummary, error) {

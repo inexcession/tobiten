@@ -96,6 +96,8 @@ func (m *Module) buildRouter() http.Handler {
 	mux.HandleFunc("POST /komga/api/v1/books/list", m.handlePostBooksList)
 	mux.HandleFunc("GET /komga/api/v1/books", m.handleGetBooksList)
 	mux.HandleFunc("GET /komga/api/v1/books/{id}", m.handleGetBook)
+	mux.HandleFunc("PATCH /komga/api/v1/books/{id}/read-progress", m.handlePatchBookReadProgress)
+	mux.HandleFunc("DELETE /komga/api/v1/books/{id}/read-progress", m.handleDeleteBookReadProgress)
 	mux.HandleFunc("GET /komga/api/v1/books/{id}/pages", m.handleGetBookPages)
 	mux.HandleFunc("GET /komga/api/v1/books/{id}/pages/{pageNumber}", m.handleGetBookPage)
 	mux.HandleFunc("GET /komga/api/v1/books/{id}/thumbnail", m.handleGetBookThumbnail)
@@ -437,27 +439,40 @@ func (m *Module) handleGetSeriesBooks(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, r, http.StatusOK, newSpringPage(content, page.TotalCount, pg.page, pg.size, pg.unpaged, sorted))
 }
 
-func (m *Module) handleGetSeriesTachiyomiProgress(w http.ResponseWriter, r *http.Request) {
+func (m *Module) prepareReading(w http.ResponseWriter, r *http.Request, write bool) (*domain.Principal, app.ReadingService, string, bool) {
 	w.Header().Set("Cache-Control", "no-store")
 	p, ok := domain.PrincipalFromContext(r.Context())
 	if !ok || p == nil {
 		middleware.WriteUnauthorized(w, r)
-		return
+		return nil, nil, "", false
 	}
-	if !p.HasPermission(domain.PermissionLibraryRead) {
+	if write {
+		if !p.HasAllPermissions(domain.PermissionLibraryRead, domain.PermissionProgressWrite) {
+			middleware.WriteAppError(w, r, app.ErrForbidden)
+			return nil, nil, "", false
+		}
+	} else if !p.HasPermission(domain.PermissionLibraryRead) {
 		middleware.WriteAppError(w, r, app.ErrForbidden)
-		return
+		return nil, nil, "", false
 	}
 	if m.services == nil || m.services.Reading == nil {
 		writeJSON(w, r, http.StatusServiceUnavailable, map[string]string{"error": "service unavailable"})
-		return
+		return nil, nil, "", false
 	}
 	id := strings.TrimSpace(r.PathValue("id"))
 	if id == "" {
 		writeJSON(w, r, http.StatusNotFound, map[string]string{"error": "not found"})
+		return nil, nil, "", false
+	}
+	return p, m.services.Reading, id, true
+}
+
+func (m *Module) handleGetSeriesTachiyomiProgress(w http.ResponseWriter, r *http.Request) {
+	p, reading, id, ok := m.prepareReading(w, r, false)
+	if !ok {
 		return
 	}
-	summary, err := m.services.Reading.GetSeriesProgressSummary(r.Context(), p, id)
+	summary, err := reading.GetSeriesProgressSummary(r.Context(), p, id)
 	if err != nil {
 		middleware.WriteAppError(w, r, err)
 		return
@@ -470,23 +485,8 @@ func (m *Module) handleGetSeriesTachiyomiProgress(w http.ResponseWriter, r *http
 }
 
 func (m *Module) handlePutSeriesTachiyomiProgress(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Cache-Control", "no-store")
-	p, ok := domain.PrincipalFromContext(r.Context())
-	if !ok || p == nil {
-		middleware.WriteUnauthorized(w, r)
-		return
-	}
-	if !p.HasAllPermissions(domain.PermissionLibraryRead, domain.PermissionProgressWrite) {
-		middleware.WriteAppError(w, r, app.ErrForbidden)
-		return
-	}
-	if m.services == nil || m.services.Reading == nil {
-		writeJSON(w, r, http.StatusServiceUnavailable, map[string]string{"error": "service unavailable"})
-		return
-	}
-	id := strings.TrimSpace(r.PathValue("id"))
-	if id == "" {
-		writeJSON(w, r, http.StatusNotFound, map[string]string{"error": "not found"})
+	p, reading, id, ok := m.prepareReading(w, r, true)
+	if !ok {
 		return
 	}
 	var body TachiyomiReadProgressUpdateV2Dto
@@ -503,12 +503,65 @@ func (m *Module) handlePutSeriesTachiyomiProgress(w http.ResponseWriter, r *http
 		writeJSON(w, r, http.StatusBadRequest, map[string]string{"error": "lastBookNumberSortRead must be a finite number"})
 		return
 	}
-	err := m.services.Reading.ApplySeriesWatermark(r.Context(), p, app.ApplySeriesWatermarkRequest{
+	err := reading.ApplySeriesWatermark(r.Context(), p, app.ApplySeriesWatermarkRequest{
 		SeriesID:               id,
 		LastBookNumberSortRead: *body.LastBookNumberSortRead,
 		Source:                 "KOMGA",
 	})
 	if err != nil {
+		middleware.WriteAppError(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (m *Module) handlePatchBookReadProgress(w http.ResponseWriter, r *http.Request) {
+	p, reading, id, ok := m.prepareReading(w, r, true)
+	if !ok {
+		return
+	}
+	var body ReadProgressUpdateDto
+	if err := decodeRequiredJSONBody(w, r, &body); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeJSON(w, r, http.StatusRequestEntityTooLarge, map[string]string{"error": "request body too large"})
+			return
+		}
+		writeJSON(w, r, http.StatusBadRequest, map[string]string{"error": "invalid json body"})
+		return
+	}
+	if body.Page == nil && body.Completed == nil {
+		writeJSON(w, r, http.StatusBadRequest, map[string]string{"error": "page or completed is required"})
+		return
+	}
+	req := app.UpdateProgressRequest{
+		VolumeID:  id,
+		Completed: body.Completed,
+		Source:    "KOMGA",
+	}
+	if body.Page != nil {
+		if *body.Page < 1 {
+			writeJSON(w, r, http.StatusBadRequest, map[string]string{"error": "page must be >= 1"})
+			return
+		}
+		req.Locator = app.Locator{
+			Type: string(domain.LocatorTypePage),
+			Page: *body.Page - 1,
+		}
+	}
+	if _, err := reading.UpdateProgress(r.Context(), p, req); err != nil {
+		middleware.WriteAppError(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (m *Module) handleDeleteBookReadProgress(w http.ResponseWriter, r *http.Request) {
+	p, reading, id, ok := m.prepareReading(w, r, true)
+	if !ok {
+		return
+	}
+	if err := reading.MarkAsUnread(r.Context(), p, id); err != nil {
 		middleware.WriteAppError(w, r, err)
 		return
 	}

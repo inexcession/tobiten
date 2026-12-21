@@ -1614,3 +1614,368 @@ func TestDaemonKomgaTachiyomiWatermarkProgress(t *testing.T) {
 		t.Fatalf("restricted reader ser-wm-sec = %d, want 404", kidSec.StatusCode)
 	}
 }
+
+func TestDaemonKomgaBookReadProgress(t *testing.T) {
+	db := testdb.NewMigrated(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	rootDir := t.TempDir()
+	sampleImg := makeSolidJPEG(t, 8, 12, color.RGBA{R: 40, G: 120, B: 200, A: 255})
+	type cbzMeta struct {
+		size   int64
+		digest string
+	}
+	assets := make(map[string]cbzMeta)
+	makeCBZ := func(name string, pages int) {
+		t.Helper()
+		entries := make([]struct {
+			name string
+			data []byte
+		}, pages)
+		for i := range pages {
+			entries[i] = struct {
+				name string
+				data []byte
+			}{name: fmt.Sprintf("%03d.jpg", i+1), data: sampleImg}
+		}
+		sz, dig := writeCustomCBZ(t, filepath.Join(rootDir, name), entries)
+		assets[name] = cbzMeta{size: sz, digest: dig}
+	}
+	makeCBZ("b1-old.cbz", 10)
+	makeCBZ("b1-new.cbz", 20)
+	makeCBZ("b2.cbz", 5)
+	makeCBZ("b-restr.cbz", 4)
+
+	cfg, err := config.Load(nil, config.WithoutEnvFile(), config.WithEnviron([]string{
+		"TOBITEN_STORAGE_MODE=postgres",
+		"TOBITEN_DATABASE_URL=" + db.URL,
+		"TOBITEN_BASE_URL=http://localhost:8080/comics",
+		"TOBITEN_LOG_FORMAT=json",
+	}))
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+
+	userRepo := postgres.NewUserRepository(db.Pool)
+	discardLogger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	setup, err := bootstrap.NewSetup(ctx, userRepo, discardLogger, "http://localhost:8080/comics/api/v1/auth/setup")
+	if err != nil {
+		t.Fatalf("bootstrap.NewSetup: %v", err)
+	}
+	defer setup.Close()
+
+	daemonSvcs, err := newDaemonServices(db.Pool, cfg, setup, userRepo)
+	if err != nil {
+		t.Fatalf("newDaemonServices: %v", err)
+	}
+	if err := daemonSvcs.pages.Start(ctx); err != nil {
+		t.Fatalf("pages.Start: %v", err)
+	}
+	defer daemonSvcs.pages.Stop()
+	reg := BuildRegistryWithServices(cfg, daemonSvcs.app)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	srv, err := api.NewServer(api.ServerOptions{
+		Config:   cfg,
+		Logger:   discardLogger,
+		Listener: ln,
+		Registry: reg,
+	})
+	if err != nil {
+		_ = ln.Close()
+		t.Fatalf("api.NewServer: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	client := &http.Client{Timeout: 5 * time.Second}
+
+	reader := createTestUserWithPassword(ctx, t, userRepo, "pbreader", "pb-pass-123", domain.RoleReaderID)
+	_ = createTestUserWithPassword(ctx, t, userRepo, "pbother", "other-pass-123", domain.RoleReaderID)
+	readOnlyPAT := createTestPAT(ctx, t, userRepo, reader.ID, []domain.PATScope{domain.ScopeRead})
+	progWritePAT := createTestPAT(ctx, t, userRepo, reader.ID, []domain.PATScope{domain.ScopeProgressWrite})
+
+	now := time.Now().UTC().Truncate(time.Second)
+	mustExec := func(sql string, args ...any) {
+		t.Helper()
+		if _, err := db.Exec(ctx, sql, args...); err != nil {
+			t.Fatalf("seed SQL failed: %v\n%s", err, sql)
+		}
+	}
+	mustExec(`INSERT INTO libraries (id, name, mode, resolver_chain, metadata_precedence, default_cover_policy, created_at) VALUES ('lib-pb', 'Manga', 'VIRTUAL', ARRAY['metadata','folder','filename'], 'EMBEDDED_OVER_ONLINE', 'FIRST', $1)`, now)
+	mustExec(`INSERT INTO library_roots (id, library_id, path_bytes, path_display, path_match, state) VALUES ('root-pb', 'lib-pb', convert_to($1, 'UTF8'), $1, lower($1), 'ONLINE')`, rootDir)
+	mustExec(`INSERT INTO labels (id, name, scope) VALUES ('lbl-pb-18', 'adult', 'SERVER')`)
+	mustExec(`INSERT INTO user_label_policies (user_id, label_id, effect) VALUES ($1, 'lbl-pb-18', 'RESTRICT')`, reader.ID)
+	mustExec(`INSERT INTO series (id, library_id, title, title_sort, status, genres, tags, created_at, updated_at) VALUES ('ser-pb', 'lib-pb', 'Per-Book Manga', 'Per-Book Manga', 'ONGOING', ARRAY[]::text[], ARRAY[]::text[], $1, $1)`, now)
+	mustExec(`INSERT INTO volumes (id, library_id, kind, number, title, page_count, created_at, updated_at) VALUES
+		('vol-pb-1', 'lib-pb', 'VOLUME', 1, 'Volume 1', 10, $1, $1),
+		('vol-pb-2', 'lib-pb', 'VOLUME', 2, 'Volume 2', 5, $1, $1),
+		('vol-pb-r', 'lib-pb', 'VOLUME', 3, 'Restricted Vol', 4, $1, $1)`, now)
+	mustExec(`INSERT INTO series_memberships (series_id, volume_id, is_primary, kind, position, source) VALUES
+		('ser-pb', 'vol-pb-1', true, 'VOLUME', 1, 'RESOLVER'),
+		('ser-pb', 'vol-pb-2', true, 'VOLUME', 2, 'RESOLVER'),
+		('ser-pb', 'vol-pb-r', true, 'VOLUME', 3, 'RESOLVER')`)
+	mustExec(`INSERT INTO media_assets (id, volume_id, library_root_id, rel_path_bytes, rel_path_display, rel_path_match, file_size, file_mtime, format, page_count, created_at, updated_at) VALUES
+		('ast-pb1-old', 'vol-pb-1', 'root-pb', convert_to('b1-old.cbz', 'UTF8'), 'b1-old.cbz', 'b1-old.cbz', $1, $5, 'CBZ', 10, $6, $6),
+		('ast-pb1-new', 'vol-pb-1', 'root-pb', convert_to('b1-new.cbz', 'UTF8'), 'b1-new.cbz', 'b1-new.cbz', $2, $5, 'CBZ', 20, $5, $5),
+		('ast-pb2', 'vol-pb-2', 'root-pb', convert_to('b2.cbz', 'UTF8'), 'b2.cbz', 'b2.cbz', $3, $5, 'CBZ', 5, $5, $5),
+		('ast-pbr', 'vol-pb-r', 'root-pb', convert_to('b-restr.cbz', 'UTF8'), 'b-restr.cbz', 'b-restr.cbz', $4, $5, 'CBZ', 4, $5, $5)`,
+		assets["b1-old.cbz"].size, assets["b1-new.cbz"].size, assets["b2.cbz"].size, assets["b-restr.cbz"].size, now, now.Add(-time.Hour))
+	mustExec(`INSERT INTO asset_digests (asset_id, kind, value, is_current, reason, recorded_at) VALUES
+		('ast-pb1-old', 'XXH3_64_PARTIAL', $1, true, 'SCAN', $5),
+		('ast-pb1-new', 'XXH3_64_PARTIAL', $2, true, 'SCAN', $5),
+		('ast-pb2', 'XXH3_64_PARTIAL', $3, true, 'SCAN', $5),
+		('ast-pbr', 'XXH3_64_PARTIAL', $4, true, 'SCAN', $5)`,
+		assets["b1-old.cbz"].digest, assets["b1-new.cbz"].digest, assets["b2.cbz"].digest, assets["b-restr.cbz"].digest, now)
+	mustExec(`INSERT INTO item_labels (label_id, item_type, item_id) VALUES ('lbl-pb-18', 'ASSET', 'ast-pbr')`)
+
+	doReq := func(method, path, body string, cookie *http.Cookie, headers map[string]string) (*http.Response, []byte) {
+		t.Helper()
+		var rdr io.Reader
+		if body != "" {
+			rdr = strings.NewReader(body)
+		}
+		req, err := http.NewRequest(method, ts.URL+"/comics"+path, rdr)
+		if err != nil {
+			t.Fatalf("NewRequest: %v", err)
+		}
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		if cookie != nil {
+			req.AddCookie(cookie)
+		}
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", method, path, err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		data, _ := io.ReadAll(resp.Body)
+		return resp, data
+	}
+
+	// 1. Unauthenticated PATCH & DELETE -> 401 Basic.
+	for _, m := range []string{http.MethodPatch, http.MethodDelete} {
+		resp, _ := doReq(m, "/komga/api/v1/books/vol-pb-1/read-progress", `{"completed":true}`, nil, nil)
+		if resp.StatusCode != http.StatusUnauthorized || !strings.HasPrefix(resp.Header.Get("WWW-Authenticate"), "Basic") {
+			t.Fatalf("unauth %s = (%d, %q), want 401 Basic", m, resp.StatusCode, resp.Header.Get("WWW-Authenticate"))
+		}
+	}
+
+	// 2. Basic login gets KOMGA-SESSION; browsing and page fetches leave progress null & emit 0 events.
+	loginResp, loginBody := doReq(http.MethodGet, "/komga/api/v1/books/vol-pb-1", "", nil, map[string]string{"Authorization": komgaBasicHeader("pbreader", "pb-pass-123")})
+	if loginResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET book = %d, body=%s", loginResp.StatusCode, string(loginBody))
+	}
+	var sessCookie *http.Cookie
+	for _, c := range loginResp.Cookies() {
+		if c.Name == app.KomgaSessionCookieName {
+			sessCookie = c
+		}
+	}
+	if sessCookie == nil {
+		t.Fatal("expected KOMGA-SESSION cookie")
+	}
+	var rawInitial map[string]any
+	if err := json.Unmarshal(loginBody, &rawInitial); err != nil {
+		t.Fatalf("unmarshal initial book: %v", err)
+	}
+	if v, ok := rawInitial["readProgress"]; !ok || v != nil {
+		t.Fatalf("expected explicit readProgress: null, got ok=%v v=%#v", ok, v)
+	}
+	for _, p := range []string{"/komga/api/v1/books/vol-pb-1/pages", "/komga/api/v1/books/vol-pb-1/pages/1"} {
+		resp, _ := doReq(http.MethodGet, p, "", sessCookie, nil)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("fetch-only %s = %d, want 200", p, resp.StatusCode)
+		}
+	}
+	var evCount int
+	_ = db.QueryRow(ctx, `SELECT COUNT(*) FROM domain_events WHERE kind = 'progress.updated'`).Scan(&evCount)
+	if evCount != 0 {
+		t.Fatalf("browse/page fetch emitted %d progress.updated events", evCount)
+	}
+
+	// 3. Read-only PAT rejected with 403; restricted-only asset book returns 404.
+	roPatch, _ := doReq(http.MethodPatch, "/komga/api/v1/books/vol-pb-1/read-progress", `{"page":3}`, nil, map[string]string{"X-API-Key": readOnlyPAT})
+	if roPatch.StatusCode != http.StatusForbidden {
+		t.Fatalf("read-only PAT PATCH = %d, want 403", roPatch.StatusCode)
+	}
+	roDel, _ := doReq(http.MethodDelete, "/komga/api/v1/books/vol-pb-1/read-progress", "", nil, map[string]string{"X-API-Key": readOnlyPAT})
+	if roDel.StatusCode != http.StatusForbidden {
+		t.Fatalf("read-only PAT DELETE = %d, want 403", roDel.StatusCode)
+	}
+	restrPatch, _ := doReq(http.MethodPatch, "/komga/api/v1/books/vol-pb-r/read-progress", `{"completed":true}`, sessCookie, nil)
+	if restrPatch.StatusCode != http.StatusNotFound {
+		t.Fatalf("restricted-only PATCH = %d, want 404", restrPatch.StatusCode)
+	}
+
+	// 4. Exact 1-based PATCH round-trip on oldest asset (ast-pb1-old, 10p): page 1, page 4, page 10.
+	for _, tc := range []struct {
+		page int
+		done bool
+	}{
+		{1, false},
+		{4, false},
+		{10, true},
+	} {
+		resp, body := doReq(http.MethodPatch, "/komga/api/v1/books/vol-pb-1/read-progress", fmt.Sprintf(`{"page":%d,"completed":%v}`, tc.page, tc.done), sessCookie, nil)
+		if resp.StatusCode != http.StatusNoContent {
+			t.Fatalf("PATCH page=%d = %d, body=%s", tc.page, resp.StatusCode, string(body))
+		}
+		bResp, bBody := doReq(http.MethodGet, "/komga/api/v1/books/vol-pb-1", "", sessCookie, nil)
+		if bResp.StatusCode != http.StatusOK {
+			t.Fatalf("GET book after page=%d = %d", tc.page, bResp.StatusCode)
+		}
+		var dto komga.BookDto
+		if err := json.Unmarshal(bBody, &dto); err != nil {
+			t.Fatalf("unmarshal book dto: %v", err)
+		}
+		if dto.Media.PagesCount != 10 || dto.ReadProgress == nil || dto.ReadProgress.Page != tc.page || dto.ReadProgress.Completed != tc.done {
+			t.Fatalf("book dto after page=%d = pages:%d rp:%+v", tc.page, dto.Media.PagesCount, dto.ReadProgress)
+		}
+	}
+
+	// Retry same page 10 emits no duplicate event.
+	respRetry, _ := doReq(http.MethodPatch, "/komga/api/v1/books/vol-pb-1/read-progress", `{"page":10,"completed":true}`, sessCookie, nil)
+	if respRetry.StatusCode != http.StatusNoContent {
+		t.Fatalf("retry PATCH = %d, want 204", respRetry.StatusCode)
+	}
+	_ = db.QueryRow(ctx, `SELECT COUNT(*) FROM domain_events WHERE kind = 'progress.updated'`).Scan(&evCount)
+	if evCount != 3 {
+		t.Fatalf("events after 3 writes + retry = %d, want 3", evCount)
+	}
+
+	// Other reader still sees readProgress: null.
+	otherResp, otherBody := doReq(http.MethodGet, "/komga/api/v1/books/vol-pb-1", "", nil, map[string]string{"Authorization": komgaBasicHeader("pbother", "other-pass-123")})
+	if otherResp.StatusCode != http.StatusOK {
+		t.Fatalf("other reader GET book = %d", otherResp.StatusCode)
+	}
+	var otherDTO komga.BookDto
+	_ = json.Unmarshal(otherBody, &otherDTO)
+	if otherDTO.ReadProgress != nil {
+		t.Fatalf("other reader saw leaked readProgress: %+v", otherDTO.ReadProgress)
+	}
+
+	// v2 tracker summary reflects vol-pb-1 completed and vol-pb-2 unread.
+	trkResp, trkBody := doReq(http.MethodGet, "/komga/api/v2/series/ser-pb/read-progress/tachiyomi", "", sessCookie, nil)
+	if trkResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET tachiyomi = %d", trkResp.StatusCode)
+	}
+	var trk komga.TachiyomiReadProgressV2Dto
+	_ = json.Unmarshal(trkBody, &trk)
+	if trk.BooksCount != 2 || trk.BooksReadCount != 1 || trk.BooksUnreadCount != 1 || trk.LastReadContinuousNumberSort != 1 {
+		t.Fatalf("unexpected tracker after vol-pb-1 complete: %+v", trk)
+	}
+
+	// 5. Partial page 4 (0-based 3 -> 3/9 = 1/3) + completion-only keeps page 4;
+	// manual preference switch to ast-pb1-new (20p) gives approximate readback without writing DB/events.
+	respP4, _ := doReq(http.MethodPatch, "/komga/api/v1/books/vol-pb-1/read-progress", `{"page":4,"completed":false}`, sessCookie, nil)
+	if respP4.StatusCode != http.StatusNoContent {
+		t.Fatalf("PATCH page 4 = %d", respP4.StatusCode)
+	}
+	respComp, _ := doReq(http.MethodPatch, "/komga/api/v1/books/vol-pb-1/read-progress", `{"completed":true}`, nil, map[string]string{"X-API-Key": progWritePAT})
+	if respComp.StatusCode != http.StatusNoContent {
+		t.Fatalf("completion-only PATCH = %d", respComp.StatusCode)
+	}
+	var evBeforeBrowse int
+	_ = db.QueryRow(ctx, `SELECT COUNT(*) FROM domain_events WHERE kind = 'progress.updated'`).Scan(&evBeforeBrowse)
+	mustExec(`UPDATE volumes SET preferred_asset_id = 'ast-pb1-new' WHERE id = 'vol-pb-1'`)
+	prefResp, prefBody := doReq(http.MethodGet, "/komga/api/v1/books/vol-pb-1", "", sessCookie, nil)
+	if prefResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET book after preferred switch = %d", prefResp.StatusCode)
+	}
+	var prefDTO komga.BookDto
+	_ = json.Unmarshal(prefBody, &prefDTO)
+	wantPrefPage := domain.PageForFraction(3.0/9.0, 20) + 1
+	if prefDTO.Media.PagesCount != 20 || prefDTO.ReadProgress == nil || prefDTO.ReadProgress.Page != wantPrefPage || !prefDTO.ReadProgress.Completed {
+		t.Fatalf("preferred switch book dto = pages:%d rp:%+v, want pages:20 page:%d completed:true", prefDTO.Media.PagesCount, prefDTO.ReadProgress, wantPrefPage)
+	}
+	var evAfterBrowse int
+	_ = db.QueryRow(ctx, `SELECT COUNT(*) FROM domain_events WHERE kind = 'progress.updated'`).Scan(&evAfterBrowse)
+	if evAfterBrowse != evBeforeBrowse {
+		t.Fatalf("readback emitted events: before=%d after=%d", evBeforeBrowse, evAfterBrowse)
+	}
+
+	// Restricting ast-pb1-old while clearing preferred_asset_id keeps ast-pb1-new with approximate readback.
+	mustExec(`UPDATE volumes SET preferred_asset_id = NULL WHERE id = 'vol-pb-1'`)
+	mustExec(`INSERT INTO item_labels (label_id, item_type, item_id) VALUES ('lbl-pb-18', 'ASSET', 'ast-pb1-old')`)
+	restrResp, restrBody := doReq(http.MethodGet, "/komga/api/v1/books/vol-pb-1", "", sessCookie, nil)
+	if restrResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET book after restrict old = %d", restrResp.StatusCode)
+	}
+	var restrDTO komga.BookDto
+	_ = json.Unmarshal(restrBody, &restrDTO)
+	if restrDTO.Media.PagesCount != 20 || restrDTO.ReadProgress == nil || restrDTO.ReadProgress.Page != wantPrefPage || !restrDTO.ReadProgress.Completed {
+		t.Fatalf("restricted old asset book dto = pages:%d rp:%+v, want pages:20 page:%d completed:true", restrDTO.Media.PagesCount, restrDTO.ReadProgress, wantPrefPage)
+	}
+	// Replacing digest on ast-pb1-new after explicit write keeps approximate readback and emits 0 browse events.
+	newWriteResp, _ := doReq(http.MethodPatch, "/komga/api/v1/books/vol-pb-1/read-progress", `{"page":10,"completed":true}`, sessCookie, nil)
+	if newWriteResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("PATCH page 10 on ast-pb1-new = %d", newWriteResp.StatusCode)
+	}
+	evBeforeBrowse++
+	mustExec(`UPDATE asset_digests SET is_current = FALSE WHERE asset_id = 'ast-pb1-new'`)
+	mustExec(`INSERT INTO asset_digests (asset_id, kind, value, is_current, reason, recorded_at) VALUES ('ast-pb1-new', 'XXH3_64_PARTIAL', 'deadbeefcafebabe', true, 'REPACK', $1)`, now.Add(time.Minute))
+	digResp, digBody := doReq(http.MethodGet, "/komga/api/v1/books/vol-pb-1", "", sessCookie, nil)
+	if digResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET book after digest change = %d", digResp.StatusCode)
+	}
+	var digDTO komga.BookDto
+	_ = json.Unmarshal(digBody, &digDTO)
+	if digDTO.Media.PagesCount != 20 || digDTO.ReadProgress == nil || digDTO.ReadProgress.Page != 10 || !digDTO.ReadProgress.Completed {
+		t.Fatalf("digest change book dto = pages:%d rp:%+v, want pages:20 page:10 completed:true", digDTO.Media.PagesCount, digDTO.ReadProgress)
+	}
+	var evAfterDigest int
+	_ = db.QueryRow(ctx, `SELECT COUNT(*) FROM domain_events WHERE kind = 'progress.updated'`).Scan(&evAfterDigest)
+	if evAfterDigest != evBeforeBrowse {
+		t.Fatalf("digest-change readback emitted events: got %d want %d", evAfterDigest, evBeforeBrowse)
+	}
+
+	// Verify GET /series/{id}/books and DELETE mark unread + explicit null readback.
+	delResp, _ := doReq(http.MethodDelete, "/komga/api/v1/books/vol-pb-1/read-progress", "", sessCookie, nil)
+	if delResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("DELETE read-progress = %d, want 204", delResp.StatusCode)
+	}
+	var evAfterDel int
+	_ = db.QueryRow(ctx, `SELECT COUNT(*) FROM domain_events WHERE kind = 'progress.updated'`).Scan(&evAfterDel)
+	if evAfterDel != evBeforeBrowse+1 {
+		t.Fatalf("DELETE events = %d, want %d", evAfterDel, evBeforeBrowse+1)
+	}
+	// Retry DELETE emits 0 new events.
+	delRetry, _ := doReq(http.MethodDelete, "/komga/api/v1/books/vol-pb-1/read-progress", "", sessCookie, nil)
+	if delRetry.StatusCode != http.StatusNoContent {
+		t.Fatalf("retry DELETE = %d, want 204", delRetry.StatusCode)
+	}
+	var evAfterDelRetry int
+	_ = db.QueryRow(ctx, `SELECT COUNT(*) FROM domain_events WHERE kind = 'progress.updated'`).Scan(&evAfterDelRetry)
+	if evAfterDelRetry != evAfterDel {
+		t.Fatalf("retry DELETE emitted duplicate events: %d vs %d", evAfterDelRetry, evAfterDel)
+	}
+	listResp, listBody := doReq(http.MethodGet, "/komga/api/v1/series/ser-pb/books?unpaged=true&media_status=READY&deleted=false", "", sessCookie, nil)
+	if listResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET series books = %d", listResp.StatusCode)
+	}
+	var rawPage map[string]any
+	_ = json.Unmarshal(listBody, &rawPage)
+	firstBook := rawPage["content"].([]any)[0].(map[string]any)
+	if v, ok := firstBook["readProgress"]; !ok || v != nil {
+		t.Fatalf("expected explicit readProgress: null after DELETE, got ok=%v v=%#v", ok, v)
+	}
+	// v2 tracker reflects vol-pb-1 back to unread.
+	trkAfterResp, trkAfterBody := doReq(http.MethodGet, "/komga/api/v2/series/ser-pb/read-progress/tachiyomi", "", sessCookie, nil)
+	if trkAfterResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET tachiyomi after DELETE = %d", trkAfterResp.StatusCode)
+	}
+	var trkAfter komga.TachiyomiReadProgressV2Dto
+	_ = json.Unmarshal(trkAfterBody, &trkAfter)
+	if trkAfter.BooksReadCount != 0 || trkAfter.BooksUnreadCount != 2 || trkAfter.LastReadContinuousNumberSort != 0 {
+		t.Fatalf("unexpected tracker after DELETE: %+v", trkAfter)
+	}
+}
