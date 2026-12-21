@@ -97,6 +97,16 @@ func (s *spyReadingService) MarkAsUnread(context.Context, *domain.Principal, str
 	return nil
 }
 
+func (s *spyReadingService) GetSeriesProgressSummary(context.Context, *domain.Principal, string) (*SeriesProgressSummary, error) {
+	s.readCalls++
+	return &SeriesProgressSummary{BooksCount: 1, BooksUnreadCount: 1, MaxNumberSort: 1}, nil
+}
+
+func (s *spyReadingService) ApplySeriesWatermark(context.Context, *domain.Principal, ApplySeriesWatermarkRequest) error {
+	s.writeCalls++
+	return nil
+}
+
 type spyCurationService struct {
 	readCalls  int
 	writeCalls int
@@ -988,5 +998,77 @@ func TestAuthorizingLibraryConfigService_RequiresLibraryAdmin(t *testing.T) {
 	nilCfg := NewAuthorizingLibraryConfigService(nil)
 	if _, err := nilCfg.CreateLibrary(ctx, admin, CreateLibraryRequest{Name: "Manga"}); !errors.Is(err, ErrNotImplemented) {
 		t.Fatalf("CreateLibrary against nil delegate = %v, want ErrNotImplemented", err)
+	}
+}
+
+func TestAuthorizingReadingService_SeriesWatermarkPermissions(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	spy := &spyReadingService{}
+	svc := NewAuthorizingReadingService(spy)
+	req := ApplySeriesWatermarkRequest{SeriesID: "ser-1", LastBookNumberSortRead: 5, Source: "KOMGA"}
+
+	// nil principal -> ErrUnauthorized
+	if _, err := svc.GetSeriesProgressSummary(ctx, nil, "ser-1"); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("GetSeriesProgressSummary(nil) = %v, want ErrUnauthorized", err)
+	}
+	if err := svc.ApplySeriesWatermark(ctx, nil, req); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("ApplySeriesWatermark(nil) = %v, want ErrUnauthorized", err)
+	}
+
+	readerRole := builtInRoleByID(t, domain.RoleReaderID)
+	readOnlyPAT := domain.NewPrincipal(testUser("u-read-pat"), []domain.Role{readerRole}, domain.CredentialKindPAT, "c-pat-r", []domain.PATScope{domain.ScopeRead})
+	if _, err := svc.GetSeriesProgressSummary(ctx, readOnlyPAT, "ser-1"); err != nil {
+		t.Fatalf("GetSeriesProgressSummary(readOnlyPAT) = %v, want nil", err)
+	}
+	if err := svc.ApplySeriesWatermark(ctx, readOnlyPAT, req); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("ApplySeriesWatermark(readOnlyPAT) = %v, want ErrForbidden", err)
+	}
+
+	readOnlyRole := domain.Role{
+		ID:          "role-read-only",
+		Name:        "ReadOnly",
+		Permissions: []domain.Permission{domain.PermissionLibraryRead},
+	}
+	readOnlyUser := domain.NewPrincipal(testUser("u-read-role"), []domain.Role{readOnlyRole}, domain.CredentialKindPassword, "c-ro", nil)
+	if _, err := svc.GetSeriesProgressSummary(ctx, readOnlyUser, "ser-1"); err != nil {
+		t.Fatalf("GetSeriesProgressSummary(readOnlyUser) = %v, want nil", err)
+	}
+	if err := svc.ApplySeriesWatermark(ctx, readOnlyUser, req); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("ApplySeriesWatermark(readOnlyUser) = %v, want ErrForbidden", err)
+	}
+
+	writeOnlyRole := domain.Role{
+		ID:          "role-write-only",
+		Name:        "WriteOnly",
+		Permissions: []domain.Permission{domain.PermissionProgressWrite},
+	}
+	writeOnlyUser := domain.NewPrincipal(testUser("u-write-role"), []domain.Role{writeOnlyRole}, domain.CredentialKindPassword, "c-wo", nil)
+	if _, err := svc.GetSeriesProgressSummary(ctx, writeOnlyUser, "ser-1"); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("GetSeriesProgressSummary(writeOnlyUser) = %v, want ErrForbidden", err)
+	}
+	if err := svc.ApplySeriesWatermark(ctx, writeOnlyUser, req); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("ApplySeriesWatermark(writeOnlyUser) = %v, want ErrForbidden", err)
+	}
+
+	progressPAT := domain.NewPrincipal(testUser("u-prog-pat"), []domain.Role{readerRole}, domain.CredentialKindPAT, "c-pat-w", []domain.PATScope{domain.ScopeProgressWrite})
+	if _, err := svc.GetSeriesProgressSummary(ctx, progressPAT, "ser-1"); err != nil {
+		t.Fatalf("GetSeriesProgressSummary(progressPAT) = %v, want nil", err)
+	}
+	if err := svc.ApplySeriesWatermark(ctx, progressPAT, req); err != nil {
+		t.Fatalf("ApplySeriesWatermark(progressPAT) = %v, want nil", err)
+	}
+
+	if spy.readCalls != 3 || spy.writeCalls != 1 {
+		t.Fatalf("delegate calls read=%d write=%d, want read=3 write=1", spy.readCalls, spy.writeCalls)
+	}
+
+	nilSvc := NewAuthorizingReadingService(nil)
+	if _, err := nilSvc.GetSeriesProgressSummary(ctx, progressPAT, "ser-1"); !errors.Is(err, ErrNotImplemented) {
+		t.Fatalf("GetSeriesProgressSummary(nil delegate) = %v, want ErrNotImplemented", err)
+	}
+	if err := nilSvc.ApplySeriesWatermark(ctx, progressPAT, req); !errors.Is(err, ErrNotImplemented) {
+		t.Fatalf("ApplySeriesWatermark(nil delegate) = %v, want ErrNotImplemented", err)
 	}
 }

@@ -66,7 +66,13 @@ const (
 		       a.missing_since, a.retired_at
 		FROM media_assets a
 		JOIN library_roots r ON r.id = a.library_root_id
-		LEFT JOIN asset_digests d ON d.asset_id = a.id AND d.kind = 'XXH3_64_PARTIAL' AND d.is_current = TRUE`
+		LEFT JOIN LATERAL (
+			SELECT d.kind, d.value
+			FROM asset_digests d
+			WHERE d.asset_id = a.id AND d.is_current = TRUE
+			ORDER BY (d.kind = 'XXH3_64_PARTIAL') DESC, d.recorded_at DESC, d.kind ASC
+			LIMIT 1
+		) d ON TRUE`
 
 	selectReadingProgressColumns = `
 		SELECT rp.user_id, rp.volume_id, rp.locator, rp.total_progression,
@@ -1305,6 +1311,120 @@ func (r *CatalogueRepository) CountReadingProgress(ctx context.Context, scope st
 	}
 	spec := buildProgressQuerySpec("SELECT COUNT(*) FROM reading_progress rp", principalUserID(scope), filter, "", false)
 	return queryCount(ctx, &r.guard, pred, spec)
+}
+
+// ListSeriesTrackerBooks returns all visible, available, non-trashed primary-member books
+// of seriesID paired with the requesting principal's reading progress row (when present).
+// Returns storage.ErrNotFound when seriesID is missing, restricted, trashed, or unallowed.
+func (r *CatalogueRepository) ListSeriesTrackerBooks(ctx context.Context, scope storage.CatalogueReadScope, seriesID string) ([]storage.SeriesTrackerBook, error) {
+	readableScope := scope
+	readableScope.IncludeTrashed = false
+	pred, err := r.loadPredicate(ctx, readableScope)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := r.getSeriesWithPredicate(ctx, pred, seriesID); err != nil {
+		return nil, err
+	}
+	userID := principalUserID(readableScope)
+	args := []any{seriesID, userID}
+	assetFrag, err := pred.AssetFragment("a_trk", len(args)+1)
+	if err != nil {
+		return nil, fmt.Errorf("building asset label predicate for series tracker books: %w", err)
+	}
+	args = append(args, assetFrag.Args...)
+	rows, err := r.guard.query(ctx, pred, guardedQuerySpec{
+		selectFrom: `SELECT v.id, v.kind, sm.position, v.number,
+			rp.user_id, rp.volume_id, rp.locator, rp.total_progression,
+			rp.device, rp.source, rp.completed, rp.updated_at
+		FROM series_memberships sm
+		JOIN series s ON s.id = sm.series_id
+		JOIN volumes v ON v.id = sm.volume_id
+		LEFT JOIN reading_progress rp ON rp.volume_id = v.id AND rp.user_id = $2`,
+		whereParts: []string{
+			"sm.series_id = $1",
+			"sm.is_primary = TRUE",
+			fmt.Sprintf("EXISTS (SELECT 1 FROM media_assets a_trk WHERE a_trk.volume_id = v.id AND a_trk.missing_since IS NULL AND a_trk.retired_at IS NULL AND (%s))", assetFrag.SQL),
+		},
+		args: args,
+		predicates: []predicateClause{
+			{alias: "s", fragmentFn: (*LabelPredicate).SeriesFragment},
+			{alias: "v", fragmentFn: (*LabelPredicate).VolumeFragment},
+		},
+		orderBy: " ORDER BY COALESCE(sm.position, v.number, 0) ASC, COALESCE(rp.completed, FALSE) ASC, v.id ASC",
+	})
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []storage.SeriesTrackerBook{}
+	for rows.Next() {
+		item, err := scanSeriesTrackerBookRow(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, mapPgError(err)
+	}
+	return out, nil
+}
+
+func scanSeriesTrackerBookRow(row pgx.Row) (storage.SeriesTrackerBook, error) {
+	var (
+		item         storage.SeriesTrackerBook
+		kind         string
+		position     pgtype.Float8
+		number       pgtype.Float8
+		rpUserID     *string
+		rpVolumeID   *string
+		locatorBytes []byte
+		totalProg    *float32
+		rpDevice     *string
+		rpSource     *string
+		rpCompleted  *bool
+		rpUpdatedAt  *time.Time
+	)
+	err := row.Scan(
+		&item.VolumeID,
+		&kind,
+		&position,
+		&number,
+		&rpUserID,
+		&rpVolumeID,
+		&locatorBytes,
+		&totalProg,
+		&rpDevice,
+		&rpSource,
+		&rpCompleted,
+		&rpUpdatedAt,
+	)
+	if err != nil {
+		return storage.SeriesTrackerBook{}, mapPgError(err)
+	}
+	item.Kind = domain.VolumeKind(kind)
+	item.PrimaryPosition = float8Ptr(position)
+	item.Number = float8Ptr(number)
+	if rpUserID != nil && rpVolumeID != nil && rpSource != nil && rpCompleted != nil && rpUpdatedAt != nil && totalProg != nil {
+		rp := &domain.ReadingProgress{
+			UserID:           *rpUserID,
+			VolumeID:         *rpVolumeID,
+			TotalProgression: float64(*totalProg),
+			Device:           rpDevice,
+			Source:           *rpSource,
+			Completed:        *rpCompleted,
+			UpdatedAt:        *rpUpdatedAt,
+		}
+		if len(locatorBytes) > 0 && string(locatorBytes) != "null" {
+			if err := json.Unmarshal(locatorBytes, &rp.Locator); err != nil {
+				return storage.SeriesTrackerBook{}, fmt.Errorf("decoding reading_progress locator: %w", err)
+			}
+		}
+		item.Progress = rp
+	}
+	return item, nil
 }
 
 // BrowseFolder returns a server-paginated slice of immediate child folders and available

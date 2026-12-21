@@ -171,6 +171,13 @@ var catalogueReadEnforcementSpecs = map[string]catalogueReadEnforcementSpec{
 			return err
 		},
 	},
+	"ListSeriesTrackerBooks": {
+		runEnforcement: enforceListSeriesTrackerBooks,
+		callWithRepo: func(ctx context.Context, repo *postgres.CatalogueRepository, scope storage.CatalogueReadScope) error {
+			_, err := repo.ListSeriesTrackerBooks(ctx, scope, "ser-none")
+			return err
+		},
+	},
 	"BrowseFolder": {
 		runEnforcement: enforceBrowseFolder,
 		callWithRepo: func(ctx context.Context, repo *postgres.CatalogueRepository, scope storage.CatalogueReadScope) error {
@@ -804,6 +811,89 @@ func enforceCountSeriesVolumes(t *testing.T, ec *catalogueEnforcementCtx) {
 				t.Fatalf("PrimaryMembershipOnly leaked non-primary volume %s into series %s: %+v", v.ID, sid, v.Memberships)
 			}
 		}
+	}
+}
+
+func enforceListSeriesTrackerBooks(t *testing.T, ec *catalogueEnforcementCtx) {
+	// Nil principal and label-required role with zero policies fail closed (ErrNotFound).
+	for _, tc := range []struct {
+		name  string
+		scope storage.CatalogueReadScope
+	}{
+		{"nil principal", storage.CatalogueReadScope{IncludeTrashed: true}},
+		{"multiRole zero policies", storage.CatalogueReadScope{Principal: ec.multiRole}},
+	} {
+		if _, err := ec.repo.ListSeriesTrackerBooks(ec.ctx, tc.scope, ec.cat.sKids); !errors.Is(err, storage.ErrNotFound) {
+			t.Fatalf("%s: ListSeriesTrackerBooks(sKids) = %v, want ErrNotFound", tc.name, err)
+		}
+	}
+
+	// Hidden/restricted series return ErrNotFound for reader and timmy.
+	if _, err := ec.repo.ListSeriesTrackerBooks(ec.ctx, storage.CatalogueReadScope{Principal: ec.reader}, ec.cat.sNSFW); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("reader sNSFW err = %v, want ErrNotFound", err)
+	}
+	if _, err := ec.repo.ListSeriesTrackerBooks(ec.ctx, storage.CatalogueReadScope{Principal: ec.timmy}, ec.cat.sClean); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("timmy sClean err = %v, want ErrNotFound", err)
+	}
+	if _, err := ec.repo.ListSeriesTrackerBooks(ec.ctx, storage.CatalogueReadScope{Principal: ec.timmy}, ec.cat.sNSFW); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("timmy sNSFW err = %v, want ErrNotFound", err)
+	}
+
+	// Trashed series are excluded even when caller asks for IncludeTrashed=true.
+	if _, err := ec.repo.ListSeriesTrackerBooks(ec.ctx, storage.CatalogueReadScope{Principal: ec.admin, IncludeTrashed: true}, ec.cat.sTrashed); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("admin IncludeTrashed sTrashed err = %v, want ErrNotFound", err)
+	}
+
+	// Verify per-user progress isolation and exclusion of restricted/trashed volumes in sKids.
+	adminBooks, err := ec.repo.ListSeriesTrackerBooks(ec.ctx, storage.CatalogueReadScope{Principal: ec.admin, IncludeTrashed: true}, ec.cat.sKids)
+	if err != nil {
+		t.Fatalf("admin ListSeriesTrackerBooks(sKids): %v", err)
+	}
+	var sawAdminKidsProg bool
+	for _, b := range adminBooks {
+		if b.VolumeID == ec.cat.vTrashedInKids {
+			t.Fatalf("ListSeriesTrackerBooks must exclude trashed volume %s even with IncludeTrashed", b.VolumeID)
+		}
+		if b.VolumeID == ec.cat.vInKids {
+			if b.Progress == nil || b.Progress.UserID != ec.admin.User.ID || !b.Progress.Completed {
+				t.Fatalf("expected admin completed progress on vInKids, got %+v", b.Progress)
+			}
+			sawAdminKidsProg = true
+		}
+	}
+	if !sawAdminKidsProg {
+		t.Fatalf("expected vInKids in admin sKids tracker books: %+v", adminBooks)
+	}
+
+	// Verify secondary membership exclusion on sClean.
+	cleanBooks, err := ec.repo.ListSeriesTrackerBooks(ec.ctx, storage.CatalogueReadScope{Principal: ec.reader}, ec.cat.sClean)
+	if err != nil {
+		t.Fatalf("reader ListSeriesTrackerBooks(sClean): %v", err)
+	}
+	for _, b := range cleanBooks {
+		if b.VolumeID == ec.cat.vInKidsAndClean {
+			t.Fatalf("ListSeriesTrackerBooks leaked secondary member %s into sClean", b.VolumeID)
+		}
+	}
+
+	timmyBooks, err := ec.repo.ListSeriesTrackerBooks(ec.ctx, storage.CatalogueReadScope{Principal: ec.timmy}, ec.cat.sKids)
+	if err != nil {
+		t.Fatalf("timmy ListSeriesTrackerBooks(sKids): %v", err)
+	}
+	var sawTimmyKids bool
+	for _, b := range timmyBooks {
+		if b.VolumeID == ec.cat.vInKidsVolRestricted || b.VolumeID == ec.cat.vTrashedInKids {
+			t.Fatalf("timmy leaked restricted/trashed volume %s in sKids", b.VolumeID)
+		}
+		if b.VolumeID == ec.cat.vInKids {
+			if b.Progress != nil {
+				t.Fatalf("timmy saw another user's progress on vInKids: %+v", b.Progress)
+			}
+			sawTimmyKids = true
+		}
+	}
+	if !sawTimmyKids {
+		t.Fatalf("expected vInKids in timmy sKids tracker books: %+v", timmyBooks)
 	}
 }
 

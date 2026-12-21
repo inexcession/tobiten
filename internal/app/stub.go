@@ -289,6 +289,14 @@ func (s *StubReadingService) MarkAsUnread(ctx context.Context, p *domain.Princip
 	return err
 }
 
+func (s *StubReadingService) GetSeriesProgressSummary(_ context.Context, _ *domain.Principal, _ string) (*SeriesProgressSummary, error) {
+	return &SeriesProgressSummary{}, nil
+}
+
+func (s *StubReadingService) ApplySeriesWatermark(_ context.Context, _ *domain.Principal, _ ApplySeriesWatermarkRequest) error {
+	return nil
+}
+
 // StubCurationService implements CurationService for testing.
 type StubCurationService struct {
 	mu    sync.RWMutex

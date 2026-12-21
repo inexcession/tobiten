@@ -41,10 +41,32 @@ type UpdateProgressRequest struct {
 	Source           string  `json:"source,omitempty"`
 }
 
+// SeriesProgressSummary holds authorized book counts and the continuous tracker watermark
+// for a series (KOMGA-ADAPTER §6, ADR-0020 §5).
+type SeriesProgressSummary struct {
+	BooksCount                   int64   `json:"books_count"`
+	BooksReadCount               int64   `json:"books_read_count"`
+	BooksUnreadCount             int64   `json:"books_unread_count"`
+	BooksInProgressCount         int64   `json:"books_in_progress_count"`
+	LastReadContinuousNumberSort float64 `json:"last_read_continuous_number_sort"`
+	MaxNumberSort                float64 `json:"max_number_sort"`
+}
+
+// ApplySeriesWatermarkRequest defines parameters for marking permitted books read through
+// LastBookNumberSortRead in one atomic transaction (KOMGA-ADAPTER §6).
+type ApplySeriesWatermarkRequest struct {
+	SeriesID               string  `json:"series_id"`
+	LastBookNumberSortRead float64 `json:"last_book_number_sort_read"`
+	Source                 string  `json:"source,omitempty"`
+	Device                 string  `json:"device,omitempty"`
+}
+
 // ReadingService defines use-cases for locator-based reading progress.
 type ReadingService interface {
 	GetProgress(ctx context.Context, principal *domain.Principal, volumeID string) (*ReadingProgress, error)
 	UpdateProgress(ctx context.Context, principal *domain.Principal, req UpdateProgressRequest) (*ReadingProgress, error)
 	MarkAsRead(ctx context.Context, principal *domain.Principal, volumeID string) (*ReadingProgress, error)
 	MarkAsUnread(ctx context.Context, principal *domain.Principal, volumeID string) error
+	GetSeriesProgressSummary(ctx context.Context, principal *domain.Principal, seriesID string) (*SeriesProgressSummary, error)
+	ApplySeriesWatermark(ctx context.Context, principal *domain.Principal, req ApplySeriesWatermarkRequest) error
 }

@@ -290,6 +290,7 @@ type daemonServices struct {
 	jobs          *jobs.Service
 	events        *events.StreamService
 	pages         *library.PageService
+	reading       *library.ReadingService
 	cover         *curation.CoverService
 	coverCache    *tobitenimage.CoverCache
 	sessions      storage.SessionRepository
@@ -812,18 +813,7 @@ func newDaemonServices(
 	if err != nil {
 		return nil, err
 	}
-	var subPath, subPathDecoded string
-	if cfg != nil && strings.TrimSpace(cfg.BaseURL) != "" {
-		if ub, ubErr := api.NewURLBuilder(cfg.BaseURL); ubErr == nil {
-			subPath = ub.SubPath()
-			subPathDecoded = ub.SubPathDecoded()
-		}
-	}
-	komgaSessionSvc, err := auth.NewKomgaSessionService(userRepo, sessionRepo, auth.KomgaSessionOptions{
-		SubPath:        subPath,
-		SubPathDecoded: subPathDecoded,
-		PAT:            patAuth,
-	})
+	komgaSessionSvc, err := newDaemonKomgaSessionService(cfg, userRepo, sessionRepo, patAuth)
 	if err != nil {
 		return nil, err
 	}
@@ -838,6 +828,10 @@ func newDaemonServices(
 		return nil, err
 	}
 	pageService, err := newDaemonPageService(transactor)
+	if err != nil {
+		return nil, err
+	}
+	readingService, err := library.NewReadingService(transactor, transactor, library.ReadingServiceOptions{})
 	if err != nil {
 		return nil, err
 	}
@@ -857,6 +851,7 @@ func newDaemonServices(
 		jobs:     jobService,
 		events:   eventService,
 		pages:    pageService,
+		reading:  readingService,
 		sessions: sessionRepo,
 		triggerScan: func(ctx context.Context, libraryID string, opts scanner.TriggerScanOptions) (string, error) {
 			return scanner.TriggerScan(ctx, jobService, libraryID, opts)
@@ -894,6 +889,7 @@ func newDaemonServices(
 		Library:       libraryService,
 		LibraryConfig: libraryConfigService,
 		Pages:         pageService,
+		Reading:       readingService,
 		Curation:      coverService,
 	})
 	ds.app = services
@@ -967,6 +963,26 @@ func resolveDaemonReservedPaths(cfg *config.Config) (daemonReservedPaths, error)
 		covers: coversDir,
 		cache:  canonCache,
 	}, nil
+}
+
+func newDaemonKomgaSessionService(
+	cfg *config.Config,
+	userRepo *postgres.UserRepository,
+	sessionRepo *postgres.SessionRepository,
+	patAuth *auth.PATAuthenticator,
+) (*auth.KomgaSessionService, error) {
+	var subPath, subPathDecoded string
+	if cfg != nil && strings.TrimSpace(cfg.BaseURL) != "" {
+		if ub, ubErr := api.NewURLBuilder(cfg.BaseURL); ubErr == nil {
+			subPath = ub.SubPath()
+			subPathDecoded = ub.SubPathDecoded()
+		}
+	}
+	return auth.NewKomgaSessionService(userRepo, sessionRepo, auth.KomgaSessionOptions{
+		SubPath:        subPath,
+		SubPathDecoded: subPathDecoded,
+		PAT:            patAuth,
+	})
 }
 
 func newDaemonPageService(tx storage.ReadTransactor) (*library.PageService, error) {
@@ -1070,6 +1086,13 @@ func runDaemon(ctx context.Context, cfg *config.Config, serve func(context.Conte
 			workers.dispatcher.Notify()
 		}
 	})
+	if ds.reading != nil {
+		ds.reading.SetOnEventsAppended(func() {
+			if workers != nil && workers.dispatcher != nil {
+				workers.dispatcher.Notify()
+			}
+		})
+	}
 	defer func() {
 		cancel(nil)
 		workers.stopAndWait()

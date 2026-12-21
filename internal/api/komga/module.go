@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -98,6 +99,10 @@ func (m *Module) buildRouter() http.Handler {
 	mux.HandleFunc("GET /komga/api/v1/books/{id}/pages", m.handleGetBookPages)
 	mux.HandleFunc("GET /komga/api/v1/books/{id}/pages/{pageNumber}", m.handleGetBookPage)
 	mux.HandleFunc("GET /komga/api/v1/books/{id}/thumbnail", m.handleGetBookThumbnail)
+
+	// Mihon/Tachiyomi v2 series tracker watermark read progress.
+	mux.HandleFunc("GET /komga/api/v2/series/{id}/read-progress/tachiyomi", m.handleGetSeriesTachiyomiProgress)
+	mux.HandleFunc("PUT /komga/api/v2/series/{id}/read-progress/tachiyomi", m.handlePutSeriesTachiyomiProgress)
 
 	// Unknown paths under /komga always return JSON 404 (KOMGA-ADAPTER §9).
 	mux.HandleFunc("/komga/", func(w http.ResponseWriter, r *http.Request) {
@@ -430,6 +435,84 @@ func (m *Module) handleGetSeriesBooks(w http.ResponseWriter, r *http.Request) {
 		content = append(content, bookToDTO(v, ser.Title))
 	}
 	writeJSON(w, r, http.StatusOK, newSpringPage(content, page.TotalCount, pg.page, pg.size, pg.unpaged, sorted))
+}
+
+func (m *Module) handleGetSeriesTachiyomiProgress(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	p, ok := domain.PrincipalFromContext(r.Context())
+	if !ok || p == nil {
+		middleware.WriteUnauthorized(w, r)
+		return
+	}
+	if !p.HasPermission(domain.PermissionLibraryRead) {
+		middleware.WriteAppError(w, r, app.ErrForbidden)
+		return
+	}
+	if m.services == nil || m.services.Reading == nil {
+		writeJSON(w, r, http.StatusServiceUnavailable, map[string]string{"error": "service unavailable"})
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeJSON(w, r, http.StatusNotFound, map[string]string{"error": "not found"})
+		return
+	}
+	summary, err := m.services.Reading.GetSeriesProgressSummary(r.Context(), p, id)
+	if err != nil {
+		middleware.WriteAppError(w, r, err)
+		return
+	}
+	if summary == nil {
+		writeJSON(w, r, http.StatusInternalServerError, map[string]string{"error": "invalid progress summary"})
+		return
+	}
+	writeJSON(w, r, http.StatusOK, seriesProgressToTachiyomiV2DTO(*summary))
+}
+
+func (m *Module) handlePutSeriesTachiyomiProgress(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	p, ok := domain.PrincipalFromContext(r.Context())
+	if !ok || p == nil {
+		middleware.WriteUnauthorized(w, r)
+		return
+	}
+	if !p.HasAllPermissions(domain.PermissionLibraryRead, domain.PermissionProgressWrite) {
+		middleware.WriteAppError(w, r, app.ErrForbidden)
+		return
+	}
+	if m.services == nil || m.services.Reading == nil {
+		writeJSON(w, r, http.StatusServiceUnavailable, map[string]string{"error": "service unavailable"})
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeJSON(w, r, http.StatusNotFound, map[string]string{"error": "not found"})
+		return
+	}
+	var body TachiyomiReadProgressUpdateV2Dto
+	if err := decodeRequiredJSONBody(w, r, &body); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeJSON(w, r, http.StatusRequestEntityTooLarge, map[string]string{"error": "request body too large"})
+			return
+		}
+		writeJSON(w, r, http.StatusBadRequest, map[string]string{"error": "invalid json body"})
+		return
+	}
+	if body.LastBookNumberSortRead == nil || math.IsNaN(*body.LastBookNumberSortRead) || math.IsInf(*body.LastBookNumberSortRead, 0) {
+		writeJSON(w, r, http.StatusBadRequest, map[string]string{"error": "lastBookNumberSortRead must be a finite number"})
+		return
+	}
+	err := m.services.Reading.ApplySeriesWatermark(r.Context(), p, app.ApplySeriesWatermarkRequest{
+		SeriesID:               id,
+		LastBookNumberSortRead: *body.LastBookNumberSortRead,
+		Source:                 "KOMGA",
+	})
+	if err != nil {
+		middleware.WriteAppError(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (m *Module) handlePostBooksList(w http.ResponseWriter, r *http.Request) {
@@ -857,6 +940,29 @@ func decodeOptionalJSONBody(w http.ResponseWriter, r *http.Request, dst any) err
 		return nil
 	}
 	return json.Unmarshal(raw, dst)
+}
+
+func decodeRequiredJSONBody(w http.ResponseWriter, r *http.Request, dst any) error {
+	if r.Body == nil || r.Body == http.NoBody {
+		return errors.New("empty request body")
+	}
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxKomgaJSONBodyBytes))
+	if err != nil {
+		return err
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return errors.New("empty request body")
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	var extra any
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		return errors.New("unexpected trailing json data")
+	}
+	return nil
 }
 
 func writeJSON(w http.ResponseWriter, r *http.Request, status int, v any) {

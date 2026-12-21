@@ -12,7 +12,9 @@ type Tx interface {
 	Labels() LabelRepository
 	Settings() SettingsRepository
 	Libraries() LibraryRepository
+	Catalogue() CatalogueRepository
 	CatalogueWrites() CatalogueWriteRepository
+	ReadingProgress() ReadingProgressRepository
 	SeriesMemberships() SeriesMembershipRepository
 	People() PersonRepository
 	Credits() CreditRepository

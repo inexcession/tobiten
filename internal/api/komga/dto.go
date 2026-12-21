@@ -204,6 +204,32 @@ type PageDto struct {
 	Size      string `json:"size"`
 }
 
+// TachiyomiReadProgressV2Dto matches Komga GET /api/v2/series/{id}/read-progress/tachiyomi (KOMGA-ADAPTER §6).
+type TachiyomiReadProgressV2Dto struct {
+	BooksCount                   int64   `json:"booksCount"`
+	BooksReadCount               int64   `json:"booksReadCount"`
+	BooksUnreadCount             int64   `json:"booksUnreadCount"`
+	BooksInProgressCount         int64   `json:"booksInProgressCount"`
+	LastReadContinuousNumberSort float64 `json:"lastReadContinuousNumberSort"`
+	MaxNumberSort                float64 `json:"maxNumberSort"`
+}
+
+// TachiyomiReadProgressUpdateV2Dto matches Komga PUT /api/v2/series/{id}/read-progress/tachiyomi (KOMGA-ADAPTER §6).
+type TachiyomiReadProgressUpdateV2Dto struct {
+	LastBookNumberSortRead *float64 `json:"lastBookNumberSortRead"`
+}
+
+func seriesProgressToTachiyomiV2DTO(s app.SeriesProgressSummary) TachiyomiReadProgressV2Dto {
+	return TachiyomiReadProgressV2Dto{
+		BooksCount:                   s.BooksCount,
+		BooksReadCount:               s.BooksReadCount,
+		BooksUnreadCount:             s.BooksUnreadCount,
+		BooksInProgressCount:         s.BooksInProgressCount,
+		LastReadContinuousNumberSort: s.LastReadContinuousNumberSort,
+		MaxNumberSort:                s.MaxNumberSort,
+	}
+}
+
 func pageEntryToDTO(p app.PageEntry) PageDto {
 	return PageDto{
 		Number:    p.Number,

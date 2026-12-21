@@ -203,7 +203,6 @@ type VolumeFilter struct {
 	LibraryID                string      `json:"library_id,omitempty"`
 	LibraryIDs               []string    `json:"library_ids,omitempty"`
 	SeriesID                 string      `json:"series_id,omitempty"`
-	PrimaryMembershipOnly    bool        `json:"primary_membership_only,omitempty"`
 	Search                   string      `json:"search,omitempty"`
 	IncludeSeriesTitleSearch bool        `json:"include_series_title_search,omitempty"`
 	ExcludeMissing           bool        `json:"exclude_missing,omitempty"`

@@ -459,6 +459,8 @@ func TestKomgaAuth_UnauthenticatedReturns401WithBasicChallenge(t *testing.T) {
 		{http.MethodGet, "/komga/api/v1/books/vol-1/pages"},
 		{http.MethodGet, "/komga/api/v1/books/vol-1/pages/1"},
 		{http.MethodGet, "/komga/api/v1/books/vol-1/thumbnail"},
+		{http.MethodGet, "/komga/api/v2/series/ser-1/read-progress/tachiyomi"},
+		{http.MethodPut, "/komga/api/v2/series/ser-1/read-progress/tachiyomi"},
 	}
 	for _, tc := range cases {
 		req := httptest.NewRequest(tc.method, tc.path, nil)
@@ -1205,5 +1207,173 @@ func TestKomgaPageStream_ErrorAbortAndCancelDistinction(t *testing.T) {
 	}
 	if !strings.Contains(logBuf.String(), "page stream canceled by client") {
 		t.Errorf("expected DEBUG log 'page stream canceled by client', got: %s", logBuf.String())
+	}
+}
+
+type fakeReadingService struct {
+	mu      sync.Mutex
+	summary map[string]*app.SeriesProgressSummary
+	getErr  error
+	putErr  error
+	lastReq app.ApplySeriesWatermarkRequest
+	putHits int
+}
+
+func (f *fakeReadingService) GetProgress(context.Context, *domain.Principal, string) (*app.ReadingProgress, error) {
+	return nil, app.ErrNotImplemented
+}
+func (f *fakeReadingService) UpdateProgress(context.Context, *domain.Principal, app.UpdateProgressRequest) (*app.ReadingProgress, error) {
+	return nil, app.ErrNotImplemented
+}
+func (f *fakeReadingService) MarkAsRead(context.Context, *domain.Principal, string) (*app.ReadingProgress, error) {
+	return nil, app.ErrNotImplemented
+}
+func (f *fakeReadingService) MarkAsUnread(context.Context, *domain.Principal, string) error {
+	return app.ErrNotImplemented
+}
+func (f *fakeReadingService) GetSeriesProgressSummary(_ context.Context, _ *domain.Principal, seriesID string) (*app.SeriesProgressSummary, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.getErr != nil {
+		return nil, f.getErr
+	}
+	s, ok := f.summary[seriesID]
+	if !ok {
+		return nil, app.ErrNotFound
+	}
+	cp := *s
+	return &cp, nil
+}
+func (f *fakeReadingService) ApplySeriesWatermark(_ context.Context, _ *domain.Principal, req app.ApplySeriesWatermarkRequest) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.putHits++
+	f.lastReq = req
+	if f.putErr != nil {
+		return f.putErr
+	}
+	if _, ok := f.summary[req.SeriesID]; !ok {
+		return app.ErrNotFound
+	}
+	return nil
+}
+
+func TestKomgaSeriesTachiyomiProgress_Contract(t *testing.T) {
+	lib, cur, ks := seedFixture()
+	readSvc := &fakeReadingService{
+		summary: map[string]*app.SeriesProgressSummary{
+			"ser-1": {
+				BooksCount:                   8,
+				BooksReadCount:               5,
+				BooksUnreadCount:             2,
+				BooksInProgressCount:         1,
+				LastReadContinuousNumberSort: 5,
+				MaxNumberSort:                8,
+			},
+		},
+	}
+
+	makeServer := func(p *domain.Principal) *api.Server {
+		reg := module.NewRegistry()
+		_ = reg.Register(api.NewSystemModule())
+		_ = reg.Register(komga.NewModule(&app.Services{
+			Library:      lib,
+			Curation:     cur,
+			KomgaSession: ks,
+			Reading:      readSvc,
+		}, komga.Options{
+			Authenticators: []module.Authenticator{&staticBasicAuth{principal: p}},
+		}))
+		srv, err := api.NewServer(api.ServerOptions{
+			Config:   &config.Config{Host: "127.0.0.1", Port: 0, BaseURL: "http://localhost:8080"},
+			Registry: reg,
+		})
+		if err != nil {
+			t.Fatalf("NewServer: %v", err)
+		}
+		return srv
+	}
+
+	h := makeServer(readerPrincipal()).Handler()
+
+	// 1. GET returns exact Komga v2 tracker JSON fields.
+	getReq := httptest.NewRequest(http.MethodGet, "/komga/api/v2/series/ser-1/read-progress/tachiyomi", nil)
+	getReq.Header.Set("Authorization", basicHeader())
+	getRec := httptest.NewRecorder()
+	h.ServeHTTP(getRec, getReq)
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("GET tachiyomi = %d, body=%s", getRec.Code, getRec.Body.String())
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(getRec.Body.Bytes(), &raw); err != nil {
+		t.Fatalf("unmarshal GET response: %v", err)
+	}
+	for _, key := range []string{"booksCount", "booksReadCount", "booksUnreadCount", "booksInProgressCount", "lastReadContinuousNumberSort", "maxNumberSort"} {
+		if _, ok := raw[key]; !ok {
+			t.Errorf("GET response missing field %q", key)
+		}
+	}
+
+	// 2. PUT accepts unknown extra fields (ADR-0020 §4) and returns 204.
+	putReq := httptest.NewRequest(http.MethodPut, "/komga/api/v2/series/ser-1/read-progress/tachiyomi", strings.NewReader(`{"lastBookNumberSortRead":5,"futureField":true}`))
+	putReq.Header.Set("Authorization", basicHeader())
+	putReq.Header.Set("Content-Type", "application/json")
+	putRec := httptest.NewRecorder()
+	h.ServeHTTP(putRec, putReq)
+	if putRec.Code != http.StatusNoContent {
+		t.Fatalf("PUT tachiyomi = %d, body=%s", putRec.Code, putRec.Body.String())
+	}
+	if readSvc.lastReq.SeriesID != "ser-1" || readSvc.lastReq.LastBookNumberSortRead != 5 || readSvc.lastReq.Source != "KOMGA" {
+		t.Fatalf("unexpected ApplySeriesWatermark req: %+v", readSvc.lastReq)
+	}
+
+	// 3. Invalid bodies return 400.
+	for _, badBody := range []string{``, `{}`, `{"lastBookNumberSortRead":null}`, `not-json`, `{"lastBookNumberSortRead":5} trailing`} {
+		r := httptest.NewRequest(http.MethodPut, "/komga/api/v2/series/ser-1/read-progress/tachiyomi", strings.NewReader(badBody))
+		r.Header.Set("Authorization", basicHeader())
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != http.StatusBadRequest {
+			t.Errorf("PUT body %q = %d, want 400", badBody, w.Code)
+		}
+	}
+
+	// 4. Unknown series returns 404 on GET and PUT.
+	r404Get := httptest.NewRequest(http.MethodGet, "/komga/api/v2/series/missing/read-progress/tachiyomi", nil)
+	r404Get.Header.Set("Authorization", basicHeader())
+	w404Get := httptest.NewRecorder()
+	h.ServeHTTP(w404Get, r404Get)
+	if w404Get.Code != http.StatusNotFound {
+		t.Errorf("GET missing = %d, want 404", w404Get.Code)
+	}
+	r404Put := httptest.NewRequest(http.MethodPut, "/komga/api/v2/series/missing/read-progress/tachiyomi", strings.NewReader(`{"lastBookNumberSortRead":1}`))
+	r404Put.Header.Set("Authorization", basicHeader())
+	w404Put := httptest.NewRecorder()
+	h.ServeHTTP(w404Put, r404Put)
+	if w404Put.Code != http.StatusNotFound {
+		t.Errorf("PUT missing = %d, want 404", w404Put.Code)
+	}
+
+	// 5. Cross-site browser PUT rejected with 403.
+	rCross := httptest.NewRequest(http.MethodPut, "/komga/api/v2/series/ser-1/read-progress/tachiyomi", strings.NewReader(`{"lastBookNumberSortRead":5}`))
+	rCross.Header.Set("Authorization", basicHeader())
+	rCross.Header.Set("Origin", "https://evil.example")
+	rCross.Header.Set("Sec-Fetch-Site", "cross-site")
+	wCross := httptest.NewRecorder()
+	h.ServeHTTP(wCross, rCross)
+	if wCross.Code != http.StatusForbidden {
+		t.Errorf("cross-site PUT = %d, want 403", wCross.Code)
+	}
+
+	// 6. Reader without progress:write gets 403 on PUT before body decoding.
+	readOnlyRole := domain.Role{ID: "r-ro", Name: "ReadOnly", Permissions: []domain.Permission{domain.PermissionLibraryRead}}
+	roPrincipal := domain.NewPrincipal(domain.User{ID: "u-ro", Username: "reader"}, []domain.Role{readOnlyRole}, domain.CredentialKindPassword, "c-ro", nil)
+	hRO := makeServer(roPrincipal).Handler()
+	rRO := httptest.NewRequest(http.MethodPut, "/komga/api/v2/series/ser-1/read-progress/tachiyomi", strings.NewReader(`invalid-body`))
+	rRO.Header.Set("Authorization", basicHeader())
+	wRO := httptest.NewRecorder()
+	hRO.ServeHTTP(wRO, rRO)
+	if wRO.Code != http.StatusForbidden {
+		t.Errorf("read-only PUT = %d, want 403", wRO.Code)
 	}
 }

@@ -1,0 +1,19 @@
+package storage
+
+import (
+	"context"
+
+	"github.com/inexcession/tobiten/internal/domain"
+)
+
+// ReadingProgressRepository defines transactional persistence operations for per-user
+// reading progress rows (ADR-0018 S4).
+type ReadingProgressRepository interface {
+	// AcquireUserSeriesProgressLock acquires a transaction-scoped advisory lock on
+	// (userID, seriesID) so concurrent progress/watermark updates serialize cleanly.
+	AcquireUserSeriesProgressLock(ctx context.Context, userID, seriesID string) error
+
+	// UpsertReadingProgress validates and inserts or updates progress keyed by
+	// (UserID, VolumeID), updating *progress with the persisted row.
+	UpsertReadingProgress(ctx context.Context, progress *domain.ReadingProgress) error
+}

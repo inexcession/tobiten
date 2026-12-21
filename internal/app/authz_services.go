@@ -263,6 +263,25 @@ func (s *authorizingReadingService) MarkAsUnread(ctx context.Context, principal 
 	})
 }
 
+func (s *authorizingReadingService) GetSeriesProgressSummary(ctx context.Context, principal *domain.Principal, seriesID string) (*SeriesProgressSummary, error) {
+	return AuthorizeValue(principal, domain.PermissionLibraryRead, func() (*SeriesProgressSummary, error) {
+		if s.next == nil {
+			return nil, ErrNotImplemented
+		}
+		return s.next.GetSeriesProgressSummary(ctx, principal, seriesID)
+	})
+}
+
+func (s *authorizingReadingService) ApplySeriesWatermark(ctx context.Context, principal *domain.Principal, req ApplySeriesWatermarkRequest) error {
+	if err := RequireAllPermissions(principal, domain.PermissionLibraryRead, domain.PermissionProgressWrite); err != nil {
+		return err
+	}
+	if s.next == nil {
+		return ErrNotImplemented
+	}
+	return s.next.ApplySeriesWatermark(ctx, principal, req)
+}
+
 type authorizingCurationService struct {
 	next CurationService
 }

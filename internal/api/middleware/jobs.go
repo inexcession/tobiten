@@ -59,8 +59,6 @@ func WriteAppError(w http.ResponseWriter, r *http.Request, err error) {
 		writeErrorJSON(w, r, http.StatusTooManyRequests, "too many requests")
 	case errors.Is(err, app.ErrServiceBusy):
 		writeErrorJSON(w, r, http.StatusServiceUnavailable, "service unavailable")
-	case errors.Is(err, app.ErrUnsupportedMediaType):
-		writeErrorJSON(w, r, http.StatusUnsupportedMediaType, "unsupported media type")
 	case errors.Is(err, app.ErrNotImplemented):
 		writeErrorJSON(w, r, http.StatusNotImplemented, "not implemented")
 	default:

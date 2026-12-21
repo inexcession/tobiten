@@ -328,8 +328,16 @@ func (s *pgTx) Libraries() storage.LibraryRepository {
 	return &LibraryRepository{q: s.q, tx: s.scope.tx, scope: s.scope}
 }
 
+func (s *pgTx) Catalogue() storage.CatalogueRepository {
+	return NewCatalogueRepository(s.scope.tx)
+}
+
 func (s *pgTx) CatalogueWrites() storage.CatalogueWriteRepository {
 	return &CatalogueWriteRepository{q: s.q, tx: s.scope.tx, scope: s.scope}
+}
+
+func (s *pgTx) ReadingProgress() storage.ReadingProgressRepository {
+	return &ReadingProgressRepository{q: s.q, tx: s.scope.tx, scope: s.scope}
 }
 
 func (s *pgTx) SeriesMemberships() storage.SeriesMembershipRepository {

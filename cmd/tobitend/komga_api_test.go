@@ -1157,3 +1157,434 @@ func TestDaemonKomgaBookPagesAndDelivery(t *testing.T) {
 		t.Fatalf("offline root page 1 = %d, want 503", offResp.StatusCode)
 	}
 }
+
+func TestDaemonKomgaTachiyomiWatermarkProgress(t *testing.T) {
+	db := testdb.NewMigrated(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	rootDir := t.TempDir()
+	sampleImg := makeSolidJPEG(t, 8, 12, color.RGBA{R: 180, G: 30, B: 30, A: 255})
+	type cbzMeta struct {
+		size   int64
+		digest string
+	}
+	assets := make(map[string]cbzMeta)
+	makeCBZ := func(name string) {
+		t.Helper()
+		sz, dig := writeCustomCBZ(t, filepath.Join(rootDir, name), []struct {
+			name string
+			data []byte
+		}{
+			{"001.jpg", sampleImg},
+			{"002.jpg", sampleImg},
+			{"003.jpg", sampleImg},
+		})
+		assets[name] = cbzMeta{size: sz, digest: dig}
+	}
+	for i := 1; i <= 8; i++ {
+		makeCBZ(fmt.Sprintf("v%02d.cbz", i))
+	}
+	makeCBZ("vol-restr.cbz")
+	makeCBZ("asset-restr.cbz")
+	makeCBZ("sec-series.cbz")
+
+	cfg, err := config.Load(nil, config.WithoutEnvFile(), config.WithEnviron([]string{
+		"TOBITEN_STORAGE_MODE=postgres",
+		"TOBITEN_DATABASE_URL=" + db.URL,
+		"TOBITEN_BASE_URL=http://localhost:8080/comics",
+		"TOBITEN_LOG_FORMAT=json",
+	}))
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+
+	userRepo := postgres.NewUserRepository(db.Pool)
+	discardLogger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	setup, err := bootstrap.NewSetup(ctx, userRepo, discardLogger, "http://localhost:8080/comics/api/v1/auth/setup")
+	if err != nil {
+		t.Fatalf("bootstrap.NewSetup: %v", err)
+	}
+	defer setup.Close()
+
+	daemonSvcs, err := newDaemonServices(db.Pool, cfg, setup, userRepo)
+	if err != nil {
+		t.Fatalf("newDaemonServices: %v", err)
+	}
+	if err := daemonSvcs.pages.Start(ctx); err != nil {
+		t.Fatalf("pages.Start: %v", err)
+	}
+	defer daemonSvcs.pages.Stop()
+	reg := BuildRegistryWithServices(cfg, daemonSvcs.app)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	srv, err := api.NewServer(api.ServerOptions{
+		Config:   cfg,
+		Logger:   discardLogger,
+		Listener: ln,
+		Registry: reg,
+	})
+	if err != nil {
+		_ = ln.Close()
+		t.Fatalf("api.NewServer: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	client := &http.Client{Timeout: 5 * time.Second}
+
+	reader := createTestUserWithPassword(ctx, t, userRepo, "wmreader", "wm-pass-123", domain.RoleReaderID)
+	other := createTestUserWithPassword(ctx, t, userRepo, "wmother", "other-pass-123", domain.RoleReaderID)
+	restricted := createTestUserWithPassword(ctx, t, userRepo, "wmkid", "kid-pass-123", domain.RoleRestrictedReaderID)
+	readOnlyPAT := createTestPAT(ctx, t, userRepo, reader.ID, []domain.PATScope{domain.ScopeRead})
+	progWritePAT := createTestPAT(ctx, t, userRepo, reader.ID, []domain.PATScope{domain.ScopeProgressWrite})
+
+	now := time.Now().UTC().Truncate(time.Second)
+	mustExec := func(sql string, args ...any) {
+		t.Helper()
+		if _, err := db.Exec(ctx, sql, args...); err != nil {
+			t.Fatalf("seed SQL failed: %v\n%s", err, sql)
+		}
+	}
+
+	mustExec(`INSERT INTO libraries (id, name, mode, resolver_chain, metadata_precedence, default_cover_policy, created_at) VALUES ('lib-wm', 'Manga', 'VIRTUAL', ARRAY['metadata','folder','filename'], 'EMBEDDED_OVER_ONLINE', 'FIRST', $1)`, now)
+	mustExec(`INSERT INTO library_roots (id, library_id, path_bytes, path_display, path_match, state) VALUES ('root-wm', 'lib-wm', convert_to($1, 'UTF8'), $1, lower($1), 'ONLINE')`, rootDir)
+	mustExec(`INSERT INTO labels (id, name, scope) VALUES ('lbl-wm-all', 'all-ages', 'SERVER'), ('lbl-wm-18', 'adult', 'SERVER')`)
+	mustExec(`INSERT INTO user_label_policies (user_id, label_id, effect) VALUES ($1, 'lbl-wm-18', 'RESTRICT')`, reader.ID)
+	mustExec(`INSERT INTO user_label_policies (user_id, label_id, effect) VALUES ($1, 'lbl-wm-all', 'ALLOW'), ($1, 'lbl-wm-18', 'RESTRICT')`, restricted.ID)
+
+	// Custom role lacking progress:write.
+	mustExec(`INSERT INTO roles (id, name, built_in, requires_allow_labels) VALUES ('role-wm-ro', 'WMReadOnly', false, false)`)
+	mustExec(`INSERT INTO role_permissions (role_id, permission) VALUES ('role-wm-ro', 'library:read')`)
+	noWriteUser := createTestUserWithPassword(ctx, t, userRepo, "wmnowrite", "nowrite-pass-123", "role-wm-ro")
+	mustExec(`INSERT INTO user_label_policies (user_id, label_id, effect) VALUES ($1, 'lbl-wm-18', 'RESTRICT')`, noWriteUser.ID)
+
+	// Series: volume-only 8 volumes + restricted vol (pos 2.5) + asset-restricted-only (pos 3.5) + missing (pos 99).
+	mustExec(`INSERT INTO series (id, library_id, title, title_sort, status, genres, tags, created_at, updated_at) VALUES
+		('ser-wm', 'lib-wm', 'Watermark Manga', 'Watermark Manga', 'ONGOING', ARRAY[]::text[], ARRAY[]::text[], $1, $1),
+		('ser-wm-sec', 'lib-wm', 'Secret WM', 'Secret WM', 'ONGOING', ARRAY[]::text[], ARRAY[]::text[], $1, $1)`, now)
+	mustExec(`INSERT INTO item_labels (label_id, item_type, item_id) VALUES
+		('lbl-wm-all', 'SERIES', 'ser-wm'),
+		('lbl-wm-18', 'SERIES', 'ser-wm-sec')`)
+
+	for i := 1; i <= 8; i++ {
+		vid := fmt.Sprintf("vol-wm-%02d", i)
+		aid := fmt.Sprintf("ast-wm-%02d", i)
+		fname := fmt.Sprintf("v%02d.cbz", i)
+		m := assets[fname]
+		mustExec(`INSERT INTO volumes (id, library_id, kind, number, title, page_count, created_at, updated_at) VALUES ($1, 'lib-wm', 'VOLUME', $2, $3, 3, $4, $4)`, vid, i, fmt.Sprintf("Volume %d", i), now)
+		mustExec(`INSERT INTO series_memberships (series_id, volume_id, is_primary, kind, position, source) VALUES ('ser-wm', $1, true, 'VOLUME', $2, 'RESOLVER')`, vid, i)
+		mustExec(`INSERT INTO media_assets (id, volume_id, library_root_id, rel_path_bytes, rel_path_display, rel_path_match, file_size, file_mtime, format, page_count, created_at, updated_at) VALUES ($1, $2, 'root-wm', convert_to($3, 'UTF8'), $3, lower($3), $4, $5, 'CBZ', 3, $5, $5)`, aid, vid, fname, m.size, now)
+		mustExec(`INSERT INTO asset_digests (asset_id, kind, value, is_current, reason, recorded_at) VALUES ($1, 'XXH3_64_PARTIAL', $2, true, 'SCAN', $3)`, aid, m.digest, now)
+	}
+	// Secondary membership from ser-wm-sec pointing into ser-wm at pos 0.5 must be ignored.
+	mustExec(`INSERT INTO volumes (id, library_id, kind, number, title, page_count, created_at, updated_at) VALUES
+		('vol-wm-vr', 'lib-wm', 'VOLUME', 2.5, 'Vol Restricted', 3, $1, $1),
+		('vol-wm-ar', 'lib-wm', 'VOLUME', 3.5, 'Asset Restricted', 3, $1, $1),
+		('vol-wm-miss', 'lib-wm', 'VOLUME', 99, 'Missing', 0, $1, $1),
+		('vol-wm-sec', 'lib-wm', 'VOLUME', 1, 'Secret Vol', 3, $1, $1)`, now)
+	mustExec(`INSERT INTO series_memberships (series_id, volume_id, is_primary, kind, position, source) VALUES
+		('ser-wm', 'vol-wm-vr', true, 'VOLUME', 2.5, 'RESOLVER'),
+		('ser-wm', 'vol-wm-ar', true, 'VOLUME', 3.5, 'RESOLVER'),
+		('ser-wm', 'vol-wm-miss', true, 'VOLUME', 99, 'RESOLVER'),
+		('ser-wm-sec', 'vol-wm-sec', true, 'VOLUME', 1, 'RESOLVER'),
+		('ser-wm', 'vol-wm-sec', false, 'VOLUME', 0.5, 'MANUAL')`)
+	mustExec(`INSERT INTO media_assets (id, volume_id, library_root_id, rel_path_bytes, rel_path_display, rel_path_match, file_size, file_mtime, format, page_count, created_at, updated_at) VALUES
+		('ast-wm-vr', 'vol-wm-vr', 'root-wm', convert_to('vol-restr.cbz', 'UTF8'), 'vol-restr.cbz', 'vol-restr.cbz', $1, $4, 'CBZ', 3, $4, $4),
+		('ast-wm-ar', 'vol-wm-ar', 'root-wm', convert_to('asset-restr.cbz', 'UTF8'), 'asset-restr.cbz', 'asset-restr.cbz', $2, $4, 'CBZ', 3, $4, $4),
+		('ast-wm-sec', 'vol-wm-sec', 'root-wm', convert_to('sec-series.cbz', 'UTF8'), 'sec-series.cbz', 'sec-series.cbz', $3, $4, 'CBZ', 3, $4, $4)`,
+		assets["vol-restr.cbz"].size, assets["asset-restr.cbz"].size, assets["sec-series.cbz"].size, now)
+	mustExec(`INSERT INTO asset_digests (asset_id, kind, value, is_current, reason, recorded_at) VALUES
+		('ast-wm-vr', 'XXH3_64_PARTIAL', $1, true, 'SCAN', $4),
+		('ast-wm-ar', 'XXH3_64_PARTIAL', $2, true, 'SCAN', $4),
+		('ast-wm-sec', 'XXH3_64_PARTIAL', $3, true, 'SCAN', $4)`,
+		assets["vol-restr.cbz"].digest, assets["asset-restr.cbz"].digest, assets["sec-series.cbz"].digest, now)
+	mustExec(`INSERT INTO item_labels (label_id, item_type, item_id) VALUES
+		('lbl-wm-18', 'VOLUME', 'vol-wm-vr'),
+		('lbl-wm-18', 'ASSET', 'ast-wm-ar')`)
+
+	// Seed pre-existing in-progress locator for reader on vol-wm-02 (page 1) and vol-wm-06 (page 2),
+	// plus another reader's progress on vol-wm-01.
+	mustExec(`INSERT INTO reading_progress (user_id, volume_id, locator, total_progression, source, completed, updated_at) VALUES
+		($1, 'vol-wm-02', $3::jsonb, 0.33, 'KOMGA', false, $2),
+		($1, 'vol-wm-06', $4::jsonb, 0.67, 'KOMGA', false, $2),
+		($5, 'vol-wm-01', $6::jsonb, 0.33, 'KOMGA', false, $2)`,
+		reader.ID, now,
+		fmt.Sprintf(`{"type":"page","page":1,"page_count":3,"asset_id":"ast-wm-02","asset_digest":{"kind":"XXH3_64_PARTIAL","value":"%s"}}`, assets["v02.cbz"].digest),
+		fmt.Sprintf(`{"type":"page","page":2,"page_count":3,"asset_id":"ast-wm-06","asset_digest":{"kind":"XXH3_64_PARTIAL","value":"%s"}}`, assets["v06.cbz"].digest),
+		other.ID,
+		fmt.Sprintf(`{"type":"page","page":1,"page_count":3,"asset_id":"ast-wm-01","asset_digest":{"kind":"XXH3_64_PARTIAL","value":"%s"}}`, assets["v01.cbz"].digest),
+	)
+
+	// 1. Unauthenticated GET & PUT -> 401 Basic.
+	for _, m := range []string{http.MethodGet, http.MethodPut} {
+		req, _ := http.NewRequest(m, ts.URL+"/comics/komga/api/v2/series/ser-wm/read-progress/tachiyomi", strings.NewReader(`{"lastBookNumberSortRead":5}`))
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("unauth %s: %v", m, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized || !strings.HasPrefix(resp.Header.Get("WWW-Authenticate"), "Basic") {
+			t.Fatalf("unauth %s = (%d, %q), want 401 Basic", m, resp.StatusCode, resp.Header.Get("WWW-Authenticate"))
+		}
+	}
+
+	// 2. Basic login mints KOMGA-SESSION cookie; fetch-only reads leave server progress unchanged.
+	loginReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/comics/komga/api/v1/series/ser-wm/books?unpaged=true&media_status=READY&deleted=false", nil)
+	loginReq.Header.Set("Authorization", komgaBasicHeader("wmreader", "wm-pass-123"))
+	loginResp, err := client.Do(loginReq)
+	if err != nil {
+		t.Fatalf("Basic GET books: %v", err)
+	}
+	_ = loginResp.Body.Close()
+	if loginResp.StatusCode != http.StatusOK {
+		t.Fatalf("Basic GET books = %d, want 200", loginResp.StatusCode)
+	}
+	var sessCookie *http.Cookie
+	for _, c := range loginResp.Cookies() {
+		if c.Name == app.KomgaSessionCookieName {
+			sessCookie = c
+		}
+	}
+	if sessCookie == nil {
+		t.Fatal("expected KOMGA-SESSION cookie")
+	}
+
+	// Fetch-only reader reads manifest and page 1 using cookie; no progress write.
+	for _, p := range []string{"/comics/komga/api/v1/books/vol-wm-01/pages", "/comics/komga/api/v1/books/vol-wm-01/pages/1"} {
+		r, _ := http.NewRequest(http.MethodGet, ts.URL+p, nil)
+		r.AddCookie(sessCookie)
+		resp, err := client.Do(r)
+		if err != nil {
+			t.Fatalf("fetch-only %s: %v", p, err)
+		}
+		_, _ = io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("fetch-only %s = %d, want 200", p, resp.StatusCode)
+		}
+	}
+
+	getSummary := func(cookie *http.Cookie, headers map[string]string, seriesID string) (*http.Response, komga.TachiyomiReadProgressV2Dto) {
+		t.Helper()
+		r, _ := http.NewRequest(http.MethodGet, ts.URL+"/comics/komga/api/v2/series/"+seriesID+"/read-progress/tachiyomi", nil)
+		if cookie != nil {
+			r.AddCookie(cookie)
+		}
+		for k, v := range headers {
+			r.Header.Set(k, v)
+		}
+		resp, err := client.Do(r)
+		if err != nil {
+			t.Fatalf("GET tachiyomi %s: %v", seriesID, err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		var dto komga.TachiyomiReadProgressV2Dto
+		if resp.StatusCode == http.StatusOK {
+			if err := json.NewDecoder(resp.Body).Decode(&dto); err != nil {
+				t.Fatalf("decode tachiyomi dto: %v", err)
+			}
+		}
+		return resp, dto
+	}
+
+	resp0, sum0 := getSummary(sessCookie, nil, "ser-wm")
+	if resp0.StatusCode != http.StatusOK {
+		t.Fatalf("GET initial summary = %d", resp0.StatusCode)
+	}
+	if sum0.BooksCount != 8 || sum0.BooksReadCount != 0 || sum0.BooksInProgressCount != 2 || sum0.BooksUnreadCount != 6 || sum0.LastReadContinuousNumberSort != 0 || sum0.MaxNumberSort != 8 {
+		t.Fatalf("unexpected initial summary: %+v", sum0)
+	}
+
+	// 3. Unauthorized writers: invalid Basic + valid cookie -> 401; read-only PAT (X-API-Key & Basic cookie) -> 403; no-write role -> 403.
+	badBasic, _ := http.NewRequest(http.MethodPut, ts.URL+"/comics/komga/api/v2/series/ser-wm/read-progress/tachiyomi", strings.NewReader(`{"lastBookNumberSortRead":5}`))
+	badBasic.Header.Set("Authorization", komgaBasicHeader("wmreader", "wrong"))
+	badBasic.AddCookie(sessCookie)
+	badResp, _ := client.Do(badBasic)
+	_ = badResp.Body.Close()
+	if badResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("invalid Basic with cookie PUT = %d, want 401", badResp.StatusCode)
+	}
+
+	roKeyReq, _ := http.NewRequest(http.MethodPut, ts.URL+"/comics/komga/api/v2/series/ser-wm/read-progress/tachiyomi", strings.NewReader(`{"lastBookNumberSortRead":5}`))
+	roKeyReq.Header.Set("X-API-Key", readOnlyPAT)
+	roKeyResp, _ := client.Do(roKeyReq)
+	_ = roKeyResp.Body.Close()
+	if roKeyResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("read-only PAT X-API-Key PUT = %d, want 403", roKeyResp.StatusCode)
+	}
+
+	roBasicLogin, _ := http.NewRequest(http.MethodGet, ts.URL+"/comics/komga/api/v2/series/ser-wm/read-progress/tachiyomi", nil)
+	roBasicLogin.Header.Set("Authorization", komgaBasicHeader("wmreader", readOnlyPAT))
+	roBasicResp, _ := client.Do(roBasicLogin)
+	_ = roBasicResp.Body.Close()
+	if roBasicResp.StatusCode != http.StatusOK {
+		t.Fatalf("read-only PAT Basic GET = %d, want 200", roBasicResp.StatusCode)
+	}
+	var roCookie *http.Cookie
+	for _, c := range roBasicResp.Cookies() {
+		if c.Name == app.KomgaSessionCookieName {
+			roCookie = c
+		}
+	}
+	if roCookie == nil {
+		t.Fatal("expected read-only PAT KOMGA-SESSION cookie")
+	}
+	roCookiePut, _ := http.NewRequest(http.MethodPut, ts.URL+"/comics/komga/api/v2/series/ser-wm/read-progress/tachiyomi", strings.NewReader(`{"lastBookNumberSortRead":5}`))
+	roCookiePut.AddCookie(roCookie)
+	roCookieResp, _ := client.Do(roCookiePut)
+	_ = roCookieResp.Body.Close()
+	if roCookieResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("read-only PAT session PUT = %d, want 403", roCookieResp.StatusCode)
+	}
+
+	nwReq, _ := http.NewRequest(http.MethodPut, ts.URL+"/comics/komga/api/v2/series/ser-wm/read-progress/tachiyomi", strings.NewReader(`{"lastBookNumberSortRead":5}`))
+	nwReq.Header.Set("Authorization", komgaBasicHeader("wmnowrite", "nowrite-pass-123"))
+	nwResp, _ := client.Do(nwReq)
+	_ = nwResp.Body.Close()
+	if nwResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("no-write role PUT = %d, want 403", nwResp.StatusCode)
+	}
+
+	// Restricted series returns 404 on GET and PUT.
+	secGet, _ := getSummary(sessCookie, nil, "ser-wm-sec")
+	if secGet.StatusCode != http.StatusNotFound {
+		t.Fatalf("GET restricted series = %d, want 404", secGet.StatusCode)
+	}
+	secPut, _ := http.NewRequest(http.MethodPut, ts.URL+"/comics/komga/api/v2/series/ser-wm-sec/read-progress/tachiyomi", strings.NewReader(`{"lastBookNumberSortRead":1}`))
+	secPut.AddCookie(sessCookie)
+	secPutResp, _ := client.Do(secPut)
+	_ = secPutResp.Body.Close()
+	if secPutResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("PUT restricted series = %d, want 404", secPutResp.StatusCode)
+	}
+
+	// Cross-site PUT rejected with 403.
+	csPut, _ := http.NewRequest(http.MethodPut, ts.URL+"/comics/komga/api/v2/series/ser-wm/read-progress/tachiyomi", strings.NewReader(`{"lastBookNumberSortRead":5}`))
+	csPut.AddCookie(sessCookie)
+	csPut.Header.Set("Origin", "https://attacker.example")
+	csPut.Header.Set("Sec-Fetch-Site", "cross-site")
+	csResp, _ := client.Do(csPut)
+	_ = csResp.Body.Close()
+	if csResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("cross-site PUT = %d, want 403", csResp.StatusCode)
+	}
+
+	// 4. Cookie-only watermark 5 completes volumes 1..5 in one tx (matching Mihon), emits 5 events.
+	putReq, _ := http.NewRequest(http.MethodPut, ts.URL+"/comics/komga/api/v2/series/ser-wm/read-progress/tachiyomi", strings.NewReader(`{"lastBookNumberSortRead":5}`))
+	putReq.AddCookie(sessCookie)
+	putReq.Header.Set("Content-Type", "application/json")
+	putResp, err := client.Do(putReq)
+	if err != nil {
+		t.Fatalf("PUT watermark 5: %v", err)
+	}
+	_ = putResp.Body.Close()
+	if putResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("PUT watermark 5 = %d, want 204", putResp.StatusCode)
+	}
+
+	resp5, sum5 := getSummary(sessCookie, nil, "ser-wm")
+	if resp5.StatusCode != http.StatusOK {
+		t.Fatalf("GET summary after watermark 5 = %d", resp5.StatusCode)
+	}
+	if sum5.BooksCount != 8 || sum5.BooksReadCount != 5 || sum5.BooksInProgressCount != 1 || sum5.BooksUnreadCount != 2 || sum5.LastReadContinuousNumberSort != 5 || sum5.MaxNumberSort != 8 {
+		t.Fatalf("unexpected summary after watermark 5: %+v", sum5)
+	}
+
+	// Verify GET /komga/api/v1/series/{id} agrees on counts.
+	serDetailReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/comics/komga/api/v1/series/ser-wm", nil)
+	serDetailReq.AddCookie(sessCookie)
+	serDetailResp, _ := client.Do(serDetailReq)
+	var serDTO komga.SeriesDto
+	_ = json.NewDecoder(serDetailResp.Body).Decode(&serDTO)
+	_ = serDetailResp.Body.Close()
+	if serDTO.BooksCount != 8 || serDTO.BooksReadCount != 5 || serDTO.BooksInProgressCount != 1 || serDTO.BooksUnreadCount != 2 {
+		t.Fatalf("GET /series counts disagree: %+v", serDTO)
+	}
+
+	// Verify DB rows: 1..5 completed, vol-wm-02 preserved page 1, vol-wm-06 untouched (incomplete page 2), other user untouched, restricted/missing untouched.
+	var v2Page int
+	var v2Done bool
+	var v2UpdatedAt time.Time
+	if err := db.QueryRow(ctx, `SELECT completed, (locator->>'page')::int, updated_at FROM reading_progress WHERE user_id = $1 AND volume_id = 'vol-wm-02'`, reader.ID).Scan(&v2Done, &v2Page, &v2UpdatedAt); err != nil {
+		t.Fatalf("query vol-wm-02: %v", err)
+	}
+	if !v2Done || v2Page != 1 {
+		t.Fatalf("vol-wm-02 = (done=%v, page=%d), want (true, 1)", v2Done, v2Page)
+	}
+	var v6Done bool
+	var v6Page int
+	if err := db.QueryRow(ctx, `SELECT completed, (locator->>'page')::int FROM reading_progress WHERE user_id = $1 AND volume_id = 'vol-wm-06'`, reader.ID).Scan(&v6Done, &v6Page); err != nil {
+		t.Fatalf("query vol-wm-06: %v", err)
+	}
+	if v6Done || v6Page != 2 {
+		t.Fatalf("vol-wm-06 mutated: (done=%v, page=%d), want (false, 2)", v6Done, v6Page)
+	}
+	var otherDone bool
+	var otherPage int
+	if err := db.QueryRow(ctx, `SELECT completed, (locator->>'page')::int FROM reading_progress WHERE user_id = $1 AND volume_id = 'vol-wm-01'`, other.ID).Scan(&otherDone, &otherPage); err != nil {
+		t.Fatalf("query other user: %v", err)
+	}
+	if otherDone || otherPage != 1 {
+		t.Fatalf("other reader mutated: (done=%v, page=%d), want (false, 1)", otherDone, otherPage)
+	}
+	var exclCount int
+	if err := db.QueryRow(ctx, `SELECT COUNT(*) FROM reading_progress WHERE volume_id IN ('vol-wm-vr', 'vol-wm-ar', 'vol-wm-miss', 'vol-wm-sec', 'vol-wm-07', 'vol-wm-08')`).Scan(&exclCount); err != nil {
+		t.Fatalf("count excluded rows: %v", err)
+	}
+	if exclCount != 0 {
+		t.Fatalf("excluded/later volumes received progress rows: %d", exclCount)
+	}
+	var evCount int
+	if err := db.QueryRow(ctx, `SELECT COUNT(*) FROM domain_events WHERE kind = 'progress.updated'`).Scan(&evCount); err != nil {
+		t.Fatalf("count progress.updated: %v", err)
+	}
+	if evCount != 5 {
+		t.Fatalf("progress.updated events = %d, want 5", evCount)
+	}
+
+	// 5. Idempotent retry of watermark 5 emits 0 new events and leaves updated_at unchanged.
+	retryReq, _ := http.NewRequest(http.MethodPut, ts.URL+"/comics/komga/api/v2/series/ser-wm/read-progress/tachiyomi", strings.NewReader(`{"lastBookNumberSortRead":5}`))
+	retryReq.AddCookie(sessCookie)
+	retryResp, _ := client.Do(retryReq)
+	_ = retryResp.Body.Close()
+	if retryResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("retry PUT = %d, want 204", retryResp.StatusCode)
+	}
+	var v2UpdatedAfter time.Time
+	_ = db.QueryRow(ctx, `SELECT updated_at FROM reading_progress WHERE user_id = $1 AND volume_id = 'vol-wm-02'`, reader.ID).Scan(&v2UpdatedAfter)
+	if !v2UpdatedAfter.Equal(v2UpdatedAt) {
+		t.Fatalf("retry changed vol-wm-02 updated_at from %v to %v", v2UpdatedAt, v2UpdatedAfter)
+	}
+	var evCountAfter int
+	_ = db.QueryRow(ctx, `SELECT COUNT(*) FROM domain_events WHERE kind = 'progress.updated'`).Scan(&evCountAfter)
+	if evCountAfter != 5 {
+		t.Fatalf("retry emitted duplicate progress.updated events: got %d, want 5", evCountAfter)
+	}
+
+	// 6. progress:write PAT can read and advance watermark (to 6 -> 1 new event); Restricted reader honors ALLOW/RESTRICT.
+	pwReq, _ := http.NewRequest(http.MethodPut, ts.URL+"/comics/komga/api/v2/series/ser-wm/read-progress/tachiyomi", strings.NewReader(`{"lastBookNumberSortRead":6}`))
+	pwReq.Header.Set("X-API-Key", progWritePAT)
+	pwResp, _ := client.Do(pwReq)
+	_ = pwResp.Body.Close()
+	if pwResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("progress:write PAT PUT 6 = %d, want 204", pwResp.StatusCode)
+	}
+	var evCountAfter6 int
+	_ = db.QueryRow(ctx, `SELECT COUNT(*) FROM domain_events WHERE kind = 'progress.updated'`).Scan(&evCountAfter6)
+	if evCountAfter6 != 6 {
+		t.Fatalf("after watermark 6 events = %d, want 6", evCountAfter6)
+	}
+
+	kidResp, kidSum := getSummary(nil, map[string]string{"Authorization": komgaBasicHeader("wmkid", "kid-pass-123")}, "ser-wm")
+	if kidResp.StatusCode != http.StatusOK || kidSum.BooksCount != 8 || kidSum.BooksReadCount != 0 {
+		t.Fatalf("restricted reader ser-wm = (%d, %+v), want (200, 8 unread)", kidResp.StatusCode, kidSum)
+	}
+	kidSec, _ := getSummary(nil, map[string]string{"Authorization": komgaBasicHeader("wmkid", "kid-pass-123")}, "ser-wm-sec")
+	if kidSec.StatusCode != http.StatusNotFound {
+		t.Fatalf("restricted reader ser-wm-sec = %d, want 404", kidSec.StatusCode)
+	}
+}

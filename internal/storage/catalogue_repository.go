@@ -57,6 +57,16 @@ type SeriesBookCounts struct {
 	InProgress int64
 }
 
+// SeriesTrackerBook represents one authorized, available primary-member book of a series
+// paired with the requesting principal's reading progress row (if any).
+type SeriesTrackerBook struct {
+	VolumeID        string
+	Kind            domain.VolumeKind
+	PrimaryPosition *float64
+	Number          *float64
+	Progress        *domain.ReadingProgress
+}
+
 // ReadingProgressReadFilter specifies optional filtering and pagination for reading-progress queries.
 type ReadingProgressReadFilter struct {
 	Completed *bool
@@ -223,6 +233,7 @@ type CatalogueRepository interface {
 	GetReadingProgress(ctx context.Context, scope CatalogueReadScope, volumeID string) (*domain.ReadingProgress, error)
 	ListReadingProgress(ctx context.Context, scope CatalogueReadScope, filter ReadingProgressReadFilter) ([]domain.ReadingProgress, error)
 	CountReadingProgress(ctx context.Context, scope CatalogueReadScope, filter ReadingProgressReadFilter) (int64, error)
+	ListSeriesTrackerBooks(ctx context.Context, scope CatalogueReadScope, seriesID string) ([]SeriesTrackerBook, error)
 
 	BrowseFolder(ctx context.Context, scope CatalogueReadScope, filter FolderBrowseFilter) (*FolderBrowseResult, error)
 }
