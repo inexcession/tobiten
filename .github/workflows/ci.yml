@@ -47,8 +47,12 @@ jobs:
         run: make fmt-check tidy-check vet lint sqlc-diff
 
   test:
-    name: Race Tests & Build
+    name: Race Tests (${{ matrix.suite }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [packages, daemon-0, daemon-1]
     services:
       postgres:
         image: postgres:18-alpine
@@ -84,15 +88,44 @@ jobs:
           SELECT pg_reload_conf();
           EOF
 
-      - name: Run race tests
+      - name: Run package race tests
+        if: matrix.suite == 'packages'
+        shell: bash
         env:
           TOBITEN_TEST_DATABASE_URL: postgres://postgres:tobitenpassword@localhost:5432/postgres?sslmode=disable
-        run: make test
+        run: |
+          daemon_package="$(go list ./cmd/tobitend)"
+          package_list="$(go list ./...)"
+          mapfile -t packages < <(grep -Fxv "$daemon_package" <<< "$package_list")
+          test "${#packages[@]}" -gt 0
+          go test -v -race "${packages[@]}"
+
+      - name: Run daemon race test shard
+        if: matrix.suite != 'packages'
+        shell: bash
+        env:
+          TOBITEN_TEST_DATABASE_URL: postgres://postgres:tobitenpassword@localhost:5432/postgres?sslmode=disable
+          SUITE: ${{ matrix.suite }}
+        run: |
+          shard="${SUITE#daemon-}"
+          test_list="$(go test -race -list '^(Test|Example|Fuzz)' ./cmd/tobitend)"
+          mapfile -t tests < <(grep -E '^(Test|Example|Fuzz)[^[:space:]]*$' <<< "$test_list")
+          # Take alternating entries from the same list so new tests are picked up automatically.
+          selected=()
+          for ((i=shard; i<${#tests[@]}; i+=2)); do
+            selected+=("${tests[i]}")
+          done
+          test "${#selected[@]}" -gt 0
+          printf 'Running %s of %s daemon tests\n' "${#selected[@]}" "${#tests[@]}"
+          pattern="$(IFS='|'; printf '%s' "${selected[*]}")"
+          go test -v -race -run "^($pattern)$" ./cmd/tobitend
 
       - name: Build binary
+        if: matrix.suite == 'packages'
         run: make build
 
       - name: Verify binary prints version and help
+        if: matrix.suite == 'packages'
         run: |
           ./bin/tobitend --version
           ./bin/tobitend --help
