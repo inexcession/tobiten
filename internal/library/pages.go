@@ -1176,11 +1176,11 @@ func computeFileETag(file *storage.AuthorizedAssetFile, size int64, modTime time
 	writePageETagField(h, file.AssetID)
 	writePageETagField(h, string(file.DigestKind))
 	writePageETagField(h, file.Digest)
-	if strings.TrimSpace(file.Digest) == "" {
-		writePageETagField(h, strconv.FormatInt(size, 10))
-		writePageETagField(h, modTime.UTC().Format(time.RFC3339Nano))
-	}
-	return fmt.Sprintf(`"%x"`, h.Sum(nil))
+	writePageETagField(h, strconv.FormatInt(size, 10))
+	writePageETagField(h, modTime.UTC().Format(time.RFC3339Nano))
+	// Emit a weak validator (RFC 9110 §8.8.1) because openVerifiedFile does not verify
+	// a full-file content digest on every download request.
+	return fmt.Sprintf(`W/"%x"`, h.Sum(nil))
 }
 
 func computePageETag(file *storage.AuthorizedAssetFile, pageNumber int, convert string, modTime time.Time) string {

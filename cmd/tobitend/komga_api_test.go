@@ -2452,4 +2452,98 @@ func TestDaemonKomgaBookFile(t *testing.T) {
 		t.Fatalf("downloads mutated state: events %d->%d, asset %q->%q, prog %f->%f, done %v->%v, wm %+v->%+v",
 			evBefore, evAfter, assetBefore, assetAfter, progBefore, progAfter, doneBefore, doneAfter, wmBefore, wmAfter)
 	}
+
+	// 8. Conditional validation with a production-shaped >4KB CBZ:
+	//    weak ETag, If-Range fallback (weak ETag, stripped strong form, HTTP-date),
+	//    and cache invalidation when ZIP comment + mtime change with unchanged partial fingerprint.
+	commentPath := filepath.Join(rootDir, "commented.cbz")
+	var zipBuf bytes.Buffer
+	zw := zip.NewWriter(&zipBuf)
+	if err := zw.SetComment("comment-v1"); err != nil {
+		t.Fatalf("SetComment: %v", err)
+	}
+	ze, err := zw.CreateHeader(&zip.FileHeader{Name: "001.jpg", Method: zip.Store})
+	if err != nil {
+		t.Fatalf("CreateHeader: %v", err)
+	}
+	padded := append(append([]byte{}, imgBlue...), bytes.Repeat([]byte{0x55}, 6*1024)...)
+	if _, err := ze.Write(padded); err != nil {
+		t.Fatalf("Write padded entry: %v", err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("zw.Close: %v", err)
+	}
+	commentV1 := zipBuf.Bytes()
+	if err := os.WriteFile(commentPath, commentV1, 0o600); err != nil {
+		t.Fatalf("WriteFile commented.cbz: %v", err)
+	}
+	t1 := time.Date(2026, 12, 21, 12, 0, 0, 100_000_000, time.UTC)
+	if err := os.Chtimes(commentPath, t1, t1); err != nil {
+		t.Fatalf("Chtimes t1: %v", err)
+	}
+	fpV1, err := scanner.PartialFingerprint(bytes.NewReader(commentV1), int64(len(commentV1)))
+	if err != nil {
+		t.Fatalf("PartialFingerprint commented v1: %v", err)
+	}
+	mustExec(`INSERT INTO volumes (id, library_id, kind, number, title, page_count, created_at, updated_at) VALUES ('vol-dl-comment', 'lib-dl', 'VOLUME', 5, 'Commented', 1, $1, $1)`, now)
+	mustExec(`INSERT INTO series_memberships (volume_id, series_id, is_primary, kind, position, source) VALUES ('vol-dl-comment', 'ser-dl', true, 'SERIES', 5, 'RESOLVER')`)
+	mustExec(`INSERT INTO media_assets (id, volume_id, library_root_id, rel_path_bytes, rel_path_display, rel_path_match, file_size, file_mtime, format, page_count, created_at, updated_at) VALUES ('ast-dl-comment', 'vol-dl-comment', 'root-dl', convert_to('commented.cbz', 'UTF8'), 'commented.cbz', 'commented.cbz', $1, $2, 'CBZ', 1, $2, $2)`, int64(len(commentV1)), now)
+	mustExec(`INSERT INTO asset_digests (asset_id, kind, value, is_current, reason, recorded_at) VALUES ('ast-dl-comment', 'XXH3_64_PARTIAL', $1, true, 'SCAN', $2)`, fpV1, now)
+
+	cResp1, cBody1 := doReq(http.MethodGet, "/comics/komga/api/v1/books/vol-dl-comment/file", nil, sessCookie)
+	if cResp1.StatusCode != http.StatusOK || !bytes.Equal(cBody1, commentV1) {
+		t.Fatalf("commented v1 GET = (%d, len=%d)", cResp1.StatusCode, len(cBody1))
+	}
+	etag1 := cResp1.Header.Get("ETag")
+	lastMod1 := cResp1.Header.Get("Last-Modified")
+	if !strings.HasPrefix(etag1, `W/"`) {
+		t.Fatalf("expected weak ETag for commented.cbz, got %q", etag1)
+	}
+	inmSame, _ := doReq(http.MethodGet, "/comics/komga/api/v1/books/vol-dl-comment/file", map[string]string{
+		"If-None-Match": etag1,
+	}, sessCookie)
+	if inmSame.StatusCode != http.StatusNotModified {
+		t.Fatalf("unchanged If-None-Match = %d, want 304", inmSame.StatusCode)
+	}
+	for _, ifRange := range []string{etag1, strings.TrimPrefix(etag1, "W/"), lastMod1} {
+		irResp, irBody := doReq(http.MethodGet, "/comics/komga/api/v1/books/vol-dl-comment/file", map[string]string{
+			"Range":    "bytes=0-15",
+			"If-Range": ifRange,
+		}, sessCookie)
+		if irResp.StatusCode != http.StatusOK || !bytes.Equal(irBody, commentV1) {
+			t.Fatalf("If-Range %q = (%d, len=%d), want (200, len=%d)", ifRange, irResp.StatusCode, len(irBody), len(commentV1))
+		}
+	}
+
+	commentV2 := bytes.Replace(commentV1, []byte("comment-v1"), []byte("comment-v2"), 1)
+	fpV2, err := scanner.PartialFingerprint(bytes.NewReader(commentV2), int64(len(commentV2)))
+	if err != nil || fpV2 != fpV1 {
+		t.Fatalf("expected identical partial fingerprint across comment edit: fp1=%s fp2=%s err=%v", fpV1, fpV2, err)
+	}
+	if err := os.WriteFile(commentPath, commentV2, 0o600); err != nil {
+		t.Fatalf("WriteFile commented v2: %v", err)
+	}
+	t2 := t1.Add(150 * time.Millisecond)
+	if err := os.Chtimes(commentPath, t2, t2); err != nil {
+		t.Fatalf("Chtimes t2: %v", err)
+	}
+
+	inmEdited, inmEditedBody := doReq(http.MethodGet, "/comics/komga/api/v1/books/vol-dl-comment/file", map[string]string{
+		"If-None-Match": etag1,
+	}, sessCookie)
+	if inmEdited.StatusCode != http.StatusOK || !bytes.Equal(inmEditedBody, commentV2) {
+		t.Fatalf("changed-file If-None-Match = (%d, len=%d), want (200, v2)", inmEdited.StatusCode, len(inmEditedBody))
+	}
+	if etag2 := inmEdited.Header.Get("ETag"); etag2 == etag1 || !strings.HasPrefix(etag2, `W/"`) {
+		t.Fatalf("expected new weak ETag after edit, got %q (old=%q)", etag2, etag1)
+	}
+	for _, ifRange := range []string{etag1, lastMod1} {
+		irResp, irBody := doReq(http.MethodGet, "/comics/komga/api/v1/books/vol-dl-comment/file", map[string]string{
+			"Range":    "bytes=0-15",
+			"If-Range": ifRange,
+		}, sessCookie)
+		if irResp.StatusCode != http.StatusOK || !bytes.Equal(irBody, commentV2) {
+			t.Fatalf("changed-file If-Range %q = (%d, len=%d), want (200, v2)", ifRange, irResp.StatusCode, len(irBody))
+		}
+	}
 }

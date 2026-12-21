@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/inexcession/tobiten/internal/api"
 	"github.com/inexcession/tobiten/internal/api/komga"
+	"github.com/inexcession/tobiten/internal/api/middleware"
 	"github.com/inexcession/tobiten/internal/app"
 	"github.com/inexcession/tobiten/internal/config"
 	"github.com/inexcession/tobiten/internal/domain"
@@ -1147,6 +1149,329 @@ func (s *streamErrPageService) OpenVolumePage(context.Context, *domain.Principal
 
 func (s *streamErrPageService) OpenVolumeFile(context.Context, *domain.Principal, string) (*app.FileStream, error) {
 	return nil, app.ErrNotFound
+}
+
+type failingFileReadSeekCloser struct {
+	data    []byte
+	pos     int64
+	failErr error
+	failAt  int64
+	eofAt   int64 // when >= 0, return io.EOF after emitting up to eofAt bytes of this call
+}
+
+func (f *failingFileReadSeekCloser) Read(p []byte) (int, error) {
+	if f.eofAt >= 0 {
+		if f.pos >= f.eofAt {
+			return 0, io.EOF
+		}
+		avail := min(int64(len(p)), f.eofAt-f.pos)
+		n := copy(p[:avail], f.data[f.pos:])
+		f.pos += int64(n)
+		if f.pos >= f.eofAt {
+			return n, io.EOF
+		}
+		return n, nil
+	}
+	if f.failAt >= 0 && f.pos >= f.failAt {
+		return 0, f.failErr
+	}
+	limit := int64(len(p))
+	if f.failAt >= 0 && f.pos+limit > f.failAt {
+		limit = f.failAt - f.pos
+	}
+	n := copy(p[:limit], f.data[f.pos:])
+	f.pos += int64(n)
+	if f.failAt >= 0 && f.pos >= f.failAt {
+		return n, f.failErr
+	}
+	if f.pos >= int64(len(f.data)) {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+func (f *failingFileReadSeekCloser) Seek(offset int64, whence int) (int64, error) {
+	var next int64
+	switch whence {
+	case io.SeekStart:
+		next = offset
+	case io.SeekCurrent:
+		next = f.pos + offset
+	case io.SeekEnd:
+		next = int64(len(f.data)) + offset
+	default:
+		return 0, errors.New("invalid whence")
+	}
+	if next < 0 {
+		return 0, errors.New("negative position")
+	}
+	f.pos = next
+	return next, nil
+}
+
+func (f *failingFileReadSeekCloser) Close() error { return nil }
+
+type customFilePageService struct {
+	openFile func() (*app.FileStream, error)
+}
+
+func (s *customFilePageService) ListVolumePages(context.Context, *domain.Principal, string) ([]app.PageEntry, error) {
+	return nil, app.ErrNotFound
+}
+
+func (s *customFilePageService) OpenVolumePage(context.Context, *domain.Principal, string, int, app.PageReadOptions) (*app.PageStream, error) {
+	return nil, app.ErrNotFound
+}
+
+func (s *customFilePageService) OpenVolumeFile(context.Context, *domain.Principal, string) (*app.FileStream, error) {
+	return s.openFile()
+}
+
+func TestKomgaFileStream_ErrorAbortShortReadAndCancelDistinction(t *testing.T) {
+	p := domain.NewPrincipal(
+		domain.User{ID: "u-reader", Username: "reader"},
+		[]domain.Role{domain.BuiltInRoles()[1]},
+		domain.CredentialKindPassword,
+		"cred-1",
+		nil,
+	)
+	payload := []byte("PK\x03\x040123456789abcdef-full-cbz-data")
+
+	runFailureCase := func(t *testing.T, rangeHeader string, makeReader func() io.ReadSeekCloser, wantLog string) {
+		t.Helper()
+		var logBuf syncLogBuf
+		logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+		origLogger := slog.Default()
+		slog.SetDefault(logger)
+		defer slog.SetDefault(origLogger)
+
+		mod := komga.NewModule(&app.Services{
+			Library: &fakeLibraryService{},
+			Pages: &customFilePageService{openFile: func() (*app.FileStream, error) {
+				return &app.FileStream{
+					AssetID:   "ast-fail",
+					FileName:  "fail.cbz",
+					MediaType: "application/zip",
+					SizeBytes: int64(len(payload)),
+					ModTime:   time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC),
+					ETag:      `W/"fail-file"`,
+					Content:   makeReader(),
+				}, nil
+			}},
+		}, komga.Options{})
+		base := mod.RouteMounts()[0].Handler
+		logged := middleware.RequestLogger(logger)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			base.ServeHTTP(w, r.WithContext(domain.ContextWithPrincipal(r.Context(), p)))
+		}))
+
+		handlerDone := make(chan struct{})
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			defer close(handlerDone)
+			logged.ServeHTTP(w, r)
+		}))
+		defer ts.Close()
+
+		req, _ := http.NewRequest(http.MethodGet, ts.URL+"/komga/api/v1/books/vol-1/file", nil)
+		if rangeHeader != "" {
+			req.Header.Set("Range", rangeHeader)
+		}
+		resp, err := ts.Client().Do(req)
+		if err == nil {
+			_, readErr := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if readErr == nil {
+				t.Fatalf("expected truncated/aborted read error on client (range=%q), got nil", rangeHeader)
+			}
+		}
+		<-handlerDone
+		logs := logBuf.String()
+		if !strings.Contains(logs, wantLog) {
+			t.Errorf("expected log %q, got: %s", wantLog, logs)
+		}
+		if !strings.Contains(logs, "http request aborted") {
+			t.Errorf("expected RequestLogger 'http request aborted', got: %s", logs)
+		}
+	}
+
+	t.Run("full-file immediate read error", func(t *testing.T) {
+		runFailureCase(t, "", func() io.ReadSeekCloser {
+			return &failingFileReadSeekCloser{data: payload, failAt: 0, failErr: io.ErrUnexpectedEOF, eofAt: -1}
+		}, "file stream read failed")
+	})
+
+	t.Run("full-file mid-stream read error", func(t *testing.T) {
+		runFailureCase(t, "", func() io.ReadSeekCloser {
+			return &failingFileReadSeekCloser{data: payload, failAt: 8, failErr: io.ErrClosedPipe, eofAt: -1}
+		}, "file stream read failed")
+	})
+
+	t.Run("single-range immediate read error", func(t *testing.T) {
+		runFailureCase(t, "bytes=4-19", func() io.ReadSeekCloser {
+			return &failingFileReadSeekCloser{data: payload, failAt: 4, failErr: io.ErrUnexpectedEOF, eofAt: -1}
+		}, "file stream read failed")
+	})
+
+	t.Run("single-range mid-stream read error", func(t *testing.T) {
+		runFailureCase(t, "bytes=4-19", func() io.ReadSeekCloser {
+			return &failingFileReadSeekCloser{data: payload, failAt: 10, failErr: io.ErrUnexpectedEOF, eofAt: -1}
+		}, "file stream read failed")
+	})
+
+	t.Run("single-range unexpected early EOF", func(t *testing.T) {
+		runFailureCase(t, "bytes=4-19", func() io.ReadSeekCloser {
+			return &failingFileReadSeekCloser{data: payload, failAt: -1, eofAt: 12}
+		}, "file stream unexpected eof")
+	})
+
+	t.Run("client cancellation is logged at debug without abort", func(t *testing.T) {
+		var logBuf syncLogBuf
+		origLogger := slog.Default()
+		slog.SetDefault(slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+		defer slog.SetDefault(origLogger)
+
+		reqCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		mod := komga.NewModule(&app.Services{
+			Library: &fakeLibraryService{},
+			Pages: &customFilePageService{openFile: func() (*app.FileStream, error) {
+				return &app.FileStream{
+					AssetID:   "ast-cancel",
+					FileName:  "cancel.cbz",
+					MediaType: "application/zip",
+					SizeBytes: int64(len(payload)),
+					ModTime:   time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC),
+					ETag:      `W/"cancel-file"`,
+					Content:   &failingFileReadSeekCloser{data: payload, failAt: 4, failErr: context.Canceled, eofAt: -1},
+				}, nil
+			}},
+		}, komga.Options{})
+		req := httptest.NewRequest(http.MethodGet, "/komga/api/v1/books/vol-1/file", nil).WithContext(domain.ContextWithPrincipal(reqCtx, p))
+		rec := httptest.NewRecorder()
+		panicked := false
+		func() {
+			defer func() {
+				if recover() != nil {
+					panicked = true
+				}
+			}()
+			mod.RouteMounts()[0].Handler.ServeHTTP(rec, req)
+		}()
+		if panicked {
+			t.Fatal("expected client cancellation not to panic http.ErrAbortHandler")
+		}
+		logs := logBuf.String()
+		if strings.Contains(logs, "file stream read failed") || strings.Contains(logs, "http request aborted") {
+			t.Errorf("expected cancellation not to log source failure or abort: %s", logs)
+		}
+		if !strings.Contains(logs, "file stream canceled by client") {
+			t.Errorf("expected DEBUG log 'file stream canceled by client', got: %s", logs)
+		}
+	})
+}
+
+func TestKomgaBookFile_ConditionalValidatorsAndIfRange(t *testing.T) {
+	payload := []byte("PK\x03\x040123456789abcdef-conditional-bytes")
+	modTime := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	httpDate := modTime.Format(http.TimeFormat)
+
+	makeHandler := func(etag string) http.Handler {
+		mod := komga.NewModule(&app.Services{
+			Library: &fakeLibraryService{},
+			Pages: &customFilePageService{openFile: func() (*app.FileStream, error) {
+				return &app.FileStream{
+					AssetID:   "ast-cond",
+					FileName:  "cond.cbz",
+					MediaType: "application/zip",
+					SizeBytes: int64(len(payload)),
+					ModTime:   modTime,
+					ETag:      etag,
+					Content:   fakeReadSeekCloser{bytes.NewReader(payload)},
+				}, nil
+			}},
+		}, komga.Options{
+			Authenticators: []module.Authenticator{&staticBasicAuth{principal: readerPrincipal()}},
+		})
+		reg := module.NewRegistry()
+		if err := reg.Register(mod); err != nil {
+			t.Fatalf("register komga: %v", err)
+		}
+		srv, err := api.NewServer(api.ServerOptions{
+			Config:   &config.Config{Host: "127.0.0.1", Port: 0, BaseURL: "http://localhost:8080"},
+			Registry: reg,
+		})
+		if err != nil {
+			t.Fatalf("NewServer: %v", err)
+		}
+		return srv.Handler()
+	}
+
+	weakHandler := makeHandler(`W/"weak-v1"`)
+	for _, tc := range []struct {
+		name     string
+		ifRange  string
+		wantCode int
+		wantLen  int
+	}{
+		{"ordinary range without If-Range", "", http.StatusPartialContent, 8},
+		{"weak ETag If-Range falls back to 200", `W/"weak-v1"`, http.StatusOK, len(payload)},
+		{"strong form against weak server ETag falls back to 200", `"weak-v1"`, http.StatusOK, len(payload)},
+		{"matching HTTP-date If-Range falls back to 200", httpDate, http.StatusOK, len(payload)},
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/komga/api/v1/books/vol-1/file", nil)
+		req.Header.Set("Authorization", basicHeader())
+		req.Header.Set("Range", "bytes=0-7")
+		if tc.ifRange != "" {
+			req.Header.Set("If-Range", tc.ifRange)
+		}
+		rec := httptest.NewRecorder()
+		weakHandler.ServeHTTP(rec, req)
+		if rec.Code != tc.wantCode || rec.Body.Len() != tc.wantLen {
+			t.Errorf("%s: got (%d, len=%d), want (%d, len=%d)", tc.name, rec.Code, rec.Body.Len(), tc.wantCode, tc.wantLen)
+		}
+	}
+
+	// Strong ETag If-Range honors Range only on exact strong match; HTTP-date still falls back to 200.
+	strongHandler := makeHandler(`"strong-v1"`)
+	for _, tc := range []struct {
+		name     string
+		ifRange  string
+		wantCode int
+		wantLen  int
+	}{
+		{"exact strong ETag match honors Range", `"strong-v1"`, http.StatusPartialContent, 8},
+		{"weak client form against strong ETag falls back to 200", `W/"strong-v1"`, http.StatusOK, len(payload)},
+		{"mismatched strong ETag falls back to 200", `"strong-v0"`, http.StatusOK, len(payload)},
+		{"HTTP-date If-Range falls back to 200 even with strong ETag", httpDate, http.StatusOK, len(payload)},
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/komga/api/v1/books/vol-1/file", nil)
+		req.Header.Set("Authorization", basicHeader())
+		req.Header.Set("Range", "bytes=0-7")
+		req.Header.Set("If-Range", tc.ifRange)
+		rec := httptest.NewRecorder()
+		strongHandler.ServeHTTP(rec, req)
+		if rec.Code != tc.wantCode || rec.Body.Len() != tc.wantLen {
+			t.Errorf("%s: got (%d, len=%d), want (%d, len=%d)", tc.name, rec.Code, rec.Body.Len(), tc.wantCode, tc.wantLen)
+		}
+	}
+
+	// Weak If-None-Match returns 304 on match, 200 on mismatch.
+	inmMatch := httptest.NewRequest(http.MethodGet, "/komga/api/v1/books/vol-1/file", nil)
+	inmMatch.Header.Set("Authorization", basicHeader())
+	inmMatch.Header.Add("If-None-Match", `W/"other"`)
+	inmMatch.Header.Add("If-None-Match", `W/"weak-v1"`)
+	inmMatchW := httptest.NewRecorder()
+	weakHandler.ServeHTTP(inmMatchW, inmMatch)
+	if inmMatchW.Code != http.StatusNotModified {
+		t.Errorf("multi-header weak If-None-Match = %d, want 304", inmMatchW.Code)
+	}
+	inmMiss := httptest.NewRequest(http.MethodGet, "/komga/api/v1/books/vol-1/file", nil)
+	inmMiss.Header.Set("Authorization", basicHeader())
+	inmMiss.Header.Set("If-None-Match", `W/"weak-v0"`)
+	inmMissW := httptest.NewRecorder()
+	weakHandler.ServeHTTP(inmMissW, inmMiss)
+	if inmMissW.Code != http.StatusOK || !bytes.Equal(inmMissW.Body.Bytes(), payload) {
+		t.Errorf("mismatched If-None-Match = (%d, len=%d), want (200, len=%d)", inmMissW.Code, inmMissW.Body.Len(), len(payload))
+	}
 }
 
 type syncLogBuf struct {

@@ -501,7 +501,7 @@ func TestPageService_OpenVolumeFile(t *testing.T) {
 		t.Fatalf("directory open = %v, want ErrNotFound", err)
 	}
 
-	// 5. Digest-less file returns a valid ETag derived from size and modTime.
+	// 5. Digest-less file returns a distinct weak ETag derived from size and modTime.
 	noDigest := *file
 	noDigest.Digest = ""
 	noDigestSvc, _ := NewPageService(stubPageReadTx{file: &noDigest}, PageServiceOptions{})
@@ -512,5 +512,93 @@ func TestPageService_OpenVolumeFile(t *testing.T) {
 	_ = ndStream.Content.Close()
 	if ndStream.ETag == "" || ndStream.ETag == stream.ETag {
 		t.Fatalf("expected distinct non-empty ETag for digest-less file, got %q (with digest: %q)", ndStream.ETag, stream.ETag)
+	}
+	if len(stream.ETag) < 4 || stream.ETag[:3] != `W/"` || stream.ETag[len(stream.ETag)-1] != '"' {
+		t.Fatalf("expected weak ETag for partial-digest file, got %q", stream.ETag)
+	}
+	if len(ndStream.ETag) < 4 || ndStream.ETag[:3] != `W/"` || ndStream.ETag[len(ndStream.ETag)-1] != '"' {
+		t.Fatalf("expected weak ETag for digest-less file, got %q", ndStream.ETag)
+	}
+
+	// 6. Editing a ZIP comment (>4KB archive) with unchanged partial fingerprint and
+	//    advancing mtime (even within the same HTTP-date second) MUST change the ETag.
+	root := t.TempDir()
+	cbzPath := filepath.Join(root, "commented.cbz")
+	var zipBuf bytes.Buffer
+	zw := zip.NewWriter(&zipBuf)
+	if err := zw.SetComment("comment-v1"); err != nil {
+		t.Fatalf("SetComment: %v", err)
+	}
+	w, err := zw.CreateHeader(&zip.FileHeader{Name: "001.jpg", Method: zip.Store})
+	if err != nil {
+		t.Fatalf("CreateHeader: %v", err)
+	}
+	padded := append(append([]byte{}, jpg...), bytes.Repeat([]byte{0x42}, 6*1024)...)
+	if _, err := w.Write(padded); err != nil {
+		t.Fatalf("Write padded entry: %v", err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("zw.Close: %v", err)
+	}
+	origBytes := zipBuf.Bytes()
+	if !bytes.Contains(origBytes, []byte("comment-v1")) {
+		t.Fatal("expected comment-v1 in zip bytes")
+	}
+	if err := os.WriteFile(cbzPath, origBytes, 0o600); err != nil {
+		t.Fatalf("WriteFile commented.cbz: %v", err)
+	}
+	t1 := time.Date(2026, 12, 21, 12, 0, 0, 100_000_000, time.UTC)
+	if err := os.Chtimes(cbzPath, t1, t1); err != nil {
+		t.Fatalf("Chtimes t1: %v", err)
+	}
+	fp1, err := scanner.PartialFingerprint(bytes.NewReader(origBytes), int64(len(origBytes)))
+	if err != nil {
+		t.Fatalf("PartialFingerprint v1: %v", err)
+	}
+	commentFile := &storage.AuthorizedAssetFile{
+		AssetID:        "ast-comment",
+		VolumeID:       "vol-comment",
+		RootPathBytes:  []byte(root),
+		RootState:      string(domain.LibraryRootStateOnline),
+		RelPathBytes:   []byte("commented.cbz"),
+		RelPathDisplay: "commented.cbz",
+		FileSize:       int64(len(origBytes)),
+		Format:         domain.MediaFormatCBZ,
+		DigestKind:     domain.DigestKindXXH364Partial,
+		Digest:         fp1,
+		PageCount:      1,
+	}
+	commentSvc, err := NewPageService(stubPageReadTx{file: commentFile}, PageServiceOptions{})
+	if err != nil {
+		t.Fatalf("NewPageService comment: %v", err)
+	}
+	cs1, err := commentSvc.OpenVolumeFile(context.Background(), testPagePrincipal(), "vol-comment")
+	if err != nil {
+		t.Fatalf("OpenVolumeFile comment v1: %v", err)
+	}
+	_ = cs1.Content.Close()
+
+	editedBytes := bytes.Replace(origBytes, []byte("comment-v1"), []byte("comment-v2"), 1)
+	fp2, err := scanner.PartialFingerprint(bytes.NewReader(editedBytes), int64(len(editedBytes)))
+	if err != nil {
+		t.Fatalf("PartialFingerprint v2: %v", err)
+	}
+	if fp1 != fp2 {
+		t.Fatalf("test setup expected unchanged partial fingerprint across ZIP comment edit: %s != %s", fp1, fp2)
+	}
+	if err := os.WriteFile(cbzPath, editedBytes, 0o600); err != nil {
+		t.Fatalf("WriteFile edited commented.cbz: %v", err)
+	}
+	t2 := t1.Add(150 * time.Millisecond)
+	if err := os.Chtimes(cbzPath, t2, t2); err != nil {
+		t.Fatalf("Chtimes t2: %v", err)
+	}
+	cs2, err := commentSvc.OpenVolumeFile(context.Background(), testPagePrincipal(), "vol-comment")
+	if err != nil {
+		t.Fatalf("OpenVolumeFile comment v2: %v", err)
+	}
+	_ = cs2.Content.Close()
+	if cs2.ETag == cs1.ETag {
+		t.Fatalf("expected weak ETag to change on observed comment edit + mtime advance, stayed %q", cs1.ETag)
 	}
 }
