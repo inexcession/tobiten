@@ -14,6 +14,8 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -89,6 +91,86 @@ func (f *fakeLibraryService) ListSeries(_ context.Context, _ *domain.Principal, 
 			continue
 		}
 		filtered = append(filtered, s)
+	}
+	if filter.IncludeStandalones {
+		for _, v := range f.volumes {
+			if (v.SeriesID != nil && *v.SeriesID != "") || len(v.SeriesMemberships) > 0 || v.IsMissing {
+				continue
+			}
+			if len(filter.IDs) > 0 && !contains(filter.IDs, v.ID) {
+				continue
+			}
+			if len(filter.LibraryIDs) > 0 && !contains(filter.LibraryIDs, v.LibraryID) {
+				continue
+			}
+			title := strings.TrimSpace(v.Title)
+			if title == "" {
+				name := strings.TrimSuffix(strings.TrimSuffix(v.SelectedAssetName, ".cbz"), ".CBZ")
+				if name != "" {
+					title = name
+				} else {
+					title = "Book 1"
+				}
+			}
+			if filter.Search != "" && !strings.Contains(strings.ToLower(title), strings.ToLower(filter.Search)) {
+				continue
+			}
+			var read, inProg bool
+			if v.ReadProgress != nil {
+				read = v.ReadProgress.Completed
+				inProg = !v.ReadProgress.Completed
+			}
+			filtered = append(filtered, app.Series{
+				ID:                v.ID,
+				LibraryID:         v.LibraryID,
+				Title:             title,
+				TitleSort:         strings.ToLower(strings.Join(strings.Fields(title), " ")),
+				Status:            "ENDED",
+				Genres:            []string{},
+				Tags:              []string{},
+				CreatedAt:         v.CreatedAt,
+				UpdatedAt:         v.UpdatedAt,
+				Oneshot:           true,
+				OneshotRead:       read,
+				OneshotInProgress: inProg,
+			})
+		}
+		sort.SliceStable(filtered, func(i, j int) bool {
+			a, b := filtered[i], filtered[j]
+			for _, sf := range filter.Sort {
+				switch sf.Field {
+				case "title_sort", "title":
+					la, lb := strings.ToLower(a.TitleSort), strings.ToLower(b.TitleSort)
+					if la != lb {
+						if sf.Desc {
+							return la > lb
+						}
+						return la < lb
+					}
+				case "created_at":
+					if !a.CreatedAt.Equal(b.CreatedAt) {
+						if sf.Desc {
+							return a.CreatedAt.After(b.CreatedAt)
+						}
+						return a.CreatedAt.Before(b.CreatedAt)
+					}
+				case "updated_at":
+					if !a.UpdatedAt.Equal(b.UpdatedAt) {
+						if sf.Desc {
+							return a.UpdatedAt.After(b.UpdatedAt)
+						}
+						return a.UpdatedAt.Before(b.UpdatedAt)
+					}
+				}
+			}
+			if len(filter.Sort) == 0 {
+				la, lb := strings.ToLower(a.TitleSort), strings.ToLower(b.TitleSort)
+				if la != lb {
+					return la < lb
+				}
+			}
+			return a.ID < b.ID
+		})
 	}
 	total := int64(len(filtered))
 	start := min(filter.Offset, len(filtered))
@@ -181,15 +263,19 @@ func (f *fakeLibraryService) ScanLibrary(_ context.Context, _ *domain.Principal,
 }
 
 type fakeCurationService struct {
-	lastKind domain.ItemType
-	lastID   string
-	data     []byte
-	err      error
+	lastKind       domain.ItemType
+	lastID         string
+	data           []byte
+	err            error
+	seriesNotFound bool
 }
 
 func (f *fakeCurationService) GetCover(_ context.Context, _ *domain.Principal, kind domain.ItemType, targetID string) (*app.CoverRendition, error) {
 	f.lastKind = kind
 	f.lastID = targetID
+	if f.seriesNotFound && kind == domain.ItemTypeSeries {
+		return nil, app.ErrNotFound
+	}
 	if f.err != nil {
 		return nil, f.err
 	}
@@ -661,7 +747,7 @@ func TestKomgaSeriesAndBooksList_ContractAndRequiredFields(t *testing.T) {
 	if err := json.Unmarshal(recZero.Body.Bytes(), &zeroPage); err != nil {
 		t.Fatalf("unmarshal zero page: %v", err)
 	}
-	if zeroPage.TotalElements != 2 || len(zeroPage.Content) != 0 || zeroPage.Size != 0 || !zeroPage.Last {
+	if zeroPage.TotalElements != 3 || len(zeroPage.Content) != 0 || zeroPage.Size != 0 || !zeroPage.Last {
 		t.Errorf("unexpected size=0 response: %+v", zeroPage)
 	}
 
@@ -3331,5 +3417,189 @@ func TestKomgaUnpagedStreamFlushErrorCancellationAndNoFlusher(t *testing.T) {
 	if len(pg.Content) != itemCount || pg.TotalElements != itemCount || !pg.Last || !pg.Pageable.Unpaged {
 		t.Fatalf("non-flushing response mismatch: len=%d total=%d last=%v unpaged=%v",
 			len(pg.Content), pg.TotalElements, pg.Last, pg.Pageable.Unpaged)
+	}
+}
+
+func TestKomgaStandaloneSeriesDiscoveryAndDetail(t *testing.T) {
+	lib, _, ks := seedFixture()
+	// Add a secondary-only volume, a missing standalone, and a filename-only standalone.
+	now := time.Date(2026, 12, 22, 0, 0, 0, 0, time.UTC)
+	lib.volumes = append(lib.volumes,
+		app.Volume{
+			ID:        "vol-sec-only",
+			LibraryID: "lib-1",
+			SeriesMemberships: []app.SeriesMembership{
+				{SeriesID: "ser-2", IsPrimary: false, Kind: "SERIES"},
+			},
+			Title:      "Secondary Only",
+			PageCount:  12,
+			AssetCount: 1,
+			CreatedAt:  now,
+			UpdatedAt:  now,
+		},
+		app.Volume{
+			ID:        "vol-missing-st",
+			LibraryID: "lib-1",
+			Title:     "Missing Standalone",
+			IsMissing: true,
+			CreatedAt: now,
+			UpdatedAt: now,
+		},
+		app.Volume{
+			ID:                    "vol-file-st",
+			LibraryID:             "lib-1",
+			Title:                 "",
+			SelectedAssetName:     "Alpha File.cbz",
+			SelectedAssetFormat:   "CBZ",
+			SelectedAssetFileSize: 1234,
+			PageCount:             22,
+			AssetCount:            1,
+			CreatedAt:             now,
+			UpdatedAt:             now,
+		},
+	)
+	for i := range lib.volumes {
+		if lib.volumes[i].ID == "vol-standalone" {
+			lib.volumes[i].ReadProgress = &app.ReadingProgress{
+				VolumeID:  "vol-standalone",
+				Completed: true,
+				Locator:   app.Locator{Type: "page", Page: 41, PageCount: 42},
+				UpdatedAt: now,
+			}
+		}
+	}
+
+	cur := &fakeCurationService{data: []byte{0xFF, 0xD8, 0xFF, 0xE0}, seriesNotFound: true}
+	srv := newTestServer(t, "http://localhost:8080/comics", lib, cur, ks)
+	h := srv.Handler()
+
+	doReq := func(method, target, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		var rdr io.Reader
+		if body != "" {
+			rdr = strings.NewReader(body)
+		}
+		req := httptest.NewRequest(method, target, rdr)
+		req.Header.Set("Authorization", basicHeader())
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. POST /series/list orders regular series and standalones together and never sends oneshot IDs to CountSeriesVolumes.
+	rec := doReq(http.MethodPost, "/comics/komga/api/v1/series/list?page=0&size=2&sort=metadata.titleSort,asc", `{"condition":{"allOf":[{"deleted":{"operator":"isFalse"}}]}}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST series/list p0 = %d (%s)", rec.Code, rec.Body.String())
+	}
+	var p0 komga.SpringPage[komga.SeriesDto]
+	if err := json.Unmarshal(rec.Body.Bytes(), &p0); err != nil {
+		t.Fatalf("unmarshal p0: %v", err)
+	}
+	if p0.TotalElements != 4 || p0.TotalPages != 2 || !p0.First || p0.Last {
+		t.Fatalf("unexpected p0 meta: %+v", p0)
+	}
+	if !lib.lastSeriesFilter.IncludeStandalones {
+		t.Fatal("expected IncludeStandalones=true on Komga series list")
+	}
+	if slices.Contains(lib.lastSeriesIDsCall, "vol-file-st") || slices.Contains(lib.lastSeriesIDsCall, "vol-standalone") {
+		t.Fatalf("CountSeriesVolumes must not receive oneshot IDs, got %v", lib.lastSeriesIDsCall)
+	}
+
+	rec1 := doReq(http.MethodGet, "/comics/komga/api/v1/series?page=1&size=2&sort=metadata.titleSort,asc", "")
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("GET series p1 = %d (%s)", rec1.Code, rec1.Body.String())
+	}
+	var p1 komga.SpringPage[komga.SeriesDto]
+	if err := json.Unmarshal(rec1.Body.Bytes(), &p1); err != nil {
+		t.Fatalf("unmarshal p1: %v", err)
+	}
+	gotIDs := []string{p0.Content[0].ID, p0.Content[1].ID, p1.Content[0].ID, p1.Content[1].ID}
+	wantIDs := []string{"vol-file-st", "ser-2", "ser-1", "vol-standalone"}
+	if !slices.Equal(gotIDs, wantIDs) {
+		t.Fatalf("mixed series/oneshot order = %v, want %v", gotIDs, wantIDs)
+	}
+	if !p0.Content[0].Oneshot || p0.Content[0].Name != "Alpha File" || p0.Content[0].BooksCount != 1 || p0.Content[0].BooksUnreadCount != 1 {
+		t.Fatalf("unexpected filename oneshot DTO: %+v", p0.Content[0])
+	}
+	if !p1.Content[1].Oneshot || p1.Content[1].BooksCount != 1 || p1.Content[1].BooksReadCount != 1 || p1.Content[1].BooksUnreadCount != 0 {
+		t.Fatalf("unexpected read oneshot DTO: %+v", p1.Content[1])
+	}
+
+	// 2. GET /series/{id} works for standalone (with filename fallback) and rejects non-standalone / missing / secondary-only.
+	detRec := doReq(http.MethodGet, "/comics/komga/api/v1/series/vol-file-st", "")
+	if detRec.Code != http.StatusOK {
+		t.Fatalf("GET standalone series detail = %d (%s)", detRec.Code, detRec.Body.String())
+	}
+	var det komga.SeriesDto
+	if err := json.Unmarshal(detRec.Body.Bytes(), &det); err != nil {
+		t.Fatalf("unmarshal detail: %v", err)
+	}
+	if det.ID != "vol-file-st" || !det.Oneshot || det.Name != "Alpha File" || det.BooksCount != 1 || det.Metadata.TotalBookCount != nil {
+		t.Fatalf("unexpected standalone detail DTO: %+v", det)
+	}
+	for _, badID := range []string{"vol-1", "vol-sec-only", "vol-missing-st"} {
+		if r := doReq(http.MethodGet, "/comics/komga/api/v1/series/"+badID, ""); r.Code != http.StatusNotFound {
+			t.Fatalf("GET /series/%s = %d, want 404", badID, r.Code)
+		}
+		if r := doReq(http.MethodGet, "/comics/komga/api/v1/series/"+badID+"/books", ""); r.Code != http.StatusNotFound {
+			t.Fatalf("GET /series/%s/books = %d, want 404", badID, r.Code)
+		}
+		if r := doReq(http.MethodGet, "/comics/komga/api/v1/series/"+badID+"/thumbnail", ""); r.Code != http.StatusNotFound {
+			t.Fatalf("GET /series/%s/thumbnail = %d, want 404", badID, r.Code)
+		}
+	}
+
+	// 3. GET /series/{id}/books returns a usable one-book chapter list, preserving filters and paging bounds.
+	bkRec := doReq(http.MethodGet, "/comics/komga/api/v1/series/vol-file-st/books?unpaged=true&media_status=READY&deleted=false", "")
+	if bkRec.Code != http.StatusOK {
+		t.Fatalf("GET standalone books = %d (%s)", bkRec.Code, bkRec.Body.String())
+	}
+	var bkPage komga.SpringPage[komga.BookDto]
+	if err := json.Unmarshal(bkRec.Body.Bytes(), &bkPage); err != nil {
+		t.Fatalf("unmarshal books: %v", err)
+	}
+	if bkPage.TotalElements != 1 || !bkPage.Last || !bkPage.Pageable.Unpaged || len(bkPage.Content) != 1 {
+		t.Fatalf("unexpected standalone books page: %+v", bkPage)
+	}
+	b := bkPage.Content[0]
+	if b.ID != "vol-file-st" || b.SeriesID != "vol-file-st" || !b.Oneshot || b.SeriesTitle != "Alpha File" || b.Media.PagesCount != 22 {
+		t.Fatalf("unexpected standalone book DTO: %+v", b)
+	}
+
+	if r := doReq(http.MethodGet, "/comics/komga/api/v1/series/vol-file-st/books?deleted=true", ""); r.Code != http.StatusOK {
+		t.Fatalf("GET standalone deleted=true books = %d", r.Code)
+	} else {
+		var dp komga.SpringPage[komga.BookDto]
+		_ = json.Unmarshal(r.Body.Bytes(), &dp)
+		if dp.TotalElements != 0 || !dp.Empty || !dp.Last {
+			t.Fatalf("expected empty deleted=true books page, got %+v", dp)
+		}
+	}
+	if r := doReq(http.MethodGet, "/comics/komga/api/v1/series/vol-file-st/books?size=0", ""); r.Code != http.StatusOK {
+		t.Fatalf("GET standalone size=0 books = %d", r.Code)
+	} else {
+		var zp komga.SpringPage[komga.BookDto]
+		_ = json.Unmarshal(r.Body.Bytes(), &zp)
+		if zp.TotalElements != 1 || len(zp.Content) != 0 || !zp.Last {
+			t.Fatalf("expected size=0 total=1 empty content, got %+v", zp)
+		}
+	}
+	if r := doReq(http.MethodGet, "/comics/komga/api/v1/series/vol-file-st/books?page=1&size=20", ""); r.Code != http.StatusOK {
+		t.Fatalf("GET standalone page=1 books = %d", r.Code)
+	} else {
+		var ep komga.SpringPage[komga.BookDto]
+		_ = json.Unmarshal(r.Body.Bytes(), &ep)
+		if ep.TotalElements != 1 || len(ep.Content) != 0 || !ep.Last {
+			t.Fatalf("expected page=1 total=1 empty content, got %+v", ep)
+		}
+	}
+	if r := doReq(http.MethodGet, "/comics/komga/api/v1/series/vol-file-st/books?page=200000000&size=20", ""); r.Code != http.StatusBadRequest {
+		t.Fatalf("GET standalone overflow books = %d, want 400", r.Code)
+	}
+
+	// 4. GET /series/{id}/thumbnail falls back to ItemTypeVolume cover for an authorized standalone.
+	thumbRec := doReq(http.MethodGet, "/comics/komga/api/v1/series/vol-file-st/thumbnail", "")
+	if thumbRec.Code != http.StatusOK || cur.lastKind != domain.ItemTypeVolume || cur.lastID != "vol-file-st" {
+		t.Fatalf("standalone series thumbnail = (code=%d kind=%s id=%s), want (200, VOLUME, vol-file-st)", thumbRec.Code, cur.lastKind, cur.lastID)
 	}
 }

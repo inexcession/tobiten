@@ -2238,3 +2238,224 @@ func TestCatalogueRepository_AssetPreferenceAndPageCountAgreement(t *testing.T) 
 	}
 	assertTrashAgreement("trashed admin locator", nil)
 }
+
+func TestCatalogueRepository_ListSeriesPagedIncludeStandalones(t *testing.T) {
+	ctx := context.Background()
+	cat := setupSeededCatalogue(t)
+	repo := postgres.NewCatalogueRepository(cat.tdb.Pool)
+
+	mustSetUserPolicies(ctx, t, cat, cat.readerUser.ID, []domain.UserLabelPolicy{
+		{UserID: cat.readerUser.ID, LabelID: cat.lblNSFW, Effect: domain.PolicyEffectRestrict},
+	})
+	mustSetUserPolicies(ctx, t, cat, cat.restrictedUser.ID, []domain.UserLabelPolicy{
+		{UserID: cat.restrictedUser.ID, LabelID: cat.lblKids, Effect: domain.PolicyEffectAllow},
+		{UserID: cat.restrictedUser.ID, LabelID: cat.lblNSFW, Effect: domain.PolicyEffectRestrict},
+	})
+	mustSetUserPolicies(ctx, t, cat, cat.multiRoleUser.ID, nil)
+
+	admin := domain.NewPrincipal(*cat.adminUser, []domain.Role{cat.adminRole}, domain.CredentialKindPassword, "c-admin", nil)
+	reader := domain.NewPrincipal(*cat.readerUser, []domain.Role{cat.readerRole}, domain.CredentialKindPassword, "c-reader", nil)
+	timmy := domain.NewPrincipal(*cat.restrictedUser, []domain.Role{cat.restrictedRole}, domain.CredentialKindPassword, "c-timmy", nil)
+	multiRole := domain.NewPrincipal(*cat.multiRoleUser, []domain.Role{cat.readerRole, cat.restrictedRole}, domain.CredentialKindPassword, "c-multi", nil)
+
+	now := time.Now().UTC().Truncate(time.Second)
+	mustExec := func(sql string, args ...any) {
+		t.Helper()
+		if _, err := cat.tdb.Exec(ctx, sql, args...); err != nil {
+			t.Fatalf("seed SQL failed: %v\n%s", err, sql)
+		}
+	}
+
+	mustExec(`INSERT INTO libraries (id, name, mode, resolver_chain, metadata_precedence, default_cover_policy, created_at) VALUES ('lib-st-2', 'Lib2', 'VIRTUAL', ARRAY['metadata','folder','filename'], 'EMBEDDED_OVER_ONLINE', 'FIRST', $1)`, now)
+	mustExec(`INSERT INTO library_roots (id, library_id, path_bytes, path_display, path_match, state) VALUES ('root-st-2', 'lib-st-2', convert_to('/lib2', 'UTF8'), '/lib2', '/lib2', 'ONLINE')`)
+
+	mustExec(`INSERT INTO volumes (id, library_id, kind, number, title, page_count, created_at, updated_at) VALUES
+		('vol-st-titled', $1, 'VOLUME', 1, 'Epsilon Solo', 40, $2, $3),
+		('vol-st-file', $1, 'VOLUME', 1, NULL, 30, $4, $4),
+		('vol-st-kids', $1, 'VOLUME', 1, 'Kids OneShot', 25, $5, $5),
+		('vol-st-nsfw', $1, 'VOLUME', 1, 'NSFW OneShot', 25, $6, $6),
+		('vol-st-trashed', $1, 'VOLUME', 1, 'Trashed OneShot', 25, $7, $7),
+		('vol-st-missing', $1, 'VOLUME', 1, 'Missing OneShot', 0, $8, $8),
+		('vol-st-ra-only', $1, 'VOLUME', 1, 'RestrictedAsset OneShot', 20, $9, $9),
+		('vol-st-sec-only', $1, 'VOLUME', 1, 'SecondaryOnly Vol', 20, $10, $10),
+		('vol-st-lib2', 'lib-st-2', 'VOLUME', 1, 'Alpha Lib2', 15, $11, $11)`,
+		cat.libraryID,
+		now.Add(1*time.Minute), now.Add(10*time.Minute),
+		now.Add(2*time.Minute),
+		now.Add(3*time.Minute),
+		now.Add(4*time.Minute),
+		now.Add(5*time.Minute),
+		now.Add(6*time.Minute),
+		now.Add(7*time.Minute),
+		now.Add(8*time.Minute),
+		now.Add(9*time.Minute),
+	)
+	mustExec(`INSERT INTO series_memberships (series_id, volume_id, is_primary, kind, position, source) VALUES ($1, 'vol-st-sec-only', TRUE, 'VOLUME', 1, 'RESOLVER')`, cat.sClean)
+	mustExec(`INSERT INTO media_assets (id, volume_id, library_root_id, rel_path_bytes, rel_path_display, rel_path_match, file_size, file_mtime, format, page_count, created_at, updated_at) VALUES
+		('ast-st-titled', 'vol-st-titled', $1, convert_to('epsilon.cbz', 'UTF8'), 'epsilon.cbz', 'epsilon.cbz', 1000, $2, 'CBZ', 40, $2, $2),
+		('ast-st-file', 'vol-st-file', $1, convert_to('sub/Beta File.CBZ', 'UTF8'), 'sub/Beta File.CBZ', 'sub/beta file.cbz', 1000, $2, 'CBZ', 30, $2, $2),
+		('ast-st-kids', 'vol-st-kids', $1, convert_to('kids_os.cbz', 'UTF8'), 'kids_os.cbz', 'kids_os.cbz', 1000, $2, 'CBZ', 25, $2, $2),
+		('ast-st-nsfw', 'vol-st-nsfw', $1, convert_to('nsfw_os.cbz', 'UTF8'), 'nsfw_os.cbz', 'nsfw_os.cbz', 1000, $2, 'CBZ', 25, $2, $2),
+		('ast-st-trashed', 'vol-st-trashed', $1, convert_to('trashed_os.cbz', 'UTF8'), 'trashed_os.cbz', 'trashed_os.cbz', 1000, $2, 'CBZ', 25, $2, $2),
+		('ast-st-ra-only', 'vol-st-ra-only', $1, convert_to('ra_os.cbz', 'UTF8'), 'ra_os.cbz', 'ra_os.cbz', 1000, $2, 'CBZ', 20, $2, $2),
+		('ast-st-sec-only', 'vol-st-sec-only', $1, convert_to('sec_only.cbz', 'UTF8'), 'sec_only.cbz', 'sec_only.cbz', 1000, $2, 'CBZ', 20, $2, $2),
+		('ast-st-lib2', 'vol-st-lib2', 'root-st-2', convert_to('alpha_lib2.cbz', 'UTF8'), 'alpha_lib2.cbz', 'alpha_lib2.cbz', 1000, $2, 'CBZ', 15, $2, $2)`,
+		cat.rootID, now,
+	)
+	mustExec(`INSERT INTO item_labels (label_id, item_type, item_id) VALUES
+		($1, 'VOLUME', 'vol-st-kids'),
+		($2, 'VOLUME', 'vol-st-nsfw'),
+		($3, 'VOLUME', 'vol-st-trashed'),
+		($2, 'ASSET', 'ast-st-ra-only')`,
+		cat.lblKids, cat.lblNSFW, cat.lblTrash,
+	)
+	// Per-user progress: reader completed vol-st-titled; admin is in-progress on vol-st-titled.
+	mustExec(`INSERT INTO reading_progress (user_id, volume_id, locator, total_progression, source, completed, updated_at) VALUES
+		($1, 'vol-st-titled', '{"type":"page","page":39,"page_count":40}'::jsonb, 1.0, 'KOMGA', TRUE, $3),
+		($2, 'vol-st-titled', '{"type":"page","page":10,"page_count":40}'::jsonb, 0.25, 'KOMGA', FALSE, $3)`,
+		cat.readerUser.ID, cat.adminUser.ID, now,
+	)
+
+	// 1. Native mode (IncludeStandalones: false) still excludes standalones.
+	nativePage, err := repo.ListSeriesPaged(ctx, storage.CatalogueReadScope{Principal: reader}, storage.SeriesReadFilter{
+		LibraryID: cat.libraryID,
+		Limit:     50,
+	})
+	if err != nil {
+		t.Fatalf("native ListSeriesPaged: %v", err)
+	}
+	for _, s := range nativePage.Items {
+		if s.Oneshot || s.ID == "vol-st-titled" || s.ID == "vol-st-file" {
+			t.Fatalf("native ListSeriesPaged leaked standalone: %+v", s)
+		}
+	}
+
+	// 2. Reader with IncludeStandalones: true sees regular series + permitted available standalones,
+	// excluding nsfw, trashed, missing, restricted-asset-only, and secondary-only volumes.
+	unionPage, err := repo.ListSeriesPaged(ctx, storage.CatalogueReadScope{Principal: reader}, storage.SeriesReadFilter{
+		IncludeStandalones: true,
+		Sort:               []storage.SortField{{Field: "title_sort", Desc: false}},
+		Limit:              50,
+	})
+	if err != nil {
+		t.Fatalf("union ListSeriesPaged(reader): %v", err)
+	}
+	var gotIDs []string
+	var titledItem, fileItem *domain.Series
+	for i := range unionPage.Items {
+		s := &unionPage.Items[i]
+		gotIDs = append(gotIDs, s.ID)
+		switch s.ID {
+		case "vol-st-titled":
+			titledItem = s
+		case "vol-st-file":
+			fileItem = s
+		}
+	}
+	if unionPage.TotalCount != int64(len(gotIDs)) {
+		t.Fatalf("TotalCount=%d != len(Items)=%d (ids=%v)", unionPage.TotalCount, len(gotIDs), gotIDs)
+	}
+	for _, forbidden := range []string{"vol-st-nsfw", "vol-st-trashed", "vol-st-missing", "vol-st-ra-only", "vol-st-sec-only", cat.sNSFW, cat.sTrashed} {
+		if slices.Contains(gotIDs, forbidden) {
+			t.Fatalf("reader union list leaked %q (got=%v)", forbidden, gotIDs)
+		}
+	}
+	if titledItem == nil || !titledItem.Oneshot || !titledItem.OneshotRead || titledItem.OneshotInProgress {
+		t.Fatalf("unexpected reader vol-st-titled projection: %+v", titledItem)
+	}
+	if fileItem == nil || !fileItem.Oneshot || fileItem.Title != "Beta File" || fileItem.TitleSort != "beta file" {
+		t.Fatalf("unexpected filename fallback projection: %+v", fileItem)
+	}
+	// Verify case-insensitive ordering: vol-st-lib2 ("Alpha Lib2") precedes vol-st-file ("Beta File") precedes vol-st-titled ("Epsilon Solo")!
+	idxLib2 := slices.Index(gotIDs, "vol-st-lib2")
+	idxFile := slices.Index(gotIDs, "vol-st-file")
+	idxTitled := slices.Index(gotIDs, "vol-st-titled")
+	if idxLib2 < 0 || idxFile < 0 || idxTitled < 0 || idxLib2 >= idxFile || idxFile >= idxTitled {
+		t.Fatalf("expected alpha_lib2 < beta file < epsilon solo, got ids=%v", gotIDs)
+	}
+
+	// 3. Cross-page boundary slicing preserves exact TotalCount and deterministic non-overlapping items.
+	var pagedIDs []string
+	for offset := 0; offset < int(unionPage.TotalCount); offset += 2 {
+		p, err := repo.ListSeriesPaged(ctx, storage.CatalogueReadScope{Principal: reader}, storage.SeriesReadFilter{
+			IncludeStandalones: true,
+			Sort:               []storage.SortField{{Field: "title_sort", Desc: false}},
+			Limit:              2,
+			Offset:             offset,
+		})
+		if err != nil {
+			t.Fatalf("paged union offset=%d: %v", offset, err)
+		}
+		if p.TotalCount != unionPage.TotalCount {
+			t.Fatalf("offset=%d TotalCount=%d, want %d", offset, p.TotalCount, unionPage.TotalCount)
+		}
+		for _, item := range p.Items {
+			pagedIDs = append(pagedIDs, item.ID)
+		}
+	}
+	if !slices.Equal(pagedIDs, gotIDs) {
+		t.Fatalf("paged union IDs %v != full list %v", pagedIDs, gotIDs)
+	}
+
+	// 4. Library filter and filename search work across regular series and standalones.
+	lib2Page, err := repo.ListSeriesPaged(ctx, storage.CatalogueReadScope{Principal: reader}, storage.SeriesReadFilter{
+		LibraryID:          "lib-st-2",
+		IncludeStandalones: true,
+		Limit:              10,
+	})
+	if err != nil || lib2Page.TotalCount != 1 || len(lib2Page.Items) != 1 || lib2Page.Items[0].ID != "vol-st-lib2" {
+		t.Fatalf("lib-st-2 filter = (%+v, %v), want [vol-st-lib2]", lib2Page, err)
+	}
+	searchPage, err := repo.ListSeriesPaged(ctx, storage.CatalogueReadScope{Principal: reader}, storage.SeriesReadFilter{
+		Search:             "Beta File",
+		IncludeStandalones: true,
+		Limit:              10,
+	})
+	if err != nil || searchPage.TotalCount != 1 || len(searchPage.Items) != 1 || searchPage.Items[0].ID != "vol-st-file" {
+		t.Fatalf("search Beta File = (%+v, %v), want [vol-st-file]", searchPage, err)
+	}
+
+	// 5. Admin sees in-progress state independently on vol-st-titled (and still never sees missing standalone).
+	adminPage, err := repo.ListSeriesPaged(ctx, storage.CatalogueReadScope{Principal: admin}, storage.SeriesReadFilter{
+		IDs:                []string{"vol-st-titled", "vol-st-missing"},
+		IncludeStandalones: true,
+		Limit:              10,
+	})
+	if err != nil || adminPage.TotalCount != 1 || len(adminPage.Items) != 1 {
+		t.Fatalf("admin standalone state = (%+v, %v), want 1 item", adminPage, err)
+	}
+	if !adminPage.Items[0].Oneshot || adminPage.Items[0].OneshotRead || !adminPage.Items[0].OneshotInProgress {
+		t.Fatalf("expected admin in-progress standalone, got %+v", adminPage.Items[0])
+	}
+
+	// 6. ALLOW policy (timmy) returns only kids-labeled regular series + kids-labeled standalone (and seeded standalone if allowed).
+	timmyPage, err := repo.ListSeriesPaged(ctx, storage.CatalogueReadScope{Principal: timmy}, storage.SeriesReadFilter{
+		IncludeStandalones: true,
+		Sort:               []storage.SortField{{Field: "title_sort", Desc: false}},
+		Limit:              50,
+	})
+	if err != nil {
+		t.Fatalf("timmy union ListSeriesPaged: %v", err)
+	}
+	timmyIDs := make([]string, len(timmyPage.Items))
+	for i, s := range timmyPage.Items {
+		timmyIDs[i] = s.ID
+	}
+	if !slices.Contains(timmyIDs, cat.sKids) || !slices.Contains(timmyIDs, "vol-st-kids") {
+		t.Fatalf("timmy missing kids series/standalone: %v", timmyIDs)
+	}
+	for _, forbidden := range []string{"vol-st-titled", "vol-st-file", "vol-st-nsfw", "vol-st-trashed", "vol-st-lib2", cat.sClean, cat.sNSFW} {
+		if slices.Contains(timmyIDs, forbidden) {
+			t.Fatalf("timmy leaked %q: %v", forbidden, timmyIDs)
+		}
+	}
+
+	// 7. Fail-closed restricted role with zero ALLOW policies sees nothing.
+	multiPage, err := repo.ListSeriesPaged(ctx, storage.CatalogueReadScope{Principal: multiRole, IncludeTrashed: true}, storage.SeriesReadFilter{
+		IncludeStandalones: true,
+		Limit:              50,
+	})
+	if err != nil || multiPage.TotalCount != 0 || len(multiPage.Items) != 0 {
+		t.Fatalf("multiRole union list = (%+v, %v), want empty", multiPage, err)
+	}
+}

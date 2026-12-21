@@ -73,6 +73,12 @@ type Series struct {
 	Diagnostics   *SeriesDiagnostics `json:"diagnostics"`
 	CreatedAt     time.Time          `json:"created_at"`
 	UpdatedAt     time.Time          `json:"updated_at"`
+
+	// Adapter-only fields for compatibility one-shot series projections (ADR-0019 §2, KOMGA-ADAPTER §4).
+	// Excluded from native JSON so native standalone identity stays unchanged.
+	Oneshot           bool `json:"-"`
+	OneshotRead       bool `json:"-"`
+	OneshotInProgress bool `json:"-"`
 }
 
 // SeriesMembership represents an authorized association between a volume and a series (ADR-0008 §5).
@@ -204,13 +210,14 @@ type SeriesBookCounts struct {
 
 // SeriesFilter specifies criteria for listing series.
 type SeriesFilter struct {
-	IDs        []string    `json:"ids,omitempty"`
-	LibraryID  string      `json:"library_id,omitempty"`
-	LibraryIDs []string    `json:"library_ids,omitempty"`
-	Search     string      `json:"search,omitempty"`
-	Sort       []SortField `json:"sort,omitempty"`
-	Limit      int         `json:"limit,omitempty"`
-	Offset     int         `json:"offset,omitempty"`
+	IDs                []string    `json:"ids,omitempty"`
+	LibraryID          string      `json:"library_id,omitempty"`
+	LibraryIDs         []string    `json:"library_ids,omitempty"`
+	Search             string      `json:"search,omitempty"`
+	IncludeStandalones bool        `json:"-"`
+	Sort               []SortField `json:"sort,omitempty"`
+	Limit              int         `json:"limit,omitempty"`
+	Offset             int         `json:"offset,omitempty"`
 }
 
 // VolumeFilter specifies criteria for listing volumes.

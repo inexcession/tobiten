@@ -222,7 +222,7 @@ func TestDaemonKomgaBrowseAuthAndVisibility(t *testing.T) {
 		t.Fatalf("decode series page: %v", err)
 	}
 	_ = serResp.Body.Close()
-	if serPage.TotalElements != 2 || len(serPage.Content) != 2 || serPage.Content[0].ID != "ser-opm" || serPage.Content[1].ID != "ser-sec-vis" {
+	if serPage.TotalElements != 3 || len(serPage.Content) != 3 || serPage.Content[0].ID != "ser-opm" || serPage.Content[1].ID != "ser-sec-vis" || serPage.Content[2].ID != "vol-oneshot" {
 		t.Fatalf("unexpected visible series: %+v", serPage)
 	}
 	if serPage.Content[0].BooksCount != 2 || serPage.Content[0].BooksUnreadCount != 2 {
@@ -230,6 +230,9 @@ func TestDaemonKomgaBrowseAuthAndVisibility(t *testing.T) {
 	}
 	if serPage.Content[1].BooksCount != 0 || serPage.Content[1].BooksUnreadCount != 0 {
 		t.Fatalf("expected ser-sec-vis BooksCount=0 (secondary membership excluded), got %+v", serPage.Content[1])
+	}
+	if !serPage.Content[2].Oneshot || serPage.Content[2].BooksCount != 1 || serPage.Content[2].BooksUnreadCount != 1 {
+		t.Fatalf("expected vol-oneshot oneshot projection with BooksCount=1 Unread=1, got %+v", serPage.Content[2])
 	}
 
 	// 6. Books list with deleted=false excludes restricted-asset-only AND missing volume; paging works.
@@ -4099,5 +4102,248 @@ func TestDaemonKomgaPaginationBoundariesAndAuth(t *testing.T) {
 		strings.Contains(opdsPastStr, `rel="next"`) ||
 		!strings.Contains(opdsPastStr, `page=2`) {
 		t.Fatalf("unexpected OPDS empty boundary page XML: %s", opdsPastStr)
+	}
+}
+
+func TestDaemonKomgaStandaloneSeriesDiscovery(t *testing.T) {
+	db := testdb.NewMigrated(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	cfg, err := config.Load(nil, config.WithoutEnvFile(), config.WithEnviron([]string{
+		"TOBITEN_STORAGE_MODE=postgres",
+		"TOBITEN_DATABASE_URL=" + db.URL,
+		"TOBITEN_BASE_URL=http://localhost:8080/comics",
+		"TOBITEN_LOG_FORMAT=json",
+	}))
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	userRepo := postgres.NewUserRepository(db.Pool)
+	discardLogger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	setup, err := bootstrap.NewSetup(ctx, userRepo, discardLogger, "http://localhost:8080/comics/api/v1/auth/setup")
+	if err != nil {
+		t.Fatalf("bootstrap.NewSetup: %v", err)
+	}
+	defer setup.Close()
+
+	daemonSvcs, err := newDaemonServices(db.Pool, cfg, setup, userRepo)
+	if err != nil {
+		t.Fatalf("newDaemonServices: %v", err)
+	}
+	if err := daemonSvcs.pages.Start(ctx); err != nil {
+		t.Fatalf("pages.Start: %v", err)
+	}
+	defer daemonSvcs.pages.Stop()
+	reg := BuildRegistryWithServices(cfg, daemonSvcs.app)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	srv, err := api.NewServer(api.ServerOptions{
+		Config:   cfg,
+		Logger:   discardLogger,
+		Listener: ln,
+		Registry: reg,
+	})
+	if err != nil {
+		_ = ln.Close()
+		t.Fatalf("api.NewServer: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	client := ts.Client()
+	reader := createTestUserWithPassword(ctx, t, userRepo, "standalonereader", "reader-pass-123", domain.RoleReaderID)
+	other := createTestUserWithPassword(ctx, t, userRepo, "standaloneother", "other-pass-123", domain.RoleReaderID)
+	restricted := createTestUserWithPassword(ctx, t, userRepo, "standalonerestricted", "restr-pass-123", domain.RoleRestrictedReaderID)
+
+	now := time.Now().UTC().Truncate(time.Second)
+	mustExec := func(sql string, args ...any) {
+		t.Helper()
+		if _, err := db.Pool.Exec(ctx, sql, args...); err != nil {
+			t.Fatalf("seed SQL failed: %v\n%s", err, sql)
+		}
+	}
+
+	mustExec(`INSERT INTO libraries (id, name, mode, resolver_chain, metadata_precedence, default_cover_policy, created_at) VALUES ('lib-ds', 'Discovery', 'VIRTUAL', ARRAY['metadata','folder','filename'], 'EMBEDDED_OVER_ONLINE', 'FIRST', $1)`, now)
+	mustExec(`INSERT INTO library_roots (id, library_id, path_bytes, path_display, path_match, state) VALUES ('root-ds', 'lib-ds', convert_to('/comics', 'UTF8'), '/comics', '/comics', 'ONLINE')`)
+	mustExec(`INSERT INTO labels (id, name, scope) VALUES ('lbl-ds-all', 'ds-all', 'SERVER'), ('lbl-ds-18', 'ds-18', 'SERVER')`)
+	mustExec(`INSERT INTO user_label_policies (user_id, label_id, effect) VALUES ($1, 'lbl-ds-18', 'RESTRICT')`, reader.ID)
+	mustExec(`INSERT INTO user_label_policies (user_id, label_id, effect) VALUES ($1, 'lbl-ds-all', 'ALLOW'), ($1, 'lbl-ds-18', 'RESTRICT')`, restricted.ID)
+
+	mustExec(`INSERT INTO series (id, library_id, title, title_sort, status, genres, tags, created_at, updated_at) VALUES
+		('ser-ds-b', 'lib-ds', 'Bravo Series', 'bravo series', 'ONGOING', ARRAY[]::text[], ARRAY[]::text[], $1, $1),
+		('ser-ds-d', 'lib-ds', 'Delta Series', 'delta series', 'ONGOING', ARRAY[]::text[], ARRAY[]::text[], $1, $1)`, now)
+	mustExec(`INSERT INTO item_labels (label_id, item_type, item_id) VALUES ('lbl-ds-all', 'SERIES', 'ser-ds-b')`)
+
+	// Regular member volume in ser-ds-b, titled standalone, filename-only standalone,
+	// restricted standalone, missing standalone, restricted-asset-only standalone, and secondary-only volume.
+	mustExec(`INSERT INTO volumes (id, library_id, kind, number, title, page_count, created_at, updated_at) VALUES
+		('vol-ds-reg', 'lib-ds', 'VOLUME', 1, 'Bravo Vol 1', 20, $1, $1),
+		('vol-ds-a', 'lib-ds', 'VOLUME', 1, NULL, 18, $1, $1),
+		('vol-ds-c', 'lib-ds', 'VOLUME', 1, 'Charlie OneShot', 24, $1, $1),
+		('vol-ds-restr', 'lib-ds', 'VOLUME', 1, 'Hidden OneShot', 12, $1, $1),
+		('vol-ds-miss', 'lib-ds', 'VOLUME', 1, 'Missing OneShot', 0, $1, $1),
+		('vol-ds-ra', 'lib-ds', 'VOLUME', 1, 'AssetHidden OneShot', 12, $1, $1),
+		('vol-ds-sec', 'lib-ds', 'VOLUME', 1, 'SecondaryOnly', 12, $1, $1)`, now)
+	mustExec(`INSERT INTO series_memberships (series_id, volume_id, is_primary, kind, position, source) VALUES
+		('ser-ds-b', 'vol-ds-reg', TRUE, 'VOLUME', 1, 'RESOLVER'),
+		('ser-ds-b', 'vol-ds-sec', TRUE, 'VOLUME', 2, 'RESOLVER')`)
+	mustExec(`INSERT INTO item_labels (label_id, item_type, item_id) VALUES
+		('lbl-ds-all', 'VOLUME', 'vol-ds-c'),
+		('lbl-ds-18', 'VOLUME', 'vol-ds-restr')`)
+	mustExec(`INSERT INTO media_assets (id, volume_id, library_root_id, rel_path_bytes, rel_path_display, rel_path_match, file_size, file_mtime, format, page_count, created_at, updated_at) VALUES
+		('ast-ds-reg', 'vol-ds-reg', 'root-ds', convert_to('bravo1.cbz', 'UTF8'), 'bravo1.cbz', 'bravo1.cbz', 1000, $1, 'CBZ', 20, $1, $1),
+		('ast-ds-a', 'vol-ds-a', 'root-ds', convert_to('oneshots/Alpha OneShot.cbz', 'UTF8'), 'oneshots/Alpha OneShot.cbz', 'oneshots/alpha oneshot.cbz', 1000, $1, 'CBZ', 18, $1, $1),
+		('ast-ds-c', 'vol-ds-c', 'root-ds', convert_to('charlie.cbz', 'UTF8'), 'charlie.cbz', 'charlie.cbz', 1000, $1, 'CBZ', 24, $1, $1),
+		('ast-ds-restr', 'vol-ds-restr', 'root-ds', convert_to('hidden.cbz', 'UTF8'), 'hidden.cbz', 'hidden.cbz', 1000, $1, 'CBZ', 12, $1, $1),
+		('ast-ds-ra', 'vol-ds-ra', 'root-ds', convert_to('ahidden.cbz', 'UTF8'), 'ahidden.cbz', 'ahidden.cbz', 1000, $1, 'CBZ', 12, $1, $1),
+		('ast-ds-sec', 'vol-ds-sec', 'root-ds', convert_to('sec.cbz', 'UTF8'), 'sec.cbz', 'sec.cbz', 1000, $1, 'CBZ', 12, $1, $1)`, now)
+	mustExec(`INSERT INTO item_labels (label_id, item_type, item_id) VALUES ('lbl-ds-18', 'ASSET', 'ast-ds-ra')`)
+	mustExec(`INSERT INTO asset_digests (asset_id, kind, value, is_current, recorded_at) VALUES
+		('ast-ds-c', 'XXH3_64_PARTIAL', '1111222233334444', TRUE, $1)`, now)
+
+	doReq := func(authHdr, method, target, body string) (*http.Response, []byte) {
+		t.Helper()
+		var rdr io.Reader
+		if body != "" {
+			rdr = strings.NewReader(body)
+		}
+		req, err := http.NewRequestWithContext(ctx, method, ts.URL+target, rdr)
+		if err != nil {
+			t.Fatalf("NewRequest %s %s: %v", method, target, err)
+		}
+		req.Header.Set("Authorization", authHdr)
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", method, target, err)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp, raw
+	}
+
+	readerAuth := komgaBasicHeader(reader.Username, "reader-pass-123")
+	otherAuth := komgaBasicHeader(other.Username, "other-pass-123")
+	restrAuth := komgaBasicHeader(restricted.Username, "restr-pass-123")
+
+	// 1. Reader pages across mixed regular series and standalones: Alpha (standalone), Bravo (series), Charlie (standalone), Delta (series).
+	var seenIDs []string
+	for page := range 2 {
+		resp, raw := doReq(readerAuth, http.MethodPost, fmt.Sprintf("/comics/komga/api/v1/series/list?page=%d&size=2&sort=metadata.titleSort,asc", page), `{"condition":{"allOf":[{"deleted":{"operator":"isFalse"}}]}}`)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("POST series/list p%d = %d (%s)", page, resp.StatusCode, raw)
+		}
+		var sp komga.SpringPage[komga.SeriesDto]
+		if err := json.Unmarshal(raw, &sp); err != nil {
+			t.Fatalf("unmarshal p%d: %v", page, err)
+		}
+		if sp.TotalElements != 4 || sp.TotalPages != 2 {
+			t.Fatalf("p%d totals = (%d, %d), want (4, 2)", page, sp.TotalElements, sp.TotalPages)
+		}
+		for _, item := range sp.Content {
+			seenIDs = append(seenIDs, item.ID)
+		}
+	}
+	wantIDs := []string{"vol-ds-a", "ser-ds-b", "vol-ds-c", "ser-ds-d"}
+	if !slices.Equal(seenIDs, wantIDs) {
+		t.Fatalf("mixed series/list IDs = %v, want %v", seenIDs, wantIDs)
+	}
+
+	// 2. Native /api/v1/series preserves standalone identity (excludes vol-ds-a and vol-ds-c).
+	natResp, natRaw := doReq(readerAuth, http.MethodGet, "/comics/api/v1/series?limit=50&offset=0", "")
+	if natResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET native series = %d (%s)", natResp.StatusCode, natRaw)
+	}
+	var natPage app.SeriesPage
+	if err := json.Unmarshal(natRaw, &natPage); err != nil {
+		t.Fatalf("unmarshal native series: %v", err)
+	}
+	if natPage.TotalCount != 2 || len(natPage.Items) != 2 || natPage.Items[0].ID != "ser-ds-b" || natPage.Items[1].ID != "ser-ds-d" {
+		t.Fatalf("native series must exclude standalones, got %+v", natPage)
+	}
+
+	// 3. Standalone detail and one-book chapter list work for both titled and filename-fallback standalones.
+	for _, tc := range []struct {
+		id        string
+		wantTitle string
+		wantPages int
+	}{
+		{id: "vol-ds-a", wantTitle: "Alpha OneShot", wantPages: 18},
+		{id: "vol-ds-c", wantTitle: "Charlie OneShot", wantPages: 24},
+	} {
+		detResp, detRaw := doReq(readerAuth, http.MethodGet, "/comics/komga/api/v1/series/"+tc.id, "")
+		if detResp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /series/%s = %d (%s)", tc.id, detResp.StatusCode, detRaw)
+		}
+		var det komga.SeriesDto
+		if err := json.Unmarshal(detRaw, &det); err != nil {
+			t.Fatalf("unmarshal detail %s: %v", tc.id, err)
+		}
+		if !det.Oneshot || det.Name != tc.wantTitle || det.BooksCount != 1 || det.BooksUnreadCount != 1 {
+			t.Fatalf("unexpected detail for %s: %+v", tc.id, det)
+		}
+		bkResp, bkRaw := doReq(readerAuth, http.MethodGet, "/comics/komga/api/v1/series/"+tc.id+"/books?unpaged=true&media_status=READY&deleted=false", "")
+		if bkResp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /series/%s/books = %d (%s)", tc.id, bkResp.StatusCode, bkRaw)
+		}
+		var bp komga.SpringPage[komga.BookDto]
+		if err := json.Unmarshal(bkRaw, &bp); err != nil {
+			t.Fatalf("unmarshal books %s: %v", tc.id, err)
+		}
+		if bp.TotalElements != 1 || !bp.Last || len(bp.Content) != 1 || bp.Content[0].ID != tc.id || bp.Content[0].SeriesID != tc.id || !bp.Content[0].Oneshot || bp.Content[0].Media.PagesCount != tc.wantPages {
+			t.Fatalf("unexpected one-book chapter list for %s: %+v", tc.id, bp)
+		}
+	}
+
+	// 4. Non-standalone, secondary-only, missing, restricted, and restricted-asset-only volume IDs return 404 on /series/{id} routes.
+	for _, badID := range []string{"vol-ds-reg", "vol-ds-sec", "vol-ds-miss", "vol-ds-restr", "vol-ds-ra"} {
+		for _, suffix := range []string{"", "/books", "/thumbnail"} {
+			r, raw := doReq(readerAuth, http.MethodGet, "/comics/komga/api/v1/series/"+badID+suffix, "")
+			if r.StatusCode != http.StatusNotFound {
+				t.Fatalf("GET /series/%s%s = %d (%s), want 404", badID, suffix, r.StatusCode, raw)
+			}
+		}
+	}
+
+	// 5. Completing vol-ds-c updates reader's one-shot counts without affecting other user.
+	patchResp, patchRaw := doReq(readerAuth, http.MethodPatch, "/comics/komga/api/v1/books/vol-ds-c/read-progress", `{"page":24,"completed":true}`)
+	if patchResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("PATCH vol-ds-c read-progress = %d (%s)", patchResp.StatusCode, patchRaw)
+	}
+	rDetResp, rDetRaw := doReq(readerAuth, http.MethodGet, "/comics/komga/api/v1/series/vol-ds-c", "")
+	if rDetResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET reader vol-ds-c detail = %d (%s)", rDetResp.StatusCode, rDetRaw)
+	}
+	var rDet komga.SeriesDto
+	_ = json.Unmarshal(rDetRaw, &rDet)
+	if rDet.BooksReadCount != 1 || rDet.BooksUnreadCount != 0 || rDet.BooksInProgressCount != 0 {
+		t.Fatalf("expected reader vol-ds-c read=1 unread=0, got %+v", rDet)
+	}
+	oDetResp, oDetRaw := doReq(otherAuth, http.MethodGet, "/comics/komga/api/v1/series/vol-ds-c", "")
+	if oDetResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET other vol-ds-c detail = %d (%s)", oDetResp.StatusCode, oDetRaw)
+	}
+	var oDet komga.SeriesDto
+	_ = json.Unmarshal(oDetRaw, &oDet)
+	if oDet.BooksReadCount != 0 || oDet.BooksUnreadCount != 1 {
+		t.Fatalf("expected other vol-ds-c unread=1, got %+v", oDet)
+	}
+
+	// 6. Restricted reader with ALLOW=lbl-ds-all sees only ser-ds-b and vol-ds-c.
+	restrResp, restrRaw := doReq(restrAuth, http.MethodPost, "/comics/komga/api/v1/series/list?page=0&size=20&sort=metadata.titleSort,asc", `{}`)
+	if restrResp.StatusCode != http.StatusOK {
+		t.Fatalf("restricted POST series/list = %d (%s)", restrResp.StatusCode, restrRaw)
+	}
+	var restrPage komga.SpringPage[komga.SeriesDto]
+	_ = json.Unmarshal(restrRaw, &restrPage)
+	if restrPage.TotalElements != 2 || len(restrPage.Content) != 2 || restrPage.Content[0].ID != "ser-ds-b" || restrPage.Content[1].ID != "vol-ds-c" {
+		t.Fatalf("unexpected restricted series/list: %+v", restrPage)
 	}
 }

@@ -475,7 +475,71 @@ func seriesToDTO(s app.Series, counts app.SeriesBookCounts) SeriesDto {
 			LastModified:  updated,
 		},
 		Deleted: false,
-		Oneshot: false,
+		Oneshot: s.Oneshot,
+	}
+}
+
+func oneshotSeriesCounts(read, inProgress bool) app.SeriesBookCounts {
+	if read {
+		return app.SeriesBookCounts{Total: 1, Read: 1}
+	}
+	if inProgress {
+		return app.SeriesBookCounts{Total: 1, InProgress: 1}
+	}
+	return app.SeriesBookCounts{Total: 1, Unread: 1}
+}
+
+func isStandaloneVolume(v app.Volume) bool {
+	return (v.SeriesID == nil || *v.SeriesID == "") && len(v.SeriesMemberships) == 0
+}
+
+func standaloneDisplayTitle(v app.Volume) string {
+	if title := strings.TrimSpace(v.Title); title != "" {
+		return title
+	}
+	name := strings.TrimSuffix(v.SelectedAssetName, ".cbz")
+	name = strings.TrimSuffix(name, ".CBZ")
+	if name != "" {
+		return name
+	}
+	numLabel := "1"
+	if v.Number != nil {
+		numLabel = formatNumberLabel(*v.Number)
+	}
+	return fmt.Sprintf("Book %s", numLabel)
+}
+
+func standaloneVolumeToSeries(v app.Volume) app.Series {
+	title := standaloneDisplayTitle(v)
+	titleSort := strings.ToLower(strings.Join(strings.Fields(title), " "))
+	var releaseYear *int
+	if v.ReleaseDate != nil {
+		yr := v.ReleaseDate.UTC().Year()
+		releaseYear = &yr
+	}
+	var read, inProgress bool
+	if v.ReadProgress != nil {
+		if v.ReadProgress.Completed {
+			read = true
+		} else {
+			inProgress = true
+		}
+	}
+	return app.Series{
+		ID:                v.ID,
+		LibraryID:         v.LibraryID,
+		Title:             title,
+		TitleSort:         titleSort,
+		Status:            "ENDED",
+		Summary:           v.Summary,
+		Genres:            []string{},
+		Tags:              []string{},
+		ReleaseYear:       releaseYear,
+		CreatedAt:         v.CreatedAt,
+		UpdatedAt:         v.UpdatedAt,
+		Oneshot:           true,
+		OneshotRead:       read,
+		OneshotInProgress: inProgress,
 	}
 }
 

@@ -267,8 +267,13 @@ type Series struct {
 	// Numbering holds a read-only, per-series shared authorized, primary-membership-scoped
 	// numbering context populated by read queries for API diagnostics without altering domain JSON.
 	Numbering *SeriesNumberingContext `json:"-"`
-	CreatedAt time.Time               `json:"created_at"`
-	UpdatedAt time.Time               `json:"updated_at"`
+	// Oneshot marks an adapter-only one-shot series projection synthesized from a standalone
+	// volume (ADR-0019 §2, KOMGA-ADAPTER §4). Native listings and persistence never set it.
+	Oneshot           bool      `json:"-"`
+	OneshotRead       bool      `json:"-"`
+	OneshotInProgress bool      `json:"-"`
+	CreatedAt         time.Time `json:"created_at"`
+	UpdatedAt         time.Time `json:"updated_at"`
 }
 
 // Validate checks Series invariants aligned with the database schema.

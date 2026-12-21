@@ -193,13 +193,14 @@ func (s *Service) ListSeries(ctx context.Context, principal *domain.Principal, f
 			return err
 		}
 		page, err := catRepo.ListSeriesPaged(ctx, catalogueReadScope(principal), storage.SeriesReadFilter{
-			IDs:        cleanNonEmptyStrings(filter.IDs),
-			LibraryID:  strings.TrimSpace(filter.LibraryID),
-			LibraryIDs: cleanNonEmptyStrings(filter.LibraryIDs),
-			Search:     filter.Search,
-			Sort:       mapSortFields(filter.Sort),
-			Limit:      limit,
-			Offset:     offset,
+			IDs:                cleanNonEmptyStrings(filter.IDs),
+			LibraryID:          strings.TrimSpace(filter.LibraryID),
+			LibraryIDs:         cleanNonEmptyStrings(filter.LibraryIDs),
+			Search:             filter.Search,
+			IncludeStandalones: filter.IncludeStandalones,
+			Sort:               mapSortFields(filter.Sort),
+			Limit:              limit,
+			Offset:             offset,
 		})
 		if err != nil {
 			return mapServiceError(err)

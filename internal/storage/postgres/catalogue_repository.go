@@ -30,6 +30,17 @@ const (
 		       s.total_volumes, s.release_year, s.created_at, s.updated_at
 		FROM series s`
 
+	selectSeriesUnionColumns = `
+		SELECT s.id, s.library_id, s.title, s.title_sort, s.language, s.original_title,
+		       s.romaji_title, s.franchise, s.edition_name, s.publisher, s.imprint,
+		       s.status, s.summary, s.age_rating, s.genres, s.tags, s.cover_policy,
+		       s.cover_volume_id, s.cover_image_digest, s.locked_fields, s.external_ids,
+		       s.total_volumes, s.release_year, s.created_at, s.updated_at,
+		       FALSE AS is_oneshot,
+		       NULL::bigint AS oneshot_read_count,
+		       NULL::bigint AS oneshot_in_progress_count
+		FROM series s`
+
 	selectVolumeColumns = `
 		SELECT v.id, v.library_id, v.kind, v.number, v.chapter_start, v.chapter_end,
 		       v.chapter_range_source, v.title, v.summary, v.release_date, v.page_count,
@@ -176,6 +187,12 @@ var seriesPagedColumns = []string{
 	"updated_at",
 }
 
+var seriesUnionPagedColumns = append(slices.Clone(seriesPagedColumns),
+	"is_oneshot",
+	"oneshot_read_count",
+	"oneshot_in_progress_count",
+)
+
 var volumePagedColumns = []string{
 	"id",
 	"library_id",
@@ -225,15 +242,16 @@ type guardedPagedTotalSpec struct {
 
 // guardedQuerySpec describes a parameterized SQL query executed through guardedCatalogueDB.
 type guardedQuerySpec struct {
-	selectFrom string
-	whereParts []string
-	args       []any
-	predicates []predicateClause
-	groupBy    string
-	orderBy    string
-	limit      int
-	offset     int
-	pagedTotal *guardedPagedTotalSpec
+	selectFrom    string
+	whereParts    []string
+	args          []any
+	predicates    []predicateClause
+	unionBranches []guardedQuerySpec
+	groupBy       string
+	orderBy       string
+	limit         int
+	offset        int
+	pagedTotal    *guardedPagedTotalSpec
 }
 
 // guardedCatalogueDB is the shared query boundary for CatalogueRepository.
@@ -288,6 +306,16 @@ func (g *guardedCatalogueDB) prepare(pred *LabelPredicate, spec guardedQuerySpec
 		args = append(args, frag.Args...)
 	}
 
+	baseQuery := spec.selectFrom + " WHERE " + strings.Join(whereParts, " AND ") + spec.groupBy
+	for _, branch := range spec.unionBranches {
+		branchSQL, nextArgs, err := appendGuardedBranchSQL(pred, branch, args)
+		if err != nil {
+			return "", nil, err
+		}
+		baseQuery += " UNION ALL " + branchSQL
+		args = nextArgs
+	}
+
 	if spec.pagedTotal != nil {
 		if spec.limit <= 0 {
 			return "", nil, fmt.Errorf("paged total query requires positive limit, got %d", spec.limit)
@@ -295,7 +323,6 @@ func (g *guardedCatalogueDB) prepare(pred *LabelPredicate, spec guardedQuerySpec
 		if len(spec.pagedTotal.columns) == 0 || strings.TrimSpace(spec.pagedTotal.orderBy) == "" {
 			return "", nil, errors.New("paged total query requires columns and orderBy")
 		}
-		baseQuery := spec.selectFrom + " WHERE " + strings.Join(whereParts, " AND ") + spec.groupBy
 		args = append(args, spec.limit)
 		limitParam := len(args)
 		offsetParam := 0
@@ -306,7 +333,7 @@ func (g *guardedCatalogueDB) prepare(pred *LabelPredicate, spec guardedQuerySpec
 		return wrapPagedTotalQuery(baseQuery, spec.pagedTotal, limitParam, offsetParam), args, nil
 	}
 
-	query := spec.selectFrom + " WHERE " + strings.Join(whereParts, " AND ") + spec.groupBy + spec.orderBy
+	query := baseQuery + spec.orderBy
 	if spec.limit > 0 {
 		args = append(args, spec.limit)
 		query += fmt.Sprintf(" LIMIT $%d", len(args))
@@ -316,6 +343,25 @@ func (g *guardedCatalogueDB) prepare(pred *LabelPredicate, spec guardedQuerySpec
 		query += fmt.Sprintf(" OFFSET $%d", len(args))
 	}
 	return query, args, nil
+}
+
+func appendGuardedBranchSQL(pred *LabelPredicate, spec guardedQuerySpec, args []any) (string, []any, error) {
+	if len(spec.predicates) == 0 {
+		return "", nil, errors.New("catalogue query branch requires at least one label predicate clause")
+	}
+	whereParts := slices.Clone(spec.whereParts)
+	for _, p := range spec.predicates {
+		if p.fragmentFn == nil {
+			return "", nil, errors.New("catalogue query predicate fragment builder must not be nil")
+		}
+		frag, err := p.fragmentFn(pred, p.alias, len(args)+1)
+		if err != nil {
+			return "", nil, fmt.Errorf("building %s label predicate: %w", p.alias, err)
+		}
+		whereParts = append(whereParts, "("+frag.SQL+")")
+		args = append(args, frag.Args...)
+	}
+	return spec.selectFrom + " WHERE " + strings.Join(whereParts, " AND ") + spec.groupBy, args, nil
 }
 
 func wrapPagedTotalQuery(baseQuery string, paged *guardedPagedTotalSpec, limitParam, offsetParam int) string {
@@ -540,6 +586,31 @@ func (r *CatalogueRepository) ListSeriesPaged(ctx context.Context, scope storage
 	limit, err := normalizeCataloguePageFilter(filter.Limit, filter.Offset)
 	if err != nil {
 		return nil, err
+	}
+	if filter.IncludeStandalones {
+		spec, err := buildSeriesWithStandalonesQuerySpec(pred, principalUserID(scope), filter)
+		if err != nil {
+			return nil, err
+		}
+		spec.limit = limit
+		spec.offset = filter.Offset
+		spec.pagedTotal = &guardedPagedTotalSpec{
+			columns: seriesUnionPagedColumns,
+			orderBy: buildSeriesUnionOrderBy(filter.Sort, "e"),
+		}
+		items, total, err := queryPagedTotal(ctx, &r.guard, pred, *spec, scanSeriesUnionPagedRow)
+		if err != nil {
+			return nil, err
+		}
+		if err := r.populateRegularSeriesNumbering(ctx, pred, scope, items); err != nil {
+			return nil, err
+		}
+		return &storage.SeriesPageResult{
+			Items:      items,
+			TotalCount: total,
+			Limit:      limit,
+			Offset:     filter.Offset,
+		}, nil
 	}
 	spec := buildSeriesQuerySpec(selectSeriesColumns, filter, "", false)
 	spec.limit = limit
@@ -835,6 +906,35 @@ func collectPrimarySeriesIDs(volumes []domain.Volume) []string {
 		}
 	}
 	return ids
+}
+
+func (r *CatalogueRepository) populateRegularSeriesNumbering(
+	ctx context.Context,
+	pred *LabelPredicate,
+	scope storage.CatalogueReadScope,
+	items []domain.Series,
+) error {
+	if len(items) == 0 {
+		return nil
+	}
+	var regular []domain.Series
+	var idxs []int
+	for i := range items {
+		if !items[i].Oneshot {
+			regular = append(regular, items[i])
+			idxs = append(idxs, i)
+		}
+	}
+	if len(regular) == 0 {
+		return nil
+	}
+	if err := r.populateSeriesNumberingWithPredicate(ctx, pred, scope, regular); err != nil {
+		return err
+	}
+	for i, idx := range idxs {
+		items[idx].Numbering = regular[i].Numbering
+	}
+	return nil
 }
 
 func (r *CatalogueRepository) populateSeriesNumberingWithPredicate(
@@ -2062,6 +2162,138 @@ func buildVolumeOrderBy(sort []storage.SortField, alias string, withSeries bool)
 	return strings.Join(parts, ", ")
 }
 
+func buildSeriesUnionOrderBy(sort []storage.SortField, alias string) string {
+	var parts []string
+	for _, s := range sort {
+		dir := "ASC"
+		if s.Desc {
+			dir = "DESC"
+		}
+		switch s.Field {
+		case "title_sort", "title":
+			parts = append(parts, fmt.Sprintf("LOWER(%s.title_sort) %s, %s.title_sort %s", alias, dir, alias, dir))
+		case "created_at":
+			parts = append(parts, fmt.Sprintf("%s.created_at %s", alias, dir))
+		case "updated_at":
+			parts = append(parts, fmt.Sprintf("%s.updated_at %s", alias, dir))
+		case "random":
+			parts = append(parts, fmt.Sprintf("%s.id %s", alias, dir))
+		}
+	}
+	if len(parts) == 0 {
+		return fmt.Sprintf("LOWER(%s.title_sort) ASC, %s.title_sort ASC, %s.id ASC, %s.is_oneshot ASC", alias, alias, alias, alias)
+	}
+	parts = append(parts, fmt.Sprintf("%s.id ASC, %s.is_oneshot ASC", alias, alias))
+	return strings.Join(parts, ", ")
+}
+
+func buildSeriesWithStandalonesQuerySpec(pred *LabelPredicate, userID string, filter storage.SeriesReadFilter) (*guardedQuerySpec, error) {
+	args := []any{userID}
+	var seriesWhere []string
+	var volWhere = []string{
+		"NOT EXISTS (SELECT 1 FROM series_memberships sm_st WHERE sm_st.volume_id = v.id)",
+	}
+
+	if len(filter.IDs) > 0 {
+		args = append(args, filter.IDs)
+		p := len(args)
+		seriesWhere = append(seriesWhere, fmt.Sprintf("s.id = ANY($%d::text[])", p))
+		volWhere = append(volWhere, fmt.Sprintf("v.id = ANY($%d::text[])", p))
+	}
+	if filter.LibraryID != "" {
+		args = append(args, filter.LibraryID)
+		p := len(args)
+		seriesWhere = append(seriesWhere, fmt.Sprintf("s.library_id = $%d", p))
+		volWhere = append(volWhere, fmt.Sprintf("v.library_id = $%d", p))
+	}
+	if len(filter.LibraryIDs) > 0 {
+		args = append(args, filter.LibraryIDs)
+		p := len(args)
+		seriesWhere = append(seriesWhere, fmt.Sprintf("s.library_id = ANY($%d::text[])", p))
+		volWhere = append(volWhere, fmt.Sprintf("v.library_id = ANY($%d::text[])", p))
+	}
+	if search := strings.TrimSpace(filter.Search); search != "" {
+		args = append(args, escapeILIKE(search))
+		p := len(args)
+		seriesWhere = append(seriesWhere, fmt.Sprintf(
+			"(s.title ILIKE $%d ESCAPE '\\' OR COALESCE(s.romaji_title, '') ILIKE $%d ESCAPE '\\' OR COALESCE(s.original_title, '') ILIKE $%d ESCAPE '\\')",
+			p, p, p,
+		))
+		volWhere = append(volWhere, fmt.Sprintf("st_meta.proj_title ILIKE $%d ESCAPE '\\'", p))
+	}
+
+	assetFrag, err := pred.AssetFragment("a_sel", len(args)+1)
+	if err != nil {
+		return nil, fmt.Errorf("building asset label predicate for standalone series projection: %w", err)
+	}
+	args = append(args, assetFrag.Args...)
+
+	standaloneSelect := fmt.Sprintf(`
+		SELECT v.id, v.library_id,
+		       st_meta.proj_title AS title,
+		       LOWER(regexp_replace(btrim(st_meta.proj_title), '\s+', ' ', 'g')) AS title_sort,
+		       NULL::text AS language,
+		       NULL::text AS original_title,
+		       NULL::text AS romaji_title,
+		       NULL::text AS franchise,
+		       NULL::text AS edition_name,
+		       NULL::text AS publisher,
+		       NULL::text AS imprint,
+		       'ENDED'::text AS status,
+		       v.summary,
+		       NULL::text AS age_rating,
+		       ARRAY[]::text[] AS genres,
+		       ARRAY[]::text[] AS tags,
+		       NULL::text AS cover_policy,
+		       NULL::text AS cover_volume_id,
+		       NULL::text AS cover_image_digest,
+		       '{}'::jsonb AS locked_fields,
+		       '{}'::jsonb AS external_ids,
+		       NULL::int AS total_volumes,
+		       CASE WHEN v.release_date IS NOT NULL THEN EXTRACT(YEAR FROM v.release_date)::int ELSE NULL::int END AS release_year,
+		       v.created_at, v.updated_at,
+		       TRUE AS is_oneshot,
+		       CASE WHEN rp_st.completed = TRUE THEN 1::bigint ELSE 0::bigint END AS oneshot_read_count,
+		       CASE WHEN rp_st.volume_id IS NOT NULL AND rp_st.completed = FALSE THEN 1::bigint ELSE 0::bigint END AS oneshot_in_progress_count
+		FROM volumes v
+		LEFT JOIN reading_progress rp_st ON rp_st.volume_id = v.id AND rp_st.user_id = $1
+		JOIN LATERAL (
+			SELECT a_sel.rel_path_display
+			FROM media_assets a_sel
+			WHERE a_sel.volume_id = v.id
+			  AND a_sel.missing_since IS NULL
+			  AND a_sel.retired_at IS NULL
+			  AND (%s)
+			ORDER BY
+				COALESCE(a_sel.id = v.preferred_asset_id, FALSE) DESC,
+				COALESCE(a_sel.id = (rp_st.locator->>'asset_id'), FALSE) DESC,
+				a_sel.created_at ASC,
+				a_sel.id ASC
+			LIMIT 1
+		) a_sel ON TRUE
+		CROSS JOIN LATERAL (
+			SELECT COALESCE(
+				NULLIF(btrim(v.title), ''),
+				NULLIF(regexp_replace(regexp_replace(a_sel.rel_path_display, '^.*[/\\]', ''), '\.[Cc][Bb][Zz]$', ''), ''),
+				'Book ' || COALESCE(v.number::text, '1')
+			) AS proj_title
+		) st_meta`, assetFrag.SQL)
+
+	return &guardedQuerySpec{
+		selectFrom: selectSeriesUnionColumns,
+		whereParts: seriesWhere,
+		args:       args,
+		predicates: []predicateClause{{alias: "s", fragmentFn: (*LabelPredicate).SeriesFragment}},
+		unionBranches: []guardedQuerySpec{
+			{
+				selectFrom: standaloneSelect,
+				whereParts: volWhere,
+				predicates: []predicateClause{{alias: "v", fragmentFn: (*LabelPredicate).VolumeFragment}},
+			},
+		},
+	}, nil
+}
+
 func buildSeriesQuerySpec(selectFrom string, filter storage.SeriesReadFilter, orderBy string, withPagination bool) guardedQuerySpec {
 	var whereParts []string
 	var args []any
@@ -2475,6 +2707,85 @@ func scanSeriesPagedRow(row pgx.Row) (int64, bool, *domain.Series, error) {
 	s.TitleSort = *titleSort
 	s.CreatedAt = *createdAt
 	s.UpdatedAt = *updatedAt
+	if err := buildDomainSeriesFromScanned(&s, *status, coverPolicy, lockedBytes, externalBytes, totalVolumes, releaseYear); err != nil {
+		return 0, false, nil, err
+	}
+	return totalCount, true, &s, nil
+}
+
+func scanSeriesUnionPagedRow(row pgx.Row) (int64, bool, *domain.Series, error) {
+	var (
+		totalCount       int64
+		hasRow           bool
+		id               *string
+		libraryID        *string
+		title            *string
+		titleSort        *string
+		status           *string
+		createdAt        *time.Time
+		updatedAt        *time.Time
+		isOneshot        *bool
+		oneshotReadCnt   *int64
+		oneshotInProgCnt *int64
+		s                domain.Series
+		coverPolicy      *string
+		lockedBytes      []byte
+		externalBytes    []byte
+		totalVolumes     pgtype.Int4
+		releaseYear      pgtype.Int4
+	)
+	err := row.Scan(
+		&totalCount,
+		&hasRow,
+		&id,
+		&libraryID,
+		&title,
+		&titleSort,
+		&s.Language,
+		&s.OriginalTitle,
+		&s.RomajiTitle,
+		&s.Franchise,
+		&s.EditionName,
+		&s.Publisher,
+		&s.Imprint,
+		&status,
+		&s.Summary,
+		&s.AgeRating,
+		&s.Genres,
+		&s.Tags,
+		&coverPolicy,
+		&s.CoverVolumeID,
+		&s.CoverImageDigest,
+		&lockedBytes,
+		&externalBytes,
+		&totalVolumes,
+		&releaseYear,
+		&createdAt,
+		&updatedAt,
+		&isOneshot,
+		&oneshotReadCnt,
+		&oneshotInProgCnt,
+	)
+	if err != nil {
+		return 0, false, nil, mapPgError(err)
+	}
+	if !hasRow {
+		return totalCount, false, nil, nil
+	}
+	if id == nil || libraryID == nil || title == nil || titleSort == nil || status == nil || createdAt == nil || updatedAt == nil {
+		return 0, false, nil, errors.New("paged series row missing required series metadata")
+	}
+	s.ID = *id
+	s.LibraryID = *libraryID
+	s.Title = *title
+	s.TitleSort = *titleSort
+	s.CreatedAt = *createdAt
+	s.UpdatedAt = *updatedAt
+	if isOneshot != nil && *isOneshot {
+		s.Oneshot = true
+		s.OneshotRead = oneshotReadCnt != nil && *oneshotReadCnt > 0
+		s.OneshotInProgress = !s.OneshotRead && oneshotInProgCnt != nil && *oneshotInProgCnt > 0
+	}
 	if err := buildDomainSeriesFromScanned(&s, *status, coverPolicy, lockedBytes, externalBytes, totalVolumes, releaseYear); err != nil {
 		return 0, false, nil, err
 	}

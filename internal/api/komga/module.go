@@ -352,11 +352,12 @@ func (m *Module) serveSeriesPage(
 	}
 
 	page, err := svc.ListSeries(r.Context(), p, app.SeriesFilter{
-		LibraryIDs: libraryIDs,
-		Search:     search,
-		Sort:       sortFields,
-		Limit:      reqLimit,
-		Offset:     reqOffset,
+		LibraryIDs:         libraryIDs,
+		Search:             search,
+		IncludeStandalones: true,
+		Sort:               sortFields,
+		Limit:              reqLimit,
+		Offset:             reqOffset,
 	})
 	if err != nil {
 		middleware.WriteAppError(w, r, err)
@@ -368,25 +369,34 @@ func (m *Module) serveSeriesPage(
 		return
 	}
 
-	seriesIDs := make([]string, len(page.Items))
-	for i, s := range page.Items {
-		seriesIDs[i] = s.ID
+	seriesIDs := make([]string, 0, len(page.Items))
+	for _, s := range page.Items {
+		if !s.Oneshot {
+			seriesIDs = append(seriesIDs, s.ID)
+		}
 	}
-	countsByID, err := svc.CountSeriesVolumes(r.Context(), p, seriesIDs)
-	if err != nil {
-		middleware.WriteAppError(w, r, err)
-		return
+	countsByID := map[string]app.SeriesBookCounts{}
+	if len(seriesIDs) > 0 {
+		countsByID, err = svc.CountSeriesVolumes(r.Context(), p, seriesIDs)
+		if err != nil {
+			middleware.WriteAppError(w, r, err)
+			return
+		}
 	}
 
+	mapSeries := func(s app.Series) SeriesDto {
+		if s.Oneshot {
+			return seriesToDTO(s, oneshotSeriesCounts(s.OneshotRead, s.OneshotInProgress))
+		}
+		return seriesToDTO(s, countsByID[s.ID])
+	}
 	if pg.unpaged {
-		streamSpringPage(w, r, page.Items, page.TotalCount, pg, sorted, func(s app.Series) SeriesDto {
-			return seriesToDTO(s, countsByID[s.ID])
-		})
+		streamSpringPage(w, r, page.Items, page.TotalCount, pg, sorted, mapSeries)
 		return
 	}
 	content := make([]SeriesDto, 0, len(page.Items))
 	for _, s := range page.Items {
-		content = append(content, seriesToDTO(s, countsByID[s.ID]))
+		content = append(content, mapSeries(s))
 	}
 	writeJSON(w, r, http.StatusOK, newSpringPage(content, page.TotalCount, pg.page, pg.size, pg.unpaged, sorted))
 }
@@ -413,6 +423,22 @@ func setSeriesDiagnosticHeader(w http.ResponseWriter, ser *app.Series) {
 	}
 }
 
+func (m *Module) getStandaloneSeriesVolume(ctx context.Context, p *domain.Principal, svc app.LibraryService, id string) (*app.Volume, error) {
+	page, err := svc.ListVolumes(ctx, p, app.VolumeFilter{
+		IDs:            []string{id},
+		ExcludeMissing: true,
+		Limit:          1,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(page.Items) == 0 || !isStandaloneVolume(page.Items[0]) {
+		return nil, app.ErrNotFound
+	}
+	vol := page.Items[0]
+	return &vol, nil
+}
+
 func (m *Module) handleGetSeries(w http.ResponseWriter, r *http.Request) {
 	p, svc, ok := m.prepareRead(w, r)
 	if !ok {
@@ -425,7 +451,17 @@ func (m *Module) handleGetSeries(w http.ResponseWriter, r *http.Request) {
 	}
 	ser, err := svc.GetSeries(r.Context(), p, id)
 	if err != nil {
-		middleware.WriteAppError(w, r, err)
+		if !errors.Is(err, app.ErrNotFound) {
+			middleware.WriteAppError(w, r, err)
+			return
+		}
+		vol, stErr := m.getStandaloneSeriesVolume(r.Context(), p, svc, id)
+		if stErr != nil {
+			middleware.WriteAppError(w, r, stErr)
+			return
+		}
+		proj := standaloneVolumeToSeries(*vol)
+		writeJSON(w, r, http.StatusOK, seriesToDTO(proj, oneshotSeriesCounts(proj.OneshotRead, proj.OneshotInProgress)))
 		return
 	}
 	counts, err := svc.CountSeriesVolumes(r.Context(), p, []string{ser.ID})
@@ -449,7 +485,16 @@ func (m *Module) handleGetSeriesBooks(w http.ResponseWriter, r *http.Request) {
 	}
 	ser, err := svc.GetSeries(r.Context(), p, id)
 	if err != nil {
-		middleware.WriteAppError(w, r, err)
+		if !errors.Is(err, app.ErrNotFound) {
+			middleware.WriteAppError(w, r, err)
+			return
+		}
+		vol, stErr := m.getStandaloneSeriesVolume(r.Context(), p, svc, id)
+		if stErr != nil {
+			middleware.WriteAppError(w, r, stErr)
+			return
+		}
+		m.serveStandaloneSeriesBooks(w, r, *vol)
 		return
 	}
 
@@ -506,6 +551,42 @@ func (m *Module) handleGetSeriesBooks(w http.ResponseWriter, r *http.Request) {
 		content = append(content, bookToDTO(v, ser.Title))
 	}
 	writeJSON(w, r, http.StatusOK, newSpringPage(content, page.TotalCount, pg.page, pg.size, pg.unpaged, sorted))
+}
+
+func (m *Module) serveStandaloneSeriesBooks(w http.ResponseWriter, r *http.Request, vol app.Volume) {
+	vals := parseRawQuery(r)
+	pg, err := parseKomgaPaging(vals)
+	if err != nil {
+		middleware.WriteAppError(w, r, err)
+		return
+	}
+	_, sorted := parseBookSort(vals)
+	deleted := parseDeletedParam(vals)
+	avail, empty := resolveBookAvailability(vals, deleted)
+	if empty || avail.onlyMissing {
+		writeJSON(w, r, http.StatusOK, emptySpringPage[BookDto](pg.page, pg.size, pg.unpaged))
+		return
+	}
+	if pg.zero {
+		writeJSON(w, r, http.StatusOK, newSpringPage([]BookDto{}, 1, 0, 0, false, sorted))
+		return
+	}
+	title := standaloneDisplayTitle(vol)
+	items := []app.Volume{vol}
+	if !pg.unpaged && pg.offset >= len(items) {
+		items = []app.Volume{}
+	}
+	if pg.unpaged {
+		streamSpringPage(w, r, items, 1, pg, sorted, func(v app.Volume) BookDto {
+			return bookToDTO(v, title)
+		})
+		return
+	}
+	content := make([]BookDto, 0, len(items))
+	for _, v := range items {
+		content = append(content, bookToDTO(v, title))
+	}
+	writeJSON(w, r, http.StatusOK, newSpringPage(content, 1, pg.page, pg.size, pg.unpaged, sorted))
 }
 
 func (m *Module) prepareReading(w http.ResponseWriter, r *http.Request, write bool) (*domain.Principal, app.ReadingService, string, bool) {
@@ -1324,8 +1405,17 @@ func (m *Module) handleGetThumbnail(w http.ResponseWriter, r *http.Request, kind
 	}
 	rendition, err := m.services.Curation.GetCover(r.Context(), p, kind, id)
 	if err != nil {
-		middleware.WriteAppError(w, r, err)
-		return
+		if kind == domain.ItemTypeSeries && errors.Is(err, app.ErrNotFound) && m.services.Library != nil {
+			if _, stErr := m.getStandaloneSeriesVolume(r.Context(), p, m.services.Library, id); stErr != nil {
+				middleware.WriteAppError(w, r, stErr)
+				return
+			}
+			rendition, err = m.services.Curation.GetCover(r.Context(), p, domain.ItemTypeVolume, id)
+		}
+		if err != nil {
+			middleware.WriteAppError(w, r, err)
+			return
+		}
 	}
 	if rendition == nil || len(rendition.Data) == 0 || strings.TrimSpace(rendition.ETag) == "" {
 		writeJSON(w, r, http.StatusInternalServerError, map[string]string{"error": "invalid cover rendition"})

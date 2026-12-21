@@ -23,13 +23,14 @@ type SortField struct {
 
 // SeriesReadFilter specifies optional filtering and pagination for series read/count queries.
 type SeriesReadFilter struct {
-	IDs        []string
-	LibraryID  string
-	LibraryIDs []string
-	Search     string
-	Sort       []SortField
-	Limit      int
-	Offset     int
+	IDs                []string
+	LibraryID          string
+	LibraryIDs         []string
+	Search             string
+	IncludeStandalones bool
+	Sort               []SortField
+	Limit              int
+	Offset             int
 }
 
 // VolumeReadFilter specifies optional filtering and pagination for volume read/count queries.
