@@ -36,6 +36,7 @@ type fakeLibraryService struct {
 	lastSeriesFilter  app.SeriesFilter
 	lastVolumeFilter  app.VolumeFilter
 	lastSeriesIDsCall []string
+	listSeriesCalls   int
 }
 
 func (f *fakeLibraryService) ListLibraries(_ context.Context, _ *domain.Principal, filter app.LibraryFilter) (*app.LibraryPage, error) {
@@ -68,6 +69,7 @@ func (f *fakeLibraryService) BrowseFolder(_ context.Context, _ *domain.Principal
 }
 
 func (f *fakeLibraryService) ListSeries(_ context.Context, _ *domain.Principal, filter app.SeriesFilter) (*app.SeriesPage, error) {
+	f.listSeriesCalls++
 	f.lastSeriesFilter = filter
 	var filtered []app.Series
 	for _, s := range f.series {

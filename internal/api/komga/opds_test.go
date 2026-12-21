@@ -3,9 +3,11 @@ package komga_test
 import (
 	"bytes"
 	"encoding/xml"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -506,4 +508,150 @@ func TestOPDSPagingBoundsSanitizationAndAuth(t *testing.T) {
 	if !ok || acq.Title != "BadTitle.epub" || acq.Type != "application/epub+zip" {
 		t.Fatalf("epub acquisition link = %+v", acq)
 	}
+}
+
+func TestOPDSPagingOffsetBoundsBeforeMultiply(t *testing.T) {
+	const publicBase = "https://books.example.com/comics"
+	libSvc := &fakeLibraryService{
+		series: []app.Series{{ID: "ser-1", LibraryID: "lib-1", Title: "Series 1", TitleSort: "Series 1"}},
+	}
+	srv := newOPDSTestServer(t, publicBase, &app.Services{Library: libSvc}, &staticBasicAuth{principal: readerPrincipal()})
+	basic := basicHeader()
+
+	const size = 4
+	lastValidPage := math.MaxInt32 / size // 536870911
+	firstInvalidPage := lastValidPage + 1 // 536870912
+
+	// Last valid page succeeds and passes exact offset = 2147483644.
+	validRec := serveOPDS(t, srv, http.MethodGet, "/comics/komga/opds/v1.2/series?page="+strconv.Itoa(lastValidPage)+"&size="+strconv.Itoa(size), basic, nil)
+	if validRec.Code != http.StatusOK {
+		t.Fatalf("last valid page=%d status = %d, want 200 (body=%s)", lastValidPage, validRec.Code, validRec.Body.String())
+	}
+	if libSvc.listSeriesCalls != 1 {
+		t.Fatalf("listSeriesCalls = %d, want 1 after valid page", libSvc.listSeriesCalls)
+	}
+	if libSvc.lastSeriesFilter.Offset != lastValidPage*size || libSvc.lastSeriesFilter.Limit != size {
+		t.Fatalf("last valid filter = %+v, want offset=%d limit=%d", libSvc.lastSeriesFilter, lastValidPage*size, size)
+	}
+
+	// First invalid page and int64 wraparound page (4611686018427387904 * 4 == 0) must return 400 before querying catalogue.
+	for _, tc := range []struct {
+		name string
+		page string
+	}{
+		{name: "first invalid page", page: strconv.Itoa(firstInvalidPage)},
+		{name: "int64 wraparound to zero", page: "4611686018427387904"},
+	} {
+		rec := serveOPDS(t, srv, http.MethodGet, "/comics/komga/opds/v1.2/series?page="+tc.page+"&size="+strconv.Itoa(size), basic, nil)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("%s (page=%s, size=%d) status = %d, want 400 (body=%s)", tc.name, tc.page, size, rec.Code, rec.Body.String())
+		}
+		if libSvc.listSeriesCalls != 1 {
+			t.Fatalf("%s queried catalogue service (listSeriesCalls=%d, want 1)", tc.name, libSvc.listSeriesCalls)
+		}
+	}
+}
+
+func TestOPDSSeriesSearchPreservesEscapesAcrossPages(t *testing.T) {
+	const publicBase = "https://books.example.com/comics"
+	now := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	libSvc := &fakeLibraryService{
+		series: []app.Series{
+			{ID: "ser-bs-1", LibraryID: "lib-1", Title: `Alpha\-1`, TitleSort: `Alpha\-1`, UpdatedAt: now},
+			{ID: "ser-bs-2", LibraryID: "lib-1", Title: `Alpha\-2`, TitleSort: `Alpha\-2`, UpdatedAt: now},
+			{ID: "ser-no-bs", LibraryID: "lib-1", Title: `Alpha-3`, TitleSort: `Alpha-3`, UpdatedAt: now},
+		},
+	}
+	srv := newOPDSTestServer(t, publicBase, &app.Services{Library: libSvc}, &staticBasicAuth{principal: readerPrincipal()})
+	basic := basicHeader()
+
+	const wantRawSearch = `Alpha\\-`
+	const wantFilterSearch = `Alpha\-`
+
+	assertSearchParam := func(rawURL, rel string) string {
+		t.Helper()
+		u, err := url.Parse(rawURL)
+		if err != nil {
+			t.Fatalf("url.Parse %s link %q: %v", rel, rawURL, err)
+		}
+		if got := u.Query().Get("search"); got != wantRawSearch {
+			t.Fatalf("%s link search = %q, want %q (href=%q)", rel, got, wantRawSearch, rawURL)
+		}
+		return u.RequestURI()
+	}
+
+	// Page 0: incoming Lucene-escaped search for literal backslash + hyphen.
+	p0Rec := serveOPDS(t, srv, http.MethodGet, "/comics/komga/opds/v1.2/series?search="+url.QueryEscape(wantRawSearch)+"&size=1", basic, nil)
+	if p0Rec.Code != http.StatusOK {
+		t.Fatalf("page 0 status = %d, body=%s", p0Rec.Code, p0Rec.Body.String())
+	}
+	if libSvc.lastSeriesFilter.Search != wantFilterSearch {
+		t.Fatalf("page 0 filter search = %q, want %q", libSvc.lastSeriesFilter.Search, wantFilterSearch)
+	}
+	p0Feed := decodeOPDSFeed(t, p0Rec.Body.Bytes())
+	if len(p0Feed.Entries) != 1 || p0Feed.Entries[0].ID != "ser-bs-1" {
+		t.Fatalf("page 0 entries = %+v, want [ser-bs-1]", p0Feed.Entries)
+	}
+	if _, hasPrev := p0Feed.linkByRel("previous"); hasPrev {
+		t.Fatal("page 0 must not emit previous link")
+	}
+	p0Self, ok := p0Feed.linkByRel("self")
+	if !ok {
+		t.Fatal("page 0 missing self link")
+	}
+	assertSearchParam(p0Self.Href, "page0 self")
+	p0Next, ok := p0Feed.linkByRel("next")
+	if !ok {
+		t.Fatal("page 0 missing next link")
+	}
+	nextTarget := assertSearchParam(p0Next.Href, "page0 next")
+
+	// Follow next link to page 1.
+	p1Rec := serveOPDS(t, srv, http.MethodGet, nextTarget, basic, nil)
+	if p1Rec.Code != http.StatusOK {
+		t.Fatalf("page 1 status = %d, body=%s", p1Rec.Code, p1Rec.Body.String())
+	}
+	if libSvc.lastSeriesFilter.Search != wantFilterSearch {
+		t.Fatalf("page 1 filter search = %q, want %q", libSvc.lastSeriesFilter.Search, wantFilterSearch)
+	}
+	p1Feed := decodeOPDSFeed(t, p1Rec.Body.Bytes())
+	if len(p1Feed.Entries) != 1 || p1Feed.Entries[0].ID != "ser-bs-2" {
+		t.Fatalf("page 1 entries = %+v, want [ser-bs-2]", p1Feed.Entries)
+	}
+	if _, hasNext := p1Feed.linkByRel("next"); hasNext {
+		t.Fatal("page 1 must not emit next link")
+	}
+	p1Self, ok := p1Feed.linkByRel("self")
+	if !ok {
+		t.Fatal("page 1 missing self link")
+	}
+	assertSearchParam(p1Self.Href, "page1 self")
+	p1Prev, ok := p1Feed.linkByRel("previous")
+	if !ok {
+		t.Fatal("page 1 missing previous link")
+	}
+	prevTarget := assertSearchParam(p1Prev.Href, "page1 previous")
+
+	// Follow previous link back to page 0.
+	backRec := serveOPDS(t, srv, http.MethodGet, prevTarget, basic, nil)
+	if backRec.Code != http.StatusOK {
+		t.Fatalf("back to page 0 status = %d, body=%s", backRec.Code, backRec.Body.String())
+	}
+	if libSvc.lastSeriesFilter.Search != wantFilterSearch {
+		t.Fatalf("back page 0 filter search = %q, want %q", libSvc.lastSeriesFilter.Search, wantFilterSearch)
+	}
+	backFeed := decodeOPDSFeed(t, backRec.Body.Bytes())
+	if len(backFeed.Entries) != 1 || backFeed.Entries[0].ID != "ser-bs-1" {
+		t.Fatalf("back page 0 entries = %+v, want [ser-bs-1]", backFeed.Entries)
+	}
+	backSelf, ok := backFeed.linkByRel("self")
+	if !ok {
+		t.Fatal("back page 0 missing self link")
+	}
+	assertSearchParam(backSelf.Href, "back self")
+	backNext, ok := backFeed.linkByRel("next")
+	if !ok {
+		t.Fatal("back page 0 missing next link")
+	}
+	assertSearchParam(backNext.Href, "back next")
 }

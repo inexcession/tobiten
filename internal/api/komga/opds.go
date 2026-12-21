@@ -162,11 +162,10 @@ func parseOPDSPaging(vals url.Values) (opdsPaging, error) {
 			pg.explicitSize = true
 		}
 	}
-	offset64 := int64(pg.page) * int64(pg.size)
-	if offset64 > math.MaxInt32 {
+	if int64(pg.page) > int64(math.MaxInt32)/int64(pg.size) {
 		return opdsPaging{}, fmt.Errorf("%w: page offset out of range", app.ErrInvalidInput)
 	}
-	pg.offset = int(offset64)
+	pg.offset = pg.page * pg.size
 	return pg, nil
 }
 
@@ -404,12 +403,14 @@ func (m *Module) serveOPDSSeriesFeed(
 		middleware.WriteAppError(w, r, err)
 		return
 	}
-	search := ""
+	rawSearch := ""
+	filterSearch := ""
 	if allowSearch {
-		search = unescapeLuceneSearch(vals.Get("search"))
+		rawSearch = vals.Get("search")
+		filterSearch = unescapeLuceneSearch(rawSearch)
 	}
 	page, err := svc.ListSeries(r.Context(), p, app.SeriesFilter{
-		Search: search,
+		Search: filterSearch,
 		Sort:   sortFields,
 		Limit:  pg.size,
 		Offset: pg.offset,
@@ -421,7 +422,7 @@ func (m *Module) serveOPDSSeriesFeed(
 
 	ub := m.urlBuilderForRequest(r)
 	entries, updated := buildOPDSSeriesEntries(ub, page.Items)
-	links := opdsPagedLinks(ub, path, opdsLinkTypeNavigation, opdsCatalogPath, pg, len(page.Items), page.TotalCount, search)
+	links := opdsPagedLinks(ub, path, opdsLinkTypeNavigation, opdsCatalogPath, pg, len(page.Items), page.TotalCount, rawSearch)
 	feed := newOPDSFeed(feedID, feedTitle, updated, links, entries)
 	writeOPDSXML(w, r, opdsContentTypeNavigation, feed)
 }
