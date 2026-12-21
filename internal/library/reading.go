@@ -422,7 +422,10 @@ func needsWatermarkCompletion(book storage.SeriesTrackerBook, numbering domain.S
 	ns, band := trackerBookNumberSortWithBand(book, numbering)
 	// Never auto-complete unknown-range volumes whose band cannot be represented
 	// distinctly at Mihon's 3-decimal precision (e.g., chapter at <= 0.001, 0.0014, or > capacity).
-	// Per-book PATCH read-progress remains available for explicit individual completion.
+	// When a chapter rounds down into the same 3-decimal value (e.g., 0.0014 -> 0.001),
+	// PUT 0.001 is ambiguous on the wire and intentionally completes neither book; both
+	// remain eligible for explicit per-book PATCH /books/{id}/read-progress, and higher
+	// unambiguous watermarks (e.g., PUT 0.002) still complete representable chapters.
 	if band == domain.NumberSortBandUnknownRangeUnrepresentable {
 		return false
 	}

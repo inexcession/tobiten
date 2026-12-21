@@ -546,6 +546,29 @@ func TestVolumeChapterRangeAndMemberships(t *testing.T) {
 			t.Fatalf("minChapter=0.0014 = (%v, %q), want (0 < x < 0.0014, %q)", f1, fb1, NumberSortBandUnknownRangeUnrepresentable)
 		}
 
+		// Milli-unit float64 boundary: math.Nextafter(0.117, 0) scales to 117.0 in IEEE 754,
+		// so capacity must still decrement to 115 (matching SQL unknownRangeBandCapacitySQL).
+		near0117 := math.Nextafter(0.117, 0)
+		near0002 := math.Nextafter(0.002, 0)
+		near1 := math.Nextafter(1.0, 0)
+		if got := UnknownRangeBandCapacity(&near0117); got != 115 {
+			t.Fatalf("capacity(Nextafter(0.117, 0)) = %d, want 115", got)
+		}
+		if got := UnknownRangeBandCapacity(&near0002); got != 0 {
+			t.Fatalf("capacity(Nextafter(0.002, 0)) = %d, want 0", got)
+		}
+		if got := UnknownRangeBandCapacity(&near1); got != 998 {
+			t.Fatalf("capacity(Nextafter(1.0, 0)) = %d, want 998", got)
+		}
+		nearCtx := SeriesNumberingContext{
+			IsMixed: true, MinChapterPosition: &near0117, HasUnknownRangeVolumes: true,
+			UnknownRangeCount: 116, BandCapacity: UnknownRangeBandCapacity(&near0117), UnknownRangeUnrepresentable: true,
+		}
+		r3, rb3 := ComputeBookNumberSort("u3", VolumeKindVolume, floatPtr(3), nil, nil, false, 3, nearCtx)
+		if rb3 != NumberSortBandUnknownRangeUnrepresentable || !(r3 < 0.003) {
+			t.Fatalf("Nextafter(0.117, 0) rank 3 = (%v, %q), want (< 0.003, %q)", r3, rb3, NumberSortBandUnknownRangeUnrepresentable)
+		}
+
 		// Unrepresentable: chapter at 0 (initial PUT 0.0 must not match representable band).
 		zeroCtx := SeriesNumberingContext{
 			IsMixed: true, MinChapterPosition: &minCh0, HasUnknownRangeVolumes: true,

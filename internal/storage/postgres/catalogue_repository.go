@@ -38,6 +38,19 @@ const (
 
 	authorizedPrimaryPosSQL = `CASE WHEN s_f.id IS NOT NULL THEN sm_f.position END`
 
+	// unknownRangeBandCapacitySQL mirrors domain.UnknownRangeBandCapacity exactly,
+	// including the float64 milli-unit decrement when floor(x*1000)/1000 >= x
+	// (e.g. math.Nextafter(0.117, 0) yields 115 in both Go and SQL).
+	unknownRangeBandCapacitySQL = `CASE
+		WHEN agg.min_ch_pos IS NULL OR agg.min_ch_pos >= 1.0::double precision THEN 999
+		WHEN agg.min_ch_pos <= 0.001::double precision THEN 0
+		WHEN (round((agg.min_ch_pos * 1000.0::double precision)::numeric) / 1000.0::numeric)::double precision = agg.min_ch_pos
+			THEN GREATEST(0, LEAST(999, round((agg.min_ch_pos * 1000.0::double precision)::numeric)::int - 1))
+		WHEN floor(agg.min_ch_pos * 1000.0::double precision) / 1000.0::double precision >= agg.min_ch_pos
+			THEN GREATEST(0, LEAST(999, floor(agg.min_ch_pos * 1000.0::double precision)::int - 2))
+		ELSE GREATEST(0, LEAST(999, floor(agg.min_ch_pos * 1000.0::double precision)::int - 1))
+	END`
+
 	derivedNumberSortSQL = `CASE
 		WHEN NOT COALESCE(sn_f.is_mixed, FALSE) OR v.kind = 'CHAPTER' THEN COALESCE(` + authorizedPrimaryPosSQL + `, v.number, 0)
 		WHEN v.chapter_start IS NOT NULL AND v.chapter_end IS NOT NULL AND v.chapter_range_source IS NOT NULL THEN v.chapter_end
@@ -2124,13 +2137,7 @@ func appendSeriesNumberingJoin(numPred *LabelPredicate, baseSelect string, args 
 		SELECT agg.is_mixed,
 		       agg.min_ch_pos,
 		       agg.unknown_count,
-		       CASE
-		           WHEN agg.min_ch_pos IS NULL OR agg.min_ch_pos >= 1.0::double precision THEN 999
-		           WHEN agg.min_ch_pos <= 0.001::double precision THEN 0
-		           WHEN (round((agg.min_ch_pos * 1000.0::double precision)::numeric) / 1000.0::numeric)::double precision = agg.min_ch_pos
-		               THEN GREATEST(0, LEAST(999, round((agg.min_ch_pos * 1000.0::double precision)::numeric)::int - 1))
-		           ELSE GREATEST(0, LEAST(999, floor(agg.min_ch_pos * 1000.0::double precision)::int - 1))
-		       END AS band_capacity
+		       `+unknownRangeBandCapacitySQL+` AS band_capacity
 		FROM (
 			SELECT COALESCE(BOOL_OR(v_ch.kind = 'CHAPTER'), FALSE) AS is_mixed,
 			       MIN(COALESCE(sm_ch.position, v_ch.number, 0)) FILTER (WHERE v_ch.kind = 'CHAPTER') AS min_ch_pos,
