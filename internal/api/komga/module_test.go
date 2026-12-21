@@ -177,11 +177,15 @@ type fakeCurationService struct {
 	lastKind domain.ItemType
 	lastID   string
 	data     []byte
+	err      error
 }
 
 func (f *fakeCurationService) GetCover(_ context.Context, _ *domain.Principal, kind domain.ItemType, targetID string) (*app.CoverRendition, error) {
 	f.lastKind = kind
 	f.lastID = targetID
+	if f.err != nil {
+		return nil, f.err
+	}
 	return &app.CoverRendition{
 		TargetID:    targetID,
 		ContentType: "image/jpeg",
@@ -2567,4 +2571,79 @@ func TestKomgaBookFileDelivery(t *testing.T) {
 	if nrW.Code != http.StatusForbidden {
 		t.Errorf("no-read GET /file = %d, want 403", nrW.Code)
 	}
+}
+
+// TestKomgaWorkerWaitBusyReturns503JSON verifies the Komga HTTP boundary contract
+// when page conversion or thumbnail generation returns app.ErrServiceBusy (M1-AC20).
+// Bounded wait timing and background worker continuation are covered by service tests
+// in internal/library/pages_test.go and internal/library/curation/covers_test.go.
+func TestKomgaWorkerWaitBusyReturns503JSON(t *testing.T) {
+	lib, cur, ks := seedFixture()
+	pageSvc := &fakePageService{}
+	reg := module.NewRegistry()
+	_ = reg.Register(api.NewSystemModule())
+	_ = reg.Register(komga.NewModule(&app.Services{
+		Library:      lib,
+		Curation:     cur,
+		KomgaSession: ks,
+		Pages:        pageSvc,
+	}, komga.Options{
+		Authenticators: []module.Authenticator{&staticBasicAuth{principal: readerPrincipal()}},
+	}))
+	srv, err := api.NewServer(api.ServerOptions{
+		Config:   &config.Config{Host: "127.0.0.1", Port: 0, BaseURL: "http://localhost:8080"},
+		Registry: reg,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	h := srv.Handler()
+
+	assertBusy503 := func(t *testing.T, target string) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, target, nil)
+		req.Header.Set("Authorization", basicHeader())
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("GET %s = %d, want 503 (body=%s)", target, rec.Code, rec.Body.String())
+		}
+		if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "application/json") {
+			t.Fatalf("GET %s Content-Type = %q, want application/json", target, ct)
+		}
+		var body map[string]string
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatalf("GET %s invalid JSON body %q: %v", target, rec.Body.String(), err)
+		}
+		if body["error"] != "service unavailable" {
+			t.Fatalf("GET %s error = %q, want %q", target, body["error"], "service unavailable")
+		}
+	}
+
+	t.Run("page_convert_busy", func(t *testing.T) {
+		pageSvc.openErr = app.ErrServiceBusy
+		cur.err = nil
+		assertBusy503(t, "/komga/api/v1/books/vol-1/pages/1?convert=png")
+		if pageSvc.lastConvert != "png" {
+			t.Errorf("lastConvert = %q, want png", pageSvc.lastConvert)
+		}
+	})
+
+	t.Run("page_stream_wrapped_busy", func(t *testing.T) {
+		pageSvc.openErr = fmt.Errorf("worker wait timed out: %w", app.ErrServiceBusy)
+		cur.err = nil
+		assertBusy503(t, "/komga/api/v1/books/vol-1/pages/1")
+	})
+
+	t.Run("series_thumbnail_busy", func(t *testing.T) {
+		pageSvc.openErr = nil
+		cur.err = app.ErrServiceBusy
+		assertBusy503(t, "/komga/api/v1/series/ser-1/thumbnail")
+	})
+
+	t.Run("book_thumbnail_wrapped_busy", func(t *testing.T) {
+		pageSvc.openErr = nil
+		cur.err = fmt.Errorf("cover pool busy: %w", app.ErrServiceBusy)
+		assertBusy503(t, "/komga/api/v1/books/vol-1/thumbnail")
+	})
 }

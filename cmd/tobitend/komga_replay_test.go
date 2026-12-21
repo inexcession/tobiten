@@ -135,6 +135,8 @@ type replayGapFixture struct {
 		ExpectBooksInProgress  int64             `json:"expect_books_in_progress_count"`
 		ExpectDeleted          bool              `json:"expect_deleted"`
 		ExpectOneshot          bool              `json:"expect_oneshot"`
+		ExpectStatusEnum       string            `json:"expect_status_enum"`
+		ExpectReadingDirection string            `json:"expect_reading_direction"`
 	} `json:"detail_exchange"`
 }
 
@@ -573,7 +575,9 @@ func TestDaemonKomgaMihonReplay(t *testing.T) {
 		gapDet.BooksUnreadCount != gapFix.DetailExchange.ExpectBooksUnreadCount ||
 		gapDet.BooksInProgressCount != gapFix.DetailExchange.ExpectBooksInProgress ||
 		gapDet.Deleted != gapFix.DetailExchange.ExpectDeleted ||
-		gapDet.Oneshot != gapFix.DetailExchange.ExpectOneshot {
+		gapDet.Oneshot != gapFix.DetailExchange.ExpectOneshot ||
+		gapDet.Metadata.Status != gapFix.DetailExchange.ExpectStatusEnum ||
+		gapDet.Metadata.ReadingDirection != gapFix.DetailExchange.ExpectReadingDirection {
 		t.Fatalf("unexpected gap series detail: %+v", gapDet)
 	}
 
@@ -757,7 +761,14 @@ func TestDaemonKomgaMihonReplay(t *testing.T) {
 			}
 			assertSpringPageMeta(t, fmt.Sprintf("%s_p%d", label, tc.ExpectPage.Number), raw, tc.ExpectPage)
 			for _, item := range raw["content"].([]any) {
-				id := item.(map[string]any)["id"].(string)
+				obj := item.(map[string]any)
+				id := obj["id"].(string)
+				meta := obj["metadata"].(map[string]any)
+				switch status := meta["status"]; status {
+				case "ONGOING", "ENDED", "ABANDONED", "HIATUS":
+				default:
+					t.Errorf("%s: series %q has unsupported metadata.status enum %v", label, id, status)
+				}
 				if seen[id] {
 					t.Errorf("%s: duplicate series id %q across pages", label, id)
 				}
@@ -828,7 +839,12 @@ func TestDaemonKomgaMihonReplay(t *testing.T) {
 		t.Fatalf("long series content len = %d, want %d", len(lContent), lEx.ExpectOrderedCount)
 	}
 	for i, item := range lContent {
-		meta := item.(map[string]any)["metadata"].(map[string]any)
+		obj := item.(map[string]any)
+		media := obj["media"].(map[string]any)
+		if media["status"] != "READY" || media["mediaProfile"] != "DIVINA" {
+			t.Fatalf("long series book[%d].media = (%v, %v), want (READY, DIVINA)", i, media["status"], media["mediaProfile"])
+		}
+		meta := obj["metadata"].(map[string]any)
 		wantSort := float64(i + 1)
 		if meta["numberSort"] != wantSort {
 			t.Fatalf("long series book[%d].numberSort = %v, want %v", i, meta["numberSort"], wantSort)

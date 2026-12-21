@@ -24,6 +24,7 @@ import (
 // compatibility checks (removed/renamed fields, changed types, omitted nulls).
 type schemaNode struct {
 	Type     string                `json:"type"`
+	Enum     []string              `json:"enum,omitempty"`
 	Fields   map[string]schemaNode `json:"fields,omitempty"`
 	Element  *schemaNode           `json:"element,omitempty"`
 	Elements []schemaNode          `json:"elements,omitempty"`
@@ -77,8 +78,11 @@ func diffSchema(path string, baseline schemaNode, actual any) []string {
 			diffs = append(diffs, fmt.Sprintf("%s: expected number, got %s", path, jsonType(actual)))
 		}
 	case "string":
-		if _, ok := actual.(string); !ok {
+		str, ok := actual.(string)
+		if !ok {
 			diffs = append(diffs, fmt.Sprintf("%s: expected string, got %s", path, jsonType(actual)))
+		} else if len(baseline.Enum) > 0 && !slices.Contains(baseline.Enum, str) {
+			diffs = append(diffs, fmt.Sprintf("%s: unexpected enum value %q, want one of %v", path, str, baseline.Enum))
 		}
 	case "array":
 		arr, ok := actual.([]any)
@@ -285,10 +289,16 @@ func TestSchemaStabilityCheckerDetectsRegressions(t *testing.T) {
 		"readProgress": nil,
 		"metadata": map[string]any{
 			"ageRating": nil,
+			"status":    "ONGOING",
 			"title":     "Sample",
 		},
 	}
 	baseline := extractSchema(sample)
+	metaNode := baseline.Fields["metadata"]
+	statusNode := metaNode.Fields["status"]
+	statusNode.Enum = []string{"ONGOING", "ENDED", "ABANDONED", "HIATUS"}
+	metaNode.Fields["status"] = statusNode
+	baseline.Fields["metadata"] = metaNode
 
 	// Unchanged payload passes.
 	if diffs := diffSchema("book", baseline, sample); len(diffs) != 0 {
@@ -303,6 +313,7 @@ func TestSchemaStabilityCheckerDetectsRegressions(t *testing.T) {
 		"futureField":  true,
 		"metadata": map[string]any{
 			"ageRating": nil,
+			"status":    "ENDED",
 			"title":     "Sample",
 		},
 	}
@@ -316,6 +327,7 @@ func TestSchemaStabilityCheckerDetectsRegressions(t *testing.T) {
 		"readProgress": nil,
 		"metadata": map[string]any{
 			"ageRating": nil,
+			"status":    "ONGOING",
 			"title":     "Sample",
 		},
 	}
@@ -332,6 +344,7 @@ func TestSchemaStabilityCheckerDetectsRegressions(t *testing.T) {
 		"readProgress": nil,
 		"metadata": map[string]any{
 			"ageRating": nil,
+			"status":    "ONGOING",
 			"title":     "Sample",
 		},
 	}
@@ -346,7 +359,8 @@ func TestSchemaStabilityCheckerDetectsRegressions(t *testing.T) {
 		"id":         "book-1",
 		"pagesCount": float64(191),
 		"metadata": map[string]any{
-			"title": "Sample",
+			"status": "ONGOING",
+			"title":  "Sample",
 		},
 	}
 	diffs := diffSchema("book", baseline, omittedNull)
@@ -368,6 +382,7 @@ func TestSchemaStabilityCheckerDetectsRegressions(t *testing.T) {
 		"readProgress": nil,
 		"metadata": map[string]any{
 			"ageRating": nil,
+			"status":    "ONGOING",
 			"title":     "Sample",
 		},
 	}
@@ -375,5 +390,22 @@ func TestSchemaStabilityCheckerDetectsRegressions(t *testing.T) {
 		return strings.Contains(s, "pagesCount") && strings.Contains(s, "expected number, got string")
 	}) {
 		t.Fatalf("expected type change error, got: %v", diffs)
+	}
+
+	// Unsupported enum value of the same JSON type (string) fails.
+	badEnum := map[string]any{
+		"id":           "book-1",
+		"pagesCount":   float64(191),
+		"readProgress": nil,
+		"metadata": map[string]any{
+			"ageRating": nil,
+			"status":    "SERIALIZING",
+			"title":     "Sample",
+		},
+	}
+	if diffs := diffSchema("book", baseline, badEnum); !slices.ContainsFunc(diffs, func(s string) bool {
+		return strings.Contains(s, "metadata.status") && strings.Contains(s, "unexpected enum value")
+	}) {
+		t.Fatalf("expected enum value error, got: %v", diffs)
 	}
 }

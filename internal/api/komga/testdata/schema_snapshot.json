@@ -135,11 +135,11 @@
           "linksLock": { "type": "boolean" },
           "publisher": { "type": "string" },
           "publisherLock": { "type": "boolean" },
-          "readingDirection": { "type": "string" },
+          "readingDirection": { "type": "string", "enum": ["", "LEFT_TO_RIGHT", "RIGHT_TO_LEFT", "VERTICAL", "WEBTOON"] },
           "readingDirectionLock": { "type": "boolean" },
           "sharingLabels": { "type": "array" },
           "sharingLabelsLock": { "type": "boolean" },
-          "status": { "type": "string" },
+          "status": { "type": "string", "enum": ["ONGOING", "ENDED", "ABANDONED", "HIATUS"] },
           "summary": { "type": "string" },
           "summaryLock": { "type": "boolean" },
           "tags": { "type": "array" },
@@ -204,11 +204,11 @@
                 "linksLock": { "type": "boolean" },
                 "publisher": { "type": "string" },
                 "publisherLock": { "type": "boolean" },
-                "readingDirection": { "type": "string" },
+                "readingDirection": { "type": "string", "enum": ["", "LEFT_TO_RIGHT", "RIGHT_TO_LEFT", "VERTICAL", "WEBTOON"] },
                 "readingDirectionLock": { "type": "boolean" },
                 "sharingLabels": { "type": "array" },
                 "sharingLabelsLock": { "type": "boolean" },
-                "status": { "type": "string" },
+                "status": { "type": "string", "enum": ["ONGOING", "ENDED", "ABANDONED", "HIATUS"] },
                 "summary": { "type": "string" },
                 "summaryLock": { "type": "boolean" },
                 "tags": { "type": "array" },
@@ -282,10 +282,10 @@
               "fields": {
                 "comment": { "type": "string" },
                 "epubDivinaCompatible": { "type": "boolean" },
-                "mediaProfile": { "type": "string" },
-                "mediaType": { "type": "string" },
+                "mediaProfile": { "type": "string", "enum": ["DIVINA", "PDF", "EPUB"] },
+                "mediaType": { "type": "string", "enum": ["", "application/zip", "application/x-rar-compressed", "application/x-7z-compressed", "application/epub+zip", "application/pdf"] },
                 "pagesCount": { "type": "number" },
-                "status": { "type": "string" }
+                "status": { "type": "string", "enum": ["READY", "UNKNOWN", "UNSUPPORTED", "ERROR", "OUTDATED"] }
               }
             },
             "metadata": {
@@ -373,10 +373,10 @@
         "fields": {
           "comment": { "type": "string" },
           "epubDivinaCompatible": { "type": "boolean" },
-          "mediaProfile": { "type": "string" },
-          "mediaType": { "type": "string" },
+          "mediaProfile": { "type": "string", "enum": ["DIVINA", "PDF", "EPUB"] },
+          "mediaType": { "type": "string", "enum": ["", "application/zip", "application/x-rar-compressed", "application/x-7z-compressed", "application/epub+zip", "application/pdf"] },
           "pagesCount": { "type": "number" },
-          "status": { "type": "string" }
+          "status": { "type": "string", "enum": ["READY", "UNKNOWN", "UNSUPPORTED", "ERROR", "OUTDATED"] }
         }
       },
       "metadata": {
@@ -427,10 +427,10 @@
         "fields": {
           "comment": { "type": "string" },
           "epubDivinaCompatible": { "type": "boolean" },
-          "mediaProfile": { "type": "string" },
-          "mediaType": { "type": "string" },
+          "mediaProfile": { "type": "string", "enum": ["DIVINA", "PDF", "EPUB"] },
+          "mediaType": { "type": "string", "enum": ["", "application/zip", "application/x-rar-compressed", "application/x-7z-compressed", "application/epub+zip", "application/pdf"] },
           "pagesCount": { "type": "number" },
-          "status": { "type": "string" }
+          "status": { "type": "string", "enum": ["READY", "UNKNOWN", "UNSUPPORTED", "ERROR", "OUTDATED"] }
         }
       },
       "metadata": {

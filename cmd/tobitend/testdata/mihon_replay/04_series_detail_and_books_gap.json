@@ -50,6 +50,8 @@
     "expect_books_unread_count": 3,
     "expect_books_in_progress_count": 0,
     "expect_deleted": false,
-    "expect_oneshot": false
+    "expect_oneshot": false,
+    "expect_status_enum": "ONGOING",
+    "expect_reading_direction": ""
   }
 }
