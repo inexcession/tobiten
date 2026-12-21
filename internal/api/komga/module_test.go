@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"mime"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -1365,6 +1367,316 @@ func TestKomgaFileStream_ErrorAbortShortReadAndCancelDistinction(t *testing.T) {
 		}
 		if !strings.Contains(logs, "file stream canceled by client") {
 			t.Errorf("expected DEBUG log 'file stream canceled by client', got: %s", logs)
+		}
+	})
+}
+
+type blockingMultipartReadSeeker struct {
+	data             []byte
+	pos              int64
+	part2Offset      int64
+	part2ReadStarted chan struct{}
+	part2StartedOnce sync.Once
+	releasePart2Err  chan struct{}
+	part2ReadDone    chan struct{}
+	part2DoneOnce    sync.Once
+	part2Err         error
+}
+
+func (f *blockingMultipartReadSeeker) Read(p []byte) (int, error) {
+	if f.pos == f.part2Offset {
+		f.part2StartedOnce.Do(func() { close(f.part2ReadStarted) })
+		defer f.part2DoneOnce.Do(func() { close(f.part2ReadDone) })
+		<-f.releasePart2Err
+		return 0, f.part2Err
+	}
+	if f.pos >= int64(len(f.data)) {
+		return 0, io.EOF
+	}
+	n := copy(p, f.data[f.pos:])
+	f.pos += int64(n)
+	if f.pos >= int64(len(f.data)) {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+func (f *blockingMultipartReadSeeker) Seek(offset int64, whence int) (int64, error) {
+	var next int64
+	switch whence {
+	case io.SeekStart:
+		next = offset
+	case io.SeekCurrent:
+		next = f.pos + offset
+	case io.SeekEnd:
+		next = int64(len(f.data)) + offset
+	default:
+		return 0, errors.New("invalid whence")
+	}
+	if next < 0 {
+		return 0, errors.New("negative position")
+	}
+	f.pos = next
+	return next, nil
+}
+
+func (f *blockingMultipartReadSeeker) Close() error { return nil }
+
+type disconnectingResponseWriter struct {
+	header           http.Header
+	statusCode       int
+	wroteHeader      bool
+	part2Marker      []byte
+	part2ReadStarted <-chan struct{}
+	releasePart2Err  chan struct{}
+	releaseOnPart2   bool
+	releaseOnce      sync.Once
+}
+
+func (dw *disconnectingResponseWriter) Header() http.Header {
+	return dw.header
+}
+
+func (dw *disconnectingResponseWriter) WriteHeader(code int) {
+	if dw.wroteHeader {
+		return
+	}
+	dw.wroteHeader = true
+	dw.statusCode = code
+}
+
+func (dw *disconnectingResponseWriter) Write(p []byte) (int, error) {
+	if !dw.wroteHeader {
+		dw.WriteHeader(http.StatusOK)
+	}
+	if bytes.Contains(p, dw.part2Marker) {
+		<-dw.part2ReadStarted
+		if dw.releaseOnPart2 {
+			dw.releaseOnce.Do(func() { close(dw.releasePart2Err) })
+		}
+		return 0, errors.New("client disconnected")
+	}
+	return len(p), nil
+}
+
+func TestKomgaFileStream_MultipartDeliveryAndDisconnectRace(t *testing.T) {
+	p := domain.NewPrincipal(
+		domain.User{ID: "u-reader", Username: "reader"},
+		[]domain.Role{domain.BuiltInRoles()[1]},
+		domain.CredentialKindPassword,
+		"cred-1",
+		nil,
+	)
+	payload := []byte("PK\x03\x040123456789abcdef-multipart-cbz")
+	part2Marker := []byte("bytes 8-11/")
+
+	t.Run("successful multipart delivery", func(t *testing.T) {
+		var logBuf syncLogBuf
+		logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+		origLogger := slog.Default()
+		slog.SetDefault(logger)
+		defer slog.SetDefault(origLogger)
+
+		mod := komga.NewModule(&app.Services{
+			Library: &fakeLibraryService{},
+			Pages: &customFilePageService{openFile: func() (*app.FileStream, error) {
+				return &app.FileStream{
+					AssetID:   "ast-mp-ok",
+					FileName:  "multi.cbz",
+					MediaType: "application/zip",
+					SizeBytes: int64(len(payload)),
+					ModTime:   time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC),
+					ETag:      `W/"mp-ok"`,
+					Content:   fakeReadSeekCloser{bytes.NewReader(payload)},
+				}, nil
+			}},
+		}, komga.Options{})
+
+		req := httptest.NewRequest(http.MethodGet, "/komga/api/v1/books/vol-1/file", nil).
+			WithContext(domain.ContextWithPrincipal(context.Background(), p))
+		req.Header.Set("Range", "bytes=0-3, 8-11")
+		rec := httptest.NewRecorder()
+		middleware.RequestLogger(logger)(mod.RouteMounts()[0].Handler).ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusPartialContent {
+			t.Fatalf("status = %d, want 206 (body=%q)", rec.Code, rec.Body.String())
+		}
+		mediaType, params, err := mime.ParseMediaType(rec.Header().Get("Content-Type"))
+		if err != nil {
+			t.Fatalf("ParseMediaType(%q): %v", rec.Header().Get("Content-Type"), err)
+		}
+		if mediaType != "multipart/byteranges" || params["boundary"] == "" {
+			t.Fatalf("Content-Type = (%q, %v), want multipart/byteranges with boundary", mediaType, params)
+		}
+
+		mr := multipart.NewReader(bytes.NewReader(rec.Body.Bytes()), params["boundary"])
+		wantParts := []struct {
+			contentRange string
+			data         []byte
+		}{
+			{fmt.Sprintf("bytes 0-3/%d", len(payload)), payload[0:4]},
+			{fmt.Sprintf("bytes 8-11/%d", len(payload)), payload[8:12]},
+		}
+		for i, want := range wantParts {
+			part, err := mr.NextPart()
+			if err != nil {
+				t.Fatalf("NextPart(%d): %v", i, err)
+			}
+			got, err := io.ReadAll(part)
+			_ = part.Close()
+			if err != nil {
+				t.Fatalf("ReadAll part %d: %v", i, err)
+			}
+			if gotCR := part.Header.Get("Content-Range"); gotCR != want.contentRange {
+				t.Errorf("part %d Content-Range = %q, want %q", i, gotCR, want.contentRange)
+			}
+			if !bytes.Equal(got, want.data) {
+				t.Errorf("part %d body = %q, want %q", i, got, want.data)
+			}
+		}
+		if _, err := mr.NextPart(); !errors.Is(err, io.EOF) {
+			t.Fatalf("expected EOF after 2 parts, got %v", err)
+		}
+		if logs := logBuf.String(); strings.Contains(logs, "ERROR") || strings.Contains(logs, "file stream read failed") {
+			t.Errorf("unexpected error logs on successful multipart response: %s", logs)
+		}
+	})
+
+	t.Run("disconnect overlapping source read error", func(t *testing.T) {
+		for i := range 20 {
+			var logBuf syncLogBuf
+			logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+			origLogger := slog.Default()
+			slog.SetDefault(logger)
+
+			src := &blockingMultipartReadSeeker{
+				data:             payload,
+				part2Offset:      8,
+				part2ReadStarted: make(chan struct{}),
+				releasePart2Err:  make(chan struct{}),
+				part2ReadDone:    make(chan struct{}),
+				part2Err:         io.ErrUnexpectedEOF,
+			}
+			mod := komga.NewModule(&app.Services{
+				Library: &fakeLibraryService{},
+				Pages: &customFilePageService{openFile: func() (*app.FileStream, error) {
+					return &app.FileStream{
+						AssetID:   "ast-mp-race",
+						FileName:  "race.cbz",
+						MediaType: "application/zip",
+						SizeBytes: int64(len(payload)),
+						ModTime:   time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC),
+						ETag:      `W/"mp-race"`,
+						Content:   src,
+					}, nil
+				}},
+			}, komga.Options{})
+
+			req := httptest.NewRequest(http.MethodGet, "/komga/api/v1/books/vol-1/file", nil).
+				WithContext(domain.ContextWithPrincipal(context.Background(), p))
+			req.Header.Set("Range", "bytes=0-3, 8-11")
+			dw := &disconnectingResponseWriter{
+				header:           make(http.Header),
+				part2Marker:      part2Marker,
+				part2ReadStarted: src.part2ReadStarted,
+				releasePart2Err:  src.releasePart2Err,
+				releaseOnPart2:   true,
+			}
+
+			panicked := false
+			func() {
+				defer func() {
+					if recover() != nil {
+						panicked = true
+					}
+				}()
+				middleware.RequestLogger(logger)(mod.RouteMounts()[0].Handler).ServeHTTP(dw, req)
+			}()
+			<-src.part2ReadDone
+			slog.SetDefault(origLogger)
+
+			if panicked {
+				t.Fatalf("iter %d: expected disconnect not to panic http.ErrAbortHandler", i)
+			}
+			logs := logBuf.String()
+			if !strings.Contains(logs, "file stream write stopped") {
+				t.Fatalf("iter %d: expected DEBUG 'file stream write stopped', got: %s", i, logs)
+			}
+			if strings.Contains(logs, "file stream read failed") || strings.Contains(logs, "http request aborted") {
+				t.Fatalf("iter %d: disconnect should not log read failure or abort: %s", i, logs)
+			}
+		}
+	})
+
+	t.Run("disconnect returns promptly while producer read is pending", func(t *testing.T) {
+		var logBuf syncLogBuf
+		logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+		origLogger := slog.Default()
+		slog.SetDefault(logger)
+		defer slog.SetDefault(origLogger)
+
+		src := &blockingMultipartReadSeeker{
+			data:             payload,
+			part2Offset:      8,
+			part2ReadStarted: make(chan struct{}),
+			releasePart2Err:  make(chan struct{}),
+			part2ReadDone:    make(chan struct{}),
+			part2Err:         io.ErrUnexpectedEOF,
+		}
+		defer func() {
+			close(src.releasePart2Err)
+			<-src.part2ReadDone
+		}()
+
+		mod := komga.NewModule(&app.Services{
+			Library: &fakeLibraryService{},
+			Pages: &customFilePageService{openFile: func() (*app.FileStream, error) {
+				return &app.FileStream{
+					AssetID:   "ast-mp-prompt",
+					FileName:  "prompt.cbz",
+					MediaType: "application/zip",
+					SizeBytes: int64(len(payload)),
+					ModTime:   time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC),
+					ETag:      `W/"mp-prompt"`,
+					Content:   src,
+				}, nil
+			}},
+		}, komga.Options{})
+
+		req := httptest.NewRequest(http.MethodGet, "/komga/api/v1/books/vol-1/file", nil).
+			WithContext(domain.ContextWithPrincipal(context.Background(), p))
+		req.Header.Set("Range", "bytes=0-3, 8-11")
+		dw := &disconnectingResponseWriter{
+			header:           make(http.Header),
+			part2Marker:      part2Marker,
+			part2ReadStarted: src.part2ReadStarted,
+			releasePart2Err:  src.releasePart2Err,
+			releaseOnPart2:   false,
+		}
+
+		done := make(chan any, 1)
+		go func() {
+			defer func() { done <- recover() }()
+			middleware.RequestLogger(logger)(mod.RouteMounts()[0].Handler).ServeHTTP(dw, req)
+		}()
+
+		timer := time.NewTimer(2 * time.Second)
+		defer timer.Stop()
+		select {
+		case recVal := <-done:
+			if recVal != nil {
+				t.Fatalf("expected disconnect not to panic, got %v", recVal)
+			}
+		case <-timer.C:
+			t.Fatal("handler blocked waiting for pending multipart producer read")
+		}
+
+		logs := logBuf.String()
+		if !strings.Contains(logs, "file stream write stopped") {
+			t.Fatalf("expected DEBUG 'file stream write stopped', got: %s", logs)
+		}
+		if strings.Contains(logs, "file stream read failed") || strings.Contains(logs, "http request aborted") {
+			t.Fatalf("disconnect should not log read failure or abort: %s", logs)
 		}
 	})
 }

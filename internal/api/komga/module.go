@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/inexcession/tobiten/internal/api/middleware"
@@ -841,7 +842,7 @@ func (m *Module) handleGetBookFile(w http.ResponseWriter, r *http.Request) {
 	tr := &trackingReadSeeker{rs: stream.Content}
 	tw := &fileTransferWriter{ResponseWriter: w, contentLength: -1}
 	http.ServeContent(tw, req, "", stream.ModTime, tr)
-	checkFileTransferResult(r, id, stream.AssetID, tw, tr.readErr)
+	checkFileTransferResult(r, id, stream.AssetID, tw, tr.ReadErr())
 }
 
 func isStrongETag(tag string) bool {
@@ -893,19 +894,38 @@ func prepareFileRequest(r *http.Request, etag string) *http.Request {
 
 type trackingReadSeeker struct {
 	rs      io.ReadSeeker
+	mu      sync.Mutex
 	readErr error
+}
+
+func (t *trackingReadSeeker) recordErr(err error) {
+	if err == nil {
+		return
+	}
+	t.mu.Lock()
+	if t.readErr == nil {
+		t.readErr = err
+	}
+	t.mu.Unlock()
+}
+
+func (t *trackingReadSeeker) ReadErr() error {
+	t.mu.Lock()
+	err := t.readErr
+	t.mu.Unlock()
+	return err
 }
 
 func (t *trackingReadSeeker) Read(p []byte) (int, error) {
 	n, err := t.rs.Read(p)
-	if err != nil && t.readErr == nil {
-		t.readErr = err
-	}
+	t.recordErr(err)
 	return n, err
 }
 
 func (t *trackingReadSeeker) Seek(offset int64, whence int) (int64, error) {
-	return t.rs.Seek(offset, whence)
+	n, err := t.rs.Seek(offset, whence)
+	t.recordErr(err)
+	return n, err
 }
 
 type fileTransferWriter struct {
