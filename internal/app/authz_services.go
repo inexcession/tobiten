@@ -218,6 +218,15 @@ func (s *authorizingPageService) OpenVolumePage(ctx context.Context, principal *
 	})
 }
 
+func (s *authorizingPageService) OpenVolumeFile(ctx context.Context, principal *domain.Principal, volumeID string) (*FileStream, error) {
+	return AuthorizeValue(principal, domain.PermissionLibraryRead, func() (*FileStream, error) {
+		if s.next == nil {
+			return nil, ErrNotImplemented
+		}
+		return s.next.OpenVolumeFile(ctx, principal, volumeID)
+	})
+}
+
 type authorizingReadingService struct {
 	next ReadingService
 }

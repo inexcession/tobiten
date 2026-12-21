@@ -655,6 +655,23 @@ func (s *StubPageService) OpenVolumePage(_ context.Context, _ *domain.Principal,
 	}, nil
 }
 
+type stubReadSeekCloser struct {
+	*bytes.Reader
+}
+
+func (stubReadSeekCloser) Close() error { return nil }
+
+func (s *StubPageService) OpenVolumeFile(_ context.Context, _ *domain.Principal, _ string) (*FileStream, error) {
+	return &FileStream{
+		AssetID:   "ast-stub-1",
+		FileName:  "book.cbz",
+		MediaType: "application/zip",
+		SizeBytes: 0,
+		ETag:      `"file-stub-1"`,
+		Content:   stubReadSeekCloser{bytes.NewReader(nil)},
+	}, nil
+}
+
 // StubEventService implements EventService for testing and bootstrap composition.
 type StubEventService struct {
 	mu     sync.RWMutex

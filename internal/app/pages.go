@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"io"
+	"time"
 
 	"github.com/inexcession/tobiten/internal/domain"
 )
@@ -39,9 +40,22 @@ type PageStream struct {
 	Body        io.ReadCloser
 }
 
-// PageService defines authorized, read-only page listing and streaming use-cases.
-// Page reads never mutate reading progress (KOMGA-ADAPTER §6).
+// FileStream holds an opened, authorized container file stream and metadata for delivery.
+// Callers must close Content when non-nil.
+type FileStream struct {
+	AssetID   string
+	FileName  string
+	MediaType string
+	SizeBytes int64
+	ModTime   time.Time
+	ETag      string
+	Content   io.ReadSeekCloser
+}
+
+// PageService defines authorized, read-only page listing, page streaming, and full-file streaming use-cases.
+// Page and file reads never mutate reading progress (KOMGA-ADAPTER §6, §7).
 type PageService interface {
 	ListVolumePages(ctx context.Context, principal *domain.Principal, volumeID string) ([]PageEntry, error)
 	OpenVolumePage(ctx context.Context, principal *domain.Principal, volumeID string, pageNumber int, opts PageReadOptions) (*PageStream, error)
+	OpenVolumeFile(ctx context.Context, principal *domain.Principal, volumeID string) (*FileStream, error)
 }

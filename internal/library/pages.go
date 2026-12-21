@@ -810,31 +810,84 @@ func (s *PageService) selectAuthorizedAsset(
 	return file, nil
 }
 
-func (s *PageService) openVerifiedArchive(
+// OpenVolumeFile resolves the authorized selected asset for volumeID (ADR-0018 S5),
+// verifies the file is available and unchanged on disk, and returns a seekable
+// raw-byte stream for full-file and HTTP Range delivery. File downloads never mutate
+// reading progress (KOMGA-ADAPTER §6, §7, ADR-0009).
+func (s *PageService) OpenVolumeFile(
+	ctx context.Context,
+	principal *domain.Principal,
+	volumeID string,
+) (*app.FileStream, error) {
+	if err := validateReadPrincipal(principal); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(volumeID) == "" {
+		return nil, fmt.Errorf("%w: volume id is required", app.ErrInvalidInput)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	file, err := s.selectAuthorizedAsset(ctx, principal, volumeID)
+	if err != nil {
+		return nil, err
+	}
+
+	f, size, modTime, err := s.openVerifiedFile(ctx, file)
+	if err != nil {
+		return nil, err
+	}
+
+	var content io.ReadSeekCloser
+	if rsc, ok := f.(io.ReadSeekCloser); ok {
+		content = rsc
+	} else {
+		content = &sectionReadSeekCloser{
+			SectionReader: io.NewSectionReader(f, 0, size),
+			closer:        f,
+		}
+	}
+
+	return &app.FileStream{
+		AssetID:   file.AssetID,
+		FileName:  baseDisplayName(file.RelPathDisplay),
+		MediaType: containerFormatMediaType(file.Format),
+		SizeBytes: size,
+		ModTime:   modTime,
+		ETag:      computeFileETag(file, size, modTime),
+		Content:   content,
+	}, nil
+}
+
+func (s *PageService) openVerifiedFile(
 	ctx context.Context,
 	file *storage.AuthorizedAssetFile,
-) (PageReadAtCloser, container.ContainerReader, time.Time, error) {
+) (PageReadAtCloser, int64, time.Time, error) {
 	if file.RetiredAt != nil || file.MissingSince != nil {
-		return nil, nil, time.Time{}, app.ErrNotFound
+		return nil, 0, time.Time{}, app.ErrNotFound
 	}
 	if domain.LibraryRootState(file.RootState) != domain.LibraryRootStateOnline {
-		return nil, nil, time.Time{}, fmt.Errorf("%w: library root is offline", app.ErrServiceBusy)
+		return nil, 0, time.Time{}, fmt.Errorf("%w: library root is offline", app.ErrServiceBusy)
 	}
 
 	joined, err := paths.JoinRootRelative(file.RootPathBytes, file.RelPathBytes)
 	if err != nil {
-		return nil, nil, time.Time{}, fmt.Errorf("%w: %v", app.ErrInvalidInput, err)
+		return nil, 0, time.Time{}, fmt.Errorf("%w: %v", app.ErrInvalidInput, err)
 	}
 
 	f, err := s.openFile(ctx, joined)
 	if err != nil {
 		if ctx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
-			return nil, nil, time.Time{}, err
+			return nil, 0, time.Time{}, err
 		}
 		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil, time.Time{}, app.ErrNotFound
+			return nil, 0, time.Time{}, app.ErrNotFound
 		}
-		return nil, nil, time.Time{}, fmt.Errorf("%w: open archive: %v", app.ErrNotFound, err)
+		return nil, 0, time.Time{}, fmt.Errorf("%w: open archive: %v", app.ErrNotFound, err)
 	}
 
 	size := file.FileSize
@@ -843,7 +896,7 @@ func (s *PageService) openVerifiedArchive(
 		info, statErr := statable.Stat()
 		if statErr != nil || !info.Mode().IsRegular() {
 			_ = f.Close()
-			return nil, nil, time.Time{}, app.ErrNotFound
+			return nil, 0, time.Time{}, app.ErrNotFound
 		}
 		size = info.Size()
 		modTime = info.ModTime()
@@ -854,16 +907,27 @@ func (s *PageService) openVerifiedArchive(
 		if fpErr != nil {
 			_ = f.Close()
 			if ctx.Err() != nil {
-				return nil, nil, time.Time{}, ctx.Err()
+				return nil, 0, time.Time{}, ctx.Err()
 			}
-			return nil, nil, time.Time{}, app.ErrNotFound
+			return nil, 0, time.Time{}, app.ErrNotFound
 		}
 		if digest != file.Digest {
 			_ = f.Close()
-			return nil, nil, time.Time{}, fmt.Errorf("%w: archive digest changed", app.ErrNotFound)
+			return nil, 0, time.Time{}, fmt.Errorf("%w: archive digest changed", app.ErrNotFound)
 		}
 	}
 
+	return f, size, modTime, nil
+}
+
+func (s *PageService) openVerifiedArchive(
+	ctx context.Context,
+	file *storage.AuthorizedAssetFile,
+) (PageReadAtCloser, container.ContainerReader, time.Time, error) {
+	f, size, modTime, err := s.openVerifiedFile(ctx, file)
+	if err != nil {
+		return nil, nil, time.Time{}, err
+	}
 	cr, err := s.formats.Open(f, size)
 	if err != nil {
 		_ = f.Close()
@@ -1065,6 +1129,58 @@ func classifyPageArchiveError(err error) error {
 	default:
 		return err
 	}
+}
+
+type sectionReadSeekCloser struct {
+	*io.SectionReader
+	closer io.Closer
+}
+
+func (s *sectionReadSeekCloser) Close() error {
+	if s.closer != nil {
+		err := s.closer.Close()
+		s.closer = nil
+		return err
+	}
+	return nil
+}
+
+func baseDisplayName(relPath string) string {
+	idx := max(strings.LastIndexByte(relPath, '/'), strings.LastIndexByte(relPath, '\\'))
+	if idx >= 0 {
+		return relPath[idx+1:]
+	}
+	return relPath
+}
+
+func containerFormatMediaType(format domain.MediaFormat) string {
+	switch format {
+	case domain.MediaFormatCBZ:
+		return "application/zip"
+	case domain.MediaFormatCBR:
+		return "application/x-rar-compressed"
+	case domain.MediaFormatCB7:
+		return "application/x-7z-compressed"
+	case domain.MediaFormatEPUB:
+		return "application/epub+zip"
+	case domain.MediaFormatPDF:
+		return "application/pdf"
+	default:
+		return "application/octet-stream"
+	}
+}
+
+func computeFileETag(file *storage.AuthorizedAssetFile, size int64, modTime time.Time) string {
+	h := sha256.New()
+	writePageETagField(h, "file")
+	writePageETagField(h, file.AssetID)
+	writePageETagField(h, string(file.DigestKind))
+	writePageETagField(h, file.Digest)
+	if strings.TrimSpace(file.Digest) == "" {
+		writePageETagField(h, strconv.FormatInt(size, 10))
+		writePageETagField(h, modTime.UTC().Format(time.RFC3339Nano))
+	}
+	return fmt.Sprintf(`"%x"`, h.Sum(nil))
 }
 
 func computePageETag(file *storage.AuthorizedAssetFile, pageNumber int, convert string, modTime time.Time) string {

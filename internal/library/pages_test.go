@@ -372,3 +372,145 @@ func TestPageService_SharedSniffingAndConditionalValidation(t *testing.T) {
 		t.Fatalf("out-of-range with If-None-Match:* = %v, want ErrNotFound", err)
 	}
 }
+
+type readerAtOnlyCloser struct {
+	r      *bytes.Reader
+	closed bool
+}
+
+func (c *readerAtOnlyCloser) ReadAt(p []byte, off int64) (int, error) {
+	return c.r.ReadAt(p, off)
+}
+
+func (c *readerAtOnlyCloser) Close() error {
+	c.closed = true
+	return nil
+}
+
+func TestPageService_OpenVolumeFile(t *testing.T) {
+	jpg := makeTestJPEGBytes(t, 8, 12)
+	file := buildTestPageFixture(t, []struct {
+		name      string
+		data      []byte
+		encrypted bool
+	}{
+		{name: "001.jpg", data: jpg},
+	})
+	file.RelPathDisplay = "fixture.cbz"
+	fullPath := filepath.Join(string(file.RootPathBytes), string(file.RelPathBytes))
+	diskBytes, err := os.ReadFile(fullPath)
+	if err != nil {
+		t.Fatalf("ReadFile fixture: %v", err)
+	}
+
+	svc, err := NewPageService(stubPageReadTx{file: file}, PageServiceOptions{})
+	if err != nil {
+		t.Fatalf("NewPageService: %v", err)
+	}
+
+	// 1. Happy path streams exact disk bytes and populates metadata and ETag.
+	stream, err := svc.OpenVolumeFile(context.Background(), testPagePrincipal(), "vol-1")
+	if err != nil {
+		t.Fatalf("OpenVolumeFile: %v", err)
+	}
+	got, err := io.ReadAll(stream.Content)
+	closeErr := stream.Content.Close()
+	if err != nil || closeErr != nil {
+		t.Fatalf("read/close stream: read=%v close=%v", err, closeErr)
+	}
+	if !bytes.Equal(got, diskBytes) {
+		t.Fatalf("stream bytes mismatch: got %d bytes, want %d", len(got), len(diskBytes))
+	}
+	if stream.AssetID != file.AssetID || stream.FileName != "fixture.cbz" || stream.MediaType != "application/zip" || stream.SizeBytes != int64(len(diskBytes)) || stream.ETag == "" {
+		t.Fatalf("unexpected FileStream metadata: %+v", stream)
+	}
+
+	// 2. Non-ReadSeeker PageReadAtCloser falls back to SectionReader and closes underlying handle.
+	rawHandle := &readerAtOnlyCloser{r: bytes.NewReader(diskBytes)}
+	fallbackSvc, err := NewPageService(stubPageReadTx{file: file}, PageServiceOptions{
+		OpenFile: func(context.Context, []byte) (PageReadAtCloser, error) {
+			return rawHandle, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewPageService fallback: %v", err)
+	}
+	fbStream, err := fallbackSvc.OpenVolumeFile(context.Background(), testPagePrincipal(), "vol-1")
+	if err != nil {
+		t.Fatalf("OpenVolumeFile fallback: %v", err)
+	}
+	if _, err := fbStream.Content.Seek(5, io.SeekStart); err != nil {
+		t.Fatalf("Seek fallback: %v", err)
+	}
+	tail, err := io.ReadAll(fbStream.Content)
+	if err != nil {
+		t.Fatalf("ReadAll fallback: %v", err)
+	}
+	if !bytes.Equal(tail, diskBytes[5:]) {
+		t.Fatalf("fallback tail mismatch: got %d bytes, want %d", len(tail), len(diskBytes)-5)
+	}
+	if err := fbStream.Content.Close(); err != nil || !rawHandle.closed {
+		t.Fatalf("fallback close: err=%v closed=%v", err, rawHandle.closed)
+	}
+
+	// 3. Input/auth/availability/digest validation errors.
+	if _, err := svc.OpenVolumeFile(context.Background(), nil, "vol-1"); !errors.Is(err, app.ErrUnauthorized) {
+		t.Fatalf("nil principal = %v, want ErrUnauthorized", err)
+	}
+	if _, err := svc.OpenVolumeFile(context.Background(), testPagePrincipal(), " "); !errors.Is(err, app.ErrInvalidInput) {
+		t.Fatalf("blank volumeID = %v, want ErrInvalidInput", err)
+	}
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := svc.OpenVolumeFile(canceledCtx, testPagePrincipal(), "vol-1"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled ctx = %v, want context.Canceled", err)
+	}
+
+	badDigest := *file
+	badDigest.Digest = "deadbeef00000000"
+	badDigestSvc, _ := NewPageService(stubPageReadTx{file: &badDigest}, PageServiceOptions{})
+	if _, err := badDigestSvc.OpenVolumeFile(context.Background(), testPagePrincipal(), "vol-1"); !errors.Is(err, app.ErrNotFound) {
+		t.Fatalf("digest mismatch = %v, want ErrNotFound", err)
+	}
+
+	offline := *file
+	offline.RootState = string(domain.LibraryRootStateOffline)
+	offlineSvc, _ := NewPageService(stubPageReadTx{file: &offline}, PageServiceOptions{})
+	if _, err := offlineSvc.OpenVolumeFile(context.Background(), testPagePrincipal(), "vol-1"); !errors.Is(err, app.ErrServiceBusy) {
+		t.Fatalf("offline root = %v, want ErrServiceBusy", err)
+	}
+
+	missing := *file
+	now := time.Now().UTC()
+	missing.MissingSince = &now
+	missingSvc, _ := NewPageService(stubPageReadTx{file: &missing}, PageServiceOptions{})
+	if _, err := missingSvc.OpenVolumeFile(context.Background(), testPagePrincipal(), "vol-1"); !errors.Is(err, app.ErrNotFound) {
+		t.Fatalf("missing asset = %v, want ErrNotFound", err)
+	}
+
+	// 4. Directory path (non-regular file) is rejected with ErrNotFound.
+	dirFile := *file
+	dirFile.RelPathBytes = []byte("subdir")
+	dirFile.Digest = ""
+	dirSvc, _ := NewPageService(stubPageReadTx{file: &dirFile}, PageServiceOptions{
+		OpenFile: func(context.Context, []byte) (PageReadAtCloser, error) {
+			return os.Open(string(file.RootPathBytes))
+		},
+	})
+	if _, err := dirSvc.OpenVolumeFile(context.Background(), testPagePrincipal(), "vol-1"); !errors.Is(err, app.ErrNotFound) {
+		t.Fatalf("directory open = %v, want ErrNotFound", err)
+	}
+
+	// 5. Digest-less file returns a valid ETag derived from size and modTime.
+	noDigest := *file
+	noDigest.Digest = ""
+	noDigestSvc, _ := NewPageService(stubPageReadTx{file: &noDigest}, PageServiceOptions{})
+	ndStream, err := noDigestSvc.OpenVolumeFile(context.Background(), testPagePrincipal(), "vol-1")
+	if err != nil {
+		t.Fatalf("OpenVolumeFile no digest: %v", err)
+	}
+	_ = ndStream.Content.Close()
+	if ndStream.ETag == "" || ndStream.ETag == stream.ETag {
+		t.Fatalf("expected distinct non-empty ETag for digest-less file, got %q (with digest: %q)", ndStream.ETag, stream.ETag)
+	}
+}

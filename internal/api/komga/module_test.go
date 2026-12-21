@@ -192,12 +192,45 @@ type fakePageService struct {
 	pageBytes   map[string][]byte
 	pageType    map[string]string
 	pageDims    map[string][2]int
+	files       map[string][]byte
+	fileNames   map[string]string
 	listErr     error
 	openErr     error
+	openFileErr error
 	lastConvert string
 	lastBookID  string
 	lastPageNum int
 	lastIFNM    string
+}
+
+type fakeReadSeekCloser struct {
+	*bytes.Reader
+}
+
+func (fakeReadSeekCloser) Close() error { return nil }
+
+func (f *fakePageService) OpenVolumeFile(_ context.Context, _ *domain.Principal, volumeID string) (*app.FileStream, error) {
+	f.lastBookID = volumeID
+	if f.openFileErr != nil {
+		return nil, f.openFileErr
+	}
+	data, ok := f.files[volumeID]
+	if !ok {
+		return nil, app.ErrNotFound
+	}
+	name := f.fileNames[volumeID]
+	if name == "" {
+		name = volumeID + ".cbz"
+	}
+	return &app.FileStream{
+		AssetID:   "ast-" + volumeID,
+		FileName:  name,
+		MediaType: "application/zip",
+		SizeBytes: int64(len(data)),
+		ModTime:   time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC),
+		ETag:      `"` + volumeID + `-file"`,
+		Content:   fakeReadSeekCloser{bytes.NewReader(data)},
+	}, nil
 }
 
 func (f *fakePageService) ListVolumePages(_ context.Context, _ *domain.Principal, volumeID string) ([]app.PageEntry, error) {
@@ -1112,6 +1145,10 @@ func (s *streamErrPageService) OpenVolumePage(context.Context, *domain.Principal
 	}, nil
 }
 
+func (s *streamErrPageService) OpenVolumeFile(context.Context, *domain.Principal, string) (*app.FileStream, error) {
+	return nil, app.ErrNotFound
+}
+
 type syncLogBuf struct {
 	mu  sync.Mutex
 	buf bytes.Buffer
@@ -1580,5 +1617,187 @@ func TestKomgaBookReadProgress_Contract(t *testing.T) {
 		if w.Code != http.StatusForbidden {
 			t.Errorf("read-only %s = %d, want 403", m, w.Code)
 		}
+	}
+}
+
+func TestKomgaBookFileDelivery(t *testing.T) {
+	payload := []byte("PK\x03\x040123456789abcdef-cbz-bytes")
+	pageSvc := &fakePageService{
+		files:     map[string][]byte{"vol-1": payload},
+		fileNames: map[string]string{"vol-1": "Sample Vol 01.cbz"},
+	}
+	makeServer := func(p *domain.Principal) *api.Server {
+		t.Helper()
+		mod := komga.NewModule(&app.Services{
+			Library: &fakeLibraryService{},
+			Pages:   pageSvc,
+		}, komga.Options{
+			Authenticators: []module.Authenticator{&staticBasicAuth{principal: p}},
+		})
+		reg := module.NewRegistry()
+		if err := reg.Register(mod); err != nil {
+			t.Fatalf("register komga: %v", err)
+		}
+		srv, err := api.NewServer(api.ServerOptions{
+			Config:   &config.Config{Host: "127.0.0.1", Port: 0, BaseURL: "http://localhost:8080/comics"},
+			Registry: reg,
+		})
+		if err != nil {
+			t.Fatalf("NewServer: %v", err)
+		}
+		return srv
+	}
+
+	h := makeServer(readerPrincipal()).Handler()
+
+	// 1. Whole-file download returns original bytes and expected headers.
+	req := httptest.NewRequest(http.MethodGet, "/komga/api/v1/books/vol-1/file", nil)
+	req.Header.Set("Authorization", basicHeader())
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /file = %d, body=%s", rec.Code, rec.Body.String())
+	}
+	if !bytes.Equal(rec.Body.Bytes(), payload) {
+		t.Fatalf("GET /file body mismatch: got %q, want %q", rec.Body.Bytes(), payload)
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "application/zip" {
+		t.Errorf("Content-Type = %q, want application/zip", ct)
+	}
+	if ar := rec.Header().Get("Accept-Ranges"); ar != "bytes" {
+		t.Errorf("Accept-Ranges = %q, want bytes", ar)
+	}
+	if cc := rec.Header().Get("Cache-Control"); cc != "private, no-cache" {
+		t.Errorf("Cache-Control = %q, want private, no-cache", cc)
+	}
+	if nso := rec.Header().Get("X-Content-Type-Options"); nso != "nosniff" {
+		t.Errorf("X-Content-Type-Options = %q, want nosniff", nso)
+	}
+	if et := rec.Header().Get("ETag"); et != `"vol-1-file"` {
+		t.Errorf("ETag = %q, want \"vol-1-file\"", et)
+	}
+	if disp := rec.Header().Get("Content-Disposition"); disp != `attachment; filename="Sample Vol 01.cbz"` {
+		t.Errorf("Content-Disposition = %q", disp)
+	}
+
+	// 2. Satisfiable Range returns 206 with exact bytes and Content-Range.
+	rReq := httptest.NewRequest(http.MethodGet, "/komga/api/v1/books/vol-1/file", nil)
+	rReq.Header.Set("Authorization", basicHeader())
+	rReq.Header.Set("Range", "bytes=4-13")
+	rRec := httptest.NewRecorder()
+	h.ServeHTTP(rRec, rReq)
+	if rRec.Code != http.StatusPartialContent {
+		t.Fatalf("Range GET = %d, want 206", rRec.Code)
+	}
+	wantCR := fmt.Sprintf("bytes 4-13/%d", len(payload))
+	if cr := rRec.Header().Get("Content-Range"); cr != wantCR {
+		t.Errorf("Content-Range = %q, want %q", cr, wantCR)
+	}
+	if !bytes.Equal(rRec.Body.Bytes(), payload[4:14]) {
+		t.Errorf("Range body = %q, want %q", rRec.Body.Bytes(), payload[4:14])
+	}
+
+	// 3. Unsatisfiable Range returns 416.
+	badR := httptest.NewRequest(http.MethodGet, "/komga/api/v1/books/vol-1/file", nil)
+	badR.Header.Set("Authorization", basicHeader())
+	badR.Header.Set("Range", fmt.Sprintf("bytes=%d-", len(payload)+10))
+	badW := httptest.NewRecorder()
+	h.ServeHTTP(badW, badR)
+	if badW.Code != http.StatusRequestedRangeNotSatisfiable {
+		t.Fatalf("unsatisfiable Range GET = %d, want 416", badW.Code)
+	}
+	want416 := fmt.Sprintf("bytes */%d", len(payload))
+	if cr := badW.Header().Get("Content-Range"); cr != want416 {
+		t.Errorf("416 Content-Range = %q, want %q", cr, want416)
+	}
+
+	// 4. Conditional If-None-Match returns 304 and HEAD returns headers without body.
+	inmReq := httptest.NewRequest(http.MethodGet, "/komga/api/v1/books/vol-1/file", nil)
+	inmReq.Header.Set("Authorization", basicHeader())
+	inmReq.Header.Set("If-None-Match", `"vol-1-file"`)
+	inmRec := httptest.NewRecorder()
+	h.ServeHTTP(inmRec, inmReq)
+	if inmRec.Code != http.StatusNotModified {
+		t.Errorf("If-None-Match = %d, want 304", inmRec.Code)
+	}
+
+	headReq := httptest.NewRequest(http.MethodHead, "/komga/api/v1/books/vol-1/file", nil)
+	headReq.Header.Set("Authorization", basicHeader())
+	headRec := httptest.NewRecorder()
+	h.ServeHTTP(headRec, headReq)
+	if headRec.Code != http.StatusOK || headRec.Body.Len() != 0 || headRec.Header().Get("Content-Length") != strconv.Itoa(len(payload)) {
+		t.Errorf("HEAD /file = (%d, body=%d, cl=%q)", headRec.Code, headRec.Body.Len(), headRec.Header().Get("Content-Length"))
+	}
+
+	// 5. Named /file/{name} under configured subpath uses name only for presentation and sanitizes it.
+	for _, tc := range []struct {
+		path     string
+		wantDisp string
+	}{
+		{"/comics/komga/api/v1/books/vol-1/file/Display.cbz", `attachment; filename=Display.cbz`},
+		{"/comics/komga/api/v1/books/vol-1/file/evil.html", `attachment; filename=evil.html`},
+		{"/comics/komga/api/v1/books/vol-1/file/..%2F..%2Fother.cbz", `attachment; filename=other.cbz`},
+		{"/comics/komga/api/v1/books/vol-1/file/%2E%2E", `attachment; filename="Sample Vol 01.cbz"`},
+		{"/comics/komga/api/v1/books/vol-1/file/%E6%BC%AB%E7%94%BB%20v01.cbz", `attachment; filename*=utf-8''%E6%BC%AB%E7%94%BB%20v01.cbz`},
+	} {
+		nr := httptest.NewRequest(http.MethodGet, tc.path, nil)
+		nr.Header.Set("Authorization", basicHeader())
+		nw := httptest.NewRecorder()
+		h.ServeHTTP(nw, nr)
+		if nw.Code != http.StatusOK {
+			t.Fatalf("GET %s = %d, body=%s", tc.path, nw.Code, nw.Body.String())
+		}
+		if !bytes.Equal(nw.Body.Bytes(), payload) {
+			t.Errorf("GET %s body mismatch", tc.path)
+		}
+		if ct := nw.Header().Get("Content-Type"); ct != "application/zip" {
+			t.Errorf("GET %s Content-Type = %q, want application/zip", tc.path, ct)
+		}
+		if got := nw.Header().Get("Content-Disposition"); got != tc.wantDisp {
+			t.Errorf("GET %s Content-Disposition = %q, want %q", tc.path, got, tc.wantDisp)
+		}
+	}
+
+	// 6. Missing / restricted / malformed routes return adapter JSON 404.
+	for _, path := range []string{
+		"/komga/api/v1/books/missing/file",
+		"/comics/komga/api/v1/books/missing/file/name.cbz",
+		"/komga/api/v1/books/vol-1/file/",
+		"/comics/komga/api/v1/books/vol-1/file/%2F",
+		"/komga/api/v1/books/vol-1/file/a/b",
+	} {
+		mr := httptest.NewRequest(http.MethodGet, path, nil)
+		mr.Header.Set("Authorization", basicHeader())
+		mw := httptest.NewRecorder()
+		h.ServeHTTP(mw, mr)
+		if mw.Code != http.StatusNotFound {
+			t.Errorf("GET %s = %d, want 404", path, mw.Code)
+		}
+		if !strings.Contains(mw.Header().Get("Content-Type"), "application/json") {
+			t.Errorf("GET %s Content-Type = %q, want JSON", path, mw.Header().Get("Content-Type"))
+		}
+		var errBody map[string]string
+		if err := json.Unmarshal(mw.Body.Bytes(), &errBody); err != nil || errBody["error"] != "not found" {
+			t.Errorf("GET %s body = %q, want JSON not found", path, mw.Body.String())
+		}
+	}
+
+	// 7. Unauthenticated returns 401 with Basic challenge; missing library:read returns 403.
+	unauth := httptest.NewRequest(http.MethodGet, "/komga/api/v1/books/vol-1/file", nil)
+	unauthW := httptest.NewRecorder()
+	h.ServeHTTP(unauthW, unauth)
+	if unauthW.Code != http.StatusUnauthorized || !strings.HasPrefix(unauthW.Header().Get("WWW-Authenticate"), "Basic") {
+		t.Errorf("unauthenticated GET /file = (%d, %q)", unauthW.Code, unauthW.Header().Get("WWW-Authenticate"))
+	}
+
+	noReadRole := domain.Role{ID: "r-none", Name: "None", Permissions: nil}
+	noReadPrincipal := domain.NewPrincipal(domain.User{ID: "u-no-read", Username: "reader"}, []domain.Role{noReadRole}, domain.CredentialKindPassword, "c-nr", nil)
+	hNR := makeServer(noReadPrincipal).Handler()
+	nrReq := httptest.NewRequest(http.MethodGet, "/komga/api/v1/books/vol-1/file", nil)
+	nrReq.Header.Set("Authorization", basicHeader())
+	nrW := httptest.NewRecorder()
+	hNR.ServeHTTP(nrW, nrReq)
+	if nrW.Code != http.StatusForbidden {
+		t.Errorf("no-read GET /file = %d, want 403", nrW.Code)
 	}
 }

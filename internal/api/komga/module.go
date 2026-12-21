@@ -11,6 +11,7 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"mime"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -100,6 +101,8 @@ func (m *Module) buildRouter() http.Handler {
 	mux.HandleFunc("DELETE /komga/api/v1/books/{id}/read-progress", m.handleDeleteBookReadProgress)
 	mux.HandleFunc("GET /komga/api/v1/books/{id}/pages", m.handleGetBookPages)
 	mux.HandleFunc("GET /komga/api/v1/books/{id}/pages/{pageNumber}", m.handleGetBookPage)
+	mux.HandleFunc("GET /komga/api/v1/books/{id}/file", m.handleGetBookFile)
+	mux.HandleFunc("GET /komga/api/v1/books/{id}/file/{name}", m.handleGetBookFile)
 	mux.HandleFunc("GET /komga/api/v1/books/{id}/thumbnail", m.handleGetBookThumbnail)
 
 	// Mihon/Tachiyomi v2 series tracker watermark read progress.
@@ -787,6 +790,83 @@ func (m *Module) handleGetBookPage(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodHead && stream.Body != nil {
 		copyPageStream(w, r, id, pageNum, stream.Body)
 	}
+}
+
+func (m *Module) handleGetBookFile(w http.ResponseWriter, r *http.Request) {
+	p, ok := domain.PrincipalFromContext(r.Context())
+	if !ok || p == nil {
+		middleware.WriteUnauthorized(w, r)
+		return
+	}
+	if !p.HasPermission(domain.PermissionLibraryRead) {
+		middleware.WriteAppError(w, r, app.ErrForbidden)
+		return
+	}
+	if m.services == nil || m.services.Pages == nil {
+		writeJSON(w, r, http.StatusServiceUnavailable, map[string]string{"error": "service unavailable"})
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeJSON(w, r, http.StatusNotFound, map[string]string{"error": "not found"})
+		return
+	}
+
+	stream, err := m.services.Pages.OpenVolumeFile(r.Context(), p, id)
+	if err != nil {
+		middleware.WriteAppError(w, r, err)
+		return
+	}
+	if stream == nil || stream.Content == nil {
+		writeJSON(w, r, http.StatusInternalServerError, map[string]string{"error": "invalid file stream"})
+		return
+	}
+	defer func() { _ = stream.Content.Close() }()
+
+	contentType := strings.TrimSpace(stream.MediaType)
+	if contentType == "" {
+		contentType = "application/octet-stream"
+	}
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Cache-Control", "private, no-cache")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if stream.ETag != "" {
+		w.Header().Set("ETag", stream.ETag)
+	}
+	if disp := formatContentDisposition(r.PathValue("name"), stream.FileName); disp != "" {
+		w.Header().Set("Content-Disposition", disp)
+	}
+	http.ServeContent(w, r, "", stream.ModTime, stream.Content)
+}
+
+func sanitizePresentationFileName(raw string) string {
+	if idx := max(strings.LastIndexByte(raw, '/'), strings.LastIndexByte(raw, '\\')); idx >= 0 {
+		raw = raw[idx+1:]
+	}
+	var b strings.Builder
+	b.Grow(len(raw))
+	for _, r := range raw {
+		if r < 0x20 || r == 0x7f {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	name := strings.TrimSpace(b.String())
+	if name == "" || name == "." || name == ".." {
+		return ""
+	}
+	return name
+}
+
+func formatContentDisposition(requestedName, fallbackName string) string {
+	name := sanitizePresentationFileName(requestedName)
+	if name == "" {
+		name = sanitizePresentationFileName(fallbackName)
+	}
+	if name == "" {
+		return ""
+	}
+	return mime.FormatMediaType("attachment", map[string]string{"filename": name})
 }
 
 func copyPageStream(w http.ResponseWriter, r *http.Request, bookID string, pageNum int, src io.Reader) {
