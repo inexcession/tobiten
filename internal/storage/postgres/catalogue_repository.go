@@ -69,7 +69,10 @@ const (
 		LEFT JOIN LATERAL (
 			SELECT d.kind, d.value
 			FROM asset_digests d
-			WHERE d.asset_id = a.id AND d.is_current = TRUE
+			WHERE d.asset_id = a.id
+			  AND d.is_current = TRUE
+			  AND btrim(d.kind) <> ''
+			  AND btrim(d.value) <> ''
 			ORDER BY (d.kind = 'XXH3_64_PARTIAL') DESC, d.recorded_at DESC, d.kind ASC
 			LIMIT 1
 		) d ON TRUE`
@@ -1344,7 +1347,7 @@ func (r *CatalogueRepository) ListSeriesTrackerBooks(ctx context.Context, scope 
 		whereParts: []string{
 			"sm.series_id = $1",
 			"sm.is_primary = TRUE",
-			fmt.Sprintf("EXISTS (SELECT 1 FROM media_assets a_trk WHERE a_trk.volume_id = v.id AND a_trk.missing_since IS NULL AND a_trk.retired_at IS NULL AND (%s))", assetFrag.SQL),
+			fmt.Sprintf("EXISTS (SELECT 1 FROM media_assets a_trk WHERE a_trk.volume_id = v.id AND a_trk.missing_since IS NULL AND a_trk.retired_at IS NULL AND a_trk.page_count > 0 AND EXISTS (SELECT 1 FROM asset_digests d_trk WHERE d_trk.asset_id = a_trk.id AND d_trk.is_current = TRUE AND btrim(d_trk.kind) <> '' AND btrim(d_trk.value) <> '') AND (%s))", assetFrag.SQL),
 		},
 		args: args,
 		predicates: []predicateClause{

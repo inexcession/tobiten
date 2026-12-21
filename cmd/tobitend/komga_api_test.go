@@ -1505,15 +1505,41 @@ func TestDaemonKomgaTachiyomiWatermarkProgress(t *testing.T) {
 		t.Fatalf("GET /series counts disagree: %+v", serDTO)
 	}
 
-	// Verify DB rows: 1..5 completed, vol-wm-02 preserved page 1, vol-wm-06 untouched (incomplete page 2), other user untouched, restricted/missing untouched.
-	var v2Page int
+	// Verify DB rows: 1..5 completed, vol-wm-02 preserved page 1 & fraction 0.33 with matching event payload,
+	// vol-wm-01 completed at last page 2 & fraction 1.0 with matching event payload,
+	// vol-wm-06 untouched (incomplete page 2), other user untouched, restricted/missing untouched.
+	var v2Page, v2PageCount int
+	var v2Asset, v2Digest string
+	var v2Prog float64
 	var v2Done bool
 	var v2UpdatedAt time.Time
-	if err := db.QueryRow(ctx, `SELECT completed, (locator->>'page')::int, updated_at FROM reading_progress WHERE user_id = $1 AND volume_id = 'vol-wm-02'`, reader.ID).Scan(&v2Done, &v2Page, &v2UpdatedAt); err != nil {
+	if err := db.QueryRow(ctx, `SELECT completed, total_progression, locator->>'asset_id', locator->'asset_digest'->>'value', (locator->>'page')::int, (locator->>'page_count')::int, updated_at FROM reading_progress WHERE user_id = $1 AND volume_id = 'vol-wm-02'`, reader.ID).Scan(&v2Done, &v2Prog, &v2Asset, &v2Digest, &v2Page, &v2PageCount, &v2UpdatedAt); err != nil {
 		t.Fatalf("query vol-wm-02: %v", err)
 	}
-	if !v2Done || v2Page != 1 {
-		t.Fatalf("vol-wm-02 = (done=%v, page=%d), want (true, 1)", v2Done, v2Page)
+	if !v2Done || v2Page != 1 || v2PageCount != 3 || v2Asset != "ast-wm-02" || v2Digest != assets["v02.cbz"].digest || v2Prog < 0.329 || v2Prog > 0.331 {
+		t.Fatalf("vol-wm-02 = (done=%v prog=%f asset=%s digest=%s page=%d/%d), want (true ~0.33 ast-wm-02 %s 1/3)", v2Done, v2Prog, v2Asset, v2Digest, v2Page, v2PageCount, assets["v02.cbz"].digest)
+	}
+	var v2EventRaw []byte
+	if err := db.QueryRow(ctx, `SELECT payload FROM domain_events WHERE kind = 'progress.updated' AND aggregate_id = 'vol-wm-02'`).Scan(&v2EventRaw); err != nil {
+		t.Fatalf("query vol-wm-02 event: %v", err)
+	}
+	var v2Event domain.ProgressUpdatedPayloadV1
+	if err := json.Unmarshal(v2EventRaw, &v2Event); err != nil {
+		t.Fatalf("unmarshal vol-wm-02 event: %v", err)
+	}
+	if !v2Event.Completed || v2Event.UserID != reader.ID || v2Event.VolumeID != "vol-wm-02" || v2Event.TotalProgression < 0.329 || v2Event.TotalProgression > 0.331 || v2Event.Locator.Page == nil || *v2Event.Locator.Page != 1 || v2Event.Locator.AssetID != "ast-wm-02" {
+		t.Fatalf("vol-wm-02 event payload mismatch: %+v", v2Event)
+	}
+	var v1EventRaw []byte
+	if err := db.QueryRow(ctx, `SELECT payload FROM domain_events WHERE kind = 'progress.updated' AND aggregate_id = 'vol-wm-01'`).Scan(&v1EventRaw); err != nil {
+		t.Fatalf("query vol-wm-01 event: %v", err)
+	}
+	var v1Event domain.ProgressUpdatedPayloadV1
+	if err := json.Unmarshal(v1EventRaw, &v1Event); err != nil {
+		t.Fatalf("unmarshal vol-wm-01 event: %v", err)
+	}
+	if !v1Event.Completed || v1Event.TotalProgression != 1.0 || v1Event.Locator.Page == nil || *v1Event.Locator.Page != 2 || v1Event.Locator.AssetID != "ast-wm-01" {
+		t.Fatalf("vol-wm-01 event payload mismatch: %+v", v1Event)
 	}
 	var v6Done bool
 	var v6Page int

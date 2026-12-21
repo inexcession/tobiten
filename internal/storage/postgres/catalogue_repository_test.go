@@ -844,6 +844,31 @@ func enforceListSeriesTrackerBooks(t *testing.T, ec *catalogueEnforcementCtx) {
 		t.Fatalf("admin IncludeTrashed sTrashed err = %v, want ErrNotFound", err)
 	}
 
+	// Seed current digests for assets tested in enforceListSeriesTrackerBooks so eligibility matches production rules.
+	// Clean up inserted rows afterwards so shared fixture state is preserved for subsequent checks.
+	digestAssets := []string{ec.cat.aKidsClean, ec.cat.aInClean, ec.cat.aInKidsAndClean}
+	var seededDigestAssets []string
+	for _, aid := range digestAssets {
+		var exists bool
+		if err := ec.cat.tdb.QueryRow(ec.ctx, `SELECT EXISTS (SELECT 1 FROM asset_digests WHERE asset_id = $1 AND is_current = TRUE)`, aid).Scan(&exists); err != nil {
+			t.Fatalf("check asset_digests %s: %v", aid, err)
+		}
+		if exists {
+			continue
+		}
+		if _, err := ec.cat.tdb.Exec(ec.ctx, `
+			INSERT INTO asset_digests (asset_id, kind, value, is_current, reason, recorded_at)
+			VALUES ($1, 'XXH3_64_PARTIAL', '1234567890abcdef', true, 'SCAN', NOW())`, aid); err != nil {
+			t.Fatalf("seed asset_digests %s: %v", aid, err)
+		}
+		seededDigestAssets = append(seededDigestAssets, aid)
+	}
+	t.Cleanup(func() {
+		for _, aid := range seededDigestAssets {
+			_, _ = ec.cat.tdb.Exec(context.Background(), `DELETE FROM asset_digests WHERE asset_id = $1 AND value = '1234567890abcdef'`, aid)
+		}
+	})
+
 	// Verify per-user progress isolation and exclusion of restricted/trashed volumes in sKids.
 	adminBooks, err := ec.repo.ListSeriesTrackerBooks(ec.ctx, storage.CatalogueReadScope{Principal: ec.admin, IncludeTrashed: true}, ec.cat.sKids)
 	if err != nil {
@@ -894,6 +919,43 @@ func enforceListSeriesTrackerBooks(t *testing.T, ec *catalogueEnforcementCtx) {
 	}
 	if !sawTimmyKids {
 		t.Fatalf("expected vInKids in timmy sKids tracker books: %+v", timmyBooks)
+	}
+
+	// Verify zero-page and digest-less-only volumes are excluded while a volume with an unusable preferred asset + usable alternate stays included.
+	tmpSer := ec.cat.mustCreateSeries(ec.ctx, t, "Tracker Eligibility Series")
+	vZero := ec.cat.mustCreateVolume(ec.ctx, t, "Zero Page Only", []string{tmpSer})
+	vNoDig := ec.cat.mustCreateVolume(ec.ctx, t, "No Digest Only", []string{tmpSer})
+	vAlt := ec.cat.mustCreateVolume(ec.ctx, t, "Zero Pref With Valid Alt", []string{tmpSer})
+	aZero := ec.cat.mustCreateAsset(ec.ctx, t, vZero, "trk-zero.cbz")
+	aNoDig := ec.cat.mustCreateAsset(ec.ctx, t, vNoDig, "trk-nodig.cbz")
+	aAltBad := ec.cat.mustCreateAsset(ec.ctx, t, vAlt, "trk-alt-bad.cbz")
+	aAltGood := ec.cat.mustCreateAsset(ec.ctx, t, vAlt, "trk-alt-good.cbz")
+	t.Cleanup(func() {
+		_, _ = ec.cat.tdb.Exec(context.Background(), `DELETE FROM media_assets WHERE id = ANY($1::text[])`, []string{aZero, aNoDig, aAltBad, aAltGood})
+		_, _ = ec.cat.tdb.Exec(context.Background(), `DELETE FROM volumes WHERE id = ANY($1::text[])`, []string{vZero, vNoDig, vAlt})
+		_, _ = ec.cat.tdb.Exec(context.Background(), `DELETE FROM series WHERE id = $1`, tmpSer)
+	})
+	for _, stmt := range []struct {
+		sql  string
+		args []any
+	}{
+		{`UPDATE media_assets SET page_count = 0 WHERE id = ANY($1::text[])`, []any{[]string{aZero, aAltBad}}},
+		{`INSERT INTO asset_digests (asset_id, kind, value, is_current, reason, recorded_at) VALUES ($1, 'XXH3_64_PARTIAL', 'aaaa1111bbbb2222', true, 'SCAN', NOW()), ($2, 'XXH3_64_PARTIAL', 'cccc3333dddd4444', true, 'SCAN', NOW()), ($3, 'XXH3_64_PARTIAL', 'eeee5555ffff6666', true, 'SCAN', NOW())`, []any{aZero, aAltBad, aAltGood}},
+		{`UPDATE volumes SET preferred_asset_id = $1 WHERE id = $2`, []any{aAltBad, vAlt}},
+	} {
+		if _, err := ec.cat.tdb.Exec(ec.ctx, stmt.sql, stmt.args...); err != nil {
+			t.Fatalf("setup tracker eligibility fixture: %v", err)
+		}
+	}
+	eligBooks, err := ec.repo.ListSeriesTrackerBooks(ec.ctx, storage.CatalogueReadScope{Principal: ec.reader}, tmpSer)
+	if err != nil {
+		t.Fatalf("reader ListSeriesTrackerBooks(tmpSer): %v", err)
+	}
+	if len(eligBooks) != 1 || eligBooks[0].VolumeID != vAlt {
+		t.Fatalf("tracker eligibility books = %+v, want only [%s] (excluding zero-page=%s and digest-less=%s)", eligBooks, vAlt, vZero, vNoDig)
+	}
+	if _, err := ec.cat.tdb.Exec(ec.ctx, `UPDATE volumes SET preferred_asset_id = NULL WHERE id = $1`, vAlt); err != nil {
+		t.Fatalf("clear preferred_asset_id: %v", err)
 	}
 }
 

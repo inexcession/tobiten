@@ -241,9 +241,9 @@ func (s *ReadingService) markTrackerBookCompleted(
 	if len(files) == 0 {
 		return false, nil
 	}
-	loc, err := buildCompletedWatermarkLocator(book.VolumeID, book.Progress, files)
-	if err != nil {
-		return false, err
+	loc, totalProgression, ok := buildCompletedWatermarkState(book.Progress, files)
+	if !ok {
+		return false, nil
 	}
 	var device *string
 	if reqDevice != "" {
@@ -257,7 +257,7 @@ func (s *ReadingService) markTrackerBookCompleted(
 		UserID:           userID,
 		VolumeID:         book.VolumeID,
 		Locator:          loc,
-		TotalProgression: 1.0,
+		TotalProgression: totalProgression,
 		Device:           device,
 		Source:           source,
 		Completed:        true,
@@ -364,16 +364,63 @@ func computeSeriesProgressSummary(books []storage.SeriesTrackerBook) app.SeriesP
 	return summary
 }
 
-func hasAuthorizedAssetFileID(files []storage.AuthorizedAssetFile, assetID string) bool {
-	if assetID == "" {
+func isUsableTrackerAsset(f storage.AuthorizedAssetFile) bool {
+	if f.PageCount <= 0 {
 		return false
 	}
+	digest := domain.LocatorDigest{
+		Kind:  f.DigestKind,
+		Value: f.Digest,
+	}
+	return digest.Validate() == nil
+}
+
+func filterUsableTrackerAssets(files []storage.AuthorizedAssetFile) []storage.AuthorizedAssetFile {
+	var usable []storage.AuthorizedAssetFile
 	for i := range files {
-		if files[i].AssetID == assetID {
-			return true
+		if isUsableTrackerAsset(files[i]) {
+			usable = append(usable, files[i])
 		}
 	}
-	return false
+	return usable
+}
+
+func isValidProgression(p float64) bool {
+	return !math.IsNaN(p) && !math.IsInf(p, 0) && p >= 0.0 && p <= 1.0
+}
+
+func pageForFraction(fraction float64, pageCount int) int {
+	if pageCount <= 1 || fraction <= 0 {
+		return 0
+	}
+	if fraction >= 1 {
+		return pageCount - 1
+	}
+	p := int(math.Round(fraction * float64(pageCount-1)))
+	return min(max(p, 0), pageCount-1)
+}
+
+func locatorMatchesAssetFile(loc *domain.Locator, file storage.AuthorizedAssetFile) bool {
+	if loc == nil || file.AssetID == "" {
+		return false
+	}
+	return loc.MatchesAsset(file.AssetID, &domain.AssetDigest{
+		Kind:  file.DigestKind,
+		Value: file.Digest,
+	})
+}
+
+func locatorValidForAsset(loc *domain.Locator, file storage.AuthorizedAssetFile) bool {
+	if loc == nil || loc.ValidateRecorded() != nil {
+		return false
+	}
+	if !locatorMatchesAssetFile(loc, file) {
+		return false
+	}
+	if loc.Type == domain.LocatorTypePage && loc.Page != nil && *loc.Page >= file.PageCount {
+		return false
+	}
+	return true
 }
 
 func cloneLocator(l domain.Locator) domain.Locator {
@@ -401,29 +448,26 @@ func cloneLocator(l domain.Locator) domain.Locator {
 	return out
 }
 
-func buildCompletedWatermarkLocator(volumeID string, existing *domain.ReadingProgress, files []storage.AuthorizedAssetFile) (domain.Locator, error) {
-	if existing != nil && existing.Locator.ValidateRecorded() == nil && hasAuthorizedAssetFileID(files, existing.Locator.AssetID) {
-		return cloneLocator(existing.Locator), nil
+func buildCompletedWatermarkState(existing *domain.ReadingProgress, files []storage.AuthorizedAssetFile) (domain.Locator, float64, bool) {
+	usable := filterUsableTrackerAssets(files)
+	if len(usable) == 0 {
+		return domain.Locator{}, 0, false
 	}
-	selected := files[0]
-	if selected.PageCount <= 0 {
-		return domain.Locator{}, fmt.Errorf("%w: volume %s asset %s has no page count", app.ErrConflict, volumeID, selected.AssetID)
+	served := usable[0]
+	if existing != nil && isValidProgression(existing.TotalProgression) {
+		if locatorValidForAsset(&existing.Locator, served) {
+			return cloneLocator(existing.Locator), existing.TotalProgression, true
+		}
+		digest := &domain.LocatorDigest{
+			Kind:  served.DigestKind,
+			Value: served.Digest,
+		}
+		page := pageForFraction(existing.TotalProgression, served.PageCount)
+		return domain.NewPageLocator(page, served.PageCount, served.AssetID, digest), existing.TotalProgression, true
 	}
 	digest := &domain.LocatorDigest{
-		Kind:  selected.DigestKind,
-		Value: selected.Digest,
+		Kind:  served.DigestKind,
+		Value: served.Digest,
 	}
-	if err := digest.Validate(); err != nil {
-		return domain.Locator{}, fmt.Errorf("%w: volume %s asset %s missing current digest", app.ErrConflict, volumeID, selected.AssetID)
-	}
-	page := selected.PageCount - 1
-	if existing != nil &&
-		existing.Locator.Type == domain.LocatorTypePage &&
-		existing.Locator.Page != nil &&
-		*existing.Locator.Page >= 0 &&
-		*existing.Locator.Page < selected.PageCount &&
-		(existing.Locator.AssetID == "" || existing.Locator.AssetID == selected.AssetID) {
-		page = *existing.Locator.Page
-	}
-	return domain.NewPageLocator(page, selected.PageCount, selected.AssetID, digest), nil
+	return domain.NewPageLocator(served.PageCount-1, served.PageCount, served.AssetID, digest), 1.0, true
 }
