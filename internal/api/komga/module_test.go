@@ -38,8 +38,20 @@ type fakeLibraryService struct {
 	lastSeriesIDsCall []string
 }
 
-func (f *fakeLibraryService) ListLibraries(_ context.Context, _ *domain.Principal, _ app.LibraryFilter) (*app.LibraryPage, error) {
-	return &app.LibraryPage{Items: f.libraries, TotalCount: int64(len(f.libraries)), Limit: app.MaxLibraryPageLimit}, nil
+func (f *fakeLibraryService) ListLibraries(_ context.Context, _ *domain.Principal, filter app.LibraryFilter) (*app.LibraryPage, error) {
+	total := int64(len(f.libraries))
+	limit := filter.Limit
+	if limit <= 0 {
+		limit = app.MaxLibraryPageLimit
+	}
+	start := min(max(filter.Offset, 0), len(f.libraries))
+	end := min(start+limit, len(f.libraries))
+	return &app.LibraryPage{
+		Items:      f.libraries[start:end],
+		TotalCount: total,
+		Limit:      limit,
+		Offset:     start,
+	}, nil
 }
 
 func (f *fakeLibraryService) GetLibrary(_ context.Context, _ *domain.Principal, id string) (*app.Library, error) {

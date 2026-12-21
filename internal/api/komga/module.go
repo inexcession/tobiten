@@ -19,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/inexcession/tobiten/internal/api"
 	"github.com/inexcession/tobiten/internal/api/middleware"
 	"github.com/inexcession/tobiten/internal/app"
 	"github.com/inexcession/tobiten/internal/domain"
@@ -32,15 +33,17 @@ const (
 	maxKomgaJSONBodyBytes = 1 << 20
 )
 
-// Options configures optional authenticators supplied by the composition root.
+// Options configures optional authenticators and URL builder supplied by the composition root.
 type Options struct {
 	Authenticators []module.Authenticator
+	URLBuilder     *api.URLBuilder
 }
 
 // Module implements the Komga compatibility adapter under /komga.
 type Module struct {
 	services       *app.Services
 	authenticators []module.Authenticator
+	urlBuilder     *api.URLBuilder
 	router         http.Handler
 }
 
@@ -49,6 +52,7 @@ func NewModule(services *app.Services, opts Options) *Module {
 	m := &Module{
 		services:       services,
 		authenticators: opts.Authenticators,
+		urlBuilder:     opts.URLBuilder,
 	}
 	m.router = m.buildRouter()
 	return m
@@ -109,6 +113,14 @@ func (m *Module) buildRouter() http.Handler {
 	// Mihon/Tachiyomi v2 series tracker watermark read progress.
 	mux.HandleFunc("GET /komga/api/v2/series/{id}/read-progress/tachiyomi", m.handleGetSeriesTachiyomiProgress)
 	mux.HandleFunc("PUT /komga/api/v2/series/{id}/read-progress/tachiyomi", m.handlePutSeriesTachiyomiProgress)
+
+	// Minimal Komga-shaped OPDS v1.2 catalog and feeds for Panels (KOMGA-ADAPTER §10).
+	mux.HandleFunc("GET /komga/opds/v1.2/catalog", m.handleOPDSCatalog)
+	mux.HandleFunc("GET /komga/opds/v1.2/libraries", m.handleOPDSLibraries)
+	mux.HandleFunc("GET /komga/opds/v1.2/libraries/{id}", m.handleOPDSLibrarySeries)
+	mux.HandleFunc("GET /komga/opds/v1.2/series", m.handleOPDSSeries)
+	mux.HandleFunc("GET /komga/opds/v1.2/series/latest", m.handleOPDSLatestSeries)
+	mux.HandleFunc("GET /komga/opds/v1.2/series/{id}", m.handleOPDSSeriesBooks)
 
 	// Unknown paths under /komga always return JSON 404 (KOMGA-ADAPTER §9).
 	mux.HandleFunc("/komga/", func(w http.ResponseWriter, r *http.Request) {

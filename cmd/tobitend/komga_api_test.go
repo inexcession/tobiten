@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/xml"
 	"fmt"
 	stdimage "image"
 	"image/color"
@@ -17,11 +18,13 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/inexcession/tobiten/internal/api"
 	"github.com/inexcession/tobiten/internal/api/komga"
@@ -2565,5 +2568,477 @@ func TestDaemonKomgaBookFile(t *testing.T) {
 		if tc.want == http.StatusPreconditionFailed && len(pb) != 0 {
 			t.Fatalf("%s returned %d bytes on 412, want 0", tc.name, len(pb))
 		}
+	}
+}
+
+func TestDaemonKomgaOPDS(t *testing.T) {
+	db := testdb.NewMigrated(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	const publicBase = "https://library.example.com/comics"
+	rootDir := t.TempDir()
+	rootDir2 := t.TempDir()
+	imgBlue := makeSolidJPEG(t, 8, 12, color.RGBA{R: 30, G: 100, B: 220, A: 255})
+	imgRed := makeSolidJPEG(t, 10, 14, color.RGBA{R: 220, G: 40, B: 40, A: 255})
+	imgGreen := makeSolidJPEG(t, 12, 16, color.RGBA{R: 40, G: 180, B: 60, A: 255})
+
+	type cbzInfo struct {
+		size   int64
+		digest string
+		data   []byte
+	}
+	assets := make(map[string]cbzInfo)
+	makeCBZ := func(name string, pages int, img []byte) {
+		t.Helper()
+		entries := make([]struct {
+			name string
+			data []byte
+		}, pages)
+		for i := range pages {
+			entries[i] = struct {
+				name string
+				data []byte
+			}{name: fmt.Sprintf("%03d.jpg", i+1), data: img}
+		}
+		fullPath := filepath.Join(rootDir, name)
+		sz, dig := writeCustomCBZ(t, fullPath, entries)
+		raw, err := os.ReadFile(fullPath)
+		if err != nil {
+			t.Fatalf("ReadFile %s: %v", fullPath, err)
+		}
+		assets[name] = cbzInfo{size: sz, digest: dig, data: raw}
+	}
+	makeCBZ("xml-book & #1.cbz", 3, imgBlue)
+	makeCBZ("var-pref-restr.cbz", 5, imgRed)
+	makeCBZ("var-alt-safe.cbz", 2, imgGreen)
+	makeCBZ("only-restr.cbz", 2, imgRed)
+	makeCBZ("secret-book.cbz", 2, imgRed)
+
+	cfg, err := config.Load(nil, config.WithoutEnvFile(), config.WithEnviron([]string{
+		"TOBITEN_STORAGE_MODE=postgres",
+		"TOBITEN_DATABASE_URL=" + db.URL,
+		"TOBITEN_BASE_URL=" + publicBase,
+		"TOBITEN_LOG_FORMAT=json",
+	}))
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+
+	userRepo := postgres.NewUserRepository(db.Pool)
+	discardLogger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	setup, err := bootstrap.NewSetup(ctx, userRepo, discardLogger, publicBase+"/api/v1/auth/setup")
+	if err != nil {
+		t.Fatalf("bootstrap.NewSetup: %v", err)
+	}
+	defer setup.Close()
+
+	daemonSvcs, err := newDaemonServices(db.Pool, cfg, setup, userRepo)
+	if err != nil {
+		t.Fatalf("newDaemonServices: %v", err)
+	}
+	if err := daemonSvcs.pages.Start(ctx); err != nil {
+		t.Fatalf("pages.Start: %v", err)
+	}
+	defer daemonSvcs.pages.Stop()
+
+	reg := BuildRegistryWithServices(cfg, daemonSvcs.app)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	srv, err := api.NewServer(api.ServerOptions{
+		Config:   cfg,
+		Logger:   discardLogger,
+		Listener: ln,
+		Registry: reg,
+	})
+	if err != nil {
+		_ = ln.Close()
+		t.Fatalf("api.NewServer: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	client := &http.Client{Timeout: 5 * time.Second}
+
+	reader := createTestUserWithPassword(ctx, t, userRepo, "opdsreader", "opds-pass-123", domain.RoleReaderID)
+	restricted := createTestUserWithPassword(ctx, t, userRepo, "opdskid", "kid-pass-123", domain.RoleRestrictedReaderID)
+	emptyKid := createTestUserWithPassword(ctx, t, userRepo, "opdsnone", "none-pass-123", domain.RoleRestrictedReaderID)
+	mustExec := func(sql string, args ...any) {
+		t.Helper()
+		if _, err := db.Exec(ctx, sql, args...); err != nil {
+			t.Fatalf("seed SQL failed: %v\n%s", err, sql)
+		}
+	}
+	mustExec(`INSERT INTO roles (id, name, built_in, requires_allow_labels) VALUES ('role-opds-noread', 'NoReadOPDS', false, false)`)
+	noReadUser := createTestUserWithPassword(ctx, t, userRepo, "opdsnoread", "nr-pass-123", "role-opds-noread")
+	readPAT := createTestPAT(ctx, t, userRepo, reader.ID, []domain.PATScope{domain.ScopeRead})
+	writePAT := createTestPAT(ctx, t, userRepo, reader.ID, []domain.PATScope{domain.ScopeProgressWrite})
+
+	now := time.Now().UTC().Truncate(time.Second)
+	badTitle := "Alpha & <Omega>\x01\x07\x08\x0b\x0c\x1b\x1f\x7f\uFFFE\uFFFF"
+	badSummary := "Summary \"1\" & <tag>\x01\x07\x0b\x0c\x1f\x7f\uFFFE\uFFFF"
+	mustExec(`INSERT INTO libraries (id, name, mode, resolver_chain, metadata_precedence, default_cover_policy, created_at) VALUES
+		('lib-opds-1', 'Manga & Comics', 'VIRTUAL', ARRAY['metadata','folder','filename'], 'EMBEDDED_OVER_ONLINE', 'FIRST', $1),
+		('lib-opds-2', 'Archive', 'VIRTUAL', ARRAY['metadata','folder','filename'], 'EMBEDDED_OVER_ONLINE', 'FIRST', $2)`,
+		now.Add(-time.Hour), now)
+	mustExec(`INSERT INTO library_roots (id, library_id, path_bytes, path_display, path_match, state) VALUES
+		('root-opds-1', 'lib-opds-1', convert_to($1, 'UTF8'), $1, lower($1), 'ONLINE'),
+		('root-opds-2', 'lib-opds-2', convert_to($2, 'UTF8'), $2, lower($2), 'ONLINE')`, rootDir, rootDir2)
+	mustExec(`INSERT INTO series (id, library_id, title, title_sort, summary, status, genres, tags, created_at, updated_at) VALUES
+		('ser-opds-1', 'lib-opds-1', $1, 'Alpha', $2, 'ONGOING', ARRAY[]::text[], ARRAY[]::text[], $3, $4),
+		('ser-opds-2', 'lib-opds-2', 'Bravo', 'Bravo', 'Clean summary', 'ONGOING', ARRAY[]::text[], ARRAY[]::text[], $3, $3),
+		('ser-opds-sec', 'lib-opds-1', 'Secret Series', 'Secret Series', 'Hidden', 'ONGOING', ARRAY[]::text[], ARRAY[]::text[], $3, $3)`,
+		badTitle, badSummary, now.Add(-time.Hour), now)
+	mustExec(`INSERT INTO volumes (id, library_id, kind, number, title, summary, page_count, created_at, updated_at) VALUES
+		('vol-opds-1', 'lib-opds-1', 'VOLUME', 1, $1, $2, 3, $3, $3),
+		('vol-opds-var', 'lib-opds-1', 'VOLUME', 2, 'Variant Vol', 'Variant summary', 5, $3, $3),
+		('vol-opds-miss', 'lib-opds-1', 'VOLUME', 3, 'Missing Vol', NULL, 0, $3, $3),
+		('vol-opds-onlyr', 'lib-opds-1', 'VOLUME', 4, 'Restricted Only', NULL, 2, $3, $3),
+		('vol-opds-sec', 'lib-opds-1', 'VOLUME', 1, 'Secret Vol', NULL, 2, $3, $3)`,
+		badTitle, badSummary, now)
+	mustExec(`INSERT INTO series_memberships (volume_id, series_id, is_primary, kind, position, source) VALUES
+		('vol-opds-1', 'ser-opds-1', true, 'SERIES', 1, 'RESOLVER'),
+		('vol-opds-var', 'ser-opds-1', true, 'SERIES', 2, 'RESOLVER'),
+		('vol-opds-miss', 'ser-opds-1', true, 'SERIES', 3, 'RESOLVER'),
+		('vol-opds-onlyr', 'ser-opds-1', true, 'SERIES', 4, 'RESOLVER'),
+		('vol-opds-sec', 'ser-opds-sec', true, 'SERIES', 1, 'RESOLVER')`)
+	mustExec(`INSERT INTO media_assets (id, volume_id, library_root_id, rel_path_bytes, rel_path_display, rel_path_match, file_size, file_mtime, format, page_count, created_at, updated_at) VALUES
+		('ast-opds-1', 'vol-opds-1', 'root-opds-1', convert_to('xml-book & #1.cbz', 'UTF8'), 'xml-book & #1.cbz', 'xml-book & #1.cbz', $1, $6, 'CBZ', 3, $6, $6),
+		('ast-opds-vpref', 'vol-opds-var', 'root-opds-1', convert_to('var-pref-restr.cbz', 'UTF8'), 'var-pref-restr.cbz', 'var-pref-restr.cbz', $2, $6, 'CBZ', 5, $7, $7),
+		('ast-opds-valt', 'vol-opds-var', 'root-opds-1', convert_to('var-alt-safe.cbz', 'UTF8'), 'var-alt-safe.cbz', 'var-alt-safe.cbz', $3, $6, 'CBZ', 2, $6, $6),
+		('ast-opds-onlyr', 'vol-opds-onlyr', 'root-opds-1', convert_to('only-restr.cbz', 'UTF8'), 'only-restr.cbz', 'only-restr.cbz', $4, $6, 'CBZ', 2, $6, $6),
+		('ast-opds-sec', 'vol-opds-sec', 'root-opds-1', convert_to('secret-book.cbz', 'UTF8'), 'secret-book.cbz', 'secret-book.cbz', $5, $6, 'CBZ', 2, $6, $6)`,
+		assets["xml-book & #1.cbz"].size, assets["var-pref-restr.cbz"].size, assets["var-alt-safe.cbz"].size,
+		assets["only-restr.cbz"].size, assets["secret-book.cbz"].size, now, now.Add(-time.Hour))
+	mustExec(`UPDATE volumes SET preferred_asset_id = 'ast-opds-vpref' WHERE id = 'vol-opds-var'`)
+	mustExec(`INSERT INTO asset_digests (asset_id, kind, value, is_current, reason, recorded_at) VALUES
+		('ast-opds-1', 'XXH3_64_PARTIAL', $1, true, 'SCAN', $6),
+		('ast-opds-vpref', 'XXH3_64_PARTIAL', $2, true, 'SCAN', $6),
+		('ast-opds-valt', 'XXH3_64_PARTIAL', $3, true, 'SCAN', $6),
+		('ast-opds-onlyr', 'XXH3_64_PARTIAL', $4, true, 'SCAN', $6),
+		('ast-opds-sec', 'XXH3_64_PARTIAL', $5, true, 'SCAN', $6)`,
+		assets["xml-book & #1.cbz"].digest, assets["var-pref-restr.cbz"].digest, assets["var-alt-safe.cbz"].digest,
+		assets["only-restr.cbz"].digest, assets["secret-book.cbz"].digest, now)
+	mustExec(`INSERT INTO labels (id, name, scope) VALUES ('lbl-opds-safe', 'safe', 'SERVER'), ('lbl-opds-adult', 'adult', 'SERVER')`)
+	mustExec(`INSERT INTO item_labels (label_id, item_type, item_id) VALUES
+		('lbl-opds-safe', 'SERIES', 'ser-opds-1'),
+		('lbl-opds-adult', 'SERIES', 'ser-opds-sec'),
+		('lbl-opds-adult', 'ASSET', 'ast-opds-vpref'),
+		('lbl-opds-adult', 'ASSET', 'ast-opds-onlyr')`)
+	mustExec(`INSERT INTO user_label_policies (user_id, label_id, effect) VALUES
+		($1, 'lbl-opds-adult', 'RESTRICT'),
+		($2, 'lbl-opds-safe', 'ALLOW'),
+		($2, 'lbl-opds-adult', 'RESTRICT')`, reader.ID, restricted.ID)
+	// Seed one existing progress row on vol-opds-1 so we confirm OPDS browse/download never mutates it.
+	mustExec(`INSERT INTO reading_progress (user_id, volume_id, locator, total_progression, device, source, completed, updated_at) VALUES
+		($1, 'vol-opds-1', '{"type":"page","page":1,"page_count":3,"asset_id":"ast-opds-1"}'::jsonb, 0.5, 'seed-device', 'KOMGA', false, $2)`,
+		reader.ID, now.Add(-10*time.Minute))
+
+	type xmlLink struct {
+		Rel    string `xml:"rel,attr"`
+		Href   string `xml:"href,attr"`
+		Type   string `xml:"type,attr"`
+		Title  string `xml:"title,attr"`
+		Length int64  `xml:"length,attr"`
+	}
+	type xmlEntry struct {
+		ID      string    `xml:"id"`
+		Title   string    `xml:"title"`
+		Summary string    `xml:"summary"`
+		Links   []xmlLink `xml:"link"`
+	}
+	type xmlFeed struct {
+		XMLName xml.Name `xml:"http://www.w3.org/2005/Atom feed"`
+		ID      string   `xml:"id"`
+		Title   string   `xml:"title"`
+		Author  struct {
+			Name string `xml:"name"`
+			URI  string `xml:"uri"`
+		} `xml:"author"`
+		Links   []xmlLink  `xml:"link"`
+		Entries []xmlEntry `xml:"entry"`
+	}
+	findLink := func(links []xmlLink, rel string) (xmlLink, bool) {
+		for _, l := range links {
+			if l.Rel == rel {
+				return l, true
+			}
+		}
+		return xmlLink{}, false
+	}
+	decodeFeed := func(body []byte, label string) xmlFeed {
+		t.Helper()
+		if !utf8.Valid(body) || bytes.ContainsRune(body, utf8.RuneError) {
+			t.Fatalf("%s invalid UTF-8 or U+FFFD: %q", label, string(body))
+		}
+		var feed xmlFeed
+		dec := xml.NewDecoder(bytes.NewReader(body))
+		dec.Strict = true
+		if err := dec.Decode(&feed); err != nil {
+			t.Fatalf("%s XML decode: %v\nbody=%s", label, err, string(body))
+		}
+		if feed.Author.Name != "Komga" || feed.Author.URI != "https://github.com/gotson/komga" {
+			t.Fatalf("%s author = %+v", label, feed.Author)
+		}
+		if strings.Contains(string(body), "evil.invalid") {
+			t.Fatalf("%s leaked forged host: %s", label, string(body))
+		}
+		return feed
+	}
+	reqPath := func(rawURL string) string {
+		t.Helper()
+		u, err := url.Parse(rawURL)
+		if err != nil {
+			t.Fatalf("url.Parse(%q): %v", rawURL, err)
+		}
+		if u.Scheme != "https" || u.Host != "library.example.com" || !strings.HasPrefix(u.Path, "/comics/") {
+			t.Fatalf("link %q did not use configured TOBITEN_BASE_URL %q", rawURL, publicBase)
+		}
+		return u.RequestURI()
+	}
+	doReq := func(method, path string, body io.Reader, headers map[string]string, cookies ...*http.Cookie) (*http.Response, []byte) {
+		t.Helper()
+		req, err := http.NewRequest(method, ts.URL+path, body)
+		if err != nil {
+			t.Fatalf("NewRequest %s %s: %v", method, path, err)
+		}
+		req.Header.Set("X-Forwarded-Host", "evil.invalid")
+		req.Header.Set("X-Forwarded-Proto", "http")
+		req.Header.Set("Forwarded", "host=evil.invalid;proto=http")
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		for _, c := range cookies {
+			req.AddCookie(c)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("Do %s %s: %v", method, path, err)
+		}
+		respBody, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err != nil {
+			t.Fatalf("ReadAll %s %s: %v", method, path, err)
+		}
+		return resp, respBody
+	}
+
+	// Capture reading state & outbox count before OPDS browse + downloads.
+	progBefore := testdb.QueryVal[string](ctx, t, db, `SELECT locator::text || '|' || completed::text || '|' || updated_at::text FROM reading_progress WHERE user_id = $1 AND volume_id = 'vol-opds-1'`, reader.ID)
+	progCountBefore := testdb.QueryVal[int](ctx, t, db, `SELECT count(*) FROM reading_progress`)
+	eventsBefore := testdb.QueryVal[int](ctx, t, db, `SELECT count(*) FROM domain_events`)
+	trackerBeforeResp, trackerBefore := doReq(http.MethodGet, "/comics/komga/api/v2/series/ser-opds-1/read-progress/tachiyomi", nil, map[string]string{"X-API-Key": readPAT})
+	if trackerBeforeResp.StatusCode != http.StatusOK {
+		t.Fatalf("tracker before = %d", trackerBeforeResp.StatusCode)
+	}
+
+	// 1. Auth checks: unauth 401, no-read 403, Basic login sets KOMGA-SESSION (path /comics/komga) & X-Auth-Token,
+	// invalid Basic overrides cookie with 401.
+	unauthResp, _ := doReq(http.MethodGet, "/comics/komga/opds/v1.2/catalog", nil, nil)
+	if unauthResp.StatusCode != http.StatusUnauthorized || !strings.HasPrefix(unauthResp.Header.Get("WWW-Authenticate"), "Basic") {
+		t.Fatalf("unauth catalog = (%d, %q)", unauthResp.StatusCode, unauthResp.Header.Get("WWW-Authenticate"))
+	}
+	nrResp, _ := doReq(http.MethodGet, "/comics/komga/opds/v1.2/catalog", nil, map[string]string{"Authorization": komgaBasicHeader(noReadUser.Username, "nr-pass-123")})
+	if nrResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("no-read catalog = %d, want 403", nrResp.StatusCode)
+	}
+	catResp, catBody := doReq(http.MethodGet, "/comics/komga/opds/v1.2/catalog", nil, map[string]string{"Authorization": komgaBasicHeader(reader.Username, "opds-pass-123")})
+	if catResp.StatusCode != http.StatusOK {
+		t.Fatalf("Basic catalog = %d (%s)", catResp.StatusCode, string(catBody))
+	}
+	var sessCookie *http.Cookie
+	for _, c := range catResp.Cookies() {
+		if c.Name == app.KomgaSessionCookieName {
+			sessCookie = c
+		}
+	}
+	if sessCookie == nil || sessCookie.Path != "/comics/komga" {
+		t.Fatalf("KOMGA-SESSION cookie = %+v, want path /comics/komga", sessCookie)
+	}
+	xAuthTok := catResp.Header.Get("X-Auth-Token")
+	if xAuthTok == "" {
+		t.Fatal("expected X-Auth-Token header on Basic OPDS login")
+	}
+	if badResp, _ := doReq(http.MethodGet, "/comics/komga/opds/v1.2/catalog", nil, map[string]string{"Authorization": komgaBasicHeader(reader.Username, "wrong")}, sessCookie); badResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("invalid Basic with cookie = %d, want 401", badResp.StatusCode)
+	}
+	if tokResp, _ := doReq(http.MethodGet, "/comics/komga/opds/v1.2/catalog", nil, map[string]string{"X-Auth-Token": xAuthTok}); tokResp.StatusCode != http.StatusOK {
+		t.Fatalf("X-Auth-Token catalog = %d, want 200", tokResp.StatusCode)
+	}
+
+	// 2. Catalog shape & Panels sibling-API discovery fixture.
+	catFeed := decodeFeed(catBody, "catalog")
+	if catFeed.ID != "root" {
+		t.Fatalf("catalog id = %q, want root", catFeed.ID)
+	}
+	selfCat, ok := findLink(catFeed.Links, "self")
+	if !ok || selfCat.Href != publicBase+"/komga/opds/v1.2/catalog" {
+		t.Fatalf("catalog self = %+v", selfCat)
+	}
+	discoveredAPIBase := strings.TrimSuffix(selfCat.Href, "/opds/v1.2/catalog") + "/api/v1"
+
+	// 3. Full browse traversal with pagination: libraries -> lib-1 -> series -> latest -> ser-opds-1.
+	libs0Resp, libs0Body := doReq(http.MethodGet, "/comics/komga/opds/v1.2/libraries?size=1", nil, nil, sessCookie)
+	if libs0Resp.StatusCode != http.StatusOK {
+		t.Fatalf("libraries page 0 = %d", libs0Resp.StatusCode)
+	}
+	libs0 := decodeFeed(libs0Body, "libraries-p0")
+	if len(libs0.Entries) != 1 || libs0.Entries[0].ID != "lib-opds-1" {
+		t.Fatalf("libraries page 0 = %+v", libs0.Entries)
+	}
+	libsNext, ok := findLink(libs0.Links, "next")
+	if !ok {
+		t.Fatal("libraries page 0 missing next")
+	}
+	_, libs1Body := doReq(http.MethodGet, reqPath(libsNext.Href), nil, nil, sessCookie)
+	libs1 := decodeFeed(libs1Body, "libraries-p1")
+	if len(libs1.Entries) != 1 || libs1.Entries[0].ID != "lib-opds-2" {
+		t.Fatalf("libraries page 1 = %+v", libs1.Entries)
+	}
+	if _, ok := findLink(libs1.Links, "previous"); !ok {
+		t.Fatal("libraries page 1 missing previous")
+	}
+
+	// Series feed (label filtering hides ser-opds-sec).
+	_, serAllBody := doReq(http.MethodGet, "/comics/komga/opds/v1.2/series?size=1", nil, nil, sessCookie)
+	serAll0 := decodeFeed(serAllBody, "series-p0")
+	if len(serAll0.Entries) != 1 || serAll0.Entries[0].ID != "ser-opds-1" {
+		t.Fatalf("series page 0 = %+v", serAll0.Entries)
+	}
+	if serAll0.Entries[0].Title != "Alpha & <Omega>" {
+		t.Fatalf("sanitized series title = %q", serAll0.Entries[0].Title)
+	}
+	serNext, ok := findLink(serAll0.Links, "next")
+	if !ok {
+		t.Fatal("series page 0 missing next")
+	}
+	_, serAll1Body := doReq(http.MethodGet, reqPath(serNext.Href), nil, nil, sessCookie)
+	serAll1 := decodeFeed(serAll1Body, "series-p1")
+	if len(serAll1.Entries) != 1 || serAll1.Entries[0].ID != "ser-opds-2" {
+		t.Fatalf("series page 1 = %+v", serAll1.Entries)
+	}
+	if _, ok := findLink(serAll1.Links, "next"); ok {
+		t.Fatal("restricted series ser-opds-sec leaked into series pagination")
+	}
+
+	// Library series & latest series.
+	lib1Link, _ := findLink(libs0.Entries[0].Links, "subsection")
+	_, lib1SerBody := doReq(http.MethodGet, reqPath(lib1Link.Href), nil, nil, sessCookie)
+	lib1Ser := decodeFeed(lib1SerBody, "lib-1-series")
+	if len(lib1Ser.Entries) != 1 || lib1Ser.Entries[0].ID != "ser-opds-1" {
+		t.Fatalf("lib-1 series = %+v", lib1Ser.Entries)
+	}
+	_, latestBody := doReq(http.MethodGet, "/comics/komga/opds/v1.2/series/latest", nil, nil, sessCookie)
+	latestFeed := decodeFeed(latestBody, "latest")
+	if len(latestFeed.Entries) != 2 || latestFeed.Entries[0].ID != "ser-opds-1" {
+		t.Fatalf("latest series = %+v", latestFeed.Entries)
+	}
+	if secResp, _ := doReq(http.MethodGet, "/comics/komga/opds/v1.2/series/ser-opds-sec", nil, nil, sessCookie); secResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("restricted series OPDS GET = %d, want 404", secResp.StatusCode)
+	}
+
+	// Restricted reader without ALLOW sees nothing; with ALLOW sees only ser-opds-1.
+	_, emptyKidBody := doReq(http.MethodGet, "/comics/komga/opds/v1.2/series", nil, map[string]string{"Authorization": komgaBasicHeader(emptyKid.Username, "none-pass-123")})
+	if f := decodeFeed(emptyKidBody, "empty-kid"); len(f.Entries) != 0 {
+		t.Fatalf("emptyKid saw %d series, want 0", len(f.Entries))
+	}
+	_, kidBody := doReq(http.MethodGet, "/comics/komga/opds/v1.2/series", nil, map[string]string{"Authorization": komgaBasicHeader(restricted.Username, "kid-pass-123")})
+	if f := decodeFeed(kidBody, "kid"); len(f.Entries) != 1 || f.Entries[0].ID != "ser-opds-1" {
+		t.Fatalf("restricted reader saw %+v, want [ser-opds-1]", f.Entries)
+	}
+
+	// 4. Series books acquisition feed: excludes missing & restricted-only, selects fallback variant, sanitizes XML.
+	ser1BooksLink, _ := findLink(serAll0.Entries[0].Links, "subsection")
+	_, booksBody := doReq(http.MethodGet, reqPath(ser1BooksLink.Href), nil, nil, sessCookie)
+	booksFeed := decodeFeed(booksBody, "ser-1-books")
+	if booksFeed.ID != "ser-opds-1" || len(booksFeed.Entries) != 2 {
+		t.Fatalf("books feed = (id=%q, entries=%d), want (ser-opds-1, 2)", booksFeed.ID, len(booksFeed.Entries))
+	}
+	if booksFeed.Entries[0].ID != "vol-opds-1" || booksFeed.Entries[0].Title != "Alpha & <Omega>" || booksFeed.Entries[0].Summary != "Summary \"1\" & <tag>" {
+		t.Fatalf("entry 0 = %+v", booksFeed.Entries[0])
+	}
+	if booksFeed.Entries[1].ID != "vol-opds-var" {
+		t.Fatalf("entry 1 = %+v, want vol-opds-var", booksFeed.Entries[1])
+	}
+	acq0, ok := findLink(booksFeed.Entries[0].Links, "http://opds-spec.org/acquisition")
+	if !ok || acq0.Title != "xml-book & #1.cbz" {
+		t.Fatalf("acq0 = %+v", acq0)
+	}
+	acqVar, ok := findLink(booksFeed.Entries[1].Links, "http://opds-spec.org/acquisition")
+	if !ok || acqVar.Title != "var-alt-safe.cbz" {
+		t.Fatalf("acqVar = %+v, want var-alt-safe.cbz", acqVar)
+	}
+
+	// 5. Follow named acquisition links (full 200 + Range 206) and verify sibling API discovery.
+	dl0Resp, dl0Body := doReq(http.MethodGet, reqPath(acq0.Href), nil, nil, sessCookie)
+	if dl0Resp.StatusCode != http.StatusOK || !bytes.Equal(dl0Body, assets["xml-book & #1.cbz"].data) {
+		t.Fatalf("GET acq0 = (%d, len=%d)", dl0Resp.StatusCode, len(dl0Body))
+	}
+	rangeResp, rangeBody := doReq(http.MethodGet, reqPath(acq0.Href), nil, map[string]string{"Range": "bytes=0-15"}, sessCookie)
+	if rangeResp.StatusCode != http.StatusPartialContent || !bytes.Equal(rangeBody, assets["xml-book & #1.cbz"].data[:16]) {
+		t.Fatalf("Range acq0 = (%d, len=%d)", rangeResp.StatusCode, len(rangeBody))
+	}
+	dlVarResp, dlVarBody := doReq(http.MethodGet, reqPath(acqVar.Href), nil, nil, sessCookie)
+	if dlVarResp.StatusCode != http.StatusOK || !bytes.Equal(dlVarBody, assets["var-alt-safe.cbz"].data) {
+		t.Fatalf("GET acqVar = (%d, len=%d), want fallback asset bytes", dlVarResp.StatusCode, len(dlVarBody))
+	}
+
+	// Discovered sibling API lookup using bare IDs.
+	sibSerResp, sibSerBody := doReq(http.MethodGet, reqPath(discoveredAPIBase+"/series/"+serAll0.Entries[0].ID), nil, map[string]string{"X-API-Key": readPAT})
+	if sibSerResp.StatusCode != http.StatusOK || !strings.Contains(string(sibSerBody), `"id":"ser-opds-1"`) {
+		t.Fatalf("sibling series GET = (%d, %s)", sibSerResp.StatusCode, string(sibSerBody))
+	}
+	sibBookResp, sibBookBody := doReq(http.MethodGet, reqPath(discoveredAPIBase+"/books/"+booksFeed.Entries[0].ID), nil, map[string]string{"X-API-Key": readPAT})
+	if sibBookResp.StatusCode != http.StatusOK || !strings.Contains(string(sibBookBody), `"id":"vol-opds-1"`) {
+		t.Fatalf("sibling book GET = (%d, %s)", sibBookResp.StatusCode, string(sibBookBody))
+	}
+
+	// 6. Verify reading state, tracker summary, and outbox are completely unchanged after browse & downloads.
+	progAfter := testdb.QueryVal[string](ctx, t, db, `SELECT locator::text || '|' || completed::text || '|' || updated_at::text FROM reading_progress WHERE user_id = $1 AND volume_id = 'vol-opds-1'`, reader.ID)
+	progCountAfter := testdb.QueryVal[int](ctx, t, db, `SELECT count(*) FROM reading_progress`)
+	eventsAfter := testdb.QueryVal[int](ctx, t, db, `SELECT count(*) FROM domain_events`)
+	_, trackerAfter := doReq(http.MethodGet, "/comics/komga/api/v2/series/ser-opds-1/read-progress/tachiyomi", nil, map[string]string{"X-API-Key": readPAT})
+	if progAfter != progBefore || progCountAfter != progCountBefore || eventsAfter != eventsBefore || !bytes.Equal(trackerAfter, trackerBefore) {
+		t.Fatalf("reading state changed after OPDS browse/download: prog=(%q -> %q) count=(%d -> %d) events=(%d -> %d) tracker=(%s -> %s)",
+			progBefore, progAfter, progCountBefore, progCountAfter, eventsBefore, eventsAfter, string(trackerBefore), string(trackerAfter))
+	}
+
+	// 7. Scoped credentials: read PAT via Basic + minted session cookie can browse & download, but gets 403 on PATCH.
+	readBasicResp, _ := doReq(http.MethodGet, "/comics/komga/opds/v1.2/catalog", nil, map[string]string{"Authorization": komgaBasicHeader(reader.Username, readPAT)})
+	if readBasicResp.StatusCode != http.StatusOK {
+		t.Fatalf("read PAT Basic catalog = %d", readBasicResp.StatusCode)
+	}
+	var readSessCookie *http.Cookie
+	for _, c := range readBasicResp.Cookies() {
+		if c.Name == app.KomgaSessionCookieName {
+			readSessCookie = c
+		}
+	}
+	if readSessCookie == nil {
+		t.Fatal("expected KOMGA-SESSION cookie for read PAT Basic login")
+	}
+	if dlReadResp, _ := doReq(http.MethodGet, reqPath(acq0.Href), nil, nil, readSessCookie); dlReadResp.StatusCode != http.StatusOK {
+		t.Fatalf("read PAT session download = %d, want 200", dlReadResp.StatusCode)
+	}
+	patchPath := reqPath(discoveredAPIBase + "/books/vol-opds-1/read-progress")
+	if pResp, _ := doReq(http.MethodPatch, patchPath, strings.NewReader(`{"page":2,"completed":false}`), map[string]string{"Content-Type": "application/json"}, readSessCookie); pResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("read PAT session PATCH = %d, want 403", pResp.StatusCode)
+	}
+	if pResp, _ := doReq(http.MethodPatch, patchPath, strings.NewReader(`{"page":2,"completed":false}`), map[string]string{"Content-Type": "application/json", "X-API-Key": readPAT}); pResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("read PAT X-API-Key PATCH = %d, want 403", pResp.StatusCode)
+	}
+
+	// progress:write PAT can browse, download, and write progress via the discovered sibling API.
+	if wCatResp, _ := doReq(http.MethodGet, "/comics/komga/opds/v1.2/catalog", nil, map[string]string{"X-API-Key": writePAT}); wCatResp.StatusCode != http.StatusOK {
+		t.Fatalf("write PAT catalog = %d, want 200", wCatResp.StatusCode)
+	}
+	if wDlResp, _ := doReq(http.MethodGet, reqPath(acq0.Href), nil, map[string]string{"X-API-Key": writePAT}); wDlResp.StatusCode != http.StatusOK {
+		t.Fatalf("write PAT download = %d, want 200", wDlResp.StatusCode)
+	}
+	if wPatchResp, wBody := doReq(http.MethodPatch, patchPath, strings.NewReader(`{"page":2,"completed":false}`), map[string]string{"Content-Type": "application/json", "X-API-Key": writePAT}); wPatchResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("write PAT PATCH = (%d, %s), want 204", wPatchResp.StatusCode, string(wBody))
 	}
 }
