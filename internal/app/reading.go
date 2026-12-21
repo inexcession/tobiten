@@ -50,6 +50,10 @@ type SeriesProgressSummary struct {
 	BooksInProgressCount         int64   `json:"books_in_progress_count"`
 	LastReadContinuousNumberSort float64 `json:"last_read_continuous_number_sort"`
 	MaxNumberSort                float64 `json:"max_number_sort"`
+	// HasUnknownRangeVolumes indicates a mixed series containing volume-kind members
+	// without known chapter coverage (ADR-0020 §5); exposed via adapter headers rather
+	// than altering Komga's TachiyomiReadProgressV2Dto JSON body.
+	HasUnknownRangeVolumes bool `json:"-"`
 }
 
 // ApplySeriesWatermarkRequest defines parameters for marking permitted books read through

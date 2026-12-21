@@ -43,28 +43,35 @@ type Library struct {
 	CreatedAt             time.Time     `json:"created_at"`
 }
 
+// SeriesDiagnostics exposes authenticated numbering/coverage diagnostics before M5 dashboard UI (ADR-0020 §5, M1-AC21).
+type SeriesDiagnostics struct {
+	MixedUnknownChapterRange bool   `json:"mixed_unknown_chapter_range"`
+	Code                     string `json:"code,omitempty"`
+}
+
 // Series represents a logical series containing volumes (ADR-0019, ADR-0020 §4).
 type Series struct {
-	ID            string    `json:"id"`
-	LibraryID     string    `json:"library_id"`
-	Title         string    `json:"title"`
-	TitleSort     string    `json:"title_sort"`
-	Language      *string   `json:"language"`
-	OriginalTitle *string   `json:"original_title"`
-	RomajiTitle   *string   `json:"romaji_title"`
-	Franchise     *string   `json:"franchise"`
-	EditionName   *string   `json:"edition_name"`
-	Publisher     *string   `json:"publisher"`
-	Imprint       *string   `json:"imprint"`
-	Status        string    `json:"status"`
-	Summary       *string   `json:"summary"`
-	AgeRating     *string   `json:"age_rating"`
-	Genres        []string  `json:"genres"`
-	Tags          []string  `json:"tags"`
-	TotalVolumes  *int      `json:"total_volumes"`
-	ReleaseYear   *int      `json:"release_year"`
-	CreatedAt     time.Time `json:"created_at"`
-	UpdatedAt     time.Time `json:"updated_at"`
+	ID            string             `json:"id"`
+	LibraryID     string             `json:"library_id"`
+	Title         string             `json:"title"`
+	TitleSort     string             `json:"title_sort"`
+	Language      *string            `json:"language"`
+	OriginalTitle *string            `json:"original_title"`
+	RomajiTitle   *string            `json:"romaji_title"`
+	Franchise     *string            `json:"franchise"`
+	EditionName   *string            `json:"edition_name"`
+	Publisher     *string            `json:"publisher"`
+	Imprint       *string            `json:"imprint"`
+	Status        string             `json:"status"`
+	Summary       *string            `json:"summary"`
+	AgeRating     *string            `json:"age_rating"`
+	Genres        []string           `json:"genres"`
+	Tags          []string           `json:"tags"`
+	TotalVolumes  *int               `json:"total_volumes"`
+	ReleaseYear   *int               `json:"release_year"`
+	Diagnostics   *SeriesDiagnostics `json:"diagnostics"`
+	CreatedAt     time.Time          `json:"created_at"`
+	UpdatedAt     time.Time          `json:"updated_at"`
 }
 
 // SeriesMembership represents an authorized association between a volume and a series (ADR-0008 §5).
@@ -79,30 +86,34 @@ type SeriesMembership struct {
 // SeriesID is derived from the volume's visible primary membership (null when standalone or hidden);
 // SeriesMemberships exposes every authorized membership including secondary series (ADR-0008 §5).
 type Volume struct {
-	ID                string             `json:"id"`
-	LibraryID         string             `json:"library_id"`
-	SeriesID          *string            `json:"series_id"`
-	SeriesMemberships []SeriesMembership `json:"series_memberships"`
-	Kind              string             `json:"kind"`
-	Number            *float64           `json:"number"`
-	ChapterStart      *float64           `json:"chapter_start"`
-	ChapterEnd        *float64           `json:"chapter_end"`
-	Title             string             `json:"title"`
-	Summary           *string            `json:"summary"`
-	ReleaseDate       *time.Time         `json:"release_date"`
-	NumberSort        float64            `json:"number_sort"`
-	PageCount         int                `json:"page_count"`
-	AssetCount        int                `json:"asset_count"`
-	PreferredAssetID  *string            `json:"preferred_asset_id"`
-	IsMissing         bool               `json:"is_missing"`
-	CreatedAt         time.Time          `json:"created_at"`
-	UpdatedAt         time.Time          `json:"updated_at"`
+	ID                 string             `json:"id"`
+	LibraryID          string             `json:"library_id"`
+	SeriesID           *string            `json:"series_id"`
+	SeriesMemberships  []SeriesMembership `json:"series_memberships"`
+	Kind               string             `json:"kind"`
+	Number             *float64           `json:"number"`
+	ChapterStart       *float64           `json:"chapter_start"`
+	ChapterEnd         *float64           `json:"chapter_end"`
+	ChapterRangeSource *string            `json:"chapter_range_source"`
+	Title              string             `json:"title"`
+	Summary            *string            `json:"summary"`
+	ReleaseDate        *time.Time         `json:"release_date"`
+	NumberSort         float64            `json:"number_sort"`
+	NumberSortBand     *string            `json:"number_sort_band"`
+	PageCount          int                `json:"page_count"`
+	AssetCount         int                `json:"asset_count"`
+	PreferredAssetID   *string            `json:"preferred_asset_id"`
+	IsMissing          bool               `json:"is_missing"`
+	CreatedAt          time.Time          `json:"created_at"`
+	UpdatedAt          time.Time          `json:"updated_at"`
 
 	// SelectedAsset* fields expose metadata from the same authorized manifestation selected
 	// per ADR-0018 S5 for compatibility adapters (e.g. Komga) without changing the native REST JSON shape.
-	SelectedAssetFileSize int64  `json:"-"`
-	SelectedAssetFormat   string `json:"-"`
-	SelectedAssetName     string `json:"-"`
+	SelectedAssetFileSize int64    `json:"-"`
+	SelectedAssetFormat   string   `json:"-"`
+	SelectedAssetName     string   `json:"-"`
+	PrimaryPosition       *float64 `json:"-"`
+	SeriesHasUnknownRange bool     `json:"-"`
 	// ReadProgress exposes the requesting user's translated reading progress for the
 	// selected manifestation to compatibility adapters without altering native JSON.
 	ReadProgress *ReadingProgress `json:"-"`

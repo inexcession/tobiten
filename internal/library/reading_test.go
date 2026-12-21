@@ -210,6 +210,44 @@ func TestComputeSeriesProgressSummary(t *testing.T) {
 			t.Fatalf("got %+v, want %+v", got, want)
 		}
 	})
+
+	t.Run("mixed series numbering, unknown-range band, and volume-only partial ranges", func(t *testing.T) {
+		srcManual := domain.ChapterRangeSourceManual
+		mixedBooks := []storage.SeriesTrackerBook{
+			{VolumeID: "v1", Kind: domain.VolumeKindVolume, PrimaryPosition: f64Ptr(1), Number: f64Ptr(1), ChapterStart: f64Ptr(1), ChapterEnd: f64Ptr(10), ChapterRangeSource: &srcManual},
+			{VolumeID: "v-unk-a", Kind: domain.VolumeKindVolume, PrimaryPosition: f64Ptr(2), Number: f64Ptr(2)},
+			{VolumeID: "v-unk-b", Kind: domain.VolumeKindVolume, PrimaryPosition: f64Ptr(3), Number: f64Ptr(3)},
+			{VolumeID: "c11", Kind: domain.VolumeKindChapter, PrimaryPosition: f64Ptr(11), Number: f64Ptr(11)},
+		}
+		gotMixed := computeSeriesProgressSummary(mixedBooks)
+		if !gotMixed.HasUnknownRangeVolumes || gotMixed.BooksCount != 4 || gotMixed.MaxNumberSort != 11 || gotMixed.LastReadContinuousNumberSort != 0 {
+			t.Fatalf("mixed summary = %+v, want ambiguous mixed with max=11", gotMixed)
+		}
+
+		// Completing only v-unk-a advances continuous watermark to its band value without completing v-unk-b, v1, or c11.
+		nctx := computeSeriesNumbering(mixedBooks)
+		unkANum := trackerBookNumberSort(mixedBooks[1], nctx)
+		unkBNum := trackerBookNumberSort(mixedBooks[2], nctx)
+		if !(0 < unkANum && unkANum < unkBNum && unkBNum < 10) {
+			t.Fatalf("unexpected ordering: unkA=%v unkB=%v v1=10", unkANum, unkBNum)
+		}
+		mixedBooks[1].Progress = &domain.ReadingProgress{Completed: true}
+		gotAfterUnkA := computeSeriesProgressSummary(mixedBooks)
+		if gotAfterUnkA.LastReadContinuousNumberSort != unkANum || gotAfterUnkA.BooksReadCount != 1 || gotAfterUnkA.BooksUnreadCount != 3 {
+			t.Fatalf("after completing v-unk-a = %+v, want continuous=%v read=1 unread=3", gotAfterUnkA, unkANum)
+		}
+
+		// Volume-only series with coverage on some volumes remains non-mixed with ordinary positions.
+		volOnlyPartial := []storage.SeriesTrackerBook{
+			{VolumeID: "v1", Kind: domain.VolumeKindVolume, PrimaryPosition: f64Ptr(1), ChapterStart: f64Ptr(1), ChapterEnd: f64Ptr(10), ChapterRangeSource: &srcManual},
+			{VolumeID: "v2", Kind: domain.VolumeKindVolume, PrimaryPosition: f64Ptr(2)},
+			{VolumeID: "v5", Kind: domain.VolumeKindVolume, PrimaryPosition: f64Ptr(5)},
+		}
+		gotVolOnly := computeSeriesProgressSummary(volOnlyPartial)
+		if gotVolOnly.HasUnknownRangeVolumes || gotVolOnly.MaxNumberSort != 5 {
+			t.Fatalf("volume-only partial summary = %+v, want non-ambiguous with max=5", gotVolOnly)
+		}
+	})
 }
 
 func seedReadingServiceFixture(ctx context.Context, t *testing.T, db *testdb.TestDB, now time.Time) *domain.Principal {

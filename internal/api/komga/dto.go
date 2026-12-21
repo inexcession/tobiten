@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/inexcession/tobiten/internal/app"
+	"github.com/inexcession/tobiten/internal/domain"
 )
 
 // LibraryDto matches Komga /api/v1/libraries array elements while omitting host paths.
@@ -500,9 +501,12 @@ func bookToDTO(v app.Volume, seriesTitle string) BookDto {
 
 	numLabel := "1"
 	numFloat := v.NumberSort
-	if v.Number != nil {
+	switch {
+	case v.Number != nil:
 		numLabel = formatNumberLabel(*v.Number)
-	} else if v.NumberSort != 0 {
+	case v.NumberSortBand != nil && *v.NumberSortBand == domain.NumberSortBandUnknownRange && v.PrimaryPosition != nil:
+		numLabel = formatNumberLabel(*v.PrimaryPosition)
+	case v.NumberSort != 0:
 		numLabel = formatNumberLabel(v.NumberSort)
 	}
 

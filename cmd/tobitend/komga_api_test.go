@@ -21,6 +21,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -3040,5 +3041,388 @@ func TestDaemonKomgaOPDS(t *testing.T) {
 	}
 	if wPatchResp, wBody := doReq(http.MethodPatch, patchPath, strings.NewReader(`{"page":2,"completed":false}`), map[string]string{"Content-Type": "application/json", "X-API-Key": writePAT}); wPatchResp.StatusCode != http.StatusNoContent {
 		t.Fatalf("write PAT PATCH = (%d, %s), want 204", wPatchResp.StatusCode, string(wBody))
+	}
+}
+
+func TestDaemonKomgaMixedAndVolumeOnlyNumberingAndWatermarks(t *testing.T) {
+	db := testdb.NewMigrated(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	cfg, err := config.Load(nil, config.WithoutEnvFile(), config.WithEnviron([]string{
+		"TOBITEN_STORAGE_MODE=postgres",
+		"TOBITEN_DATABASE_URL=" + db.URL,
+		"TOBITEN_BASE_URL=http://localhost:8080/comics",
+		"TOBITEN_LOG_FORMAT=json",
+	}))
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+
+	userRepo := postgres.NewUserRepository(db.Pool)
+	discardLogger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	setup, err := bootstrap.NewSetup(ctx, userRepo, discardLogger, "http://localhost:8080/comics/api/v1/auth/setup")
+	if err != nil {
+		t.Fatalf("bootstrap.NewSetup: %v", err)
+	}
+	defer setup.Close()
+
+	daemonSvcs, err := newDaemonServices(db.Pool, cfg, setup, userRepo)
+	if err != nil {
+		t.Fatalf("newDaemonServices: %v", err)
+	}
+	if err := daemonSvcs.pages.Start(ctx); err != nil {
+		t.Fatalf("pages.Start: %v", err)
+	}
+	defer daemonSvcs.pages.Stop()
+
+	reg := BuildRegistryWithServices(cfg, daemonSvcs.app)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	srv, err := api.NewServer(api.ServerOptions{
+		Config:   cfg,
+		Logger:   discardLogger,
+		Listener: ln,
+		Registry: reg,
+	})
+	if err != nil {
+		_ = ln.Close()
+		t.Fatalf("api.NewServer: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	client := &http.Client{Timeout: 5 * time.Second}
+
+	reader := createTestUserWithPassword(ctx, t, userRepo, "rngreader", "rng-pass-123", domain.RoleReaderID)
+	restricted := createTestUserWithPassword(ctx, t, userRepo, "rngkid", "kid-pass-123", domain.RoleRestrictedReaderID)
+	readerAuth := komgaBasicHeader("rngreader", "rng-pass-123")
+	kidAuth := komgaBasicHeader("rngkid", "kid-pass-123")
+
+	now := time.Now().UTC().Truncate(time.Second)
+	rootDir := t.TempDir()
+	mustExec := func(sql string, args ...any) {
+		t.Helper()
+		if _, err := db.Exec(ctx, sql, args...); err != nil {
+			t.Fatalf("seed SQL failed: %v\n%s", err, sql)
+		}
+	}
+
+	mustExec(`INSERT INTO libraries (id, name, mode, resolver_chain, metadata_precedence, default_cover_policy, created_at) VALUES ('lib-rng', 'Range Manga', 'VIRTUAL', ARRAY['metadata','folder','filename'], 'EMBEDDED_OVER_ONLINE', 'FIRST', $1)`, now)
+	mustExec(`INSERT INTO library_roots (id, library_id, path_bytes, path_display, path_match, state) VALUES ('root-rng', 'lib-rng', convert_to($1, 'UTF8'), $1, lower($1), 'ONLINE')`, rootDir)
+	mustExec(`INSERT INTO labels (id, name, scope) VALUES ('lbl-rng-all', 'all', 'SERVER'), ('lbl-rng-ch', 'chapters', 'SERVER')`)
+	mustExec(`INSERT INTO user_label_policies (user_id, label_id, effect) VALUES ($1, 'lbl-rng-all', 'ALLOW'), ($1, 'lbl-rng-ch', 'RESTRICT')`, restricted.ID)
+
+	mustExec(`INSERT INTO series (id, library_id, title, title_sort, status, genres, tags, created_at, updated_at) VALUES
+		('ser-mix-known', 'lib-rng', 'Mixed Known', 'Mixed Known', 'ONGOING', ARRAY[]::text[], ARRAY[]::text[], $1, $1),
+		('ser-mix-unk', 'lib-rng', 'Mixed Unknown', 'Mixed Unknown', 'ONGOING', ARRAY[]::text[], ARRAY[]::text[], $1, $1),
+		('ser-vol-none', 'lib-rng', 'Volume Only Unknown', 'Volume Only Unknown', 'ONGOING', ARRAY[]::text[], ARRAY[]::text[], $1, $1),
+		('ser-vol-part', 'lib-rng', 'Volume Only Partial', 'Volume Only Partial', 'ONGOING', ARRAY[]::text[], ARRAY[]::text[], $1, $1)`, now)
+	mustExec(`INSERT INTO item_labels (label_id, item_type, item_id) VALUES
+		('lbl-rng-all', 'SERIES', 'ser-mix-unk')`)
+
+	seedBook := func(seriesID, volID, kind string, num, pos float64, chStart, chEnd *float64, chSource *string, labelID string) {
+		t.Helper()
+		fname := volID + ".cbz"
+		mustExec(`INSERT INTO volumes (id, library_id, kind, number, chapter_start, chapter_end, chapter_range_source, title, page_count, created_at, updated_at) VALUES ($1, 'lib-rng', $2, $3, $4, $5, $6, $7, 3, $8, $8)`,
+			volID, kind, num, chStart, chEnd, chSource, volID, now)
+		mustExec(`INSERT INTO series_memberships (series_id, volume_id, is_primary, kind, position, source) VALUES ($1, $2, true, 'SERIES', $3, 'MANUAL')`,
+			seriesID, volID, pos)
+		mustExec(`INSERT INTO media_assets (id, volume_id, library_root_id, rel_path_bytes, rel_path_display, rel_path_match, file_size, file_mtime, format, page_count, created_at, updated_at) VALUES ($1, $2, 'root-rng', convert_to($3, 'UTF8'), $3, lower($3), 100, $4, 'CBZ', 3, $4, $4)`,
+			"ast-"+volID, volID, fname, now)
+		mustExec(`INSERT INTO asset_digests (asset_id, kind, value, is_current, reason, recorded_at) VALUES ($1, 'XXH3_64_PARTIAL', $2, true, 'SCAN', $3)`,
+			"ast-"+volID, fmt.Sprintf("%016x", len(volID)+int(pos*100)), now)
+		if labelID != "" {
+			mustExec(`INSERT INTO item_labels (label_id, item_type, item_id) VALUES ($1, 'VOLUME', $2)`, labelID, volID)
+		}
+	}
+	f64 := func(v float64) *float64 { return &v }
+	str := func(v string) *string { return &v }
+	manualSrc := str("MANUAL")
+	archiveSrc := str("ARCHIVE")
+
+	// 1. M1-AC21 mixed series (all known): v1-v30 covering c1-c300 + c301-c325.
+	for i := 1; i <= 30; i++ {
+		src := manualSrc
+		if i%2 == 0 {
+			src = archiveSrc
+		}
+		seedBook("ser-mix-known", fmt.Sprintf("mk-v%02d", i), "VOLUME", float64(i), float64(i), f64(float64((i-1)*10+1)), f64(float64(i*10)), src, "")
+	}
+	for c := 301; c <= 325; c++ {
+		seedBook("ser-mix-known", fmt.Sprintf("mk-c%03d", c), "CHAPTER", float64(c), float64(c), nil, nil, nil, "")
+	}
+
+	// 2. M1-AC21 mixed series with unknown-range volumes (restricted reader cannot see chapters).
+	seedBook("ser-mix-unk", "mu-v1", "VOLUME", 1, 1, f64(1), f64(10), manualSrc, "lbl-rng-all")
+	seedBook("ser-mix-unk", "mu-unk-a", "VOLUME", 2, 2, nil, nil, nil, "lbl-rng-all")
+	seedBook("ser-mix-unk", "mu-unk-b", "VOLUME", 3, 3, nil, nil, nil, "lbl-rng-all")
+	for c := 11; c <= 15; c++ {
+		seedBook("ser-mix-unk", fmt.Sprintf("mu-c%02d", c), "CHAPTER", float64(c), float64(c), nil, nil, nil, "lbl-rng-ch")
+	}
+
+	// 3. M1-AC26 volume-only v1-v30 with all ranges unknown.
+	for i := 1; i <= 30; i++ {
+		seedBook("ser-vol-none", fmt.Sprintf("vn-v%02d", i), "VOLUME", float64(i), float64(i), nil, nil, nil, "")
+	}
+
+	// 4. M1-AC26 volume-only v1-v30 with ranges populated on some volumes.
+	for i := 1; i <= 30; i++ {
+		var cs, ce *float64
+		var src *string
+		if i == 1 || i == 2 || i == 10 {
+			cs = f64(float64((i-1)*10 + 1))
+			ce = f64(float64(i * 10))
+			src = manualSrc
+		}
+		seedBook("ser-vol-part", fmt.Sprintf("vp-v%02d", i), "VOLUME", float64(i), float64(i), cs, ce, src, "")
+	}
+
+	doJSON := func(method, path, auth, body string, out any) *http.Response {
+		t.Helper()
+		var rdr io.Reader
+		if body != "" {
+			rdr = strings.NewReader(body)
+		}
+		req, err := http.NewRequest(method, ts.URL+path, rdr)
+		if err != nil {
+			t.Fatalf("NewRequest %s %s: %v", method, path, err)
+		}
+		req.Header.Set("Authorization", auth)
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", method, path, err)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if out != nil && len(raw) > 0 {
+			if err := json.Unmarshal(raw, out); err != nil {
+				t.Fatalf("decode %s %s (%d): %v body=%s", method, path, resp.StatusCode, err, string(raw))
+			}
+		}
+		return resp
+	}
+
+	completedIDs := func(seriesID string) []string {
+		t.Helper()
+		rows, err := db.Query(ctx, `
+			SELECT rp.volume_id
+			FROM reading_progress rp
+			JOIN series_memberships sm ON sm.volume_id = rp.volume_id AND sm.series_id = $2 AND sm.is_primary = TRUE
+			WHERE rp.user_id = $1 AND rp.completed = TRUE
+			ORDER BY rp.volume_id ASC`, reader.ID, seriesID)
+		if err != nil {
+			t.Fatalf("query completed %s: %v", seriesID, err)
+		}
+		defer rows.Close()
+		var ids []string
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				t.Fatalf("scan completed id: %v", err)
+			}
+			ids = append(ids, id)
+		}
+		return ids
+	}
+
+	// Verify M1-AC21 mixed known series: watermark 305 completes v1-v30 and c301-c305.
+	var mkBooks komga.SpringPage[komga.BookDto]
+	mkBooksResp := doJSON(http.MethodGet, "/comics/komga/api/v1/series/ser-mix-known/books?unpaged=true", readerAuth, "", &mkBooks)
+	if mkBooksResp.StatusCode != http.StatusOK || len(mkBooks.Content) != 55 {
+		t.Fatalf("ser-mix-known books = (%d, %d), want (200, 55)", mkBooksResp.StatusCode, len(mkBooks.Content))
+	}
+	if mkBooksResp.Header.Get(komga.DiagnosticHeader) != "" {
+		t.Fatalf("ser-mix-known unexpectedly set %s=%q", komga.DiagnosticHeader, mkBooksResp.Header.Get(komga.DiagnosticHeader))
+	}
+	if mkBooks.Content[0].ID != "mk-v01" || mkBooks.Content[0].Metadata.Number != "1" || mkBooks.Content[0].Metadata.NumberSort != 10 {
+		t.Fatalf("mk book[0] = %+v, want mk-v01 number=1 numberSort=10", mkBooks.Content[0])
+	}
+	if mkBooks.Content[29].ID != "mk-v30" || mkBooks.Content[29].Metadata.Number != "30" || mkBooks.Content[29].Metadata.NumberSort != 300 {
+		t.Fatalf("mk book[29] = %+v, want mk-v30 number=30 numberSort=300", mkBooks.Content[29])
+	}
+	if mkBooks.Content[30].ID != "mk-c301" || mkBooks.Content[30].Metadata.Number != "301" || mkBooks.Content[30].Metadata.NumberSort != 301 {
+		t.Fatalf("mk book[30] = %+v, want mk-c301 number=301 numberSort=301", mkBooks.Content[30])
+	}
+	if mkBooks.Content[54].ID != "mk-c325" || mkBooks.Content[54].Metadata.NumberSort != 325 {
+		t.Fatalf("mk book[54] = %+v, want mk-c325 numberSort=325", mkBooks.Content[54])
+	}
+
+	var mkNative app.Series
+	mkNativeResp := doJSON(http.MethodGet, "/comics/api/v1/series/ser-mix-known", readerAuth, "", &mkNative)
+	if mkNativeResp.StatusCode != http.StatusOK || mkNative.Diagnostics != nil {
+		t.Fatalf("native ser-mix-known = (%d, %+v), want diagnostics=nil", mkNativeResp.StatusCode, mkNative.Diagnostics)
+	}
+
+	var mkSum komga.TachiyomiReadProgressV2Dto
+	doJSON(http.MethodGet, "/comics/komga/api/v2/series/ser-mix-known/read-progress/tachiyomi", readerAuth, "", &mkSum)
+	if mkSum.BooksCount != 55 || mkSum.MaxNumberSort != 325 || mkSum.LastReadContinuousNumberSort != 0 {
+		t.Fatalf("mk tracker before = %+v", mkSum)
+	}
+
+	putMK := doJSON(http.MethodPut, "/comics/komga/api/v2/series/ser-mix-known/read-progress/tachiyomi", readerAuth, `{"lastBookNumberSortRead":305}`, nil)
+	if putMK.StatusCode != http.StatusNoContent {
+		t.Fatalf("PUT mk watermark 305 = %d, want 204", putMK.StatusCode)
+	}
+	doJSON(http.MethodGet, "/comics/komga/api/v2/series/ser-mix-known/read-progress/tachiyomi", readerAuth, "", &mkSum)
+	if mkSum.BooksReadCount != 35 || mkSum.BooksUnreadCount != 20 || mkSum.LastReadContinuousNumberSort != 305 {
+		t.Fatalf("mk tracker after 305 = %+v, want read=35 unread=20 continuous=305", mkSum)
+	}
+	gotMKDone := completedIDs("ser-mix-known")
+	wantMKDone := make([]string, 0, 35)
+	for c := 301; c <= 305; c++ {
+		wantMKDone = append(wantMKDone, fmt.Sprintf("mk-c%03d", c))
+	}
+	for i := 1; i <= 30; i++ {
+		wantMKDone = append(wantMKDone, fmt.Sprintf("mk-v%02d", i))
+	}
+	if !slices.Equal(gotMKDone, wantMKDone) {
+		t.Fatalf("mk completed IDs = %v, want %v", gotMKDone, wantMKDone)
+	}
+	var mkAmbEvents int
+	_ = db.QueryRow(ctx, `SELECT COUNT(*) FROM domain_events WHERE kind = 'series.range_ambiguous' AND aggregate_id = 'ser-mix-known'`).Scan(&mkAmbEvents)
+	if mkAmbEvents != 0 {
+		t.Fatalf("ser-mix-known emitted %d series.range_ambiguous events, want 0", mkAmbEvents)
+	}
+
+	// Verify M1-AC21 mixed series with unknown-range volumes: ordering, API diagnostics, event diagnostic, standalone completion.
+	var muBooks komga.SpringPage[komga.BookDto]
+	muBooksResp := doJSON(http.MethodGet, "/comics/komga/api/v1/series/ser-mix-unk/books?sort=metadata.numberSort,asc", readerAuth, "", &muBooks)
+	if muBooksResp.StatusCode != http.StatusOK || len(muBooks.Content) != 8 {
+		t.Fatalf("ser-mix-unk books = (%d, %d), want (200, 8)", muBooksResp.StatusCode, len(muBooks.Content))
+	}
+	if muBooksResp.Header.Get(komga.DiagnosticHeader) != komga.DiagnosticMixedUnknownChapterRange {
+		t.Fatalf("ser-mix-unk books missing diagnostic header, got %q", muBooksResp.Header.Get(komga.DiagnosticHeader))
+	}
+	wantMuOrder := []string{"mu-unk-a", "mu-unk-b", "mu-v1", "mu-c11", "mu-c12", "mu-c13", "mu-c14", "mu-c15"}
+	for i, wantID := range wantMuOrder {
+		if muBooks.Content[i].ID != wantID {
+			t.Fatalf("muBooks[%d].ID = %q, want %q (full=%v)", i, muBooks.Content[i].ID, wantID, muBooks.Content)
+		}
+	}
+	unkASort := muBooks.Content[0].Metadata.NumberSort
+	unkBSort := muBooks.Content[1].Metadata.NumberSort
+	if !(0 < unkASort && unkASort < unkBSort && unkBSort < 1.0) {
+		t.Fatalf("unknown-range band values = (%v, %v), want 0 < a < b < 1.0", unkASort, unkBSort)
+	}
+	if muBooks.Content[0].Metadata.Number != "2" || muBooks.Content[1].Metadata.Number != "3" {
+		t.Fatalf("unknown-range human labels = (%q, %q), want (2, 3)", muBooks.Content[0].Metadata.Number, muBooks.Content[1].Metadata.Number)
+	}
+
+	// Verify pagination preserves coverage-derived order across page boundaries.
+	var muPage0, muPage1 komga.SpringPage[komga.BookDto]
+	doJSON(http.MethodGet, "/comics/komga/api/v1/series/ser-mix-unk/books?page=0&size=2&sort=metadata.numberSort,asc", readerAuth, "", &muPage0)
+	doJSON(http.MethodGet, "/comics/komga/api/v1/series/ser-mix-unk/books?page=1&size=2&sort=metadata.numberSort,asc", readerAuth, "", &muPage1)
+	if muPage0.Content[0].ID != "mu-unk-a" || muPage0.Content[1].ID != "mu-unk-b" || muPage1.Content[0].ID != "mu-v1" || muPage1.Content[1].ID != "mu-c11" {
+		t.Fatalf("paged mixed order mismatch: p0=(%s,%s) p1=(%s,%s)", muPage0.Content[0].ID, muPage0.Content[1].ID, muPage1.Content[0].ID, muPage1.Content[1].ID)
+	}
+
+	// Verify native & Komga API diagnostic surfaces.
+	var muNative app.Series
+	doJSON(http.MethodGet, "/comics/api/v1/series/ser-mix-unk", readerAuth, "", &muNative)
+	if muNative.Diagnostics == nil || !muNative.Diagnostics.MixedUnknownChapterRange || muNative.Diagnostics.Code != string(domain.EventSeriesRangeAmbiguous) {
+		t.Fatalf("native ser-mix-unk diagnostics = %+v", muNative.Diagnostics)
+	}
+	var muNativeVol app.Volume
+	doJSON(http.MethodGet, "/comics/api/v1/volumes/mu-unk-a", readerAuth, "", &muNativeVol)
+	if muNativeVol.NumberSortBand == nil || *muNativeVol.NumberSortBand != domain.NumberSortBandUnknownRange || muNativeVol.ChapterRangeSource != nil {
+		t.Fatalf("native mu-unk-a = %+v, want UNKNOWN_RANGE band and nil source", muNativeVol)
+	}
+	muSerResp := doJSON(http.MethodGet, "/comics/komga/api/v1/series/ser-mix-unk", readerAuth, "", nil)
+	if muSerResp.Header.Get(komga.DiagnosticHeader) != komga.DiagnosticMixedUnknownChapterRange {
+		t.Fatalf("komga GET series missing diagnostic header, got %q", muSerResp.Header.Get(komga.DiagnosticHeader))
+	}
+	muBookResp := doJSON(http.MethodGet, "/comics/komga/api/v1/books/mu-unk-a", readerAuth, "", nil)
+	if muBookResp.Header.Get(komga.DiagnosticHeader) != komga.DiagnosticMixedUnknownChapterRange {
+		t.Fatalf("komga GET book missing diagnostic header, got %q", muBookResp.Header.Get(komga.DiagnosticHeader))
+	}
+	var muSum komga.TachiyomiReadProgressV2Dto
+	muSumResp := doJSON(http.MethodGet, "/comics/komga/api/v2/series/ser-mix-unk/read-progress/tachiyomi", readerAuth, "", &muSum)
+	if muSumResp.Header.Get(komga.DiagnosticHeader) != komga.DiagnosticMixedUnknownChapterRange {
+		t.Fatalf("komga GET tachiyomi missing diagnostic header, got %q", muSumResp.Header.Get(komga.DiagnosticHeader))
+	}
+
+	// Restricted reader cannot see chapters, so ser-mix-unk projects as volume-only with zero leakage.
+	var kidMuBooks komga.SpringPage[komga.BookDto]
+	kidMuResp := doJSON(http.MethodGet, "/comics/komga/api/v1/series/ser-mix-unk/books?sort=metadata.numberSort,asc", kidAuth, "", &kidMuBooks)
+	if kidMuResp.StatusCode != http.StatusOK || kidMuResp.Header.Get(komga.DiagnosticHeader) != "" {
+		t.Fatalf("restricted ser-mix-unk = (%d, diag=%q), want (200, empty diag)", kidMuResp.StatusCode, kidMuResp.Header.Get(komga.DiagnosticHeader))
+	}
+	if len(kidMuBooks.Content) != 3 || kidMuBooks.Content[0].ID != "mu-v1" || kidMuBooks.Content[0].Metadata.NumberSort != 1 || kidMuBooks.Content[1].ID != "mu-unk-a" || kidMuBooks.Content[1].Metadata.NumberSort != 2 {
+		t.Fatalf("restricted ser-mix-unk leaked mixed ordering: %+v", kidMuBooks.Content)
+	}
+
+	// Unknown-range volume can complete on its own without inferring chapter completion, and emits series.range_ambiguous.
+	putUnkA := doJSON(http.MethodPut, "/comics/komga/api/v2/series/ser-mix-unk/read-progress/tachiyomi", readerAuth, fmt.Sprintf(`{"lastBookNumberSortRead":%v}`, unkASort), nil)
+	if putUnkA.StatusCode != http.StatusNoContent {
+		t.Fatalf("PUT mu-unk-a watermark = %d, want 204", putUnkA.StatusCode)
+	}
+	if got := completedIDs("ser-mix-unk"); !slices.Equal(got, []string{"mu-unk-a"}) {
+		t.Fatalf("after mu-unk-a watermark completed = %v, want [mu-unk-a] (no inferred chapter completion)", got)
+	}
+	var ambPayloadRaw []byte
+	if err := db.QueryRow(ctx, `SELECT payload FROM domain_events WHERE kind = 'series.range_ambiguous' AND aggregate_id = 'ser-mix-unk'`).Scan(&ambPayloadRaw); err != nil {
+		t.Fatalf("expected series.range_ambiguous event for ser-mix-unk: %v", err)
+	}
+	var ambPayload domain.SeriesRangeAmbiguousPayloadV1
+	if err := json.Unmarshal(ambPayloadRaw, &ambPayload); err != nil {
+		t.Fatalf("decode series.range_ambiguous payload: %v", err)
+	}
+	if ambPayload.SeriesID != "ser-mix-unk" || ambPayload.LibraryID != "lib-rng" || ambPayload.UnknownRangeVolumeCount != 2 || !slices.Equal(ambPayload.UnknownRangeVolumeIDs, []string{"mu-unk-a", "mu-unk-b"}) || ambPayload.Band != domain.NumberSortBandUnknownRange {
+		t.Fatalf("unexpected series.range_ambiguous payload: %+v", ambPayload)
+	}
+
+	// Verify M1-AC26 volume-only v1-v30 (both all-unknown and partially-populated ranges): watermark 5 completes exactly v1-v5.
+	for _, tc := range []string{"ser-vol-none", "ser-vol-part"} {
+		t.Run(tc, func(t *testing.T) {
+			var books komga.SpringPage[komga.BookDto]
+			resp := doJSON(http.MethodGet, "/comics/komga/api/v1/series/"+tc+"/books?unpaged=true", readerAuth, "", &books)
+			if resp.StatusCode != http.StatusOK || len(books.Content) != 30 {
+				t.Fatalf("%s books = (%d, %d), want (200, 30)", tc, resp.StatusCode, len(books.Content))
+			}
+			if resp.Header.Get(komga.DiagnosticHeader) != "" {
+				t.Fatalf("%s unexpectedly set diagnostic header %q", tc, resp.Header.Get(komga.DiagnosticHeader))
+			}
+			for i := range 30 {
+				want := float64(i + 1)
+				if books.Content[i].Metadata.NumberSort != want {
+					t.Fatalf("%s book[%d].numberSort = %v, want %v", tc, i, books.Content[i].Metadata.NumberSort, want)
+				}
+			}
+			putResp := doJSON(http.MethodPut, "/comics/komga/api/v2/series/"+tc+"/read-progress/tachiyomi", readerAuth, `{"lastBookNumberSortRead":5}`, nil)
+			if putResp.StatusCode != http.StatusNoContent {
+				t.Fatalf("%s PUT watermark 5 = %d, want 204", tc, putResp.StatusCode)
+			}
+			var sum komga.TachiyomiReadProgressV2Dto
+			sumResp := doJSON(http.MethodGet, "/comics/komga/api/v2/series/"+tc+"/read-progress/tachiyomi", readerAuth, "", &sum)
+			if sumResp.Header.Get(komga.DiagnosticHeader) != "" {
+				t.Fatalf("%s tracker unexpectedly set diagnostic header %q", tc, sumResp.Header.Get(komga.DiagnosticHeader))
+			}
+			if sum.BooksCount != 30 || sum.BooksReadCount != 5 || sum.BooksUnreadCount != 25 || sum.LastReadContinuousNumberSort != 5 || sum.MaxNumberSort != 30 {
+				t.Fatalf("%s tracker after watermark 5 = %+v", tc, sum)
+			}
+			prefix := "vn"
+			if tc == "ser-vol-part" {
+				prefix = "vp"
+			}
+			want := make([]string, 0, 5)
+			for i := 1; i <= 5; i++ {
+				want = append(want, fmt.Sprintf("%s-v%02d", prefix, i))
+			}
+			if got := completedIDs(tc); !slices.Equal(got, want) {
+				t.Fatalf("%s completed IDs = %v, want %v", tc, got, want)
+			}
+			var amb int
+			_ = db.QueryRow(ctx, `SELECT COUNT(*) FROM domain_events WHERE kind = 'series.range_ambiguous' AND aggregate_id = $1`, tc).Scan(&amb)
+			if amb != 0 {
+				t.Fatalf("%s emitted %d series.range_ambiguous events, want 0", tc, amb)
+			}
+		})
 	}
 }

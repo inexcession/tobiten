@@ -429,6 +429,70 @@ func TestVolumeChapterRangeAndMemberships(t *testing.T) {
 		}
 	})
 
+	t.Run("coverage-derived numberSort and unknown-range band", func(t *testing.T) {
+		minCh301 := 301.0
+		minCh0 := 0.0
+		mixed := SeriesNumberingContext{
+			IsMixed:                true,
+			MinChapterPosition:     &minCh301,
+			HasUnknownRangeVolumes: true,
+		}
+		volOnly := SeriesNumberingContext{IsMixed: false}
+
+		// Volume-only always emits primary position even when chapterEnd is present.
+		ns, band := ComputeBookNumberSort(VolumeKindVolume, floatPtr(2), floatPtr(2), floatPtr(20), true, volOnly)
+		if ns != 2 || band {
+			t.Fatalf("volume-only with known range = (%v, %v), want (2, false)", ns, band)
+		}
+		ns, band = ComputeBookNumberSort(VolumeKindVolume, floatPtr(5), floatPtr(5), nil, false, volOnly)
+		if ns != 5 || band {
+			t.Fatalf("volume-only unknown range = (%v, %v), want (5, false)", ns, band)
+		}
+
+		// Mixed series: known volume emits chapterEnd, chapter emits primary position.
+		ns, band = ComputeBookNumberSort(VolumeKindVolume, floatPtr(30), floatPtr(30), floatPtr(300), true, mixed)
+		if ns != 300 || band {
+			t.Fatalf("mixed known volume = (%v, %v), want (300, false)", ns, band)
+		}
+		ns, band = ComputeBookNumberSort(VolumeKindChapter, floatPtr(305), floatPtr(305), nil, false, mixed)
+		if ns != 305 || band {
+			t.Fatalf("mixed chapter = (%v, %v), want (305, false)", ns, band)
+		}
+
+		// Mixed series unknown-range band is strictly positive, monotonic, below all chapters,
+		// and preserves float32 ordering across positions 0..1000 (Mihon/Komga Float precision).
+		prev := 0.0
+		for p := 0; p <= 1000; p++ {
+			pos := float64(p)
+			cur, inBand := ComputeBookNumberSort(VolumeKindVolume, &pos, &pos, nil, false, mixed)
+			if !inBand {
+				t.Fatalf("pos=%d expected inUnknownBand=true", p)
+			}
+			if cur <= 0 || cur >= minCh301 || cur >= 1.0 {
+				t.Fatalf("pos=%d band value %v outside (0, min(1, %v))", p, cur, minCh301)
+			}
+			if float32(cur) <= float32(prev) {
+				t.Fatalf("pos=%d float32 band value %v not strictly greater than prev %v", p, float32(cur), float32(prev))
+			}
+			prev = cur
+		}
+
+		// Edge case: chapter at position <= 0 keeps unknown-range band strictly below minChapter.
+		zeroCtx := SeriesNumberingContext{IsMixed: true, MinChapterPosition: &minCh0, HasUnknownRangeVolumes: true}
+		u1, _ := ComputeBookNumberSort(VolumeKindVolume, floatPtr(1), nil, nil, false, zeroCtx)
+		u2, _ := ComputeBookNumberSort(VolumeKindVolume, floatPtr(2), nil, nil, false, zeroCtx)
+		if !(u1 < u2 && u2 < 0) {
+			t.Fatalf("minChapter=0 band ordering = (%v, %v), want u1 < u2 < 0", u1, u2)
+		}
+		// Negative positions stay strictly increasing.
+		neg1 := UnknownRangeBandNumberSort(-5, &minCh301)
+		neg2 := UnknownRangeBandNumberSort(-1, &minCh301)
+		pos0 := UnknownRangeBandNumberSort(0, &minCh301)
+		if !(0 < neg1 && neg1 < neg2 && neg2 < pos0 && pos0 < 1.0) {
+			t.Fatalf("negative pos band ordering = (%v, %v, %v)", neg1, neg2, pos0)
+		}
+	})
+
 	t.Run("membership derivation helpers", func(t *testing.T) {
 		standalone := Volume{ID: "vol-s", LibraryID: "lib-1", Kind: VolumeKindVolume}
 		if !standalone.IsStandalone() {

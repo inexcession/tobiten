@@ -108,6 +108,72 @@ func (p CoverPolicy) IsValid() bool {
 	return slices.Contains(ValidCoverPolicies(), p)
 }
 
+// NumberSortBandUnknownRange identifies mixed-series volumes placed in the
+// unknown-range band strictly below all chapters (ADR-0020 §5, KOMGA-ADAPTER §5).
+const NumberSortBandUnknownRange = "UNKNOWN_RANGE"
+
+const (
+	// UnknownRangeBandScale controls the monotonic mapping of primary positions
+	// into the unknown-range band so common positions stay well separated in float32.
+	UnknownRangeBandScale = 10.0
+	// UnknownRangeBandMaxCeiling caps the unknown-range band below 1.0 when all
+	// chapter members sit above position 1.0.
+	UnknownRangeBandMaxCeiling = 1.0
+)
+
+// SeriesNumberingContext captures authorized, primary-membership-scoped facts
+// for a series needed to compute ADR-0020 §5 coverage-derived numberSort values.
+type SeriesNumberingContext struct {
+	IsMixed                bool
+	MinChapterPosition     *float64
+	HasUnknownRangeVolumes bool
+}
+
+// ComputeBookNumberSort returns the coverage-derived numberSort per ADR-0020 §5
+// and KOMGA-ADAPTER §5, plus whether the book was placed in the unknown-range band.
+func ComputeBookNumberSort(
+	kind VolumeKind,
+	primaryPos *float64,
+	number *float64,
+	chapterEnd *float64,
+	hasKnownRange bool,
+	ctx SeriesNumberingContext,
+) (float64, bool) {
+	basePos := 0.0
+	if primaryPos != nil {
+		basePos = *primaryPos
+	} else if number != nil {
+		basePos = *number
+	}
+	if !ctx.IsMixed || kind == VolumeKindChapter {
+		return basePos, false
+	}
+	if hasKnownRange && chapterEnd != nil {
+		return *chapterEnd, false
+	}
+	return UnknownRangeBandNumberSort(basePos, ctx.MinChapterPosition), true
+}
+
+// UnknownRangeBandNumberSort maps a volume's primary position into a strictly
+// increasing band below all chapter members in a mixed series (ADR-0020 §5).
+// Matches the SQL expression in internal/storage/postgres/catalogue_repository.go.
+func UnknownRangeBandNumberSort(pos float64, minChapterPos *float64) float64 {
+	var u float64
+	if pos >= 0 {
+		u = pos + 1.0
+	} else {
+		u = 1.0 / (1.0 - pos)
+	}
+	if minChapterPos != nil && *minChapterPos <= 0 {
+		return *minChapterPos - 1.0/u
+	}
+	ceiling := UnknownRangeBandMaxCeiling
+	if minChapterPos != nil && *minChapterPos > 0 && *minChapterPos < ceiling {
+		ceiling = *minChapterPos
+	}
+	return ceiling * (u / (u + UnknownRangeBandScale))
+}
+
 // Series represents a logical series or distinct edition of a franchise (ADR-0008 §2, ADR-0019).
 type Series struct {
 	ID               string         `json:"id"`
@@ -134,8 +200,11 @@ type Series struct {
 	ExternalIDs      map[string]any `json:"external_ids"`
 	TotalVolumes     *int           `json:"total_volumes,omitempty"`
 	ReleaseYear      *int           `json:"release_year,omitempty"`
-	CreatedAt        time.Time      `json:"created_at"`
-	UpdatedAt        time.Time      `json:"updated_at"`
+	// Numbering holds authorized, primary-membership-scoped numbering diagnostics
+	// populated by read queries for API diagnostics without altering domain JSON.
+	Numbering *SeriesNumberingContext `json:"-"`
+	CreatedAt time.Time               `json:"created_at"`
+	UpdatedAt time.Time               `json:"updated_at"`
 }
 
 // Validate checks Series invariants aligned with the database schema.
@@ -376,13 +445,16 @@ type Volume struct {
 	ReadingProgress *ReadingProgress `json:"-"`
 	// SelectedAssetDigest holds the current digest of the preferred selected asset
 	// populated by read queries for exact vs approximate locator readback; never serialized.
-	SelectedAssetDigest *LocatorDigest     `json:"-"`
-	ExternalIDs         map[string]any     `json:"external_ids"`
-	LockedFields        FieldLocks         `json:"locked_fields"`
-	Memberships         []SeriesMembership `json:"memberships,omitempty"`
-	Assets              []MediaAsset       `json:"assets,omitempty"`
-	CreatedAt           time.Time          `json:"created_at"`
-	UpdatedAt           time.Time          `json:"updated_at"`
+	SelectedAssetDigest *LocatorDigest `json:"-"`
+	// SeriesNumbering holds authorized primary-series mixed/unknown-range facts
+	// populated by read queries for ADR-0020 §5 numberSort derivation; never serialized.
+	SeriesNumbering *SeriesNumberingContext `json:"-"`
+	ExternalIDs     map[string]any          `json:"external_ids"`
+	LockedFields    FieldLocks              `json:"locked_fields"`
+	Memberships     []SeriesMembership      `json:"memberships,omitempty"`
+	Assets          []MediaAsset            `json:"assets,omitempty"`
+	CreatedAt       time.Time               `json:"created_at"`
+	UpdatedAt       time.Time               `json:"updated_at"`
 }
 
 // Validate checks Volume invariants aligned with the database schema and ADR-0008.

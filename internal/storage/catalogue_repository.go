@@ -60,11 +60,15 @@ type SeriesBookCounts struct {
 // SeriesTrackerBook represents one authorized, available primary-member book of a series
 // paired with the requesting principal's reading progress row (if any).
 type SeriesTrackerBook struct {
-	VolumeID        string
-	Kind            domain.VolumeKind
-	PrimaryPosition *float64
-	Number          *float64
-	Progress        *domain.ReadingProgress
+	VolumeID           string
+	LibraryID          string
+	Kind               domain.VolumeKind
+	PrimaryPosition    *float64
+	Number             *float64
+	ChapterStart       *float64
+	ChapterEnd         *float64
+	ChapterRangeSource *domain.ChapterRangeSource
+	Progress           *domain.ReadingProgress
 }
 
 // ReadingProgressReadFilter specifies optional filtering and pagination for reading-progress queries.

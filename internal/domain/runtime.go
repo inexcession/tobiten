@@ -319,6 +319,7 @@ const (
 	EventSeriesRemoved         EventKind = "series.removed"
 	EventVolumeMetadataChanged EventKind = "volume.metadata_changed"
 	EventSeriesMetadataChanged EventKind = "series.metadata_changed"
+	EventSeriesRangeAmbiguous  EventKind = "series.range_ambiguous"
 	EventProgressUpdated       EventKind = "progress.updated"
 	EventVolumeCompleted       EventKind = "volume.completed"
 	EventJobStarted            EventKind = "job.started"

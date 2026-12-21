@@ -11,8 +11,8 @@ import (
 
 func TestValidEventKindsAndAggregateTypes(t *testing.T) {
 	kinds := ValidEventKinds()
-	if len(kinds) != 20 {
-		t.Fatalf("len(ValidEventKinds()) = %d, want 20", len(kinds))
+	if len(kinds) != 21 {
+		t.Fatalf("len(ValidEventKinds()) = %d, want 21", len(kinds))
 	}
 	seen := make(map[EventKind]bool, len(kinds))
 	for _, k := range kinds {
@@ -205,6 +205,21 @@ func TestNewDomainEventAndDecodeVersionedPayloads(t *testing.T) {
 		gotSer, err := DecodeEventPayload[SeriesEventPayloadV1](serEv)
 		if err != nil || gotSer.SeriesID != "ser-1" {
 			t.Fatalf("decoded series = %+v, err = %v", gotSer, err)
+		}
+
+		ambEv, err := NewDomainEvent(EventSeriesRangeAmbiguous, EventVersion1, AggregateTypeSeries, "ser-mix", SeriesRangeAmbiguousPayloadV1{
+			SeriesID:                "ser-mix",
+			LibraryID:               "lib-1",
+			UnknownRangeVolumeIDs:   []string{"vol-unk-1", "vol-unk-2"},
+			UnknownRangeVolumeCount: 2,
+			Band:                    NumberSortBandUnknownRange,
+		}, now)
+		if err != nil {
+			t.Fatalf("NewDomainEvent series.range_ambiguous: %v", err)
+		}
+		gotAmb, err := DecodeEventPayload[SeriesRangeAmbiguousPayloadV1](ambEv)
+		if err != nil || gotAmb.SeriesID != "ser-mix" || gotAmb.UnknownRangeVolumeCount != 2 || gotAmb.Band != NumberSortBandUnknownRange {
+			t.Fatalf("decoded series.range_ambiguous = %+v, err = %v", gotAmb, err)
 		}
 
 		progEv, err := NewDomainEvent(EventProgressUpdated, EventVersion1, AggregateTypeVolume, "vol-1", ProgressUpdatedPayloadV1{

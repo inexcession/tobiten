@@ -36,18 +36,30 @@ const (
 		       v.preferred_asset_id, v.external_ids, v.locked_fields, v.created_at, v.updated_at
 		FROM volumes v`
 
+	derivedNumberSortSQL = `CASE
+		WHEN NOT COALESCE(sn_f.is_mixed, FALSE) OR v.kind = 'CHAPTER' THEN COALESCE(sm_f.position, v.number, 0)
+		WHEN v.chapter_start IS NOT NULL AND v.chapter_end IS NOT NULL AND v.chapter_range_source IS NOT NULL THEN v.chapter_end
+		WHEN sn_f.min_ch_pos <= 0 THEN sn_f.min_ch_pos - 1.0::double precision / (CASE WHEN COALESCE(sm_f.position, v.number, 0) >= 0 THEN COALESCE(sm_f.position, v.number, 0) + 1.0::double precision ELSE 1.0::double precision / (1.0::double precision - COALESCE(sm_f.position, v.number, 0)) END)
+		ELSE LEAST(1.0::double precision, sn_f.min_ch_pos) * (
+			(CASE WHEN COALESCE(sm_f.position, v.number, 0) >= 0 THEN COALESCE(sm_f.position, v.number, 0) + 1.0::double precision ELSE 1.0::double precision / (1.0::double precision - COALESCE(sm_f.position, v.number, 0)) END)
+			/ ((CASE WHEN COALESCE(sm_f.position, v.number, 0) >= 0 THEN COALESCE(sm_f.position, v.number, 0) + 1.0::double precision ELSE 1.0::double precision / (1.0::double precision - COALESCE(sm_f.position, v.number, 0)) END) + 10.0::double precision)
+		)
+	END`
+
 	selectVolumePagedColumnsWithSeries = `
 		SELECT v.id, v.library_id, v.kind, v.number, v.chapter_start, v.chapter_end,
 		       v.chapter_range_source, v.title, v.summary, v.release_date, v.page_count,
 		       v.preferred_asset_id, v.external_ids, v.locked_fields, v.created_at, v.updated_at,
-		       sm_f.position AS membership_position
+		       sm_f.position AS membership_position,
+		       ` + derivedNumberSortSQL + ` AS derived_number_sort
 		FROM volumes v`
 
 	selectVolumePagedColumnsNoSeries = `
 		SELECT v.id, v.library_id, v.kind, v.number, v.chapter_start, v.chapter_end,
 		       v.chapter_range_source, v.title, v.summary, v.release_date, v.page_count,
 		       v.preferred_asset_id, v.external_ids, v.locked_fields, v.created_at, v.updated_at,
-		       NULL::double precision AS membership_position
+		       NULL::double precision AS membership_position,
+		       NULL::double precision AS derived_number_sort
 		FROM volumes v`
 
 	selectAssetColumns = `
@@ -166,6 +178,7 @@ var volumePagedColumns = []string{
 	"created_at",
 	"updated_at",
 	"membership_position",
+	"derived_number_sort",
 }
 
 var folderBrowseColumns = []string{
@@ -458,12 +471,19 @@ func (r *CatalogueRepository) loadPredicate(ctx context.Context, scope storage.C
 
 // GetSeriesByID retrieves a single series if visible under the principal's label predicate.
 func (r *CatalogueRepository) GetSeriesByID(ctx context.Context, scope storage.CatalogueReadScope, id string) (*domain.Series, error) {
-	return queryScopedOne(ctx, r, scope, guardedQuerySpec{
-		selectFrom: selectSeriesColumns,
-		whereParts: []string{"s.id = $1"},
-		args:       []any{id},
-		predicates: []predicateClause{{alias: "s", fragmentFn: (*LabelPredicate).SeriesFragment}},
-	}, scanSeriesRow)
+	pred, err := r.loadPredicate(ctx, scope)
+	if err != nil {
+		return nil, err
+	}
+	ser, err := r.getSeriesWithPredicate(ctx, pred, id)
+	if err != nil {
+		return nil, err
+	}
+	series := []domain.Series{*ser}
+	if err := r.populateSeriesNumberingWithPredicate(ctx, pred, scope, series); err != nil {
+		return nil, err
+	}
+	return &series[0], nil
 }
 
 func (r *CatalogueRepository) getSeriesWithPredicate(ctx context.Context, pred *LabelPredicate, id string) (*domain.Series, error) {
@@ -482,7 +502,16 @@ func (r *CatalogueRepository) ListSeries(ctx context.Context, scope storage.Cata
 		return nil, err
 	}
 	spec := buildSeriesQuerySpec(selectSeriesColumns, filter, " ORDER BY "+buildSeriesOrderBy(filter.Sort, "s"), true)
-	return queryList(ctx, &r.guard, pred, spec, scanSeriesRow)
+	out, err := queryList(ctx, &r.guard, pred, spec, scanSeriesRow)
+	if err != nil {
+		return nil, err
+	}
+	if len(out) > 0 {
+		if err := r.populateSeriesNumberingWithPredicate(ctx, pred, scope, out); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
 // ListSeriesPaged returns one server-paginated slice of visible series together with
@@ -506,6 +535,11 @@ func (r *CatalogueRepository) ListSeriesPaged(ctx context.Context, scope storage
 	items, total, err := queryPagedTotal(ctx, &r.guard, pred, spec, scanSeriesPagedRow)
 	if err != nil {
 		return nil, err
+	}
+	if len(items) > 0 {
+		if err := r.populateSeriesNumberingWithPredicate(ctx, pred, scope, items); err != nil {
+			return nil, err
+		}
 	}
 	return &storage.SeriesPageResult{
 		Items:      items,
@@ -561,8 +595,17 @@ func (r *CatalogueRepository) ListVolumes(ctx context.Context, scope storage.Cat
 	if err != nil {
 		return nil, err
 	}
+	numPred := pred
+	if filter.SeriesID != "" && pred.IncludesTrashed() {
+		readableScope := scope
+		readableScope.IncludeTrashed = false
+		numPred, err = r.loadPredicate(ctx, readableScope)
+		if err != nil {
+			return nil, err
+		}
+	}
 	orderBy := " ORDER BY " + buildVolumeOrderBy(filter.Sort, "v", filter.SeriesID != "")
-	spec, err := buildVolumeQuerySpecWithPredicate(pred, selectVolumeColumns, filter, orderBy, true)
+	spec, err := buildVolumeQuerySpecWithPredicate(pred, numPred, selectVolumeColumns, filter, orderBy, true, filter.SeriesID != "")
 	if err != nil {
 		return nil, err
 	}
@@ -590,12 +633,21 @@ func (r *CatalogueRepository) ListVolumesPaged(ctx context.Context, scope storag
 	if err != nil {
 		return nil, err
 	}
+	numPred := pred
+	if filter.SeriesID != "" && pred.IncludesTrashed() {
+		readableScope := scope
+		readableScope.IncludeTrashed = false
+		numPred, err = r.loadPredicate(ctx, readableScope)
+		if err != nil {
+			return nil, err
+		}
+	}
 	baseSelect := selectVolumePagedColumnsNoSeries
 	if filter.SeriesID != "" {
 		baseSelect = selectVolumePagedColumnsWithSeries
 	}
 	orderBy := buildVolumeOrderBy(filter.Sort, "e", filter.SeriesID != "")
-	spec, err := buildVolumeQuerySpecWithPredicate(pred, baseSelect, filter, "", false)
+	spec, err := buildVolumeQuerySpecWithPredicate(pred, numPred, baseSelect, filter, "", false, filter.SeriesID != "")
 	if err != nil {
 		return nil, err
 	}
@@ -705,7 +757,169 @@ func (r *CatalogueRepository) populateVolumeAssociationsWithPredicate(ctx contex
 			pred.IncludesTrashed(),
 		)
 	}
+	return r.populateVolumeSeriesNumbering(ctx, pred, scope, volumes)
+}
+
+func (r *CatalogueRepository) populateVolumeSeriesNumbering(
+	ctx context.Context,
+	pred *LabelPredicate,
+	scope storage.CatalogueReadScope,
+	volumes []domain.Volume,
+) error {
+	primarySeriesIDs := collectPrimarySeriesIDs(volumes)
+	if len(primarySeriesIDs) == 0 {
+		return nil
+	}
+	numPred := pred
+	if pred.IncludesTrashed() {
+		readableScope := scope
+		readableScope.IncludeTrashed = false
+		var err error
+		numPred, err = r.loadPredicate(ctx, readableScope)
+		if err != nil {
+			return err
+		}
+	}
+	numberingBySeries, err := r.loadSeriesNumberingBySeriesIDs(ctx, numPred, primarySeriesIDs)
+	if err != nil {
+		return err
+	}
+	for i := range volumes {
+		sid, ok := volumes[i].PrimarySeriesID()
+		if !ok {
+			continue
+		}
+		if nctx, found := numberingBySeries[sid]; found {
+			volumes[i].SeriesNumbering = cloneSeriesNumbering(nctx)
+		}
+	}
 	return nil
+}
+
+func collectPrimarySeriesIDs(volumes []domain.Volume) []string {
+	ids := make([]string, 0, len(volumes))
+	seen := make(map[string]struct{}, len(volumes))
+	for i := range volumes {
+		sid, ok := volumes[i].PrimarySeriesID()
+		if !ok || sid == "" {
+			continue
+		}
+		if _, dup := seen[sid]; !dup {
+			seen[sid] = struct{}{}
+			ids = append(ids, sid)
+		}
+	}
+	return ids
+}
+
+func cloneSeriesNumbering(nctx domain.SeriesNumberingContext) *domain.SeriesNumberingContext {
+	cp := nctx
+	if nctx.MinChapterPosition != nil {
+		mp := *nctx.MinChapterPosition
+		cp.MinChapterPosition = &mp
+	}
+	return &cp
+}
+
+func (r *CatalogueRepository) populateSeriesNumberingWithPredicate(
+	ctx context.Context,
+	pred *LabelPredicate,
+	scope storage.CatalogueReadScope,
+	series []domain.Series,
+) error {
+	if len(series) == 0 {
+		return nil
+	}
+	ids := make([]string, len(series))
+	for i := range series {
+		ids[i] = series[i].ID
+	}
+	numPred := pred
+	if pred.IncludesTrashed() {
+		readableScope := scope
+		readableScope.IncludeTrashed = false
+		var err error
+		numPred, err = r.loadPredicate(ctx, readableScope)
+		if err != nil {
+			return err
+		}
+	}
+	numberingBySeries, err := r.loadSeriesNumberingBySeriesIDs(ctx, numPred, ids)
+	if err != nil {
+		return err
+	}
+	for i := range series {
+		if nctx, ok := numberingBySeries[series[i].ID]; ok {
+			cp := nctx
+			if nctx.MinChapterPosition != nil {
+				mp := *nctx.MinChapterPosition
+				cp.MinChapterPosition = &mp
+			}
+			series[i].Numbering = &cp
+		}
+	}
+	return nil
+}
+
+func (r *CatalogueRepository) loadSeriesNumberingBySeriesIDs(
+	ctx context.Context,
+	pred *LabelPredicate,
+	seriesIDs []string,
+) (map[string]domain.SeriesNumberingContext, error) {
+	out := make(map[string]domain.SeriesNumberingContext, len(seriesIDs))
+	if len(seriesIDs) == 0 {
+		return out, nil
+	}
+	args := []any{seriesIDs}
+	assetFrag, err := pred.AssetFragment("a_vis", len(args)+1)
+	if err != nil {
+		return nil, fmt.Errorf("building asset label predicate for series numbering: %w", err)
+	}
+	args = append(args, assetFrag.Args...)
+	rows, err := r.guard.query(ctx, pred, guardedQuerySpec{
+		selectFrom: `SELECT sm.series_id,
+			COALESCE(BOOL_OR(v.kind = 'CHAPTER'), FALSE) AS is_mixed,
+			MIN(COALESCE(sm.position, v.number, 0)) FILTER (WHERE v.kind = 'CHAPTER') AS min_ch_pos,
+			COALESCE(BOOL_OR(v.kind <> 'CHAPTER' AND (v.chapter_start IS NULL OR v.chapter_end IS NULL OR v.chapter_range_source IS NULL)), FALSE) AS has_unknown_range
+		FROM series_memberships sm
+		JOIN series s ON s.id = sm.series_id
+		JOIN volumes v ON v.id = sm.volume_id`,
+		whereParts: []string{
+			"sm.series_id = ANY($1::text[])",
+			"sm.is_primary = TRUE",
+			fmt.Sprintf("(EXISTS (SELECT 1 FROM media_assets a_vis WHERE a_vis.volume_id = v.id AND a_vis.missing_since IS NULL AND a_vis.retired_at IS NULL AND (%s)) OR NOT EXISTS (SELECT 1 FROM media_assets a_any WHERE a_any.volume_id = v.id AND a_any.missing_since IS NULL AND a_any.retired_at IS NULL))", assetFrag.SQL),
+		},
+		args: args,
+		predicates: []predicateClause{
+			{alias: "s", fragmentFn: (*LabelPredicate).SeriesFragment},
+			{alias: "v", fragmentFn: (*LabelPredicate).VolumeFragment},
+		},
+		groupBy: " GROUP BY sm.series_id",
+	})
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var (
+			seriesID        string
+			isMixed         bool
+			minChPos        pgtype.Float8
+			hasUnknownRange bool
+		)
+		if err := rows.Scan(&seriesID, &isMixed, &minChPos, &hasUnknownRange); err != nil {
+			return nil, mapPgError(err)
+		}
+		out[seriesID] = domain.SeriesNumberingContext{
+			IsMixed:                isMixed,
+			MinChapterPosition:     float8Ptr(minChPos),
+			HasUnknownRangeVolumes: isMixed && hasUnknownRange,
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, mapPgError(err)
+	}
+	return out, nil
 }
 
 func (r *CatalogueRepository) listReadableAssetsByVolumeIDs(
@@ -877,7 +1091,7 @@ func (r *CatalogueRepository) CountVolumes(ctx context.Context, scope storage.Ca
 	if err != nil {
 		return 0, err
 	}
-	spec, err := buildVolumeQuerySpecWithPredicate(pred, "SELECT COUNT(*) FROM volumes v", filter, "", false)
+	spec, err := buildVolumeQuerySpecWithPredicate(pred, pred, "SELECT COUNT(*) FROM volumes v", filter, "", false, false)
 	if err != nil {
 		return 0, err
 	}
@@ -1468,7 +1682,8 @@ func (r *CatalogueRepository) ListSeriesTrackerBooks(ctx context.Context, scope 
 	}
 	args = append(args, assetFrag.Args...)
 	rows, err := r.guard.query(ctx, pred, guardedQuerySpec{
-		selectFrom: `SELECT v.id, v.kind, sm.position, v.number,
+		selectFrom: `SELECT v.id, s.library_id, v.kind, sm.position, v.number,
+			v.chapter_start, v.chapter_end, v.chapter_range_source,
 			rp.user_id, rp.volume_id, rp.locator, rp.total_progression,
 			rp.device, rp.source, rp.completed, rp.updated_at
 		FROM series_memberships sm
@@ -1508,24 +1723,31 @@ func (r *CatalogueRepository) ListSeriesTrackerBooks(ctx context.Context, scope 
 
 func scanSeriesTrackerBookRow(row pgx.Row) (storage.SeriesTrackerBook, error) {
 	var (
-		item         storage.SeriesTrackerBook
-		kind         string
-		position     pgtype.Float8
-		number       pgtype.Float8
-		rpUserID     *string
-		rpVolumeID   *string
-		locatorBytes []byte
-		totalProg    *float32
-		rpDevice     *string
-		rpSource     *string
-		rpCompleted  *bool
-		rpUpdatedAt  *time.Time
+		item               storage.SeriesTrackerBook
+		kind               string
+		position           pgtype.Float8
+		number             pgtype.Float8
+		chapterStart       pgtype.Float8
+		chapterEnd         pgtype.Float8
+		chapterRangeSource *string
+		rpUserID           *string
+		rpVolumeID         *string
+		locatorBytes       []byte
+		totalProg          *float32
+		rpDevice           *string
+		rpSource           *string
+		rpCompleted        *bool
+		rpUpdatedAt        *time.Time
 	)
 	err := row.Scan(
 		&item.VolumeID,
+		&item.LibraryID,
 		&kind,
 		&position,
 		&number,
+		&chapterStart,
+		&chapterEnd,
+		&chapterRangeSource,
 		&rpUserID,
 		&rpVolumeID,
 		&locatorBytes,
@@ -1541,6 +1763,12 @@ func scanSeriesTrackerBookRow(row pgx.Row) (storage.SeriesTrackerBook, error) {
 	item.Kind = domain.VolumeKind(kind)
 	item.PrimaryPosition = float8Ptr(position)
 	item.Number = float8Ptr(number)
+	item.ChapterStart = float8Ptr(chapterStart)
+	item.ChapterEnd = float8Ptr(chapterEnd)
+	if chapterRangeSource != nil {
+		crs := domain.ChapterRangeSource(*chapterRangeSource)
+		item.ChapterRangeSource = &crs
+	}
 	if rpUserID != nil && rpVolumeID != nil && rpSource != nil && rpCompleted != nil && rpUpdatedAt != nil && totalProg != nil {
 		rp := &domain.ReadingProgress{
 			UserID:           *rpUserID,
@@ -1727,11 +1955,11 @@ func buildVolumeOrderBy(sort []storage.SortField, alias string, withSeries bool)
 			parts = append(parts, fmt.Sprintf("%s.updated_at %s", alias, dir))
 		case "number", "number_sort":
 			if withSeries {
-				col := "sm_f.position"
 				if alias == "e" {
-					col = "e.membership_position"
+					parts = append(parts, fmt.Sprintf("e.derived_number_sort %s, e.membership_position %s NULLS LAST, e.number %s NULLS LAST", dir, dir, dir))
+				} else {
+					parts = append(parts, fmt.Sprintf("(%s) %s, sm_f.position %s NULLS LAST, %s.number %s NULLS LAST", derivedNumberSortSQL, dir, dir, alias, dir))
 				}
-				parts = append(parts, fmt.Sprintf("%s %s NULLS LAST, %s.number %s NULLS LAST", col, dir, alias, dir))
 			} else {
 				parts = append(parts, fmt.Sprintf("%s.number %s NULLS LAST", alias, dir))
 			}
@@ -1739,11 +1967,10 @@ func buildVolumeOrderBy(sort []storage.SortField, alias string, withSeries bool)
 	}
 	if len(parts) == 0 {
 		if withSeries {
-			col := "sm_f.position"
 			if alias == "e" {
-				col = "e.membership_position"
+				return "e.derived_number_sort ASC, e.membership_position ASC NULLS LAST, e.number ASC NULLS LAST, e.id ASC"
 			}
-			return fmt.Sprintf("%s ASC NULLS LAST, %s.number ASC NULLS LAST, %s.id ASC", col, alias, alias)
+			return fmt.Sprintf("(%s) ASC, sm_f.position ASC NULLS LAST, %s.number ASC NULLS LAST, %s.id ASC", derivedNumberSortSQL, alias, alias)
 		}
 		return fmt.Sprintf("%s.created_at ASC, %s.id ASC", alias, alias)
 	}
@@ -1790,13 +2017,47 @@ func buildSeriesQuerySpec(selectFrom string, filter storage.SeriesReadFilter, or
 	return spec
 }
 
-func buildVolumeQuerySpecWithPredicate(pred *LabelPredicate, baseSelect string, filter storage.VolumeReadFilter, orderBy string, withPagination bool) (*guardedQuerySpec, error) {
+func appendSeriesNumberingJoin(numPred *LabelPredicate, baseSelect string, args []any) (string, []any, error) {
+	volChFrag, err := numPred.VolumeFragment("v_ch", len(args)+1)
+	if err != nil {
+		return "", nil, fmt.Errorf("building volume numbering predicate: %w", err)
+	}
+	args = append(args, volChFrag.Args...)
+	assetChFrag, err := numPred.AssetFragment("a_ch", len(args)+1)
+	if err != nil {
+		return "", nil, fmt.Errorf("building asset numbering predicate: %w", err)
+	}
+	args = append(args, assetChFrag.Args...)
+	joined := baseSelect + fmt.Sprintf(` LEFT JOIN LATERAL (
+		SELECT COALESCE(BOOL_OR(v_ch.kind = 'CHAPTER'), FALSE) AS is_mixed,
+		       MIN(COALESCE(sm_ch.position, v_ch.number, 0)) FILTER (WHERE v_ch.kind = 'CHAPTER') AS min_ch_pos
+		FROM series_memberships sm_ch
+		JOIN volumes v_ch ON v_ch.id = sm_ch.volume_id
+		WHERE sm_ch.series_id = sm_f.series_id
+		  AND sm_ch.is_primary = TRUE
+		  AND (%s)
+		  AND (EXISTS (SELECT 1 FROM media_assets a_ch WHERE a_ch.volume_id = v_ch.id AND a_ch.missing_since IS NULL AND a_ch.retired_at IS NULL AND (%s)) OR NOT EXISTS (SELECT 1 FROM media_assets a_ch_any WHERE a_ch_any.volume_id = v_ch.id AND a_ch_any.missing_since IS NULL AND a_ch_any.retired_at IS NULL))
+	) sn_f ON TRUE`, volChFrag.SQL, assetChFrag.SQL)
+	return joined, args, nil
+}
+
+func buildVolumeQuerySpecWithPredicate(pred *LabelPredicate, numPred *LabelPredicate, baseSelect string, filter storage.VolumeReadFilter, orderBy string, withPagination bool, withSeriesNumbering bool) (*guardedQuerySpec, error) {
 	var whereParts []string
 	var args []any
 	predicates := []predicateClause{{alias: "v", fragmentFn: (*LabelPredicate).VolumeFragment}}
 
 	if filter.SeriesID != "" {
 		baseSelect += " JOIN series_memberships sm_f ON sm_f.volume_id = v.id JOIN series s_f ON s_f.id = sm_f.series_id"
+		if withSeriesNumbering {
+			if numPred == nil {
+				numPred = pred
+			}
+			var err error
+			baseSelect, args, err = appendSeriesNumberingJoin(numPred, baseSelect, args)
+			if err != nil {
+				return nil, err
+			}
+		}
 		args = append(args, filter.SeriesID)
 		whereParts = append(whereParts, fmt.Sprintf("sm_f.series_id = $%d", len(args)))
 		if filter.PrimaryMembershipOnly {
@@ -2162,6 +2423,7 @@ func scanVolumePagedRow(row pgx.Row) (int64, bool, *domain.Volume, error) {
 		createdAt          *time.Time
 		updatedAt          *time.Time
 		membershipPos      pgtype.Float8
+		derivedNumberSort  pgtype.Float8
 		v                  domain.Volume
 	)
 	err := row.Scan(
@@ -2184,6 +2446,7 @@ func scanVolumePagedRow(row pgx.Row) (int64, bool, *domain.Volume, error) {
 		&createdAt,
 		&updatedAt,
 		&membershipPos,
+		&derivedNumberSort,
 	)
 	if err != nil {
 		return 0, false, nil, mapPgError(err)

@@ -372,6 +372,21 @@ func (m *Module) serveSeriesPage(
 	writeJSON(w, r, http.StatusOK, newSpringPage(content, page.TotalCount, pg.page, pg.size, pg.unpaged, sorted))
 }
 
+const (
+	// DiagnosticHeader surfaces authenticated numbering diagnostics without altering
+	// Komga JSON response DTOs (ADR-0020 §4–§5, M1-AC21).
+	DiagnosticHeader = "X-Tobiten-Diagnostic"
+	// DiagnosticMixedUnknownChapterRange marks a mixed series containing volume-kind
+	// members without known chapter coverage placed in the unknown-range band.
+	DiagnosticMixedUnknownChapterRange = "mixed-series-unknown-chapter-range"
+)
+
+func setSeriesDiagnosticHeader(w http.ResponseWriter, ser *app.Series) {
+	if ser != nil && ser.Diagnostics != nil && ser.Diagnostics.MixedUnknownChapterRange {
+		w.Header().Set(DiagnosticHeader, DiagnosticMixedUnknownChapterRange)
+	}
+}
+
 func (m *Module) handleGetSeries(w http.ResponseWriter, r *http.Request) {
 	p, svc, ok := m.prepareRead(w, r)
 	if !ok {
@@ -392,6 +407,7 @@ func (m *Module) handleGetSeries(w http.ResponseWriter, r *http.Request) {
 		middleware.WriteAppError(w, r, err)
 		return
 	}
+	setSeriesDiagnosticHeader(w, ser)
 	writeJSON(w, r, http.StatusOK, seriesToDTO(*ser, counts[ser.ID]))
 }
 
@@ -452,6 +468,7 @@ func (m *Module) handleGetSeriesBooks(w http.ResponseWriter, r *http.Request) {
 	for _, v := range page.Items {
 		content = append(content, bookToDTO(v, ser.Title))
 	}
+	setSeriesDiagnosticHeader(w, ser)
 	writeJSON(w, r, http.StatusOK, newSpringPage(content, page.TotalCount, pg.page, pg.size, pg.unpaged, sorted))
 }
 
@@ -496,6 +513,9 @@ func (m *Module) handleGetSeriesTachiyomiProgress(w http.ResponseWriter, r *http
 	if summary == nil {
 		writeJSON(w, r, http.StatusInternalServerError, map[string]string{"error": "invalid progress summary"})
 		return
+	}
+	if summary.HasUnknownRangeVolumes {
+		w.Header().Set(DiagnosticHeader, DiagnosticMixedUnknownChapterRange)
 	}
 	writeJSON(w, r, http.StatusOK, seriesProgressToTachiyomiV2DTO(*summary))
 }
@@ -688,6 +708,9 @@ func (m *Module) handleGetBook(w http.ResponseWriter, r *http.Request) {
 	var st string
 	if vol.SeriesID != nil {
 		st = titles[*vol.SeriesID]
+	}
+	if vol.SeriesHasUnknownRange {
+		w.Header().Set(DiagnosticHeader, DiagnosticMixedUnknownChapterRange)
 	}
 	writeJSON(w, r, http.StatusOK, bookToDTO(*vol, st))
 }

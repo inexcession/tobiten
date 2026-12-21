@@ -2647,3 +2647,113 @@ func TestKomgaWorkerWaitBusyReturns503JSON(t *testing.T) {
 		assertBusy503(t, "/komga/api/v1/books/vol-1/thumbnail")
 	})
 }
+
+func TestKomgaUnknownRangeDiagnosticsAndHumanNumberLabel(t *testing.T) {
+	lib, cur, ks := seedFixture()
+	band := domain.NumberSortBandUnknownRange
+	pos31 := 31.0
+	lib.series = append(lib.series, app.Series{
+		ID:        "ser-amb",
+		LibraryID: "lib-1",
+		Title:     "Ambiguous Mixed",
+		TitleSort: "Ambiguous Mixed",
+		Status:    "ONGOING",
+		Genres:    []string{},
+		Tags:      []string{},
+		Diagnostics: &app.SeriesDiagnostics{
+			MixedUnknownChapterRange: true,
+			Code:                     string(domain.EventSeriesRangeAmbiguous),
+		},
+	})
+	serAmb := "ser-amb"
+	lib.volumes = append(lib.volumes, app.Volume{
+		ID:                    "vol-amb-unk",
+		LibraryID:             "lib-1",
+		SeriesID:              &serAmb,
+		Kind:                  "VOLUME",
+		Number:                nil,
+		NumberSort:            0.76190476,
+		NumberSortBand:        &band,
+		PrimaryPosition:       &pos31,
+		SeriesHasUnknownRange: true,
+		Title:                 "Volume 31",
+		PageCount:             10,
+		AssetCount:            1,
+		SelectedAssetFormat:   "CBZ",
+		SelectedAssetName:     "v31.cbz",
+	})
+	readSvc := &fakeReadingService{
+		summary: map[string]*app.SeriesProgressSummary{
+			"ser-1":   {BooksCount: 3, BooksUnreadCount: 3, MaxNumberSort: 4},
+			"ser-amb": {BooksCount: 1, BooksUnreadCount: 1, MaxNumberSort: 0.76190476, HasUnknownRangeVolumes: true},
+		},
+	}
+	reg := module.NewRegistry()
+	_ = reg.Register(api.NewSystemModule())
+	_ = reg.Register(komga.NewModule(&app.Services{
+		Library:      lib,
+		Curation:     cur,
+		KomgaSession: ks,
+		Reading:      readSvc,
+	}, komga.Options{
+		Authenticators: []module.Authenticator{&staticBasicAuth{principal: readerPrincipal()}},
+	}))
+	srv, err := api.NewServer(api.ServerOptions{
+		Config:   &config.Config{Host: "127.0.0.1", Port: 0, BaseURL: "http://localhost:8080"},
+		Registry: reg,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	h := srv.Handler()
+
+	doGet := func(target string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, target, nil)
+		req.Header.Set("Authorization", basicHeader())
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Clean series omits diagnostic header.
+	for _, target := range []string{
+		"/komga/api/v1/series/ser-1",
+		"/komga/api/v1/series/ser-1/books",
+		"/komga/api/v1/books/vol-1",
+		"/komga/api/v2/series/ser-1/read-progress/tachiyomi",
+	} {
+		rec := doGet(target)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s = %d", target, rec.Code)
+		}
+		if got := rec.Header().Get(komga.DiagnosticHeader); got != "" {
+			t.Fatalf("GET %s unexpectedly returned %s=%q", target, komga.DiagnosticHeader, got)
+		}
+	}
+
+	// Ambiguous mixed series surfaces diagnostic header across all four endpoints.
+	for _, target := range []string{
+		"/komga/api/v1/series/ser-amb",
+		"/komga/api/v1/series/ser-amb/books",
+		"/komga/api/v1/books/vol-amb-unk",
+		"/komga/api/v2/series/ser-amb/read-progress/tachiyomi",
+	} {
+		rec := doGet(target)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s = %d (body=%s)", target, rec.Code, rec.Body.String())
+		}
+		if got := rec.Header().Get(komga.DiagnosticHeader); got != komga.DiagnosticMixedUnknownChapterRange {
+			t.Fatalf("GET %s diagnostic header = %q, want %q", target, got, komga.DiagnosticMixedUnknownChapterRange)
+		}
+	}
+
+	// Human metadata.number preserves PrimaryPosition ("31") when intrinsic Number is nil and book is in unknown-range band.
+	rec := doGet("/komga/api/v1/books/vol-amb-unk")
+	var book komga.BookDto
+	if err := json.Unmarshal(rec.Body.Bytes(), &book); err != nil {
+		t.Fatalf("decode book: %v", err)
+	}
+	if book.Metadata.Number != "31" || book.Metadata.NumberSort != 0.76190476 {
+		t.Fatalf("book numbering = (number=%q, numberSort=%v), want (31, 0.76190476)", book.Metadata.Number, book.Metadata.NumberSort)
+	}
+}

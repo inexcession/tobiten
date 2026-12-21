@@ -40,6 +40,7 @@ var eventKindAggregateTypes = map[EventKind]string{
 	EventSeriesRemoved:         AggregateTypeSeries,
 	EventVolumeMetadataChanged: AggregateTypeVolume,
 	EventSeriesMetadataChanged: AggregateTypeSeries,
+	EventSeriesRangeAmbiguous:  AggregateTypeSeries,
 	EventProgressUpdated:       AggregateTypeVolume,
 	EventVolumeCompleted:       AggregateTypeVolume,
 	EventJobStarted:            AggregateTypeJob,
@@ -65,6 +66,7 @@ func ValidEventKinds() []EventKind {
 		EventSeriesRemoved,
 		EventVolumeMetadataChanged,
 		EventSeriesMetadataChanged,
+		EventSeriesRangeAmbiguous,
 		EventProgressUpdated,
 		EventVolumeCompleted,
 		EventJobStarted,
@@ -131,6 +133,17 @@ type VolumeEventPayloadV1 struct {
 type SeriesEventPayloadV1 struct {
 	SeriesID  string `json:"series_id"`
 	LibraryID string `json:"library_id"`
+}
+
+// SeriesRangeAmbiguousPayloadV1 is the version 1 payload for series.range_ambiguous
+// diagnostic domain events emitted when a mixed series contains volume-kind members
+// without known chapter coverage (ADR-0020 §5, M1-AC21).
+type SeriesRangeAmbiguousPayloadV1 struct {
+	SeriesID                string   `json:"series_id"`
+	LibraryID               string   `json:"library_id"`
+	UnknownRangeVolumeIDs   []string `json:"unknown_range_volume_ids"`
+	UnknownRangeVolumeCount int      `json:"unknown_range_volume_count"`
+	Band                    string   `json:"band"`
 }
 
 // ProgressUpdatedPayloadV1 is the version 1 payload for progress.updated domain events (ADR-0018 S3, S4).
