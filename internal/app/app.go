@@ -6,15 +6,16 @@ import (
 
 // Common application-service sentinel errors.
 var (
-	ErrNotFound        = errors.New("not found")
-	ErrUnauthorized    = errors.New("unauthorized")
-	ErrForbidden       = errors.New("forbidden")
-	ErrConflict        = errors.New("conflict")
-	ErrInvalidInput    = errors.New("invalid input")
-	ErrSetupSealed     = errors.New("setup is sealed: admin account already exists")
-	ErrNotImplemented  = errors.New("not implemented")
-	ErrTooManyRequests = errors.New("too many requests")
-	ErrServiceBusy     = errors.New("service busy")
+	ErrNotFound             = errors.New("not found")
+	ErrUnauthorized         = errors.New("unauthorized")
+	ErrForbidden            = errors.New("forbidden")
+	ErrConflict             = errors.New("conflict")
+	ErrInvalidInput         = errors.New("invalid input")
+	ErrSetupSealed          = errors.New("setup is sealed: admin account already exists")
+	ErrNotImplemented       = errors.New("not implemented")
+	ErrTooManyRequests      = errors.New("too many requests")
+	ErrServiceBusy          = errors.New("service busy")
+	ErrUnsupportedMediaType = errors.New("unsupported media type")
 )
 
 // Services groups all core application service interfaces.
@@ -30,6 +31,7 @@ type Services struct {
 	Events        EventService
 	Library       LibraryService
 	LibraryConfig LibraryConfigService
+	Pages         PageService
 	Reading       ReadingService
 	Curation      CurationService
 	Admin         AdminService
