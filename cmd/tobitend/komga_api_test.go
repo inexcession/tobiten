@@ -2546,4 +2546,24 @@ func TestDaemonKomgaBookFile(t *testing.T) {
 			t.Fatalf("changed-file If-Range %q = (%d, len=%d), want (200, v2)", ifRange, irResp.StatusCode, len(irBody))
 		}
 	}
+
+	// Preconditions: stale If-Match / If-Unmodified-Since return 412 without bytes before Range or If-None-Match.
+	for _, tc := range []struct {
+		name    string
+		headers map[string]string
+		want    int
+	}{
+		{"stale If-Match with Range", map[string]string{"If-Match": etag1, "Range": "bytes=0-15"}, http.StatusPreconditionFailed},
+		{"stale If-Match beats matching If-None-Match", map[string]string{"If-Match": `"stale"`, "If-None-Match": inmEdited.Header.Get("ETag")}, http.StatusPreconditionFailed},
+		{"stale If-Unmodified-Since with Range", map[string]string{"If-Unmodified-Since": t1.Add(-time.Hour).Format(http.TimeFormat), "Range": "bytes=0-15"}, http.StatusPreconditionFailed},
+		{"If-Match wildcard succeeds over stale If-Unmodified-Since", map[string]string{"If-Match": "*", "If-Unmodified-Since": t1.Add(-time.Hour).Format(http.TimeFormat), "Range": "bytes=0-15"}, http.StatusPartialContent},
+	} {
+		pr, pb := doReq(http.MethodGet, "/comics/komga/api/v1/books/vol-dl-comment/file", tc.headers, sessCookie)
+		if pr.StatusCode != tc.want {
+			t.Fatalf("%s = %d, want %d", tc.name, pr.StatusCode, tc.want)
+		}
+		if tc.want == http.StatusPreconditionFailed && len(pb) != 0 {
+			t.Fatalf("%s returned %d bytes on 412, want 0", tc.name, len(pb))
+		}
+	}
 }

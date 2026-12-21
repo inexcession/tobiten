@@ -1472,6 +1472,122 @@ func TestKomgaBookFile_ConditionalValidatorsAndIfRange(t *testing.T) {
 	if inmMissW.Code != http.StatusOK || !bytes.Equal(inmMissW.Body.Bytes(), payload) {
 		t.Errorf("mismatched If-None-Match = (%d, len=%d), want (200, len=%d)", inmMissW.Code, inmMissW.Body.Len(), len(payload))
 	}
+
+	// RFC 9110 §13.2.2 precondition precedence (full-file and Range requests).
+	pastDate := modTime.Add(-time.Hour).Format(http.TimeFormat)
+	futureDate := modTime.Add(time.Hour).Format(http.TimeFormat)
+	for _, tc := range []struct {
+		name     string
+		handler  http.Handler
+		headers  http.Header
+		wantCode int
+		wantLen  int
+	}{
+		{
+			name:     "stale If-Match on full-file returns 412",
+			handler:  weakHandler,
+			headers:  http.Header{"If-Match": {`"stale"`}},
+			wantCode: http.StatusPreconditionFailed,
+			wantLen:  0,
+		},
+		{
+			name:     "stale If-Match on Range returns 412 without bytes",
+			handler:  weakHandler,
+			headers:  http.Header{"If-Match": {`"stale"`}, "Range": {"bytes=0-7"}},
+			wantCode: http.StatusPreconditionFailed,
+			wantLen:  0,
+		},
+		{
+			name:     "weak If-Match matching weak ETag fails strong comparison with 412",
+			handler:  weakHandler,
+			headers:  http.Header{"If-Match": {`W/"weak-v1"`}, "Range": {"bytes=0-7"}},
+			wantCode: http.StatusPreconditionFailed,
+			wantLen:  0,
+		},
+		{
+			name:     "stale If-Match wins over matching If-None-Match with 412",
+			handler:  weakHandler,
+			headers:  http.Header{"If-Match": {`"stale"`}, "If-None-Match": {`W/"weak-v1"`}},
+			wantCode: http.StatusPreconditionFailed,
+			wantLen:  0,
+		},
+		{
+			name:     "stale If-Match wins over future If-Unmodified-Since with 412",
+			handler:  weakHandler,
+			headers:  http.Header{"If-Match": {`"stale"`}, "If-Unmodified-Since": {futureDate}},
+			wantCode: http.StatusPreconditionFailed,
+			wantLen:  0,
+		},
+		{
+			name:     "If-Match wildcard succeeds on weak ETag full-file",
+			handler:  weakHandler,
+			headers:  http.Header{"If-Match": {"*"}},
+			wantCode: http.StatusOK,
+			wantLen:  len(payload),
+		},
+		{
+			name:     "If-Match wildcard succeeds on weak ETag Range and beats stale If-Unmodified-Since",
+			handler:  weakHandler,
+			headers:  http.Header{"If-Match": {"*"}, "If-Unmodified-Since": {pastDate}, "Range": {"bytes=0-7"}},
+			wantCode: http.StatusPartialContent,
+			wantLen:  8,
+		},
+		{
+			name:     "matching strong If-Match beats stale If-Unmodified-Since",
+			handler:  strongHandler,
+			headers:  http.Header{"If-Match": {`"strong-v1"`}, "If-Unmodified-Since": {pastDate}, "Range": {"bytes=0-7"}},
+			wantCode: http.StatusPartialContent,
+			wantLen:  8,
+		},
+		{
+			name:     "multi-header If-Match matches second tag",
+			handler:  strongHandler,
+			headers:  http.Header{"If-Match": {`"stale"`, `"strong-v1"`}},
+			wantCode: http.StatusOK,
+			wantLen:  len(payload),
+		},
+		{
+			name:     "stale If-Unmodified-Since on full-file returns 412",
+			handler:  weakHandler,
+			headers:  http.Header{"If-Unmodified-Since": {pastDate}},
+			wantCode: http.StatusPreconditionFailed,
+			wantLen:  0,
+		},
+		{
+			name:     "stale If-Unmodified-Since on Range returns 412 without bytes",
+			handler:  weakHandler,
+			headers:  http.Header{"If-Unmodified-Since": {pastDate}, "Range": {"bytes=0-7"}},
+			wantCode: http.StatusPreconditionFailed,
+			wantLen:  0,
+		},
+		{
+			name:     "stale If-Unmodified-Since wins over matching If-None-Match with 412",
+			handler:  weakHandler,
+			headers:  http.Header{"If-Unmodified-Since": {pastDate}, "If-None-Match": {`W/"weak-v1"`}},
+			wantCode: http.StatusPreconditionFailed,
+			wantLen:  0,
+		},
+		{
+			name:     "future If-Unmodified-Since with matching If-None-Match returns 304",
+			handler:  weakHandler,
+			headers:  http.Header{"If-Unmodified-Since": {futureDate}, "If-None-Match": {`W/"weak-v1"`}},
+			wantCode: http.StatusNotModified,
+			wantLen:  0,
+		},
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/komga/api/v1/books/vol-1/file", nil)
+		req.Header.Set("Authorization", basicHeader())
+		for k, vv := range tc.headers {
+			for _, v := range vv {
+				req.Header.Add(k, v)
+			}
+		}
+		rec := httptest.NewRecorder()
+		tc.handler.ServeHTTP(rec, req)
+		if rec.Code != tc.wantCode || rec.Body.Len() != tc.wantLen {
+			t.Errorf("%s: got (%d, len=%d), want (%d, len=%d)", tc.name, rec.Code, rec.Body.Len(), tc.wantCode, tc.wantLen)
+		}
+	}
 }
 
 type syncLogBuf struct {

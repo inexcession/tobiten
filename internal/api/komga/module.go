@@ -823,21 +823,6 @@ func (m *Module) handleGetBookFile(w http.ResponseWriter, r *http.Request) {
 	}
 	defer func() { _ = stream.Content.Close() }()
 
-	size := stream.SizeBytes
-	if size < 0 {
-		end, seekErr := stream.Content.Seek(0, io.SeekEnd)
-		if seekErr != nil || end < 0 {
-			slog.ErrorContext(r.Context(), "file stream size lookup failed",
-				slog.String("book_id", id),
-				slog.String("asset_id", stream.AssetID),
-				slog.Any("error", seekErr),
-			)
-			writeJSON(w, r, http.StatusInternalServerError, map[string]string{"error": "internal server error"})
-			return
-		}
-		size = end
-	}
-
 	contentType := strings.TrimSpace(stream.MediaType)
 	if contentType == "" {
 		contentType = "application/octet-stream"
@@ -845,87 +830,22 @@ func (m *Module) handleGetBookFile(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Cache-Control", "private, no-cache")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Accept-Ranges", "bytes")
 	if stream.ETag != "" {
 		w.Header().Set("ETag", stream.ETag)
-	}
-	if !stream.ModTime.IsZero() {
-		w.Header().Set("Last-Modified", stream.ModTime.UTC().Format(http.TimeFormat))
 	}
 	if disp := formatContentDisposition(r.PathValue("name"), stream.FileName); disp != "" {
 		w.Header().Set("Content-Disposition", disp)
 	}
 
-	if checkFileNotModified(r, stream.ETag, stream.ModTime) {
-		w.WriteHeader(http.StatusNotModified)
-		return
-	}
-
-	start, length, status := resolveFileRange(r, stream.ETag, size)
-	if status == http.StatusRequestedRangeNotSatisfiable {
-		w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", size))
-		http.Error(w, "requested range not satisfiable", http.StatusRequestedRangeNotSatisfiable)
-		return
-	}
-
-	if r.Method != http.MethodHead {
-		if _, seekErr := stream.Content.Seek(start, io.SeekStart); seekErr != nil {
-			slog.ErrorContext(r.Context(), "file stream seek failed",
-				slog.String("book_id", id),
-				slog.String("asset_id", stream.AssetID),
-				slog.Int64("offset", start),
-				slog.Any("error", seekErr),
-			)
-			writeJSON(w, r, http.StatusInternalServerError, map[string]string{"error": "internal server error"})
-			return
-		}
-	}
-
-	if status == http.StatusPartialContent {
-		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, start+length-1, size))
-	}
-	w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
-	w.WriteHeader(status)
-	if r.Method != http.MethodHead {
-		copyFileStream(w, r, id, stream.AssetID, stream.Content, length)
-	}
+	req := prepareFileRequest(r, stream.ETag)
+	tr := &trackingReadSeeker{rs: stream.Content}
+	tw := &fileTransferWriter{ResponseWriter: w, contentLength: -1}
+	http.ServeContent(tw, req, "", stream.ModTime, tr)
+	checkFileTransferResult(r, id, stream.AssetID, tw, tr.readErr)
 }
 
 func isStrongETag(tag string) bool {
 	return len(tag) >= 2 && tag[0] == '"' && tag[len(tag)-1] == '"' && !strings.ContainsRune(tag[1:len(tag)-1], '"')
-}
-
-// etagMatchesWeak implements RFC 9110 §8.8.3.2 weak comparison for If-None-Match.
-func etagMatchesWeak(headerVal, etag string) bool {
-	target := strings.TrimPrefix(strings.TrimSpace(etag), "W/")
-	if target == "" {
-		return false
-	}
-	for part := range strings.SplitSeq(headerVal, ",") {
-		cand := strings.TrimSpace(part)
-		if cand == "*" {
-			return true
-		}
-		if strings.TrimPrefix(cand, "W/") == target {
-			return true
-		}
-	}
-	return false
-}
-
-func checkFileNotModified(r *http.Request, etag string, modTime time.Time) bool {
-	if vals := r.Header.Values("If-None-Match"); len(vals) > 0 {
-		inm := strings.TrimSpace(strings.Join(vals, ","))
-		if inm != "" {
-			return etagMatchesWeak(inm, etag)
-		}
-	}
-	if ims := strings.TrimSpace(r.Header.Get("If-Modified-Since")); ims != "" && !modTime.IsZero() {
-		if t, err := http.ParseTime(ims); err == nil && !modTime.Truncate(time.Second).After(t) {
-			return true
-		}
-	}
-	return false
 }
 
 // ifRangeHeaderAllowsRange implements RFC 9110 §13.1.5 strictly: only an exact strong ETag
@@ -946,172 +866,154 @@ func ifRangeHeaderAllowsRange(r *http.Request, etag string) bool {
 	return isStrongETag(etag) && isStrongETag(ifRange) && ifRange == etag
 }
 
-func resolveFileRange(r *http.Request, etag string, size int64) (start, length int64, status int) {
-	if r.Method != http.MethodGet {
-		return 0, size, http.StatusOK
+// prepareFileRequest normalizes repeated If-Match/If-None-Match headers for http.ServeContent
+// and drops Range/If-Range when If-Range does not strongly match the representation ETag.
+// Preconditions (If-Match, If-Unmodified-Since, If-None-Match, If-Modified-Since) remain
+// intact so http.ServeContent evaluates them in RFC 9110 §13.2.2 order.
+func prepareFileRequest(r *http.Request, etag string) *http.Request {
+	ifMatch := r.Header.Values("If-Match")
+	ifNoneMatch := r.Header.Values("If-None-Match")
+	stripRange := r.Header.Get("Range") != "" && !ifRangeHeaderAllowsRange(r, etag)
+	if len(ifMatch) <= 1 && len(ifNoneMatch) <= 1 && !stripRange {
+		return r
 	}
-	rangeHeader := strings.TrimSpace(r.Header.Get("Range"))
-	if rangeHeader == "" || !ifRangeHeaderAllowsRange(r, etag) {
-		return 0, size, http.StatusOK
+	cloned := r.Clone(r.Context())
+	if len(ifMatch) > 1 {
+		cloned.Header.Set("If-Match", strings.Join(ifMatch, ", "))
 	}
-	start, end, mode := parseSingleByteRange(rangeHeader, size)
-	switch mode {
-	case rangeModeSatisfiable:
-		return start, end - start + 1, http.StatusPartialContent
-	case rangeModeUnsatisfiable:
-		return 0, 0, http.StatusRequestedRangeNotSatisfiable
-	default:
-		return 0, size, http.StatusOK
+	if len(ifNoneMatch) > 1 {
+		cloned.Header.Set("If-None-Match", strings.Join(ifNoneMatch, ", "))
 	}
+	if stripRange {
+		cloned.Header.Del("Range")
+		cloned.Header.Del("If-Range")
+	}
+	return cloned
 }
 
-type byteRangeMode int
-
-const (
-	rangeModeIgnore byteRangeMode = iota
-	rangeModeSatisfiable
-	rangeModeUnsatisfiable
-)
-
-func parseNonNegInt64(s string) (int64, bool) {
-	if s == "" {
-		return 0, false
-	}
-	for i := range len(s) {
-		if s[i] < '0' || s[i] > '9' {
-			return 0, false
-		}
-	}
-	n, err := strconv.ParseInt(s, 10, 64)
-	if err != nil || n < 0 {
-		return 0, false
-	}
-	return n, true
+type trackingReadSeeker struct {
+	rs      io.ReadSeeker
+	readErr error
 }
 
-func parseSingleByteRange(raw string, size int64) (start, end int64, mode byteRangeMode) {
-	const prefix = "bytes="
-	if !strings.HasPrefix(raw, prefix) {
-		return 0, 0, rangeModeIgnore
+func (t *trackingReadSeeker) Read(p []byte) (int, error) {
+	n, err := t.rs.Read(p)
+	if err != nil && t.readErr == nil {
+		t.readErr = err
 	}
-	spec := strings.TrimSpace(strings.TrimPrefix(raw, prefix))
-	if spec == "" || strings.Contains(spec, ",") {
-		return 0, 0, rangeModeIgnore
-	}
-	rawStart, rawEnd, ok := strings.Cut(spec, "-")
-	if !ok {
-		return 0, 0, rangeModeIgnore
-	}
-	rawStart = strings.TrimSpace(rawStart)
-	rawEnd = strings.TrimSpace(rawEnd)
-	if rawStart == "" {
-		if rawEnd == "" {
-			return 0, 0, rangeModeIgnore
-		}
-		suffix, valid := parseNonNegInt64(rawEnd)
-		if !valid {
-			return 0, 0, rangeModeIgnore
-		}
-		if suffix == 0 || size == 0 {
-			return 0, 0, rangeModeUnsatisfiable
-		}
-		if suffix >= size {
-			return 0, size - 1, rangeModeSatisfiable
-		}
-		return size - suffix, size - 1, rangeModeSatisfiable
-	}
-	s, valid := parseNonNegInt64(rawStart)
-	if !valid {
-		return 0, 0, rangeModeIgnore
-	}
-	if rawEnd == "" {
-		if s >= size {
-			return 0, 0, rangeModeUnsatisfiable
-		}
-		return s, size - 1, rangeModeSatisfiable
-	}
-	e, valid := parseNonNegInt64(rawEnd)
-	if !valid {
-		return 0, 0, rangeModeIgnore
-	}
-	if s > e || s >= size {
-		return 0, 0, rangeModeUnsatisfiable
-	}
-	if e >= size {
-		e = size - 1
-	}
-	return s, e, rangeModeSatisfiable
+	return n, err
 }
 
-func copyFileStream(w http.ResponseWriter, r *http.Request, bookID, assetID string, src io.Reader, wantBytes int64) {
-	buf := make([]byte, 32*1024)
-	var written int64
-	remaining := wantBytes
-	for remaining > 0 {
-		chunk := buf
-		if remaining < int64(len(chunk)) {
-			chunk = buf[:remaining]
-		}
-		nr, rerr := src.Read(chunk)
-		if nr > 0 {
-			nw, werr := w.Write(chunk[:nr])
-			if nw > 0 {
-				written += int64(nw)
-				remaining -= int64(nw)
-			}
-			if werr != nil {
-				slog.DebugContext(r.Context(), "file stream write stopped",
-					slog.String("book_id", bookID),
-					slog.String("asset_id", assetID),
-					slog.Int64("bytes_written", written),
-					slog.Int64("bytes_expected", wantBytes),
-					slog.Any("error", werr),
-				)
-				return
-			}
-			if nw != nr {
-				slog.ErrorContext(r.Context(), "file stream short write",
-					slog.String("book_id", bookID),
-					slog.String("asset_id", assetID),
-					slog.Int64("bytes_written", written),
-					slog.Int64("bytes_expected", wantBytes),
-				)
-				panic(http.ErrAbortHandler)
-			}
-		}
-		if rerr != nil {
-			if r.Context().Err() != nil || errors.Is(rerr, context.Canceled) || errors.Is(rerr, context.DeadlineExceeded) {
-				slog.DebugContext(r.Context(), "file stream canceled by client",
-					slog.String("book_id", bookID),
-					slog.String("asset_id", assetID),
-					slog.Int64("bytes_written", written),
-					slog.Int64("bytes_expected", wantBytes),
-					slog.Any("error", rerr),
-				)
-				return
-			}
-			if errors.Is(rerr, io.EOF) {
-				if remaining == 0 {
-					return
-				}
-				slog.ErrorContext(r.Context(), "file stream unexpected eof",
-					slog.String("book_id", bookID),
-					slog.String("asset_id", assetID),
-					slog.Int64("bytes_written", written),
-					slog.Int64("bytes_expected", wantBytes),
-				)
-				panic(http.ErrAbortHandler)
-			}
-			slog.ErrorContext(r.Context(), "file stream read failed",
-				slog.String("book_id", bookID),
-				slog.String("asset_id", assetID),
-				slog.Int64("bytes_written", written),
-				slog.Int64("bytes_expected", wantBytes),
-				slog.Any("error", rerr),
-			)
-			panic(http.ErrAbortHandler)
+func (t *trackingReadSeeker) Seek(offset int64, whence int) (int64, error) {
+	return t.rs.Seek(offset, whence)
+}
+
+type fileTransferWriter struct {
+	http.ResponseWriter
+	statusCode    int
+	contentLength int64
+	bytesWritten  int64
+	wroteHeader   bool
+	writeErr      error
+	shortWrite    bool
+}
+
+func (tw *fileTransferWriter) WriteHeader(code int) {
+	if tw.wroteHeader {
+		return
+	}
+	if code >= 100 && code <= 199 && code != http.StatusSwitchingProtocols {
+		tw.ResponseWriter.WriteHeader(code)
+		return
+	}
+	tw.statusCode = code
+	tw.wroteHeader = true
+	if rawCL := strings.TrimSpace(tw.Header().Get("Content-Length")); rawCL != "" {
+		if cl, err := strconv.ParseInt(rawCL, 10, 64); err == nil && cl >= 0 {
+			tw.contentLength = cl
 		}
 	}
+	tw.ResponseWriter.WriteHeader(code)
+}
+
+func (tw *fileTransferWriter) Write(p []byte) (int, error) {
+	if !tw.wroteHeader {
+		tw.WriteHeader(http.StatusOK)
+	}
+	n, err := tw.ResponseWriter.Write(p)
+	if n > 0 {
+		tw.bytesWritten += int64(n)
+	}
+	if err != nil && tw.writeErr == nil {
+		tw.writeErr = err
+	}
+	if err == nil && n != len(p) {
+		tw.shortWrite = true
+	}
+	return n, err
+}
+
+func (tw *fileTransferWriter) Unwrap() http.ResponseWriter {
+	return tw.ResponseWriter
+}
+
+func checkFileTransferResult(r *http.Request, bookID, assetID string, tw *fileTransferWriter, readErr error) {
+	if r.Method == http.MethodHead {
+		return
+	}
+	if tw.statusCode != http.StatusOK && tw.statusCode != http.StatusPartialContent {
+		return
+	}
+	if tw.writeErr != nil {
+		slog.DebugContext(r.Context(), "file stream write stopped",
+			slog.String("book_id", bookID),
+			slog.String("asset_id", assetID),
+			slog.Int64("bytes_written", tw.bytesWritten),
+			slog.Int64("bytes_expected", tw.contentLength),
+			slog.Any("error", tw.writeErr),
+		)
+		return
+	}
+	if tw.shortWrite {
+		slog.ErrorContext(r.Context(), "file stream short write",
+			slog.String("book_id", bookID),
+			slog.String("asset_id", assetID),
+			slog.Int64("bytes_written", tw.bytesWritten),
+			slog.Int64("bytes_expected", tw.contentLength),
+		)
+		panic(http.ErrAbortHandler)
+	}
+	shortRead := tw.contentLength >= 0 && tw.bytesWritten < tw.contentLength
+	if readErr == nil && !shortRead {
+		return
+	}
+	if r.Context().Err() != nil || errors.Is(readErr, context.Canceled) || errors.Is(readErr, context.DeadlineExceeded) {
+		slog.DebugContext(r.Context(), "file stream canceled by client",
+			slog.String("book_id", bookID),
+			slog.String("asset_id", assetID),
+			slog.Int64("bytes_written", tw.bytesWritten),
+			slog.Int64("bytes_expected", tw.contentLength),
+			slog.Any("error", readErr),
+		)
+		return
+	}
+	if readErr == nil || errors.Is(readErr, io.EOF) {
+		slog.ErrorContext(r.Context(), "file stream unexpected eof",
+			slog.String("book_id", bookID),
+			slog.String("asset_id", assetID),
+			slog.Int64("bytes_written", tw.bytesWritten),
+			slog.Int64("bytes_expected", tw.contentLength),
+		)
+		panic(http.ErrAbortHandler)
+	}
+	slog.ErrorContext(r.Context(), "file stream read failed",
+		slog.String("book_id", bookID),
+		slog.String("asset_id", assetID),
+		slog.Int64("bytes_written", tw.bytesWritten),
+		slog.Int64("bytes_expected", tw.contentLength),
+		slog.Any("error", readErr),
+	)
+	panic(http.ErrAbortHandler)
 }
 
 func sanitizePresentationFileName(raw string) string {
