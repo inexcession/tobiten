@@ -808,13 +808,33 @@ func TestReadingService_PerBookLifecyclePreferenceRollbackAndOverlap(t *testing.
 			t.Fatalf("concurrent overlap failed: %v", e)
 		}
 	}
+	var finalPage int
 	var finalDone bool
-	if err := db.QueryRow(ctx, `SELECT completed FROM reading_progress WHERE user_id = $1 AND volume_id = 'vol-pb-2'`, u1.ID).Scan(&finalDone); err != nil {
+	var finalProg float64
+	if err := db.QueryRow(ctx, `SELECT (locator->>'page')::int, completed, total_progression FROM reading_progress WHERE user_id = $1 AND volume_id = 'vol-pb-2'`, u1.ID).Scan(&finalPage, &finalDone, &finalProg); err != nil {
 		t.Fatalf("query final vol-pb-2: %v", err)
 	}
-	if !finalDone {
-		t.Fatalf("expected vol-pb-2 completed after overlapping watermark + page update")
+	// Under Komga page-only completion rules, any serial order of page=4 (completed=nil -> false)
+	// and watermark=2 (completed=true) ends at (4, false), (4, true), or (19, true).
+	validFinal := (finalPage == 4 && !finalDone) || (finalPage == 4 && finalDone) || (finalPage == 19 && finalDone)
+	if !validFinal {
+		t.Fatalf("invalid final vol-pb-2 state after overlapping watermark + page update: page=%d completed=%v prog=%f", finalPage, finalDone, finalProg)
 	}
+	var lastEvPage int
+	var lastEvDone bool
+	var lastEvProg float64
+	if err := db.QueryRow(ctx, `
+		SELECT (payload->'locator'->>'page')::int, (payload->>'completed')::bool, (payload->>'total_progression')::float8
+		FROM domain_events
+		WHERE kind = 'progress.updated' AND aggregate_id = 'vol-pb-2' AND payload->>'user_id' = $1
+		ORDER BY id DESC LIMIT 1`, u1.ID,
+	).Scan(&lastEvPage, &lastEvDone, &lastEvProg); err != nil {
+		t.Fatalf("query last event vol-pb-2: %v", err)
+	}
+	if lastEvPage != finalPage || lastEvDone != finalDone {
+		t.Fatalf("last event (%d, %v) disagrees with final row (%d, %v)", lastEvPage, lastEvDone, finalPage, finalDone)
+	}
+	assertApproxFloat(t, "last event total_progression", lastEvProg, finalProg)
 }
 
 type hookTransactor struct {
