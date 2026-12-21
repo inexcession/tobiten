@@ -30,18 +30,22 @@ import (
 )
 
 type fakeLibraryService struct {
-	libraries         []app.Library
-	series            []app.Series
-	volumes           []app.Volume
-	counts            map[string]app.SeriesBookCounts
-	lastSeriesFilter  app.SeriesFilter
-	lastVolumeFilter  app.VolumeFilter
-	lastSeriesIDsCall []string
-	listSeriesCalls   int
-	listVolumesCalls  int
+	libraries          []app.Library
+	series             []app.Series
+	volumes            []app.Volume
+	counts             map[string]app.SeriesBookCounts
+	lastLibraryFilter  app.LibraryFilter
+	lastSeriesFilter   app.SeriesFilter
+	lastVolumeFilter   app.VolumeFilter
+	lastSeriesIDsCall  []string
+	listLibrariesCalls int
+	listSeriesCalls    int
+	listVolumesCalls   int
 }
 
 func (f *fakeLibraryService) ListLibraries(_ context.Context, _ *domain.Principal, filter app.LibraryFilter) (*app.LibraryPage, error) {
+	f.listLibrariesCalls++
+	f.lastLibraryFilter = filter
 	total := int64(len(f.libraries))
 	limit := filter.Limit
 	if limit <= 0 {
@@ -3057,5 +3061,275 @@ func TestKomgaPaginationBoundsOverflowAndStreaming(t *testing.T) {
 	headRec := doReq(http.MethodHead, "/comics/komga/api/v1/series/ser-1/books?unpaged=true&media_status=READY&deleted=false", "")
 	if headRec.Code != http.StatusOK || headRec.Body.Len() != 0 {
 		t.Fatalf("HEAD unpaged = (%d, len=%d), want (200, 0)", headRec.Code, headRec.Body.Len())
+	}
+}
+
+type failingFlushWriter struct {
+	header            http.Header
+	buf               bytes.Buffer
+	statusCode        int
+	wroteHeader       bool
+	writeCount        int
+	flushCount        int
+	writesAfterFlush  int
+	flushesAfterFlush int
+	flushTriggered    bool
+	flushErr          error
+	onFlush           func()
+}
+
+func newFailingFlushWriter(flushErr error, onFlush func()) *failingFlushWriter {
+	return &failingFlushWriter{
+		header:   make(http.Header),
+		flushErr: flushErr,
+		onFlush:  onFlush,
+	}
+}
+
+func (w *failingFlushWriter) Header() http.Header { return w.header }
+
+func (w *failingFlushWriter) WriteHeader(code int) {
+	if w.wroteHeader {
+		return
+	}
+	w.wroteHeader = true
+	w.statusCode = code
+}
+
+func (w *failingFlushWriter) Write(p []byte) (int, error) {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
+	w.writeCount++
+	if w.flushTriggered {
+		w.writesAfterFlush++
+	}
+	return w.buf.Write(p)
+}
+
+func (w *failingFlushWriter) FlushError() error {
+	w.flushCount++
+	if !w.flushTriggered {
+		w.flushTriggered = true
+		if w.onFlush != nil {
+			w.onFlush()
+		}
+		return w.flushErr
+	}
+	w.flushesAfterFlush++
+	return w.flushErr
+}
+
+type nonFlushingWriter struct {
+	header      http.Header
+	buf         bytes.Buffer
+	statusCode  int
+	wroteHeader bool
+}
+
+func (w *nonFlushingWriter) Header() http.Header { return w.header }
+
+func (w *nonFlushingWriter) WriteHeader(code int) {
+	if w.wroteHeader {
+		return
+	}
+	w.wroteHeader = true
+	w.statusCode = code
+}
+
+func (w *nonFlushingWriter) Write(p []byte) (int, error) {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
+	return w.buf.Write(p)
+}
+
+func TestKomgaLibrariesContinuationAndBounds(t *testing.T) {
+	now := time.Date(2026, 12, 22, 0, 0, 0, 0, time.UTC)
+	const totalLibs = app.MaxLibraryPageLimit + 1 // 201
+	libs := make([]app.Library, totalLibs)
+	for i := range totalLibs {
+		libs[i] = app.Library{
+			ID:        fmt.Sprintf("lib-%03d", i+1),
+			Name:      fmt.Sprintf("Library %03d", i+1),
+			State:     "ONLINE",
+			CreatedAt: now,
+		}
+	}
+	libSvc := &fakeLibraryService{libraries: libs}
+	srv := newTestServer(t, "http://localhost:8080/comics", libSvc, &fakeCurationService{}, &fakeKomgaSessionSvc{token: "tok"})
+	h := srv.Handler()
+
+	getLibs := func(target string) (*httptest.ResponseRecorder, []komga.LibraryDto) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, target, nil)
+		req.Header.Set("Authorization", basicHeader())
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		var out []komga.LibraryDto
+		if rec.Code == http.StatusOK {
+			if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+				t.Fatalf("unmarshal %s: %v (body=%s)", target, err, rec.Body.String())
+			}
+		}
+		return rec, out
+	}
+
+	// Default no-argument request preserves existing plain array shape and returns lib-001..lib-200.
+	rec0, page0 := getLibs("/comics/komga/api/v1/libraries")
+	if rec0.Code != http.StatusOK || len(page0) != app.MaxLibraryPageLimit ||
+		page0[0].ID != "lib-001" || page0[len(page0)-1].ID != "lib-200" ||
+		libSvc.lastLibraryFilter.Limit != app.MaxLibraryPageLimit || libSvc.lastLibraryFilter.Offset != 0 {
+		t.Fatalf("default libraries = (code=%d len=%d filter=%+v)", rec0.Code, len(page0), libSvc.lastLibraryFilter)
+	}
+
+	// Later page reaches the 201st library with both explicit size=200 and omitted size.
+	for _, target := range []string{
+		"/comics/komga/api/v1/libraries?page=1&size=200",
+		"/comics/komga/api/v1/libraries?page=1",
+	} {
+		rec1, page1 := getLibs(target)
+		if rec1.Code != http.StatusOK || len(page1) != 1 || page1[0].ID != "lib-201" ||
+			libSvc.lastLibraryFilter.Limit != app.MaxLibraryPageLimit || libSvc.lastLibraryFilter.Offset != app.MaxLibraryPageLimit {
+			t.Fatalf("%s = (code=%d items=%+v filter=%+v)", target, rec1.Code, page1, libSvc.lastLibraryFilter)
+		}
+	}
+
+	// First empty page past the end returns an empty JSON array.
+	rec2, page2 := getLibs("/comics/komga/api/v1/libraries?page=2&size=200")
+	if rec2.Code != http.StatusOK || page2 == nil || len(page2) != 0 ||
+		libSvc.lastLibraryFilter.Limit != app.MaxLibraryPageLimit || libSvc.lastLibraryFilter.Offset != 2*app.MaxLibraryPageLimit {
+		t.Fatalf("empty libraries page = (code=%d items=%+v filter=%+v)", rec2.Code, page2, libSvc.lastLibraryFilter)
+	}
+
+	// size=0, oversized, and overflowing size preserve the 200 cap on /libraries.
+	for _, sizeVal := range []string{"0", "999", "999999999999999999999999"} {
+		rec, page := getLibs("/comics/komga/api/v1/libraries?size=" + sizeVal)
+		if rec.Code != http.StatusOK || len(page) != app.MaxLibraryPageLimit || libSvc.lastLibraryFilter.Limit != app.MaxLibraryPageLimit {
+			t.Fatalf("size=%s libraries = (code=%d len=%d limit=%d)", sizeVal, rec.Code, len(page), libSvc.lastLibraryFilter.Limit)
+		}
+	}
+
+	// Last valid page passes exact offset; overflowing/wraparound pages return 400 without querying storage.
+	const testSize = 4
+	lastValidPage := math.MaxInt32 / testSize
+	libSvc.listLibrariesCalls = 0
+	recValid, _ := getLibs(fmt.Sprintf("/comics/komga/api/v1/libraries?page=%d&size=%d", lastValidPage, testSize))
+	if recValid.Code != http.StatusOK || libSvc.listLibrariesCalls != 1 || libSvc.lastLibraryFilter.Offset != lastValidPage*testSize {
+		t.Fatalf("last valid libraries page = (code=%d calls=%d offset=%d)", recValid.Code, libSvc.listLibrariesCalls, libSvc.lastLibraryFilter.Offset)
+	}
+	libSvc.listLibrariesCalls = 0
+	for _, query := range []string{
+		fmt.Sprintf("?page=%d&size=%d", lastValidPage+1, testSize),
+		"?page=4611686018427387904&size=4",
+		"?page=999999999999999999999999&size=20",
+	} {
+		rec, _ := getLibs("/comics/komga/api/v1/libraries" + query)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("GET /libraries%s = %d, want 400", query, rec.Code)
+		}
+	}
+	if libSvc.listLibrariesCalls != 0 {
+		t.Fatalf("overflowing /libraries request queried storage %d times", libSvc.listLibrariesCalls)
+	}
+}
+
+func TestKomgaUnpagedStreamFlushErrorCancellationAndNoFlusher(t *testing.T) {
+	now := time.Date(2026, 12, 22, 0, 0, 0, 0, time.UTC)
+	ser1 := "ser-1"
+	const itemCount = 35 // triggers flush at item 16, item 32, and trailer
+	lib := &fakeLibraryService{
+		series:  make([]app.Series, itemCount),
+		volumes: make([]app.Volume, itemCount),
+	}
+	for i := range itemCount {
+		pos := float64(i + 1)
+		lib.series[i] = app.Series{
+			ID:        fmt.Sprintf("ser-%d", i+1),
+			LibraryID: "lib-1",
+			Title:     fmt.Sprintf("Series %d", i+1),
+			TitleSort: fmt.Sprintf("Series %02d", i+1),
+			Status:    "ONGOING",
+			CreatedAt: now,
+			UpdatedAt: now,
+		}
+		lib.volumes[i] = app.Volume{
+			ID:                fmt.Sprintf("vol-%02d", i+1),
+			LibraryID:         "lib-1",
+			SeriesID:          &ser1,
+			SeriesMemberships: []app.SeriesMembership{{SeriesID: ser1, IsPrimary: true, Kind: "SERIES", Position: &pos}},
+			Number:            &pos,
+			NumberSort:        pos,
+			PageCount:         10,
+			AssetCount:        1,
+			CreatedAt:         now,
+			UpdatedAt:         now,
+		}
+	}
+
+	srv := newTestServer(t, "http://localhost:8080/comics", lib, &fakeCurationService{}, &fakeKomgaSessionSvc{token: "tok"})
+	h := srv.Handler()
+
+	routes := []struct {
+		name   string
+		method string
+		path   string
+		body   string
+	}{
+		{name: "series_books", method: http.MethodGet, path: "/comics/komga/api/v1/series/ser-1/books?unpaged=true&media_status=READY&deleted=false"},
+		{name: "series_list", method: http.MethodPost, path: "/comics/komga/api/v1/series/list?unpaged=true", body: `{}`},
+	}
+
+	for _, route := range routes {
+		for _, tc := range []struct {
+			name     string
+			flushErr error
+			cancel   bool
+		}{
+			{name: "flush_err_and_cancel", flushErr: io.ErrClosedPipe, cancel: true},
+			{name: "flush_err_only", flushErr: io.ErrClosedPipe, cancel: false},
+			{name: "cancel_only_at_flush", flushErr: nil, cancel: true},
+		} {
+			t.Run(route.name+"/"+tc.name, func(t *testing.T) {
+				reqCtx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				var rdr io.Reader
+				if route.body != "" {
+					rdr = strings.NewReader(route.body)
+				}
+				req := httptest.NewRequest(route.method, route.path, rdr).WithContext(reqCtx)
+				req.Header.Set("Authorization", basicHeader())
+				fw := newFailingFlushWriter(tc.flushErr, func() {
+					if tc.cancel {
+						cancel()
+					}
+				})
+				h.ServeHTTP(fw, req)
+				if fw.flushCount != 1 || fw.writesAfterFlush != 0 || fw.flushesAfterFlush != 0 {
+					t.Fatalf("stream continued after %s: flushCount=%d writesAfterFlush=%d flushesAfterFlush=%d",
+						tc.name, fw.flushCount, fw.writesAfterFlush, fw.flushesAfterFlush)
+				}
+				if strings.Contains(fw.buf.String(), `"totalElements"`) {
+					t.Fatalf("interrupted stream wrote trailer unexpectedly: %s", fw.buf.String())
+				}
+			})
+		}
+	}
+
+	// Optional flush support (http.ErrNotSupported) still emits the full valid SpringPage envelope.
+	nf := &nonFlushingWriter{header: make(http.Header)}
+	req := httptest.NewRequest(http.MethodGet, "/comics/komga/api/v1/series/ser-1/books?unpaged=true&media_status=READY&deleted=false", nil)
+	req.Header.Set("Authorization", basicHeader())
+	h.ServeHTTP(nf, req)
+	if nf.statusCode != http.StatusOK {
+		t.Fatalf("non-flushing writer status = %d, want 200", nf.statusCode)
+	}
+	var pg komga.SpringPage[komga.BookDto]
+	if err := json.Unmarshal(nf.buf.Bytes(), &pg); err != nil {
+		t.Fatalf("decode non-flushing response: %v", err)
+	}
+	if len(pg.Content) != itemCount || pg.TotalElements != itemCount || !pg.Last || !pg.Pageable.Unpaged {
+		t.Fatalf("non-flushing response mismatch: len=%d total=%d last=%v unpaged=%v",
+			len(pg.Content), pg.TotalElements, pg.Last, pg.Pageable.Unpaged)
 	}
 }

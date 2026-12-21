@@ -138,7 +138,7 @@ func parseOPDSPaging(vals url.Values) (opdsPaging, error) {
 	if err != nil {
 		return opdsPaging{}, err
 	}
-	size, explicitSize, _ := parseSizeParam(vals, false)
+	size, explicitSize, _ := parseSizeParam(vals, defaultKomgaPageSize, false)
 	offset, err := computePageOffset(page, size)
 	if err != nil {
 		return opdsPaging{}, err

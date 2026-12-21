@@ -217,17 +217,17 @@ func parsePageParam(vals url.Values) (int, error) {
 	return n, nil
 }
 
-func parseSizeParam(vals url.Values, allowZero bool) (size int, explicit, zero bool) {
+func parseSizeParam(vals url.Values, defaultSize int, allowZero bool) (size int, explicit, zero bool) {
 	raw := strings.TrimSpace(vals.Get("size"))
 	if raw == "" {
-		return defaultKomgaPageSize, false, false
+		return defaultSize, false, false
 	}
 	n, err := strconv.Atoi(raw)
 	if err != nil {
 		if errors.Is(err, strconv.ErrRange) && !strings.HasPrefix(raw, "-") {
 			return app.MaxLibraryPageLimit, true, false
 		}
-		return defaultKomgaPageSize, false, false
+		return defaultSize, false, false
 	}
 	if n == 0 && allowZero {
 		return 0, true, true
@@ -235,7 +235,7 @@ func parseSizeParam(vals url.Values, allowZero bool) (size int, explicit, zero b
 	if n > 0 {
 		return min(n, app.MaxLibraryPageLimit), true, false
 	}
-	return defaultKomgaPageSize, false, false
+	return defaultSize, false, false
 }
 
 func computePageOffset(page, size int) (int, error) {
@@ -243,6 +243,26 @@ func computePageOffset(page, size int) (int, error) {
 		return 0, fmt.Errorf("%w: page offset out of range", app.ErrInvalidInput)
 	}
 	return page * size, nil
+}
+
+// parseKomgaLibrariesPaging parses optional page/size query parameters for
+// GET /komga/api/v1/libraries while defaulting omitted size to MaxLibraryPageLimit
+// so no-argument callers preserve existing array behavior and later pages remain reachable.
+func parseKomgaLibrariesPaging(vals url.Values) (komgaPaging, error) {
+	page, err := parsePageParam(vals)
+	if err != nil {
+		return komgaPaging{}, err
+	}
+	size, _, _ := parseSizeParam(vals, app.MaxLibraryPageLimit, false)
+	offset, err := computePageOffset(page, size)
+	if err != nil {
+		return komgaPaging{}, err
+	}
+	return komgaPaging{
+		page:   page,
+		size:   size,
+		offset: offset,
+	}, nil
 }
 
 func parseKomgaPaging(vals url.Values) (komgaPaging, error) {
@@ -258,7 +278,7 @@ func parseKomgaPaging(vals url.Values) (komgaPaging, error) {
 	if err != nil {
 		return komgaPaging{}, err
 	}
-	size, _, zero := parseSizeParam(vals, true)
+	size, _, zero := parseSizeParam(vals, defaultKomgaPageSize, true)
 	if zero {
 		return komgaPaging{
 			page:   0,

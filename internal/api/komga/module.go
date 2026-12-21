@@ -227,9 +227,14 @@ func (m *Module) handleListLibraries(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	pg, err := parseKomgaLibrariesPaging(parseRawQuery(r))
+	if err != nil {
+		middleware.WriteAppError(w, r, err)
+		return
+	}
 	page, err := svc.ListLibraries(r.Context(), p, app.LibraryFilter{
-		Limit:  app.MaxLibraryPageLimit,
-		Offset: 0,
+		Limit:  pg.size,
+		Offset: pg.offset,
 	})
 	if err != nil {
 		middleware.WriteAppError(w, r, err)
@@ -1386,8 +1391,59 @@ func decodeRequiredJSONBody(w http.ResponseWriter, r *http.Request, dst any) err
 
 const springPageStreamFlushInterval = 16
 
+type springPageStreamWriter struct {
+	w  http.ResponseWriter
+	r  *http.Request
+	rc *http.ResponseController
+}
+
+func (s *springPageStreamWriter) checkCanceled() bool {
+	if err := s.r.Context().Err(); err != nil {
+		slog.DebugContext(s.r.Context(), "komga page stream canceled by client",
+			slog.String("path", s.r.URL.Path),
+			slog.Any("error", err),
+		)
+		return true
+	}
+	return false
+}
+
+func (s *springPageStreamWriter) writeChunk(b []byte) bool {
+	if s.checkCanceled() {
+		return false
+	}
+	n, err := s.w.Write(b)
+	if err != nil {
+		slog.DebugContext(s.r.Context(), "komga page stream write stopped",
+			slog.String("path", s.r.URL.Path),
+			slog.Any("error", err),
+		)
+		return false
+	}
+	if n != len(b) {
+		slog.ErrorContext(s.r.Context(), "komga page stream short write",
+			slog.String("path", s.r.URL.Path),
+		)
+		panic(http.ErrAbortHandler)
+	}
+	return true
+}
+
+func (s *springPageStreamWriter) flushChunk() bool {
+	if err := s.rc.Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		slog.DebugContext(s.r.Context(), "komga page stream flush stopped",
+			slog.String("path", s.r.URL.Path),
+			slog.Any("error", err),
+		)
+		return false
+	}
+	return !s.checkCanceled()
+}
+
 // streamSpringPage writes a Spring Page JSON envelope incrementally without buffering a
 // full slice of mapped DTOs in memory (ADR-0020 §7, KOMGA-ADAPTER §3).
+// It stops immediately on request cancellation, write errors, or flush errors other than
+// http.ErrNotSupported.
 func streamSpringPage[In any, Out any](
 	w http.ResponseWriter,
 	r *http.Request,
@@ -1397,34 +1453,20 @@ func streamSpringPage[In any, Out any](
 	sorted bool,
 	mapItem func(In) Out,
 ) {
+	sw := &springPageStreamWriter{w: w, r: r, rc: http.NewResponseController(w)}
+	if sw.checkCanceled() {
+		return
+	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	if r.Method == http.MethodHead {
 		return
 	}
-	rc := http.NewResponseController(w)
-	writeChunk := func(b []byte) bool {
-		n, err := w.Write(b)
-		if err != nil {
-			slog.DebugContext(r.Context(), "komga page stream write stopped",
-				slog.String("path", r.URL.Path),
-				slog.Any("error", err),
-			)
-			return false
-		}
-		if n != len(b) {
-			slog.ErrorContext(r.Context(), "komga page stream short write",
-				slog.String("path", r.URL.Path),
-			)
-			panic(http.ErrAbortHandler)
-		}
-		return true
-	}
-	if !writeChunk([]byte(`{"content":[`)) {
+	if !sw.writeChunk([]byte(`{"content":[`)) {
 		return
 	}
 	for i, item := range items {
-		if i > 0 && !writeChunk([]byte{','}) {
+		if sw.checkCanceled() || (i > 0 && !sw.writeChunk([]byte{','})) {
 			return
 		}
 		encoded, err := json.Marshal(mapItem(item))
@@ -1435,12 +1477,15 @@ func streamSpringPage[In any, Out any](
 			)
 			panic(http.ErrAbortHandler)
 		}
-		if !writeChunk(encoded) {
+		if !sw.writeChunk(encoded) {
 			return
 		}
-		if (i+1)%springPageStreamFlushInterval == 0 {
-			_ = rc.Flush()
+		if (i+1)%springPageStreamFlushInterval == 0 && !sw.flushChunk() {
+			return
 		}
+	}
+	if sw.checkCanceled() {
+		return
 	}
 	meta := newSpringPageMeta(len(items), totalElements, pg.page, pg.size, pg.unpaged, sorted)
 	trailer, err := json.Marshal(meta)
@@ -1451,10 +1496,10 @@ func streamSpringPage[In any, Out any](
 		)
 		panic(http.ErrAbortHandler)
 	}
-	if !writeChunk([]byte("],")) || !writeChunk(trailer[1:]) || !writeChunk([]byte{'\n'}) {
+	if !sw.writeChunk([]byte("],")) || !sw.writeChunk(trailer[1:]) || !sw.writeChunk([]byte{'\n'}) {
 		return
 	}
-	_ = rc.Flush()
+	_ = sw.flushChunk()
 }
 
 func writeJSON(w http.ResponseWriter, r *http.Request, status int, v any) {

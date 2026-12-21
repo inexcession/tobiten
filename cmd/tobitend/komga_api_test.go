@@ -3916,6 +3916,7 @@ func TestDaemonKomgaPaginationBoundariesAndAuth(t *testing.T) {
 	mustExec(`INSERT INTO user_label_policies (user_id, label_id, effect) VALUES ($1, 'lbl-pg-nsfw', 'RESTRICT')`, user.ID)
 
 	mustExec(`INSERT INTO libraries (id, name, mode, resolver_chain, metadata_precedence, default_cover_policy, created_at) VALUES ('lib-pg', 'PG Lib', 'VIRTUAL', ARRAY['metadata','folder','filename'], 'EMBEDDED_OVER_ONLINE', 'FIRST', $1)`, now)
+	mustExec(`INSERT INTO libraries (id, name, mode, resolver_chain, metadata_precedence, default_cover_policy, created_at) VALUES ('lib-pg-2', 'PG Lib 2', 'VIRTUAL', ARRAY['metadata','folder','filename'], 'EMBEDDED_OVER_ONLINE', 'FIRST', $1)`, now.Add(time.Minute))
 	mustExec(`INSERT INTO library_roots (id, library_id, path_bytes, path_display, path_match, state) VALUES ('root-pg', 'lib-pg', convert_to('/tmp/pg-lib', 'UTF8'), '/tmp/pg-lib', '/tmp/pg-lib', 'ONLINE')`)
 
 	// 5 visible series + 1 restricted series hidden from pgreader.
@@ -4036,8 +4037,36 @@ func TestDaemonKomgaPaginationBoundariesAndAuth(t *testing.T) {
 		t.Fatalf("series books IDs = %v, want %v", seenBooks, wantBooks)
 	}
 
-	// Overflowing page returns 400 on Komga REST and OPDS, and overflowing size clamps cleanly.
+	// Komga libraries endpoint preserves array shape while supporting bounded continuation.
+	for _, tc := range []struct {
+		target  string
+		wantIDs []string
+	}{
+		{target: "/comics/komga/api/v1/libraries", wantIDs: []string{"lib-pg", "lib-pg-2"}},
+		{target: "/comics/komga/api/v1/libraries?page=0&size=1", wantIDs: []string{"lib-pg"}},
+		{target: "/comics/komga/api/v1/libraries?page=1&size=1", wantIDs: []string{"lib-pg-2"}},
+		{target: "/comics/komga/api/v1/libraries?page=2&size=1", wantIDs: []string{}},
+	} {
+		resp, raw := doReq(http.MethodGet, tc.target, "")
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s = %d (%s)", tc.target, resp.StatusCode, raw)
+		}
+		var got []komga.LibraryDto
+		if err := json.Unmarshal(raw, &got); err != nil {
+			t.Fatalf("unmarshal %s: %v", tc.target, err)
+		}
+		gotIDs := make([]string, len(got))
+		for i, l := range got {
+			gotIDs[i] = l.ID
+		}
+		if !slices.Equal(gotIDs, tc.wantIDs) {
+			t.Fatalf("GET %s IDs = %v, want %v", tc.target, gotIDs, tc.wantIDs)
+		}
+	}
+
+	// Overflowing page returns 400 on Komga REST (including /libraries) and OPDS.
 	for _, target := range []string{
+		"/comics/komga/api/v1/libraries?page=4611686018427387904&size=4",
 		"/comics/komga/api/v1/series?page=4611686018427387904&size=4",
 		"/comics/komga/api/v1/series/ser-pg-1/books?page=200000000&size=20",
 		"/comics/komga/opds/v1.2/series?page=4611686018427387904&size=4",
