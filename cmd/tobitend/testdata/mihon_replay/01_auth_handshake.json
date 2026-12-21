@@ -1,0 +1,65 @@
+{
+  "description": "Basic auth challenge (401 on stale cookie) -> KOMGA-SESSION issuance (200) -> cookie reuse (normalized from Mihon capture)",
+  "exchanges": [
+    {
+      "name": "libraries_stale_cookie_challenge",
+      "method": "GET",
+      "request_uri": "/komga/api/v1/libraries",
+      "auth": "stale_cookie",
+      "headers": {
+        "Cache-Control": "max-age=600",
+        "User-Agent": "TachiyomiKomga/0.21.3"
+      },
+      "expect_status": 401,
+      "expect_www_authenticate_prefix": "Basic",
+      "expect_content_type": "application/json",
+      "expect_body_keys": ["error"]
+    },
+    {
+      "name": "libraries_basic_login_issues_session",
+      "method": "GET",
+      "request_uri": "/komga/api/v1/libraries",
+      "auth": "basic_and_stale_cookie",
+      "headers": {
+        "Cache-Control": "max-age=600",
+        "User-Agent": "TachiyomiKomga/0.21.3"
+      },
+      "expect_status": 200,
+      "expect_cache_control": "no-store",
+      "expect_sets_komga_session": true,
+      "expect_sets_x_auth_token": true,
+      "expect_content_type": "application/json"
+    },
+    {
+      "name": "series_list_stale_cookie_challenge",
+      "method": "POST",
+      "request_uri": "/komga/api/v1/series/list?page=0&sort=metadata.titleSort%2Casc",
+      "auth": "stale_cookie",
+      "headers": {
+        "Content-Type": "application/json; charset=utf-8",
+        "User-Agent": "TachiyomiKomga/0.21.3"
+      },
+      "req_body": "{\"condition\":{\"allOf\":[{\"deleted\":{\"operator\":\"isFalse\"}}]}}",
+      "expect_status": 401,
+      "expect_www_authenticate_prefix": "Basic",
+      "expect_content_type": "application/json",
+      "expect_body_keys": ["error"]
+    },
+    {
+      "name": "series_list_basic_login_issues_session",
+      "method": "POST",
+      "request_uri": "/komga/api/v1/series/list?page=0&sort=metadata.titleSort%2Casc",
+      "auth": "basic_and_stale_cookie",
+      "headers": {
+        "Content-Type": "application/json; charset=utf-8",
+        "User-Agent": "TachiyomiKomga/0.21.3"
+      },
+      "req_body": "{\"condition\":{\"allOf\":[{\"deleted\":{\"operator\":\"isFalse\"}}]}}",
+      "expect_status": 200,
+      "expect_cache_control": "no-store",
+      "expect_sets_komga_session": true,
+      "expect_sets_x_auth_token": true,
+      "expect_content_type": "application/json"
+    }
+  ]
+}

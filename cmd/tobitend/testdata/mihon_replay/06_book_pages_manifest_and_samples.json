@@ -1,0 +1,60 @@
+{
+  "description": "Book page manifest and 1-based first/last page delivery metadata (synthetic CBZ, no image bytes or progress writes)",
+  "captured_manifest_count": 191,
+  "manifest_exchange": {
+    "method": "GET",
+    "request_uri": "/komga/api/v1/books/{gap_book_1_id}/pages",
+    "auth": "cookie",
+    "headers": {
+      "User-Agent": "TachiyomiKomga/0.21.3"
+    },
+    "expect_status": 200,
+    "expect_content_type": "application/json",
+    "expect_first_media_type": "image/jpeg",
+    "expect_last_media_type": "image/png"
+  },
+  "manifest_reject_image_accept": {
+    "method": "GET",
+    "request_uri": "/komga/api/v1/books/{gap_book_1_id}/pages",
+    "auth": "cookie",
+    "headers": {
+      "Accept": "image/*",
+      "User-Agent": "TachiyomiKomga/0.21.3"
+    },
+    "expect_status": 406,
+    "expect_content_type": "application/json"
+  },
+  "sample_pages": [
+    {
+      "position": "first",
+      "page_number": 1,
+      "method": "GET",
+      "request_uri": "/komga/api/v1/books/{gap_book_1_id}/pages/1",
+      "auth": "cookie",
+      "headers": {
+        "Accept": "image/*,*/*;q=0.8",
+        "User-Agent": "TachiyomiKomga/0.21.3"
+      },
+      "expect_status": 200,
+      "expect_content_type": "image/jpeg",
+      "expect_cache_control": "private, no-cache",
+      "expect_has_etag": true,
+      "expect_has_dimension_headers": true
+    },
+    {
+      "position": "last",
+      "method": "GET",
+      "request_uri_template": "/komga/api/v1/books/{gap_book_1_id}/pages/%d",
+      "auth": "cookie",
+      "headers": {
+        "Accept": "image/*,*/*;q=0.8",
+        "User-Agent": "TachiyomiKomga/0.21.3"
+      },
+      "expect_status": 200,
+      "expect_content_type": "image/png",
+      "expect_cache_control": "private, no-cache",
+      "expect_has_etag": true,
+      "expect_has_dimension_headers": true
+    }
+  ]
+}

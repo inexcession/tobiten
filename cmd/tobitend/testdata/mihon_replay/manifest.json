@@ -1,0 +1,39 @@
+{
+  "source_commit": "33490792098b9780c7c654ac81abe38ba42c493f",
+  "device": "Lenovo TB322FC",
+  "android_release": "16",
+  "android_sdk": 36,
+  "mihon_version": "0.21.3",
+  "mihon_version_code": 39,
+  "keiyoushi_komga_version": "1.6.77",
+  "keiyoushi_komga_version_code": 106077,
+  "sanitized": true,
+  "synthetic_fixtures": true,
+  "redacted_headers": [
+    "Authorization",
+    "Cookie",
+    "Set-Cookie",
+    "X-Auth-Token",
+    "X-API-Key",
+    "X-CSRF-Token"
+  ],
+  "id_map": {
+    "primary_lib_id": "lib-replay-primary",
+    "catalog_lib_id": "lib-replay-catalog",
+    "gap_series_id": "ser-replay-gap",
+    "gap_book_1_id": "book-replay-gap-v01",
+    "gap_book_2_id": "book-replay-gap-v02",
+    "gap_book_4_id": "book-replay-gap-v04",
+    "long_series_id": "ser-replay-long"
+  },
+  "fixtures": [
+    "01_auth_handshake.json",
+    "02_libraries.json",
+    "03_series_list_paging.json",
+    "04_series_detail_and_books_gap.json",
+    "05_series_books_long_51.json",
+    "06_book_pages_manifest_and_samples.json",
+    "07_tracker_roundtrip.json",
+    "08_companion_filters.json"
+  ]
+}

@@ -1,0 +1,55 @@
+{
+  "description": "Gap-series detail and unpaged READY chapter list (volumes 1, 2, 4 preserving gap at 3)",
+  "books_exchange": {
+    "method": "GET",
+    "request_uri": "/komga/api/v1/series/{gap_series_id}/books?unpaged=true&media_status=READY&deleted=false",
+    "auth": "cookie",
+    "headers": {
+      "Cache-Control": "max-age=600",
+      "User-Agent": "TachiyomiKomga/0.21.3"
+    },
+    "expect_status": 200,
+    "expect_cache_control": "no-store",
+    "expect_page": {
+      "number": 0,
+      "size": 3,
+      "offset": 0,
+      "numberOfElements": 3,
+      "totalElements": 3,
+      "totalPages": 1,
+      "first": true,
+      "last": true,
+      "empty": false,
+      "paged": false,
+      "unpaged": true,
+      "sorted": false
+    },
+    "expect_book_ids": [
+      "{gap_book_1_id}",
+      "{gap_book_2_id}",
+      "{gap_book_4_id}"
+    ],
+    "expect_number_sorts": [1, 2, 4],
+    "expect_media_status": "READY",
+    "expect_media_profile": "DIVINA",
+    "expect_epub_divina_compatible": false,
+    "expect_read_progress_null": true
+  },
+  "detail_exchange": {
+    "method": "GET",
+    "request_uri": "/komga/api/v1/series/{gap_series_id}",
+    "auth": "cookie",
+    "headers": {
+      "Cache-Control": "max-age=600",
+      "User-Agent": "TachiyomiKomga/0.21.3"
+    },
+    "expect_status": 200,
+    "expect_cache_control": "no-store",
+    "expect_books_count": 3,
+    "expect_books_read_count": 0,
+    "expect_books_unread_count": 3,
+    "expect_books_in_progress_count": 0,
+    "expect_deleted": false,
+    "expect_oneshot": false
+  }
+}

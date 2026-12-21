@@ -1,0 +1,138 @@
+{
+  "description": "Cookie-only Mihon v2 tachiyomi tracker GET/PUT round trip and v1 book readback verification",
+  "exchanges": [
+    {
+      "name": "initial_get",
+      "method": "GET",
+      "request_uri": "/komga/api/v2/series/{gap_series_id}/read-progress/tachiyomi",
+      "auth": "cookie",
+      "headers": {
+        "Cache-Control": "max-age=600",
+        "User-Agent": "Mihon v0.21.3 (app.mihon)"
+      },
+      "expect_status": 200,
+      "expect_cache_control": "no-store",
+      "expect_tracker": {
+        "booksCount": 3,
+        "booksReadCount": 0,
+        "booksUnreadCount": 3,
+        "booksInProgressCount": 0,
+        "lastReadContinuousNumberSort": 0,
+        "maxNumberSort": 4
+      }
+    },
+    {
+      "name": "put_zero_noop",
+      "method": "PUT",
+      "request_uri": "/komga/api/v2/series/{gap_series_id}/read-progress/tachiyomi",
+      "auth": "cookie",
+      "headers": {
+        "Content-Type": "application/json; charset=utf-8",
+        "User-Agent": "Mihon v0.21.3 (app.mihon)"
+      },
+      "req_body": "{\"lastBookNumberSortRead\":0.0}",
+      "expect_status": 204,
+      "expect_cache_control": "no-store"
+    },
+    {
+      "name": "get_after_zero",
+      "method": "GET",
+      "request_uri": "/komga/api/v2/series/{gap_series_id}/read-progress/tachiyomi",
+      "auth": "cookie",
+      "headers": {
+        "Cache-Control": "max-age=600",
+        "User-Agent": "Mihon v0.21.3 (app.mihon)"
+      },
+      "expect_status": 200,
+      "expect_cache_control": "no-store",
+      "expect_tracker": {
+        "booksCount": 3,
+        "booksReadCount": 0,
+        "booksUnreadCount": 3,
+        "booksInProgressCount": 0,
+        "lastReadContinuousNumberSort": 0,
+        "maxNumberSort": 4
+      }
+    },
+    {
+      "name": "put_watermark_one",
+      "method": "PUT",
+      "request_uri": "/komga/api/v2/series/{gap_series_id}/read-progress/tachiyomi",
+      "auth": "cookie",
+      "headers": {
+        "Content-Type": "application/json; charset=utf-8",
+        "User-Agent": "Mihon v0.21.3 (app.mihon)"
+      },
+      "req_body": "{\"lastBookNumberSortRead\":1.0}",
+      "expect_status": 204,
+      "expect_cache_control": "no-store"
+    },
+    {
+      "name": "get_after_one",
+      "method": "GET",
+      "request_uri": "/komga/api/v2/series/{gap_series_id}/read-progress/tachiyomi",
+      "auth": "cookie",
+      "headers": {
+        "Cache-Control": "max-age=600",
+        "User-Agent": "Mihon v0.21.3 (app.mihon)"
+      },
+      "expect_status": 200,
+      "expect_cache_control": "no-store",
+      "expect_tracker": {
+        "booksCount": 3,
+        "booksReadCount": 1,
+        "booksUnreadCount": 2,
+        "booksInProgressCount": 0,
+        "lastReadContinuousNumberSort": 1,
+        "maxNumberSort": 4
+      }
+    },
+    {
+      "name": "put_watermark_one_repeat",
+      "method": "PUT",
+      "request_uri": "/komga/api/v2/series/{gap_series_id}/read-progress/tachiyomi",
+      "auth": "cookie",
+      "headers": {
+        "Content-Type": "application/json; charset=utf-8",
+        "User-Agent": "Mihon v0.21.3 (app.mihon)"
+      },
+      "req_body": "{\"lastBookNumberSortRead\":1.0}",
+      "expect_status": 204,
+      "expect_cache_control": "no-store"
+    },
+    {
+      "name": "get_after_one_repeat",
+      "method": "GET",
+      "request_uri": "/komga/api/v2/series/{gap_series_id}/read-progress/tachiyomi",
+      "auth": "cookie",
+      "headers": {
+        "Cache-Control": "max-age=600",
+        "User-Agent": "Mihon v0.21.3 (app.mihon)"
+      },
+      "expect_status": 200,
+      "expect_cache_control": "no-store",
+      "expect_tracker": {
+        "booksCount": 3,
+        "booksReadCount": 1,
+        "booksUnreadCount": 2,
+        "booksInProgressCount": 0,
+        "lastReadContinuousNumberSort": 1,
+        "maxNumberSort": 4
+      }
+    }
+  ],
+  "expect_v1_book_states": [
+    {
+      "id": "{gap_book_1_id}",
+      "completed": true
+    },
+    {
+      "id": "{gap_book_2_id}",
+      "read_progress_null": true
+    },
+    {
+      "id": "{gap_book_4_id}",
+      "read_progress_null": true
+    }
+  ]
+}

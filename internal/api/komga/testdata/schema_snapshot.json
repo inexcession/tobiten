@@ -1,0 +1,533 @@
+{
+  "libraries": {
+    "type": "array",
+    "element": {
+      "type": "object",
+      "fields": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "unavailable": { "type": "boolean" }
+      }
+    }
+  },
+  "collections_empty_page": {
+    "type": "object",
+    "fields": {
+      "content": { "type": "array" },
+      "empty": { "type": "boolean" },
+      "first": { "type": "boolean" },
+      "last": { "type": "boolean" },
+      "number": { "type": "number" },
+      "numberOfElements": { "type": "number" },
+      "pageable": {
+        "type": "object",
+        "fields": {
+          "offset": { "type": "number" },
+          "pageNumber": { "type": "number" },
+          "pageSize": { "type": "number" },
+          "paged": { "type": "boolean" },
+          "sort": {
+            "type": "object",
+            "fields": {
+              "empty": { "type": "boolean" },
+              "sorted": { "type": "boolean" },
+              "unsorted": { "type": "boolean" }
+            }
+          },
+          "unpaged": { "type": "boolean" }
+        }
+      },
+      "size": { "type": "number" },
+      "sort": {
+        "type": "object",
+        "fields": {
+          "empty": { "type": "boolean" },
+          "sorted": { "type": "boolean" },
+          "unsorted": { "type": "boolean" }
+        }
+      },
+      "totalElements": { "type": "number" },
+      "totalPages": { "type": "number" }
+    }
+  },
+  "readlists_empty_page": {
+    "type": "object",
+    "fields": {
+      "content": { "type": "array" },
+      "empty": { "type": "boolean" },
+      "first": { "type": "boolean" },
+      "last": { "type": "boolean" },
+      "number": { "type": "number" },
+      "numberOfElements": { "type": "number" },
+      "pageable": {
+        "type": "object",
+        "fields": {
+          "offset": { "type": "number" },
+          "pageNumber": { "type": "number" },
+          "pageSize": { "type": "number" },
+          "paged": { "type": "boolean" },
+          "sort": {
+            "type": "object",
+            "fields": {
+              "empty": { "type": "boolean" },
+              "sorted": { "type": "boolean" },
+              "unsorted": { "type": "boolean" }
+            }
+          },
+          "unpaged": { "type": "boolean" }
+        }
+      },
+      "size": { "type": "number" },
+      "sort": {
+        "type": "object",
+        "fields": {
+          "empty": { "type": "boolean" },
+          "sorted": { "type": "boolean" },
+          "unsorted": { "type": "boolean" }
+        }
+      },
+      "totalElements": { "type": "number" },
+      "totalPages": { "type": "number" }
+    }
+  },
+  "empty_string_array": {
+    "type": "array"
+  },
+  "series_detail": {
+    "type": "object",
+    "fields": {
+      "booksCount": { "type": "number" },
+      "booksInProgressCount": { "type": "number" },
+      "booksMetadata": {
+        "type": "object",
+        "fields": {
+          "authors": { "type": "array" },
+          "created": { "type": "string" },
+          "lastModified": { "type": "string" },
+          "releaseDate": { "type": "null" },
+          "summary": { "type": "string" },
+          "summaryNumber": { "type": "string" },
+          "tags": { "type": "array" }
+        }
+      },
+      "booksReadCount": { "type": "number" },
+      "booksUnreadCount": { "type": "number" },
+      "created": { "type": "string" },
+      "deleted": { "type": "boolean" },
+      "fileLastModified": { "type": "string" },
+      "id": { "type": "string" },
+      "lastModified": { "type": "string" },
+      "libraryId": { "type": "string" },
+      "metadata": {
+        "type": "object",
+        "fields": {
+          "ageRating": { "type": "null" },
+          "ageRatingLock": { "type": "boolean" },
+          "alternateTitles": { "type": "array" },
+          "alternateTitlesLock": { "type": "boolean" },
+          "created": { "type": "string" },
+          "genres": { "type": "array" },
+          "genresLock": { "type": "boolean" },
+          "language": { "type": "string" },
+          "languageLock": { "type": "boolean" },
+          "lastModified": { "type": "string" },
+          "links": { "type": "array" },
+          "linksLock": { "type": "boolean" },
+          "publisher": { "type": "string" },
+          "publisherLock": { "type": "boolean" },
+          "readingDirection": { "type": "string" },
+          "readingDirectionLock": { "type": "boolean" },
+          "sharingLabels": { "type": "array" },
+          "sharingLabelsLock": { "type": "boolean" },
+          "status": { "type": "string" },
+          "summary": { "type": "string" },
+          "summaryLock": { "type": "boolean" },
+          "tags": { "type": "array" },
+          "tagsLock": { "type": "boolean" },
+          "title": { "type": "string" },
+          "titleLock": { "type": "boolean" },
+          "titleSort": { "type": "string" },
+          "titleSortLock": { "type": "boolean" },
+          "totalBookCount": { "type": "null" },
+          "totalBookCountLock": { "type": "boolean" }
+        }
+      },
+      "name": { "type": "string" },
+      "oneshot": { "type": "boolean" },
+      "url": { "type": "string" }
+    }
+  },
+  "series_page": {
+    "type": "object",
+    "fields": {
+      "content": {
+        "type": "array",
+        "element": {
+          "type": "object",
+          "fields": {
+            "booksCount": { "type": "number" },
+            "booksInProgressCount": { "type": "number" },
+            "booksMetadata": {
+              "type": "object",
+              "fields": {
+                "authors": { "type": "array" },
+                "created": { "type": "string" },
+                "lastModified": { "type": "string" },
+                "releaseDate": { "type": "null" },
+                "summary": { "type": "string" },
+                "summaryNumber": { "type": "string" },
+                "tags": { "type": "array" }
+              }
+            },
+            "booksReadCount": { "type": "number" },
+            "booksUnreadCount": { "type": "number" },
+            "created": { "type": "string" },
+            "deleted": { "type": "boolean" },
+            "fileLastModified": { "type": "string" },
+            "id": { "type": "string" },
+            "lastModified": { "type": "string" },
+            "libraryId": { "type": "string" },
+            "metadata": {
+              "type": "object",
+              "fields": {
+                "ageRating": { "type": "null" },
+                "ageRatingLock": { "type": "boolean" },
+                "alternateTitles": { "type": "array" },
+                "alternateTitlesLock": { "type": "boolean" },
+                "created": { "type": "string" },
+                "genres": { "type": "array" },
+                "genresLock": { "type": "boolean" },
+                "language": { "type": "string" },
+                "languageLock": { "type": "boolean" },
+                "lastModified": { "type": "string" },
+                "links": { "type": "array" },
+                "linksLock": { "type": "boolean" },
+                "publisher": { "type": "string" },
+                "publisherLock": { "type": "boolean" },
+                "readingDirection": { "type": "string" },
+                "readingDirectionLock": { "type": "boolean" },
+                "sharingLabels": { "type": "array" },
+                "sharingLabelsLock": { "type": "boolean" },
+                "status": { "type": "string" },
+                "summary": { "type": "string" },
+                "summaryLock": { "type": "boolean" },
+                "tags": { "type": "array" },
+                "tagsLock": { "type": "boolean" },
+                "title": { "type": "string" },
+                "titleLock": { "type": "boolean" },
+                "titleSort": { "type": "string" },
+                "titleSortLock": { "type": "boolean" },
+                "totalBookCount": { "type": "null" },
+                "totalBookCountLock": { "type": "boolean" }
+              }
+            },
+            "name": { "type": "string" },
+            "oneshot": { "type": "boolean" },
+            "url": { "type": "string" }
+          }
+        }
+      },
+      "empty": { "type": "boolean" },
+      "first": { "type": "boolean" },
+      "last": { "type": "boolean" },
+      "number": { "type": "number" },
+      "numberOfElements": { "type": "number" },
+      "pageable": {
+        "type": "object",
+        "fields": {
+          "offset": { "type": "number" },
+          "pageNumber": { "type": "number" },
+          "pageSize": { "type": "number" },
+          "paged": { "type": "boolean" },
+          "sort": {
+            "type": "object",
+            "fields": {
+              "empty": { "type": "boolean" },
+              "sorted": { "type": "boolean" },
+              "unsorted": { "type": "boolean" }
+            }
+          },
+          "unpaged": { "type": "boolean" }
+        }
+      },
+      "size": { "type": "number" },
+      "sort": {
+        "type": "object",
+        "fields": {
+          "empty": { "type": "boolean" },
+          "sorted": { "type": "boolean" },
+          "unsorted": { "type": "boolean" }
+        }
+      },
+      "totalElements": { "type": "number" },
+      "totalPages": { "type": "number" }
+    }
+  },
+  "series_books_unpaged": {
+    "type": "object",
+    "fields": {
+      "content": {
+        "type": "array",
+        "element": {
+          "type": "object",
+          "fields": {
+            "created": { "type": "string" },
+            "deleted": { "type": "boolean" },
+            "fileLastModified": { "type": "string" },
+            "id": { "type": "string" },
+            "lastModified": { "type": "string" },
+            "libraryId": { "type": "string" },
+            "media": {
+              "type": "object",
+              "fields": {
+                "comment": { "type": "string" },
+                "epubDivinaCompatible": { "type": "boolean" },
+                "mediaProfile": { "type": "string" },
+                "mediaType": { "type": "string" },
+                "pagesCount": { "type": "number" },
+                "status": { "type": "string" }
+              }
+            },
+            "metadata": {
+              "type": "object",
+              "fields": {
+                "authors": { "type": "array" },
+                "authorsLock": { "type": "boolean" },
+                "isbn": { "type": "string" },
+                "isbnLock": { "type": "boolean" },
+                "links": { "type": "array" },
+                "linksLock": { "type": "boolean" },
+                "number": { "type": "string" },
+                "numberLock": { "type": "boolean" },
+                "numberSort": { "type": "number" },
+                "numberSortLock": { "type": "boolean" },
+                "releaseDate": { "type": "null" },
+                "releaseDateLock": { "type": "boolean" },
+                "summary": { "type": "string" },
+                "summaryLock": { "type": "boolean" },
+                "tags": { "type": "array" },
+                "tagsLock": { "type": "boolean" },
+                "title": { "type": "string" },
+                "titleLock": { "type": "boolean" }
+              }
+            },
+            "name": { "type": "string" },
+            "number": { "type": "number" },
+            "oneshot": { "type": "boolean" },
+            "readProgress": { "type": "null" },
+            "seriesId": { "type": "string" },
+            "seriesTitle": { "type": "string" },
+            "size": { "type": "string" },
+            "sizeBytes": { "type": "number" },
+            "url": { "type": "string" }
+          }
+        }
+      },
+      "empty": { "type": "boolean" },
+      "first": { "type": "boolean" },
+      "last": { "type": "boolean" },
+      "number": { "type": "number" },
+      "numberOfElements": { "type": "number" },
+      "pageable": {
+        "type": "object",
+        "fields": {
+          "offset": { "type": "number" },
+          "pageNumber": { "type": "number" },
+          "pageSize": { "type": "number" },
+          "paged": { "type": "boolean" },
+          "sort": {
+            "type": "object",
+            "fields": {
+              "empty": { "type": "boolean" },
+              "sorted": { "type": "boolean" },
+              "unsorted": { "type": "boolean" }
+            }
+          },
+          "unpaged": { "type": "boolean" }
+        }
+      },
+      "size": { "type": "number" },
+      "sort": {
+        "type": "object",
+        "fields": {
+          "empty": { "type": "boolean" },
+          "sorted": { "type": "boolean" },
+          "unsorted": { "type": "boolean" }
+        }
+      },
+      "totalElements": { "type": "number" },
+      "totalPages": { "type": "number" }
+    }
+  },
+  "book_detail_unread": {
+    "type": "object",
+    "fields": {
+      "created": { "type": "string" },
+      "deleted": { "type": "boolean" },
+      "fileLastModified": { "type": "string" },
+      "id": { "type": "string" },
+      "lastModified": { "type": "string" },
+      "libraryId": { "type": "string" },
+      "media": {
+        "type": "object",
+        "fields": {
+          "comment": { "type": "string" },
+          "epubDivinaCompatible": { "type": "boolean" },
+          "mediaProfile": { "type": "string" },
+          "mediaType": { "type": "string" },
+          "pagesCount": { "type": "number" },
+          "status": { "type": "string" }
+        }
+      },
+      "metadata": {
+        "type": "object",
+        "fields": {
+          "authors": { "type": "array" },
+          "authorsLock": { "type": "boolean" },
+          "isbn": { "type": "string" },
+          "isbnLock": { "type": "boolean" },
+          "links": { "type": "array" },
+          "linksLock": { "type": "boolean" },
+          "number": { "type": "string" },
+          "numberLock": { "type": "boolean" },
+          "numberSort": { "type": "number" },
+          "numberSortLock": { "type": "boolean" },
+          "releaseDate": { "type": "null" },
+          "releaseDateLock": { "type": "boolean" },
+          "summary": { "type": "string" },
+          "summaryLock": { "type": "boolean" },
+          "tags": { "type": "array" },
+          "tagsLock": { "type": "boolean" },
+          "title": { "type": "string" },
+          "titleLock": { "type": "boolean" }
+        }
+      },
+      "name": { "type": "string" },
+      "number": { "type": "number" },
+      "oneshot": { "type": "boolean" },
+      "readProgress": { "type": "null" },
+      "seriesId": { "type": "string" },
+      "seriesTitle": { "type": "string" },
+      "size": { "type": "string" },
+      "sizeBytes": { "type": "number" },
+      "url": { "type": "string" }
+    }
+  },
+  "book_detail_read": {
+    "type": "object",
+    "fields": {
+      "created": { "type": "string" },
+      "deleted": { "type": "boolean" },
+      "fileLastModified": { "type": "string" },
+      "id": { "type": "string" },
+      "lastModified": { "type": "string" },
+      "libraryId": { "type": "string" },
+      "media": {
+        "type": "object",
+        "fields": {
+          "comment": { "type": "string" },
+          "epubDivinaCompatible": { "type": "boolean" },
+          "mediaProfile": { "type": "string" },
+          "mediaType": { "type": "string" },
+          "pagesCount": { "type": "number" },
+          "status": { "type": "string" }
+        }
+      },
+      "metadata": {
+        "type": "object",
+        "fields": {
+          "authors": { "type": "array" },
+          "authorsLock": { "type": "boolean" },
+          "isbn": { "type": "string" },
+          "isbnLock": { "type": "boolean" },
+          "links": { "type": "array" },
+          "linksLock": { "type": "boolean" },
+          "number": { "type": "string" },
+          "numberLock": { "type": "boolean" },
+          "numberSort": { "type": "number" },
+          "numberSortLock": { "type": "boolean" },
+          "releaseDate": { "type": "null" },
+          "releaseDateLock": { "type": "boolean" },
+          "summary": { "type": "string" },
+          "summaryLock": { "type": "boolean" },
+          "tags": { "type": "array" },
+          "tagsLock": { "type": "boolean" },
+          "title": { "type": "string" },
+          "titleLock": { "type": "boolean" }
+        }
+      },
+      "name": { "type": "string" },
+      "number": { "type": "number" },
+      "oneshot": { "type": "boolean" },
+      "readProgress": {
+        "type": "object",
+        "fields": {
+          "completed": { "type": "boolean" },
+          "created": { "type": "string" },
+          "deviceId": { "type": "string" },
+          "deviceName": { "type": "string" },
+          "lastModified": { "type": "string" },
+          "page": { "type": "number" },
+          "readDate": { "type": "string" }
+        }
+      },
+      "seriesId": { "type": "string" },
+      "seriesTitle": { "type": "string" },
+      "size": { "type": "string" },
+      "sizeBytes": { "type": "number" },
+      "url": { "type": "string" }
+    }
+  },
+  "book_pages_manifest": {
+    "type": "array",
+    "elements": [
+      {
+        "type": "object",
+        "fields": {
+          "fileName": { "type": "string" },
+          "height": { "type": "number" },
+          "mediaType": { "type": "string" },
+          "number": { "type": "number" },
+          "size": { "type": "string" },
+          "sizeBytes": { "type": "number" },
+          "width": { "type": "number" }
+        }
+      },
+      {
+        "type": "object",
+        "fields": {
+          "fileName": { "type": "string" },
+          "height": { "type": "null" },
+          "mediaType": { "type": "string" },
+          "number": { "type": "number" },
+          "size": { "type": "string" },
+          "sizeBytes": { "type": "number" },
+          "width": { "type": "null" }
+        }
+      }
+    ]
+  },
+  "tachiyomi_tracker_v2": {
+    "type": "object",
+    "fields": {
+      "booksCount": { "type": "number" },
+      "booksInProgressCount": { "type": "number" },
+      "booksReadCount": { "type": "number" },
+      "booksUnreadCount": { "type": "number" },
+      "lastReadContinuousNumberSort": { "type": "number" },
+      "maxNumberSort": { "type": "number" }
+    }
+  },
+  "error_unauthorized": {
+    "type": "object",
+    "fields": {
+      "error": { "type": "string" }
+    }
+  },
+  "error_not_found": {
+    "type": "object",
+    "fields": {
+      "error": { "type": "string" }
+    }
+  }
+}

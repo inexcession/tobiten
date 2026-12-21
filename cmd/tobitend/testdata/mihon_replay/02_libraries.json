@@ -1,0 +1,43 @@
+{
+  "description": "GET /komga/api/v1/libraries single-library and two-library responses (normalized to synthetic IDs)",
+  "single_library": {
+    "method": "GET",
+    "request_uri": "/komga/api/v1/libraries",
+    "auth": "cookie",
+    "headers": {
+      "Cache-Control": "max-age=600",
+      "User-Agent": "TachiyomiKomga/0.21.3"
+    },
+    "expect_status": 200,
+    "expect_cache_control": "no-store",
+    "expect_libraries": [
+      {
+        "id": "{primary_lib_id}",
+        "name": "Primary Fixture",
+        "unavailable": false
+      }
+    ]
+  },
+  "two_libraries": {
+    "method": "GET",
+    "request_uri": "/komga/api/v1/libraries",
+    "auth": "cookie",
+    "headers": {
+      "User-Agent": "TachiyomiKomga/0.21.3"
+    },
+    "expect_status": 200,
+    "expect_cache_control": "no-store",
+    "expect_libraries": [
+      {
+        "id": "{primary_lib_id}",
+        "name": "Primary Fixture",
+        "unavailable": false
+      },
+      {
+        "id": "{catalog_lib_id}",
+        "name": "Pagination Fixture",
+        "unavailable": false
+      }
+    ]
+  }
+}

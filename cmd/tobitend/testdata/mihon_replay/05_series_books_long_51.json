@@ -1,0 +1,30 @@
+{
+  "description": "51-volume series unpaged READY chapter list (ordered 1..51, last: true)",
+  "exchange": {
+    "method": "GET",
+    "request_uri": "/komga/api/v1/series/{long_series_id}/books?unpaged=true&media_status=READY&deleted=false",
+    "auth": "cookie",
+    "headers": {
+      "User-Agent": "TachiyomiKomga/0.21.3"
+    },
+    "expect_status": 200,
+    "expect_cache_control": "no-store",
+    "expect_page": {
+      "number": 0,
+      "size": 51,
+      "offset": 0,
+      "numberOfElements": 51,
+      "totalElements": 51,
+      "totalPages": 1,
+      "first": true,
+      "last": true,
+      "empty": false,
+      "paged": false,
+      "unpaged": true,
+      "sorted": false
+    },
+    "expect_ordered_count": 51,
+    "expect_first_number_sort": 1,
+    "expect_last_number_sort": 51
+  }
+}

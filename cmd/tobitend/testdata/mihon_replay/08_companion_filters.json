@@ -1,0 +1,53 @@
+{
+  "description": "Komga companion filter endpoints returning empty Spring Page envelopes or empty arrays",
+  "exchanges": [
+    {
+      "method": "GET",
+      "request_uri": "/komga/api/v1/collections",
+      "auth": "cookie",
+      "expect_status": 200,
+      "expect_cache_control": "no-store",
+      "expect_kind": "empty_page"
+    },
+    {
+      "method": "GET",
+      "request_uri": "/komga/api/v1/readlists",
+      "auth": "cookie",
+      "expect_status": 200,
+      "expect_cache_control": "no-store",
+      "expect_kind": "empty_page"
+    },
+    {
+      "method": "GET",
+      "request_uri": "/komga/api/v1/genres",
+      "auth": "cookie",
+      "expect_status": 200,
+      "expect_cache_control": "no-store",
+      "expect_kind": "empty_array"
+    },
+    {
+      "method": "GET",
+      "request_uri": "/komga/api/v1/tags",
+      "auth": "cookie",
+      "expect_status": 200,
+      "expect_cache_control": "no-store",
+      "expect_kind": "empty_array"
+    },
+    {
+      "method": "GET",
+      "request_uri": "/komga/api/v1/publishers",
+      "auth": "cookie",
+      "expect_status": 200,
+      "expect_cache_control": "no-store",
+      "expect_kind": "empty_array"
+    },
+    {
+      "method": "GET",
+      "request_uri": "/komga/api/v1/authors",
+      "auth": "cookie",
+      "expect_status": 200,
+      "expect_cache_control": "no-store",
+      "expect_kind": "empty_array"
+    }
+  ]
+}

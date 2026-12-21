@@ -1,0 +1,162 @@
+{
+  "description": "Mihon unfiltered POST /komga/api/v1/series/list pages 0..2 (52 series: 20/20/12) plus library-filtered API paging (51 series: 20/20/11; 153 books: 20x7+13)",
+  "mihon_unfiltered_series_pages": [
+    {
+      "method": "POST",
+      "request_uri": "/komga/api/v1/series/list?page=0&sort=metadata.titleSort%2Casc",
+      "auth": "cookie",
+      "headers": {
+        "Content-Type": "application/json; charset=utf-8",
+        "User-Agent": "TachiyomiKomga/0.21.3"
+      },
+      "req_body": "{\"condition\":{\"allOf\":[{\"deleted\":{\"operator\":\"isFalse\"}}]}}",
+      "expect_status": 200,
+      "expect_page": {
+        "number": 0,
+        "size": 20,
+        "offset": 0,
+        "numberOfElements": 20,
+        "totalElements": 52,
+        "totalPages": 3,
+        "first": true,
+        "last": false,
+        "empty": false,
+        "paged": true,
+        "unpaged": false,
+        "sorted": true
+      }
+    },
+    {
+      "method": "POST",
+      "request_uri": "/komga/api/v1/series/list?page=1&sort=metadata.titleSort%2Casc",
+      "auth": "cookie",
+      "headers": {
+        "Content-Type": "application/json; charset=utf-8",
+        "User-Agent": "TachiyomiKomga/0.21.3"
+      },
+      "req_body": "{\"condition\":{\"allOf\":[{\"deleted\":{\"operator\":\"isFalse\"}}]}}",
+      "expect_status": 200,
+      "expect_page": {
+        "number": 1,
+        "size": 20,
+        "offset": 20,
+        "numberOfElements": 20,
+        "totalElements": 52,
+        "totalPages": 3,
+        "first": false,
+        "last": false,
+        "empty": false,
+        "paged": true,
+        "unpaged": false,
+        "sorted": true
+      }
+    },
+    {
+      "method": "POST",
+      "request_uri": "/komga/api/v1/series/list?page=2&sort=metadata.titleSort%2Casc",
+      "auth": "cookie",
+      "headers": {
+        "Content-Type": "application/json; charset=utf-8",
+        "User-Agent": "TachiyomiKomga/0.21.3"
+      },
+      "req_body": "{\"condition\":{\"allOf\":[{\"deleted\":{\"operator\":\"isFalse\"}}]}}",
+      "expect_status": 200,
+      "expect_page": {
+        "number": 2,
+        "size": 20,
+        "offset": 40,
+        "numberOfElements": 12,
+        "totalElements": 52,
+        "totalPages": 3,
+        "first": false,
+        "last": true,
+        "empty": false,
+        "paged": true,
+        "unpaged": false,
+        "sorted": true
+      }
+    }
+  ],
+  "api_filtered_series_pages": [
+    {
+      "method": "POST",
+      "request_uri": "/komga/api/v1/series/list?page=0&size=20&sort=metadata.titleSort,asc",
+      "auth": "cookie",
+      "headers": {
+        "Content-Type": "application/json; charset=utf-8"
+      },
+      "req_body": "{\"condition\":{\"allOf\":[{\"libraryId\":{\"operator\":\"is\",\"value\":\"{catalog_lib_id}\"}}]}}",
+      "expect_status": 200,
+      "expect_page": {
+        "number": 0,
+        "size": 20,
+        "offset": 0,
+        "numberOfElements": 20,
+        "totalElements": 51,
+        "totalPages": 3,
+        "first": true,
+        "last": false,
+        "empty": false,
+        "paged": true,
+        "unpaged": false,
+        "sorted": true
+      }
+    },
+    {
+      "method": "POST",
+      "request_uri": "/komga/api/v1/series/list?page=1&size=20&sort=metadata.titleSort,asc",
+      "auth": "cookie",
+      "headers": {
+        "Content-Type": "application/json; charset=utf-8"
+      },
+      "req_body": "{\"condition\":{\"allOf\":[{\"libraryId\":{\"operator\":\"is\",\"value\":\"{catalog_lib_id}\"}}]}}",
+      "expect_status": 200,
+      "expect_page": {
+        "number": 1,
+        "size": 20,
+        "offset": 20,
+        "numberOfElements": 20,
+        "totalElements": 51,
+        "totalPages": 3,
+        "first": false,
+        "last": false,
+        "empty": false,
+        "paged": true,
+        "unpaged": false,
+        "sorted": true
+      }
+    },
+    {
+      "method": "POST",
+      "request_uri": "/komga/api/v1/series/list?page=2&size=20&sort=metadata.titleSort,asc",
+      "auth": "cookie",
+      "headers": {
+        "Content-Type": "application/json; charset=utf-8"
+      },
+      "req_body": "{\"condition\":{\"allOf\":[{\"libraryId\":{\"operator\":\"is\",\"value\":\"{catalog_lib_id}\"}}]}}",
+      "expect_status": 200,
+      "expect_page": {
+        "number": 2,
+        "size": 20,
+        "offset": 40,
+        "numberOfElements": 11,
+        "totalElements": 51,
+        "totalPages": 3,
+        "first": false,
+        "last": true,
+        "empty": false,
+        "paged": true,
+        "unpaged": false,
+        "sorted": true
+      }
+    }
+  ],
+  "api_filtered_book_summary": {
+    "method": "POST",
+    "request_uri_template": "/komga/api/v1/books/list?page=%d&size=20",
+    "req_body": "{\"condition\":{\"allOf\":[{\"libraryId\":{\"operator\":\"is\",\"value\":\"{catalog_lib_id}\"}}]}}",
+    "total_elements": 153,
+    "total_pages": 8,
+    "page_counts": [20, 20, 20, 20, 20, 20, 20, 13]
+  }
+}
