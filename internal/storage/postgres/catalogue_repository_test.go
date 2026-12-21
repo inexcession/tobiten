@@ -2458,4 +2458,52 @@ func TestCatalogueRepository_ListSeriesPagedIncludeStandalones(t *testing.T) {
 	if err != nil || multiPage.TotalCount != 0 || len(multiPage.Items) != 0 {
 		t.Fatalf("multiRole union list = (%+v, %v), want empty", multiPage, err)
 	}
+
+	// 8. Served-asset parity: manual preferred_asset_id lacking pages/digest loses to usable variant,
+	//    and mixed-case .CbZ suffix is stripped consistently.
+	mustExec(`INSERT INTO volumes (id, library_id, kind, number, title, page_count, created_at, updated_at) VALUES
+		('vol-st-served', $1, 'VOLUME', 1, NULL, 20, $2, $2),
+		('vol-st-mixed', $1, 'VOLUME', 1, NULL, 12, $3, $3)`,
+		cat.libraryID, now.Add(12*time.Minute), now.Add(13*time.Minute),
+	)
+	mustExec(`INSERT INTO media_assets (id, volume_id, library_root_id, rel_path_bytes, rel_path_display, rel_path_match, file_size, file_mtime, format, page_count, created_at, updated_at) VALUES
+		('ast-st-pref', 'vol-st-served', $1, convert_to('Preferred.cbz', 'UTF8'), 'Preferred.cbz', 'preferred.cbz', 500, $2, 'CBZ', 0, $2, $2),
+		('ast-st-read', 'vol-st-served', $1, convert_to('Readable.cbz', 'UTF8'), 'Readable.cbz', 'readable.cbz', 1500, $3, 'CBZ', 20, $3, $3),
+		('ast-st-mixed', 'vol-st-mixed', $1, convert_to('Mixed Case.CbZ', 'UTF8'), 'Mixed Case.CbZ', 'mixed case.cbz', 900, $2, 'CBZ', 12, $2, $2)`,
+		cat.rootID, now, now.Add(time.Minute),
+	)
+	mustExec(`UPDATE volumes SET preferred_asset_id = 'ast-st-pref' WHERE id = 'vol-st-served'`)
+	mustExec(`INSERT INTO asset_digests (asset_id, kind, value, is_current, recorded_at) VALUES
+		('ast-st-read', 'XXH3_64_PARTIAL', 'aaaa1111bbbb2222', TRUE, $1),
+		('ast-st-mixed', 'XXH3_64_PARTIAL', 'cccc3333dddd4444', TRUE, $1)`, now,
+	)
+
+	if p, err := repo.ListSeriesPaged(ctx, storage.CatalogueReadScope{Principal: reader}, storage.SeriesReadFilter{
+		Search:             "Preferred",
+		IncludeStandalones: true,
+		Limit:              10,
+	}); err != nil || p.TotalCount != 0 {
+		t.Fatalf("search Preferred must return 0 when unusable preferred loses to Readable, got (%+v, %v)", p, err)
+	}
+	if p, err := repo.ListSeriesPaged(ctx, storage.CatalogueReadScope{Principal: reader}, storage.SeriesReadFilter{
+		Search:             "Readable",
+		IncludeStandalones: true,
+		Limit:              10,
+	}); err != nil || p.TotalCount != 1 || p.Items[0].ID != "vol-st-served" || p.Items[0].Title != "Readable" || p.Items[0].TitleSort != "readable" {
+		t.Fatalf("search Readable = (%+v, %v), want [vol-st-served 'Readable']", p, err)
+	}
+	if p, err := repo.ListSeriesPaged(ctx, storage.CatalogueReadScope{Principal: reader}, storage.SeriesReadFilter{
+		Search:             "Mixed Case",
+		IncludeStandalones: true,
+		Limit:              10,
+	}); err != nil || p.TotalCount != 1 || p.Items[0].ID != "vol-st-mixed" || p.Items[0].Title != "Mixed Case" || p.Items[0].TitleSort != "mixed case" {
+		t.Fatalf("search Mixed Case = (%+v, %v), want [vol-st-mixed 'Mixed Case']", p, err)
+	}
+	if p, err := repo.ListSeriesPaged(ctx, storage.CatalogueReadScope{Principal: reader}, storage.SeriesReadFilter{
+		Search:             "Mixed Case.CbZ",
+		IncludeStandalones: true,
+		Limit:              10,
+	}); err != nil || p.TotalCount != 0 {
+		t.Fatalf("search Mixed Case.CbZ must return 0, got (%+v, %v)", p, err)
+	}
 }

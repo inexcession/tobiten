@@ -493,13 +493,18 @@ func isStandaloneVolume(v app.Volume) bool {
 	return (v.SeriesID == nil || *v.SeriesID == "") && len(v.SeriesMemberships) == 0
 }
 
+func trimCBZSuffix(name string) string {
+	if len(name) >= 4 && strings.EqualFold(name[len(name)-4:], ".cbz") {
+		return name[:len(name)-4]
+	}
+	return name
+}
+
 func standaloneDisplayTitle(v app.Volume) string {
 	if title := strings.TrimSpace(v.Title); title != "" {
 		return title
 	}
-	name := strings.TrimSuffix(v.SelectedAssetName, ".cbz")
-	name = strings.TrimSuffix(name, ".CBZ")
-	if name != "" {
+	if name := trimCBZSuffix(v.SelectedAssetName); name != "" {
 		return name
 	}
 	numLabel := "1"
@@ -603,8 +608,7 @@ func bookToDTO(v app.Volume, seriesTitle string) BookDto {
 		numLabel = formatNumberLabel(v.NumberSort)
 	}
 
-	name := strings.TrimSuffix(v.SelectedAssetName, ".cbz")
-	name = strings.TrimSuffix(name, ".CBZ")
+	name := trimCBZSuffix(v.SelectedAssetName)
 	if name == "" {
 		name = v.Title
 	}

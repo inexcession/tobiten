@@ -4341,9 +4341,119 @@ func TestDaemonKomgaStandaloneSeriesDiscovery(t *testing.T) {
 	if restrResp.StatusCode != http.StatusOK {
 		t.Fatalf("restricted POST series/list = %d (%s)", restrResp.StatusCode, restrRaw)
 	}
-	var restrPage komga.SpringPage[komga.SeriesDto]
+	restrPage := komga.SpringPage[komga.SeriesDto]{}
 	_ = json.Unmarshal(restrRaw, &restrPage)
 	if restrPage.TotalElements != 2 || len(restrPage.Content) != 2 || restrPage.Content[0].ID != "ser-ds-b" || restrPage.Content[1].ID != "vol-ds-c" {
 		t.Fatalf("unexpected restricted series/list: %+v", restrPage)
+	}
+
+	// 7. Served-asset parity and mixed-case .CbZ suffix across list, search, cross-page order, detail, chapters, and book detail.
+	mustExec(`INSERT INTO volumes (id, library_id, kind, number, title, page_count, created_at, updated_at) VALUES
+		('vol-ds-served', 'lib-ds', 'VOLUME', 1, NULL, 20, $1, $1),
+		('vol-ds-mixed', 'lib-ds', 'VOLUME', 1, NULL, 14, $2, $2)`, now, now.Add(time.Minute))
+	mustExec(`INSERT INTO media_assets (id, volume_id, library_root_id, rel_path_bytes, rel_path_display, rel_path_match, file_size, file_mtime, format, page_count, created_at, updated_at) VALUES
+		('ast-ds-pref', 'vol-ds-served', 'root-ds', convert_to('Preferred.cbz', 'UTF8'), 'Preferred.cbz', 'preferred.cbz', 500, $1, 'CBZ', 0, $1, $1),
+		('ast-ds-read', 'vol-ds-served', 'root-ds', convert_to('Readable.cbz', 'UTF8'), 'Readable.cbz', 'readable.cbz', 1500, $2, 'CBZ', 20, $2, $2),
+		('ast-ds-mixed', 'vol-ds-mixed', 'root-ds', convert_to('Mixed Case.CbZ', 'UTF8'), 'Mixed Case.CbZ', 'mixed case.cbz', 900, $1, 'CBZ', 14, $1, $1)`,
+		now, now.Add(time.Minute))
+	mustExec(`UPDATE volumes SET preferred_asset_id = 'ast-ds-pref' WHERE id = 'vol-ds-served'`)
+	mustExec(`INSERT INTO asset_digests (asset_id, kind, value, is_current, recorded_at) VALUES
+		('ast-ds-read', 'XXH3_64_PARTIAL', '2222333344445555', TRUE, $1),
+		('ast-ds-mixed', 'XXH3_64_PARTIAL', '6666777788889999', TRUE, $1)`, now)
+
+	// Cross-page order (size=2, 6 total across 3 pages):
+	// Alpha OneShot, Bravo Series | Charlie OneShot, Delta Series | Mixed Case, Readable.
+	var alignedIDs []string
+	alignedByID := map[string]komga.SeriesDto{}
+	for page := range 3 {
+		resp, raw := doReq(readerAuth, http.MethodPost, fmt.Sprintf("/comics/komga/api/v1/series/list?page=%d&size=2&sort=metadata.titleSort,asc", page), `{"condition":{"allOf":[{"deleted":{"operator":"isFalse"}}]}}`)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("aligned POST series/list p%d = %d (%s)", page, resp.StatusCode, raw)
+		}
+		var sp komga.SpringPage[komga.SeriesDto]
+		if err := json.Unmarshal(raw, &sp); err != nil {
+			t.Fatalf("unmarshal aligned p%d: %v", page, err)
+		}
+		if sp.TotalElements != 6 || sp.TotalPages != 3 {
+			t.Fatalf("aligned p%d totals = (%d, %d), want (6, 3)", page, sp.TotalElements, sp.TotalPages)
+		}
+		for _, item := range sp.Content {
+			alignedIDs = append(alignedIDs, item.ID)
+			alignedByID[item.ID] = item
+		}
+	}
+	wantAligned := []string{"vol-ds-a", "ser-ds-b", "vol-ds-c", "ser-ds-d", "vol-ds-mixed", "vol-ds-served"}
+	if !slices.Equal(alignedIDs, wantAligned) {
+		t.Fatalf("aligned cross-page order = %v, want %v", alignedIDs, wantAligned)
+	}
+
+	// Search must match served title and reject unusable Preferred.cbz and raw Mixed Case.CbZ suffix.
+	for _, tc := range []struct {
+		query  string
+		wantID string
+	}{
+		{query: "Preferred", wantID: ""},
+		{query: "Readable", wantID: "vol-ds-served"},
+		{query: "Mixed Case", wantID: "vol-ds-mixed"},
+		{query: "Mixed Case.CbZ", wantID: ""},
+	} {
+		resp, raw := doReq(readerAuth, http.MethodPost, "/comics/komga/api/v1/series/list?page=0&size=20", `{"fullTextSearch":"`+tc.query+`"}`)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("search %q = %d (%s)", tc.query, resp.StatusCode, raw)
+		}
+		var sp komga.SpringPage[komga.SeriesDto]
+		_ = json.Unmarshal(raw, &sp)
+		if tc.wantID == "" {
+			if sp.TotalElements != 0 {
+				t.Fatalf("search %q = %d results (%+v), want 0", tc.query, sp.TotalElements, sp.Content)
+			}
+			continue
+		}
+		if sp.TotalElements != 1 || len(sp.Content) != 1 || sp.Content[0].ID != tc.wantID {
+			t.Fatalf("search %q = %+v, want [%s]", tc.query, sp.Content, tc.wantID)
+		}
+	}
+
+	// List, detail, chapter list, and book detail must agree on title, titleSort, and served page count.
+	for _, tc := range []struct {
+		id        string
+		wantTitle string
+		wantSort  string
+		wantPages int
+	}{
+		{id: "vol-ds-served", wantTitle: "Readable", wantSort: "readable", wantPages: 20},
+		{id: "vol-ds-mixed", wantTitle: "Mixed Case", wantSort: "mixed case", wantPages: 14},
+	} {
+		listed := alignedByID[tc.id]
+		if listed.Name != tc.wantTitle || listed.Metadata.Title != tc.wantTitle || listed.Metadata.TitleSort != tc.wantSort {
+			t.Fatalf("list %s = (%q, %q, %q), want (%q, %q, %q)", tc.id, listed.Name, listed.Metadata.Title, listed.Metadata.TitleSort, tc.wantTitle, tc.wantTitle, tc.wantSort)
+		}
+		detResp, detRaw := doReq(readerAuth, http.MethodGet, "/comics/komga/api/v1/series/"+tc.id, "")
+		if detResp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /series/%s = %d (%s)", tc.id, detResp.StatusCode, detRaw)
+		}
+		var det komga.SeriesDto
+		_ = json.Unmarshal(detRaw, &det)
+		if det.Name != tc.wantTitle || det.Metadata.Title != tc.wantTitle || det.Metadata.TitleSort != tc.wantSort || det.BooksCount != 1 {
+			t.Fatalf("detail %s = %+v, want title=%q sort=%q booksCount=1", tc.id, det, tc.wantTitle, tc.wantSort)
+		}
+		bkResp, bkRaw := doReq(readerAuth, http.MethodGet, "/comics/komga/api/v1/series/"+tc.id+"/books?unpaged=true&media_status=READY&deleted=false", "")
+		if bkResp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /series/%s/books = %d (%s)", tc.id, bkResp.StatusCode, bkRaw)
+		}
+		var bp komga.SpringPage[komga.BookDto]
+		_ = json.Unmarshal(bkRaw, &bp)
+		if bp.TotalElements != 1 || len(bp.Content) != 1 || bp.Content[0].SeriesTitle != tc.wantTitle || bp.Content[0].Name != tc.wantTitle || bp.Content[0].Metadata.Title != tc.wantTitle || bp.Content[0].Media.PagesCount != tc.wantPages {
+			t.Fatalf("chapters %s = %+v, want title=%q pages=%d", tc.id, bp.Content, tc.wantTitle, tc.wantPages)
+		}
+		bDetResp, bDetRaw := doReq(readerAuth, http.MethodGet, "/comics/komga/api/v1/books/"+tc.id, "")
+		if bDetResp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /books/%s = %d (%s)", tc.id, bDetResp.StatusCode, bDetRaw)
+		}
+		var bDet komga.BookDto
+		_ = json.Unmarshal(bDetRaw, &bDet)
+		if bDet.SeriesTitle != tc.wantTitle || bDet.Name != tc.wantTitle || bDet.Metadata.Title != tc.wantTitle || bDet.Media.PagesCount != tc.wantPages {
+			t.Fatalf("book detail %s = %+v, want title=%q pages=%d", tc.id, bDet, tc.wantTitle, tc.wantPages)
+		}
 	}
 }

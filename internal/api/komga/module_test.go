@@ -105,7 +105,10 @@ func (f *fakeLibraryService) ListSeries(_ context.Context, _ *domain.Principal, 
 			}
 			title := strings.TrimSpace(v.Title)
 			if title == "" {
-				name := strings.TrimSuffix(strings.TrimSuffix(v.SelectedAssetName, ".cbz"), ".CBZ")
+				name := v.SelectedAssetName
+				if len(name) >= 4 && strings.EqualFold(name[len(name)-4:], ".cbz") {
+					name = name[:len(name)-4]
+				}
 				if name != "" {
 					title = name
 				} else {
@@ -3601,5 +3604,46 @@ func TestKomgaStandaloneSeriesDiscoveryAndDetail(t *testing.T) {
 	thumbRec := doReq(http.MethodGet, "/comics/komga/api/v1/series/vol-file-st/thumbnail", "")
 	if thumbRec.Code != http.StatusOK || cur.lastKind != domain.ItemTypeVolume || cur.lastID != "vol-file-st" {
 		t.Fatalf("standalone series thumbnail = (code=%d kind=%s id=%s), want (200, VOLUME, vol-file-st)", thumbRec.Code, cur.lastKind, cur.lastID)
+	}
+
+	// 5. Mixed-case .CbZ and double .CBZ.cbz suffix strip identically across list, detail, and chapter list.
+	for _, tc := range []struct {
+		id        string
+		assetName string
+		wantTitle string
+	}{
+		{id: "vol-mixed-cbz", assetName: "Mixed Case.CbZ", wantTitle: "Mixed Case"},
+		{id: "vol-double-cbz", assetName: "Double.CBZ.cbz", wantTitle: "Double.CBZ"},
+	} {
+		lib.volumes = append(lib.volumes, app.Volume{
+			ID:                tc.id,
+			LibraryID:         "lib-1",
+			SelectedAssetName: tc.assetName,
+			PageCount:         10,
+			AssetCount:        1,
+			CreatedAt:         now,
+			UpdatedAt:         now,
+		})
+		listRec := doReq(http.MethodPost, "/comics/komga/api/v1/series/list?page=0&size=20", `{"fullTextSearch":"`+tc.wantTitle+`"}`)
+		if listRec.Code != http.StatusOK {
+			t.Fatalf("POST series/list %s = %d", tc.id, listRec.Code)
+		}
+		var lp komga.SpringPage[komga.SeriesDto]
+		_ = json.Unmarshal(listRec.Body.Bytes(), &lp)
+		if len(lp.Content) != 1 || lp.Content[0].ID != tc.id || lp.Content[0].Name != tc.wantTitle {
+			t.Fatalf("list %s = %+v, want [%s %q]", tc.id, lp.Content, tc.id, tc.wantTitle)
+		}
+		detR := doReq(http.MethodGet, "/comics/komga/api/v1/series/"+tc.id, "")
+		var d komga.SeriesDto
+		_ = json.Unmarshal(detR.Body.Bytes(), &d)
+		if d.Name != tc.wantTitle || d.Metadata.Title != tc.wantTitle {
+			t.Fatalf("detail %s = %+v, want title %q", tc.id, d, tc.wantTitle)
+		}
+		bkR := doReq(http.MethodGet, "/comics/komga/api/v1/series/"+tc.id+"/books?unpaged=true&media_status=READY&deleted=false", "")
+		var bp komga.SpringPage[komga.BookDto]
+		_ = json.Unmarshal(bkR.Body.Bytes(), &bp)
+		if len(bp.Content) != 1 || bp.Content[0].Name != tc.wantTitle || bp.Content[0].Metadata.Title != tc.wantTitle || bp.Content[0].SeriesTitle != tc.wantTitle {
+			t.Fatalf("books %s = %+v, want title %q", tc.id, bp.Content, tc.wantTitle)
+		}
 	}
 }

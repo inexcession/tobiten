@@ -2265,8 +2265,15 @@ func buildSeriesWithStandalonesQuerySpec(pred *LabelPredicate, userID string, fi
 			  AND a_sel.retired_at IS NULL
 			  AND (%s)
 			ORDER BY
-				COALESCE(a_sel.id = v.preferred_asset_id, FALSE) DESC,
-				COALESCE(a_sel.id = (rp_st.locator->>'asset_id'), FALSE) DESC,
+				(a_sel.page_count > 0 AND EXISTS (
+					SELECT 1 FROM asset_digests d_sel
+					WHERE d_sel.asset_id = a_sel.id
+					  AND d_sel.is_current = TRUE
+					  AND btrim(d_sel.kind) <> ''
+					  AND btrim(d_sel.value) <> ''
+				)) DESC,
+				COALESCE(a_sel.id = NULLIF(v.preferred_asset_id, ''), FALSE) DESC,
+				COALESCE(a_sel.id = NULLIF(rp_st.locator->>'asset_id', ''), FALSE) DESC,
 				a_sel.created_at ASC,
 				a_sel.id ASC
 			LIMIT 1
