@@ -4347,25 +4347,40 @@ func TestDaemonKomgaStandaloneSeriesDiscovery(t *testing.T) {
 		t.Fatalf("unexpected restricted series/list: %+v", restrPage)
 	}
 
-	// 7. Served-asset parity and mixed-case .CbZ suffix across list, search, cross-page order, detail, chapters, and book detail.
+	// 7. Served-asset parity, mixed-case .CbZ suffix, legal POSIX backslash basename,
+	//    numbered fallback, and leading-tab sort-key trimming across list, search, cross-page order,
+	//    series detail, chapter list, and book detail.
 	mustExec(`INSERT INTO volumes (id, library_id, kind, number, title, page_count, created_at, updated_at) VALUES
 		('vol-ds-served', 'lib-ds', 'VOLUME', 1, NULL, 20, $1, $1),
-		('vol-ds-mixed', 'lib-ds', 'VOLUME', 1, NULL, 14, $2, $2)`, now, now.Add(time.Minute))
+		('vol-ds-mixed', 'lib-ds', 'VOLUME', 1, NULL, 14, $2, $2),
+		('vol-ds-bs', 'lib-ds', 'VOLUME', 2, NULL, 16, $3, $3),
+		('vol-ds-fb', 'lib-ds', 'VOLUME', 2, NULL, 11, $4, $4),
+		('vol-ds-tab', 'lib-ds', 'VOLUME', 1, NULL, 13, $5, $5)`,
+		now, now.Add(time.Minute), now.Add(2*time.Minute), now.Add(3*time.Minute), now.Add(4*time.Minute))
 	mustExec(`INSERT INTO media_assets (id, volume_id, library_root_id, rel_path_bytes, rel_path_display, rel_path_match, file_size, file_mtime, format, page_count, created_at, updated_at) VALUES
-		('ast-ds-pref', 'vol-ds-served', 'root-ds', convert_to('Preferred.cbz', 'UTF8'), 'Preferred.cbz', 'preferred.cbz', 500, $1, 'CBZ', 0, $1, $1),
+		('ast-ds-pref', 'vol-ds-served', 'root-ds', convert_to('AAA Preferred.cbz', 'UTF8'), 'AAA Preferred.cbz', 'aaa preferred.cbz', 500, $1, 'CBZ', 0, $1, $1),
 		('ast-ds-read', 'vol-ds-served', 'root-ds', convert_to('Readable.cbz', 'UTF8'), 'Readable.cbz', 'readable.cbz', 1500, $2, 'CBZ', 20, $2, $2),
-		('ast-ds-mixed', 'vol-ds-mixed', 'root-ds', convert_to('Mixed Case.CbZ', 'UTF8'), 'Mixed Case.CbZ', 'mixed case.cbz', 900, $1, 'CBZ', 14, $1, $1)`,
+		('ast-ds-mixed', 'vol-ds-mixed', 'root-ds', convert_to('Mixed Case.CbZ', 'UTF8'), 'Mixed Case.CbZ', 'mixed case.cbz', 900, $1, 'CBZ', 14, $1, $1),
+		('ast-ds-bs', 'vol-ds-bs', 'root-ds', convert_to('Shelf/Story\.CbZ', 'UTF8'), 'Shelf/Story\.CbZ', 'shelf/story\.cbz', 900, $1, 'CBZ', 16, $1, $1),
+		('ast-ds-fb', 'vol-ds-fb', 'root-ds', convert_to('Shelf/.CbZ', 'UTF8'), 'Shelf/.CbZ', 'shelf/.cbz', 900, $1, 'CBZ', 11, $1, $1),
+		('ast-ds-tab', 'vol-ds-tab', 'root-ds', convert_to(E'Shelf/\tZulu.CbZ', 'UTF8'), E'Shelf/\tZulu.CbZ', E'shelf/\tzulu.cbz', 900, $1, 'CBZ', 13, $1, $1)`,
 		now, now.Add(time.Minute))
 	mustExec(`UPDATE volumes SET preferred_asset_id = 'ast-ds-pref' WHERE id = 'vol-ds-served'`)
 	mustExec(`INSERT INTO asset_digests (asset_id, kind, value, is_current, recorded_at) VALUES
 		('ast-ds-read', 'XXH3_64_PARTIAL', '2222333344445555', TRUE, $1),
-		('ast-ds-mixed', 'XXH3_64_PARTIAL', '6666777788889999', TRUE, $1)`, now)
+		('ast-ds-mixed', 'XXH3_64_PARTIAL', '6666777788889999', TRUE, $1),
+		('ast-ds-bs', 'XXH3_64_PARTIAL', '7777888899990000', TRUE, $1),
+		('ast-ds-fb', 'XXH3_64_PARTIAL', '8888999900001111', TRUE, $1),
+		('ast-ds-tab', 'XXH3_64_PARTIAL', '9999000011112222', TRUE, $1)`, now)
 
-	// Cross-page order (size=2, 6 total across 3 pages):
-	// Alpha OneShot, Bravo Series | Charlie OneShot, Delta Series | Mixed Case, Readable.
+	// Cross-page order (size=2, 9 total across 5 pages):
+	// p0: Alpha OneShot, Book 2 | p1: Bravo Series, Charlie OneShot | p2: Delta Series, Mixed Case
+	// p3: Readable, Story\ | p4: \tZulu
+	// Note: superseded 'AAA Preferred' and un-trimmed ' zulu' would both jump to p0; backslash split would turn Story\ into Book 2 on p0.
 	var alignedIDs []string
 	alignedByID := map[string]komga.SeriesDto{}
-	for page := range 3 {
+	pageByID := map[string]int{}
+	for page := range 5 {
 		resp, raw := doReq(readerAuth, http.MethodPost, fmt.Sprintf("/comics/komga/api/v1/series/list?page=%d&size=2&sort=metadata.titleSort,asc", page), `{"condition":{"allOf":[{"deleted":{"operator":"isFalse"}}]}}`)
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("aligned POST series/list p%d = %d (%s)", page, resp.StatusCode, raw)
@@ -4374,30 +4389,41 @@ func TestDaemonKomgaStandaloneSeriesDiscovery(t *testing.T) {
 		if err := json.Unmarshal(raw, &sp); err != nil {
 			t.Fatalf("unmarshal aligned p%d: %v", page, err)
 		}
-		if sp.TotalElements != 6 || sp.TotalPages != 3 {
-			t.Fatalf("aligned p%d totals = (%d, %d), want (6, 3)", page, sp.TotalElements, sp.TotalPages)
+		if sp.TotalElements != 9 || sp.TotalPages != 5 {
+			t.Fatalf("aligned p%d totals = (%d, %d), want (9, 5)", page, sp.TotalElements, sp.TotalPages)
 		}
 		for _, item := range sp.Content {
 			alignedIDs = append(alignedIDs, item.ID)
 			alignedByID[item.ID] = item
+			pageByID[item.ID] = page
 		}
 	}
-	wantAligned := []string{"vol-ds-a", "ser-ds-b", "vol-ds-c", "ser-ds-d", "vol-ds-mixed", "vol-ds-served"}
+	wantAligned := []string{"vol-ds-a", "vol-ds-fb", "ser-ds-b", "vol-ds-c", "ser-ds-d", "vol-ds-mixed", "vol-ds-served", "vol-ds-bs", "vol-ds-tab"}
 	if !slices.Equal(alignedIDs, wantAligned) {
 		t.Fatalf("aligned cross-page order = %v, want %v", alignedIDs, wantAligned)
 	}
+	if pageByID["vol-ds-served"] != 3 || pageByID["vol-ds-bs"] != 3 || pageByID["vol-ds-tab"] != 4 {
+		t.Fatalf("unexpected page positions: %v", pageByID)
+	}
 
-	// Search must match served title and reject unusable Preferred.cbz and raw Mixed Case.CbZ suffix.
+	// Search must match served title and reject unusable AAA Preferred.cbz and raw Mixed Case.CbZ suffix.
 	for _, tc := range []struct {
 		query  string
 		wantID string
 	}{
-		{query: "Preferred", wantID: ""},
+		{query: "AAA Preferred", wantID: ""},
 		{query: "Readable", wantID: "vol-ds-served"},
 		{query: "Mixed Case", wantID: "vol-ds-mixed"},
 		{query: "Mixed Case.CbZ", wantID: ""},
+		{query: `Story\`, wantID: "vol-ds-bs"},
+		{query: "Book 2", wantID: "vol-ds-fb"},
+		{query: "Zulu", wantID: "vol-ds-tab"},
 	} {
-		resp, raw := doReq(readerAuth, http.MethodPost, "/comics/komga/api/v1/series/list?page=0&size=20", `{"fullTextSearch":"`+tc.query+`"}`)
+		searchBody, err := json.Marshal(map[string]string{"fullTextSearch": tc.query})
+		if err != nil {
+			t.Fatalf("marshal search %q: %v", tc.query, err)
+		}
+		resp, raw := doReq(readerAuth, http.MethodPost, "/comics/komga/api/v1/series/list?page=0&size=20", string(searchBody))
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("search %q = %d (%s)", tc.query, resp.StatusCode, raw)
 		}
@@ -4423,6 +4449,9 @@ func TestDaemonKomgaStandaloneSeriesDiscovery(t *testing.T) {
 	}{
 		{id: "vol-ds-served", wantTitle: "Readable", wantSort: "readable", wantPages: 20},
 		{id: "vol-ds-mixed", wantTitle: "Mixed Case", wantSort: "mixed case", wantPages: 14},
+		{id: "vol-ds-bs", wantTitle: `Story\`, wantSort: `story\`, wantPages: 16},
+		{id: "vol-ds-fb", wantTitle: "Book 2", wantSort: "book 2", wantPages: 11},
+		{id: "vol-ds-tab", wantTitle: "\tZulu", wantSort: "zulu", wantPages: 13},
 	} {
 		listed := alignedByID[tc.id]
 		if listed.Name != tc.wantTitle || listed.Metadata.Title != tc.wantTitle || listed.Metadata.TitleSort != tc.wantSort {

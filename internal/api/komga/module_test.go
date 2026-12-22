@@ -109,9 +109,12 @@ func (f *fakeLibraryService) ListSeries(_ context.Context, _ *domain.Principal, 
 				if len(name) >= 4 && strings.EqualFold(name[len(name)-4:], ".cbz") {
 					name = name[:len(name)-4]
 				}
-				if name != "" {
+				switch {
+				case name != "":
 					title = name
-				} else {
+				case v.Number != nil:
+					title = fmt.Sprintf("Book %g", *v.Number)
+				default:
 					title = "Book 1"
 				}
 			}
@@ -3606,44 +3609,59 @@ func TestKomgaStandaloneSeriesDiscoveryAndDetail(t *testing.T) {
 		t.Fatalf("standalone series thumbnail = (code=%d kind=%s id=%s), want (200, VOLUME, vol-file-st)", thumbRec.Code, cur.lastKind, cur.lastID)
 	}
 
-	// 5. Mixed-case .CbZ and double .CBZ.cbz suffix strip identically across list, detail, and chapter list.
+	// 5. Mixed-case .CbZ, double .CBZ.cbz, legal backslash, numbered fallback, and leading tab agree across list, detail, chapters, and book detail.
+	num2 := 2.0
 	for _, tc := range []struct {
 		id        string
+		number    *float64
 		assetName string
+		search    string
 		wantTitle string
+		wantSort  string
 	}{
-		{id: "vol-mixed-cbz", assetName: "Mixed Case.CbZ", wantTitle: "Mixed Case"},
-		{id: "vol-double-cbz", assetName: "Double.CBZ.cbz", wantTitle: "Double.CBZ"},
+		{id: "vol-mixed-cbz", assetName: "Mixed Case.CbZ", search: "Mixed Case", wantTitle: "Mixed Case", wantSort: "mixed case"},
+		{id: "vol-double-cbz", assetName: "Double.CBZ.cbz", search: "Double.CBZ", wantTitle: "Double.CBZ", wantSort: "double.cbz"},
+		{id: "vol-backslash-cbz", number: &num2, assetName: `Story\.CbZ`, search: `Story\`, wantTitle: `Story\`, wantSort: `story\`},
+		{id: "vol-fallback-cbz", number: &num2, assetName: ".CbZ", search: "Book 2", wantTitle: "Book 2", wantSort: "book 2"},
+		{id: "vol-tab-zulu-cbz", assetName: "\tZulu.CbZ", search: "Zulu", wantTitle: "\tZulu", wantSort: "zulu"},
 	} {
 		lib.volumes = append(lib.volumes, app.Volume{
 			ID:                tc.id,
 			LibraryID:         "lib-1",
+			Number:            tc.number,
 			SelectedAssetName: tc.assetName,
 			PageCount:         10,
 			AssetCount:        1,
 			CreatedAt:         now,
 			UpdatedAt:         now,
 		})
-		listRec := doReq(http.MethodPost, "/comics/komga/api/v1/series/list?page=0&size=20", `{"fullTextSearch":"`+tc.wantTitle+`"}`)
+		searchBody, _ := json.Marshal(map[string]string{"fullTextSearch": tc.search})
+		listRec := doReq(http.MethodPost, "/comics/komga/api/v1/series/list?page=0&size=20", string(searchBody))
 		if listRec.Code != http.StatusOK {
 			t.Fatalf("POST series/list %s = %d", tc.id, listRec.Code)
 		}
 		var lp komga.SpringPage[komga.SeriesDto]
 		_ = json.Unmarshal(listRec.Body.Bytes(), &lp)
-		if len(lp.Content) != 1 || lp.Content[0].ID != tc.id || lp.Content[0].Name != tc.wantTitle {
-			t.Fatalf("list %s = %+v, want [%s %q]", tc.id, lp.Content, tc.id, tc.wantTitle)
+		if len(lp.Content) != 1 || lp.Content[0].ID != tc.id || lp.Content[0].Name != tc.wantTitle || lp.Content[0].Metadata.TitleSort != tc.wantSort {
+			t.Fatalf("list %s = %+v, want [%s %q sort=%q]", tc.id, lp.Content, tc.id, tc.wantTitle, tc.wantSort)
 		}
 		detR := doReq(http.MethodGet, "/comics/komga/api/v1/series/"+tc.id, "")
 		var d komga.SeriesDto
 		_ = json.Unmarshal(detR.Body.Bytes(), &d)
-		if d.Name != tc.wantTitle || d.Metadata.Title != tc.wantTitle {
-			t.Fatalf("detail %s = %+v, want title %q", tc.id, d, tc.wantTitle)
+		if d.Name != tc.wantTitle || d.Metadata.Title != tc.wantTitle || d.Metadata.TitleSort != tc.wantSort {
+			t.Fatalf("detail %s = %+v, want title=%q sort=%q", tc.id, d, tc.wantTitle, tc.wantSort)
 		}
 		bkR := doReq(http.MethodGet, "/comics/komga/api/v1/series/"+tc.id+"/books?unpaged=true&media_status=READY&deleted=false", "")
 		var bp komga.SpringPage[komga.BookDto]
 		_ = json.Unmarshal(bkR.Body.Bytes(), &bp)
 		if len(bp.Content) != 1 || bp.Content[0].Name != tc.wantTitle || bp.Content[0].Metadata.Title != tc.wantTitle || bp.Content[0].SeriesTitle != tc.wantTitle {
 			t.Fatalf("books %s = %+v, want title %q", tc.id, bp.Content, tc.wantTitle)
+		}
+		bDetR := doReq(http.MethodGet, "/comics/komga/api/v1/books/"+tc.id, "")
+		var bDet komga.BookDto
+		_ = json.Unmarshal(bDetR.Body.Bytes(), &bDet)
+		if bDet.Name != tc.wantTitle || bDet.Metadata.Title != tc.wantTitle || bDet.SeriesTitle != tc.wantTitle {
+			t.Fatalf("book detail %s = %+v, want title %q", tc.id, bDet, tc.wantTitle)
 		}
 	}
 }

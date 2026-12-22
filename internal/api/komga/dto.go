@@ -610,7 +610,11 @@ func bookToDTO(v app.Volume, seriesTitle string) BookDto {
 
 	name := trimCBZSuffix(v.SelectedAssetName)
 	if name == "" {
-		name = v.Title
+		if oneshot {
+			name = standaloneDisplayTitle(v)
+		} else {
+			name = v.Title
+		}
 	}
 	if name == "" {
 		if seriesTitle != "" {

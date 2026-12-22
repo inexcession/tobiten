@@ -318,3 +318,39 @@ func TestVolumeFromDomain_LocatorAssetPreferenceAndJSONShape(t *testing.T) {
 		t.Fatalf("Volume DTO JSON shape unexpectedly contains internal fields: %s", raw)
 	}
 }
+
+func TestVolumeFromDomain_SelectedAssetNamePreservesPOSIXBasename(t *testing.T) {
+	now := time.Date(2026, 12, 22, 0, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		relPath string
+		want    string
+	}{
+		{relPath: `Shelf/Story\.CbZ`, want: `Story\.CbZ`},
+		{relPath: `Shelf/.CbZ`, want: `.CbZ`},
+		{relPath: "Shelf/\tZulu.CbZ", want: "\tZulu.CbZ"},
+	} {
+		vol := domain.Volume{
+			ID:        "vol-posix",
+			LibraryID: "lib-1",
+			Kind:      domain.VolumeKindVolume,
+			Assets: []domain.MediaAsset{
+				{
+					ID:             "ast-1",
+					VolumeID:       "vol-posix",
+					LibraryRootID:  "r1",
+					RelPathBytes:   []byte(tc.relPath),
+					RelPathDisplay: tc.relPath,
+					Format:         domain.MediaFormatCBZ,
+					PageCount:      10,
+					CreatedAt:      now,
+				},
+			},
+			CreatedAt: now,
+			UpdatedAt: now,
+		}
+		dto := VolumeFromDomain(vol)
+		if dto.SelectedAssetName != tc.want {
+			t.Fatalf("SelectedAssetName(%q) = %q, want %q", tc.relPath, dto.SelectedAssetName, tc.want)
+		}
+	}
+}

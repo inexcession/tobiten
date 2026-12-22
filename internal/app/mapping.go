@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"encoding/json"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/inexcession/tobiten/internal/domain"
@@ -155,7 +156,7 @@ func VolumeFromDomain(v domain.Volume) Volume {
 		selectedSize = chosen.FileSize
 		selectedFormat = string(chosen.Format)
 		selectedName = chosen.RelPathDisplay
-		if idx := max(lastSlashIndex(selectedName), lastBackslashIndex(selectedName)); idx >= 0 && idx+1 < len(selectedName) {
+		if idx := strings.LastIndexByte(selectedName, '/'); idx >= 0 && idx+1 < len(selectedName) {
 			selectedName = selectedName[idx+1:]
 		}
 	}
@@ -272,24 +273,6 @@ func computeVolumeNumberingProjection(v domain.Volume) (*float64, float64, *stri
 	}
 	hasUnknown := numbering.IsMixed && numbering.HasUnknownRangeVolumes
 	return primaryPos, numberSort, numberSortBand, chapterRangeSource, hasUnknown, hasUnknown && numbering.UnknownRangeUnrepresentable
-}
-
-func lastSlashIndex(s string) int {
-	for i := len(s) - 1; i >= 0; i-- {
-		if s[i] == '/' {
-			return i
-		}
-	}
-	return -1
-}
-
-func lastBackslashIndex(s string) int {
-	for i := len(s) - 1; i >= 0; i-- {
-		if s[i] == '\\' {
-			return i
-		}
-	}
-	return -1
 }
 
 func cloneStringPtr(v *string) *string {

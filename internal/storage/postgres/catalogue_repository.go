@@ -2231,7 +2231,7 @@ func buildSeriesWithStandalonesQuerySpec(pred *LabelPredicate, userID string, fi
 	standaloneSelect := fmt.Sprintf(`
 		SELECT v.id, v.library_id,
 		       st_meta.proj_title AS title,
-		       LOWER(regexp_replace(btrim(st_meta.proj_title), '\s+', ' ', 'g')) AS title_sort,
+		       LOWER(btrim(regexp_replace(st_meta.proj_title, '\s+', ' ', 'g'))) AS title_sort,
 		       NULL::text AS language,
 		       NULL::text AS original_title,
 		       NULL::text AS romaji_title,
@@ -2280,8 +2280,8 @@ func buildSeriesWithStandalonesQuerySpec(pred *LabelPredicate, userID string, fi
 		) a_sel ON TRUE
 		CROSS JOIN LATERAL (
 			SELECT COALESCE(
-				NULLIF(btrim(v.title), ''),
-				NULLIF(regexp_replace(regexp_replace(a_sel.rel_path_display, '^.*[/\\]', ''), '\.[Cc][Bb][Zz]$', ''), ''),
+				NULLIF(regexp_replace(v.title, '^\s+|\s+$', '', 'g'), ''),
+				NULLIF(regexp_replace(regexp_replace(a_sel.rel_path_display, '^.*/', ''), '\.[Cc][Bb][Zz]$', ''), ''),
 				'Book ' || COALESCE(v.number::text, '1')
 			) AS proj_title
 		) st_meta`, assetFrag.SQL)
