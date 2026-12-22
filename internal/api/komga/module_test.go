@@ -43,6 +43,7 @@ type fakeLibraryService struct {
 	listLibrariesCalls int
 	listSeriesCalls    int
 	listVolumesCalls   int
+	listVolumesErr     error
 }
 
 func (f *fakeLibraryService) ListLibraries(_ context.Context, _ *domain.Principal, filter app.LibraryFilter) (*app.LibraryPage, error) {
@@ -201,6 +202,9 @@ func (f *fakeLibraryService) GetSeries(_ context.Context, _ *domain.Principal, i
 func (f *fakeLibraryService) ListVolumes(_ context.Context, _ *domain.Principal, filter app.VolumeFilter) (*app.VolumePage, error) {
 	f.listVolumesCalls++
 	f.lastVolumeFilter = filter
+	if f.listVolumesErr != nil {
+		return nil, f.listVolumesErr
+	}
 	var filtered []app.Volume
 	for _, v := range f.volumes {
 		if len(filter.IDs) > 0 && !contains(filter.IDs, v.ID) {
@@ -3664,4 +3668,234 @@ func TestKomgaStandaloneSeriesDiscoveryAndDetail(t *testing.T) {
 			t.Fatalf("book detail %s = %+v, want title %q", tc.id, bDet, tc.wantTitle)
 		}
 	}
+}
+
+func TestKomgaPreStreamClientCancellation(t *testing.T) {
+	makeServer := func(t *testing.T, logBuf *bytes.Buffer) (*fakeLibraryService, *fakeCurationService, *fakePageService, http.Handler) {
+		t.Helper()
+		lib, cur, ks := seedFixture()
+		cur.data = []byte("jpeg-bytes")
+		pageSvc := &fakePageService{
+			pages: map[string][]app.PageEntry{
+				"vol-1": {{Number: 1, MediaType: "image/png", SizeBytes: 10}},
+			},
+			pageBytes: map[string][]byte{
+				"vol-1:1": []byte("png-bytes!"),
+			},
+			files: map[string][]byte{
+				"vol-1": []byte("cbz-bytes"),
+			},
+		}
+		logger := slog.New(slog.NewJSONHandler(logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+		reg := module.NewRegistry()
+		_ = reg.Register(api.NewSystemModule())
+		_ = reg.Register(komga.NewModule(&app.Services{
+			Library:      lib,
+			Curation:     cur,
+			KomgaSession: ks,
+			Pages:        pageSvc,
+		}, komga.Options{
+			Authenticators: []module.Authenticator{&staticBasicAuth{principal: readerPrincipal()}},
+		}))
+		srv, err := api.NewServer(api.ServerOptions{
+			Config:   &config.Config{Host: "127.0.0.1", Port: 0, BaseURL: "http://localhost:8080"},
+			Registry: reg,
+			Logger:   logger,
+		})
+		if err != nil {
+			t.Fatalf("NewServer: %v", err)
+		}
+		return lib, cur, pageSvc, srv.Handler()
+	}
+
+	parseLastLog := func(t *testing.T, buf *bytes.Buffer) map[string]any {
+		t.Helper()
+		lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+		if len(lines) == 0 || lines[len(lines)-1] == "" {
+			t.Fatalf("expected at least one JSON log line, got %q", buf.String())
+		}
+		var m map[string]any
+		if err := json.Unmarshal([]byte(lines[len(lines)-1]), &m); err != nil {
+			t.Fatalf("invalid JSON log line %q: %v", lines[len(lines)-1], err)
+		}
+		return m
+	}
+
+	assertCanceled := func(t *testing.T, target string, setup func(*fakeLibraryService, *fakeCurationService, *fakePageService), reset func(*fakeLibraryService, *fakeCurationService, *fakePageService)) {
+		t.Helper()
+		var buf bytes.Buffer
+		lib, cur, pageSvc, h := makeServer(t, &buf)
+		setup(lib, cur, pageSvc)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		req := httptest.NewRequest(http.MethodGet, target, nil).WithContext(ctx)
+		req.Header.Set("Authorization", basicHeader())
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+
+		if rec.Body.Len() != 0 {
+			t.Fatalf("GET %s wrote fallback body on cancel: %q", target, rec.Body.String())
+		}
+		logMap := parseLastLog(t, &buf)
+		if logMap["level"] != "DEBUG" {
+			t.Errorf("GET %s log level = %v, want DEBUG (log=%v)", target, logMap["level"], logMap)
+		}
+		if logMap["msg"] != "http request canceled by client" {
+			t.Errorf("GET %s log msg = %v, want %q", target, logMap["msg"], "http request canceled by client")
+		}
+		if int(logMap["status"].(float64)) != 0 || logMap["canceled"] != true {
+			t.Errorf("GET %s log = %v, want status=0 canceled=true", target, logMap)
+		}
+
+		// Retry on live context must succeed cleanly with 200.
+		reset(lib, cur, pageSvc)
+		retryReq := httptest.NewRequest(http.MethodGet, target, nil)
+		retryReq.Header.Set("Authorization", basicHeader())
+		retryRec := httptest.NewRecorder()
+		h.ServeHTTP(retryRec, retryReq)
+		if retryRec.Code != http.StatusOK {
+			t.Fatalf("retry GET %s = %d, want 200 (body=%s)", target, retryRec.Code, retryRec.Body.String())
+		}
+	}
+
+	t.Run("series_thumbnail_canceled_and_retry", func(t *testing.T) {
+		assertCanceled(t, "/komga/api/v1/series/ser-1/thumbnail",
+			func(_ *fakeLibraryService, cur *fakeCurationService, _ *fakePageService) {
+				cur.err = context.Canceled
+			},
+			func(_ *fakeLibraryService, cur *fakeCurationService, _ *fakePageService) {
+				cur.err = nil
+			},
+		)
+	})
+
+	t.Run("book_thumbnail_canceled_and_retry", func(t *testing.T) {
+		assertCanceled(t, "/komga/api/v1/books/vol-1/thumbnail",
+			func(_ *fakeLibraryService, cur *fakeCurationService, _ *fakePageService) {
+				cur.err = context.Canceled
+			},
+			func(_ *fakeLibraryService, cur *fakeCurationService, _ *fakePageService) {
+				cur.err = nil
+			},
+		)
+	})
+
+	t.Run("standalone_cover_fallback_lookup_canceled_and_retry", func(t *testing.T) {
+		assertCanceled(t, "/komga/api/v1/series/vol-sa/thumbnail",
+			func(lib *fakeLibraryService, cur *fakeCurationService, _ *fakePageService) {
+				lib.volumes = append(lib.volumes, app.Volume{ID: "vol-sa", LibraryID: "lib-1", AssetCount: 1, PageCount: 1})
+				cur.seriesNotFound = true
+				lib.listVolumesErr = fmt.Errorf("lookup aborted: %w", context.Canceled)
+			},
+			func(lib *fakeLibraryService, _ *fakeCurationService, _ *fakePageService) {
+				lib.listVolumesErr = nil
+			},
+		)
+	})
+
+	t.Run("standalone_cover_fallback_getcover_canceled_and_retry", func(t *testing.T) {
+		assertCanceled(t, "/komga/api/v1/series/vol-sa/thumbnail",
+			func(lib *fakeLibraryService, cur *fakeCurationService, _ *fakePageService) {
+				lib.volumes = append(lib.volumes, app.Volume{ID: "vol-sa", LibraryID: "lib-1", AssetCount: 1, PageCount: 1})
+				cur.seriesNotFound = true
+				cur.err = context.Canceled
+			},
+			func(_ *fakeLibraryService, cur *fakeCurationService, _ *fakePageService) {
+				cur.err = nil
+			},
+		)
+	})
+
+	t.Run("page_open_canceled_and_retry", func(t *testing.T) {
+		assertCanceled(t, "/komga/api/v1/books/vol-1/pages/1",
+			func(_ *fakeLibraryService, _ *fakeCurationService, pageSvc *fakePageService) {
+				pageSvc.openErr = context.Canceled
+			},
+			func(_ *fakeLibraryService, _ *fakeCurationService, pageSvc *fakePageService) {
+				pageSvc.openErr = nil
+			},
+		)
+	})
+
+	t.Run("page_convert_canceled_and_retry", func(t *testing.T) {
+		assertCanceled(t, "/komga/api/v1/books/vol-1/pages/1?convert=png",
+			func(_ *fakeLibraryService, _ *fakeCurationService, pageSvc *fakePageService) {
+				pageSvc.openErr = context.Canceled
+			},
+			func(_ *fakeLibraryService, _ *fakeCurationService, pageSvc *fakePageService) {
+				pageSvc.openErr = nil
+			},
+		)
+	})
+
+	t.Run("pages_manifest_canceled_and_retry", func(t *testing.T) {
+		assertCanceled(t, "/komga/api/v1/books/vol-1/pages",
+			func(_ *fakeLibraryService, _ *fakeCurationService, pageSvc *fakePageService) {
+				pageSvc.listErr = context.Canceled
+			},
+			func(_ *fakeLibraryService, _ *fakeCurationService, pageSvc *fakePageService) {
+				pageSvc.listErr = nil
+			},
+		)
+	})
+
+	t.Run("book_file_canceled_and_retry", func(t *testing.T) {
+		assertCanceled(t, "/komga/api/v1/books/vol-1/file",
+			func(_ *fakeLibraryService, _ *fakeCurationService, pageSvc *fakePageService) {
+				pageSvc.openFileErr = context.Canceled
+			},
+			func(_ *fakeLibraryService, _ *fakeCurationService, pageSvc *fakePageService) {
+				pageSvc.openFileErr = nil
+			},
+		)
+	})
+
+	t.Run("worker_wait_busy_and_genuine_errors_keep_classification", func(t *testing.T) {
+		var buf bytes.Buffer
+		_, cur, _, h := makeServer(t, &buf)
+
+		// Even if request context is canceled, app.ErrServiceBusy remains JSON 503 ERROR.
+		cur.err = app.ErrServiceBusy
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		req := httptest.NewRequest(http.MethodGet, "/komga/api/v1/series/ser-1/thumbnail", nil).WithContext(ctx)
+		req.Header.Set("Authorization", basicHeader())
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("busy status = %d, want 503", rec.Code)
+		}
+		if logMap := parseLastLog(t, &buf); logMap["level"] != "ERROR" || int(logMap["status"].(float64)) != http.StatusServiceUnavailable {
+			t.Errorf("busy log = %v, want ERROR 503", logMap)
+		}
+
+		// Genuine server error remains JSON 500 ERROR.
+		buf.Reset()
+		cur.err = errors.New("corrupt cache entry")
+		req2 := httptest.NewRequest(http.MethodGet, "/komga/api/v1/series/ser-1/thumbnail", nil)
+		req2.Header.Set("Authorization", basicHeader())
+		rec2 := httptest.NewRecorder()
+		h.ServeHTTP(rec2, req2)
+		if rec2.Code != http.StatusInternalServerError {
+			t.Fatalf("genuine error status = %d, want 500", rec2.Code)
+		}
+		if logMap := parseLastLog(t, &buf); logMap["level"] != "ERROR" || int(logMap["status"].(float64)) != http.StatusInternalServerError {
+			t.Errorf("genuine error log = %v, want ERROR 500", logMap)
+		}
+
+		// Internal context.Canceled while client context is live remains JSON 500 ERROR.
+		buf.Reset()
+		cur.err = context.Canceled
+		req3 := httptest.NewRequest(http.MethodGet, "/komga/api/v1/series/ser-1/thumbnail", nil)
+		req3.Header.Set("Authorization", basicHeader())
+		rec3 := httptest.NewRecorder()
+		h.ServeHTTP(rec3, req3)
+		if rec3.Code != http.StatusInternalServerError {
+			t.Fatalf("internal cancel status = %d, want 500", rec3.Code)
+		}
+		if logMap := parseLastLog(t, &buf); logMap["level"] != "ERROR" || int(logMap["status"].(float64)) != http.StatusInternalServerError {
+			t.Errorf("internal cancel log = %v, want ERROR 500", logMap)
+		}
+	})
 }

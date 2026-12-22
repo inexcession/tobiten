@@ -2,14 +2,45 @@ package middleware
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"log/slog"
 	"net"
 	"net/http"
+	"sync/atomic"
 	"time"
 
+	"github.com/inexcession/tobiten/internal/app"
 	"github.com/inexcession/tobiten/internal/logging"
 )
+
+type requestOutcomeKey struct{}
+
+type requestOutcome struct {
+	canceled atomic.Bool
+}
+
+// IsClientCancellation reports whether err resulted from the caller canceling
+// the request context before a response was committed. It never matches
+// app.ErrServiceBusy (worker-wait exhaustion) or unrelated internal errors.
+func IsClientCancellation(r *http.Request, err error) bool {
+	if r == nil || err == nil || errors.Is(err, app.ErrServiceBusy) {
+		return false
+	}
+	return errors.Is(r.Context().Err(), context.Canceled) && errors.Is(err, context.Canceled)
+}
+
+// RecordClientCanceled marks the current request as canceled by the client
+// before response headers were written so RequestLogger emits an explicit
+// DEBUG cancellation record instead of misclassifying it as 200 or 500.
+func RecordClientCanceled(r *http.Request) {
+	if r == nil {
+		return
+	}
+	if outcome, ok := r.Context().Value(requestOutcomeKey{}).(*requestOutcome); ok && outcome != nil {
+		outcome.canceled.Store(true)
+	}
+}
 
 // responseRecorder wraps an http.ResponseWriter to capture the HTTP status code
 // and response size in bytes.
@@ -80,6 +111,8 @@ func RequestLogger(logger *slog.Logger) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			start := time.Now()
+			outcome := &requestOutcome{}
+			r = r.WithContext(context.WithValue(r.Context(), requestOutcomeKey{}, outcome))
 
 			rec := &responseRecorder{
 				ResponseWriter: w,
@@ -114,6 +147,19 @@ func RequestLogger(logger *slog.Logger) func(http.Handler) http.Handler {
 			path := r.URL.Path
 			if path == "" {
 				path = "/"
+			}
+
+			if outcome.canceled.Load() && !rec.wroteHeader {
+				logger.DebugContext(r.Context(), "http request canceled by client",
+					slog.String("method", r.Method),
+					slog.String("path", path),
+					slog.Int("status", 0),
+					logging.Duration(duration),
+					slog.Int64("bytes", rec.bytesWritten),
+					slog.String("remote_addr", r.RemoteAddr),
+					slog.Bool("canceled", true),
+				)
+				return
 			}
 
 			attrs := []any{

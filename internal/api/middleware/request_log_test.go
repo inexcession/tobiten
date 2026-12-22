@@ -2,6 +2,7 @@ package middleware
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -9,6 +10,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/inexcession/tobiten/internal/app"
 )
 
 type flusherRecorder struct {
@@ -321,4 +324,92 @@ func TestRequestLogger_ResponseRecorderFlushErrorPropagation(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Errorf("implicit status = %d, want 200", rec.Code)
 	}
+}
+
+func TestRequestLogger_PreStreamClientCancellation(t *testing.T) {
+	t.Run("canceled request logs DEBUG with status 0 and no response bytes", func(t *testing.T) {
+		var buf bytes.Buffer
+		logger := slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+		handler := RequestLogger(logger)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !IsClientCancellation(r, context.Canceled) {
+				t.Error("expected IsClientCancellation to match canceled request context")
+			}
+			RecordClientCanceled(r)
+		}))
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		req := httptest.NewRequest(http.MethodGet, "/komga/api/v1/series/ser-1/thumbnail", nil).WithContext(ctx)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		if rec.Body.Len() != 0 {
+			t.Fatalf("expected empty body on pre-stream cancel, got %d bytes (%q)", rec.Body.Len(), rec.Body.String())
+		}
+		var logMap map[string]any
+		if err := json.Unmarshal(buf.Bytes(), &logMap); err != nil {
+			t.Fatalf("invalid JSON log %q: %v", buf.String(), err)
+		}
+		if logMap["level"] != "DEBUG" {
+			t.Errorf("level = %v, want DEBUG", logMap["level"])
+		}
+		if logMap["msg"] != "http request canceled by client" {
+			t.Errorf("msg = %v, want %q", logMap["msg"], "http request canceled by client")
+		}
+		if status, ok := logMap["status"].(float64); !ok || int(status) != 0 {
+			t.Errorf("status = %v, want 0", logMap["status"])
+		}
+		if canceled, ok := logMap["canceled"].(bool); !ok || !canceled {
+			t.Errorf("canceled = %v, want true", logMap["canceled"])
+		}
+		if b, ok := logMap["bytes"].(float64); !ok || int(b) != 0 {
+			t.Errorf("bytes = %v, want 0", logMap["bytes"])
+		}
+	})
+
+	t.Run("IsClientCancellation excludes busy and unrelated errors", func(t *testing.T) {
+		canceledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		canceledReq := httptest.NewRequest(http.MethodGet, "/x", nil).WithContext(canceledCtx)
+		liveReq := httptest.NewRequest(http.MethodGet, "/x", nil)
+
+		if IsClientCancellation(canceledReq, app.ErrServiceBusy) {
+			t.Error("must not classify app.ErrServiceBusy as client cancellation")
+		}
+		if IsClientCancellation(canceledReq, errors.New("boom")) {
+			t.Error("must not classify genuine server error as client cancellation")
+		}
+		if IsClientCancellation(liveReq, context.Canceled) {
+			t.Error("must not classify internal context.Canceled as client cancellation when request context is live")
+		}
+		if !IsClientCancellation(canceledReq, errors.Join(errors.New("query failed"), context.Canceled)) {
+			t.Error("expected wrapped context.Canceled on canceled request context to match")
+		}
+	})
+
+	t.Run("RecordClientCanceled does not override committed response", func(t *testing.T) {
+		var buf bytes.Buffer
+		logger := slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+		handler := RequestLogger(logger)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			WriteAppError(w, r, app.ErrServiceBusy)
+			RecordClientCanceled(r)
+		}))
+
+		req := httptest.NewRequest(http.MethodGet, "/x", nil)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("status = %d, want 503", rec.Code)
+		}
+		var logMap map[string]any
+		if err := json.Unmarshal(buf.Bytes(), &logMap); err != nil {
+			t.Fatalf("invalid JSON log %q: %v", buf.String(), err)
+		}
+		if logMap["level"] != "ERROR" || int(logMap["status"].(float64)) != http.StatusServiceUnavailable {
+			t.Errorf("log = %v, want ERROR status 503", logMap)
+		}
+	})
 }

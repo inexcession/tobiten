@@ -871,7 +871,7 @@ func (m *Module) handleGetBookPages(w http.ResponseWriter, r *http.Request) {
 	}
 	pages, err := m.services.Pages.ListVolumePages(r.Context(), p, id)
 	if err != nil {
-		middleware.WriteAppError(w, r, err)
+		writeKomgaReadError(w, r, err)
 		return
 	}
 	out := make([]PageDto, 0, len(pages))
@@ -921,7 +921,7 @@ func (m *Module) handleGetBookPage(w http.ResponseWriter, r *http.Request) {
 		IfNoneMatch: r.Header.Get("If-None-Match"),
 	})
 	if err != nil {
-		middleware.WriteAppError(w, r, err)
+		writeKomgaReadError(w, r, err)
 		return
 	}
 	if stream == nil {
@@ -986,7 +986,7 @@ func (m *Module) handleGetBookFile(w http.ResponseWriter, r *http.Request) {
 
 	stream, err := m.services.Pages.OpenVolumeFile(r.Context(), p, id)
 	if err != nil {
-		middleware.WriteAppError(w, r, err)
+		writeKomgaReadError(w, r, err)
 		return
 	}
 	if stream == nil || stream.Content == nil {
@@ -1384,6 +1384,14 @@ func (m *Module) handleGetBookThumbnail(w http.ResponseWriter, r *http.Request) 
 	m.handleGetThumbnail(w, r, domain.ItemTypeVolume)
 }
 
+func writeKomgaReadError(w http.ResponseWriter, r *http.Request, err error) {
+	if middleware.IsClientCancellation(r, err) {
+		middleware.RecordClientCanceled(r)
+		return
+	}
+	middleware.WriteAppError(w, r, err)
+}
+
 func (m *Module) handleGetThumbnail(w http.ResponseWriter, r *http.Request, kind domain.ItemType) {
 	p, ok := domain.PrincipalFromContext(r.Context())
 	if !ok || p == nil {
@@ -1407,13 +1415,13 @@ func (m *Module) handleGetThumbnail(w http.ResponseWriter, r *http.Request, kind
 	if err != nil {
 		if kind == domain.ItemTypeSeries && errors.Is(err, app.ErrNotFound) && m.services.Library != nil {
 			if _, stErr := m.getStandaloneSeriesVolume(r.Context(), p, m.services.Library, id); stErr != nil {
-				middleware.WriteAppError(w, r, stErr)
+				writeKomgaReadError(w, r, stErr)
 				return
 			}
 			rendition, err = m.services.Curation.GetCover(r.Context(), p, domain.ItemTypeVolume, id)
 		}
 		if err != nil {
-			middleware.WriteAppError(w, r, err)
+			writeKomgaReadError(w, r, err)
 			return
 		}
 	}

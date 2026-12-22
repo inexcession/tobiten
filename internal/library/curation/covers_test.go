@@ -673,6 +673,79 @@ func TestCoverService_BoundedPoolSharedWaitAndTimeoutContinuation(t *testing.T) 
 		}
 	})
 
+	t.Run("canceled waiter leaves shared cover generation available to other callers", func(t *testing.T) {
+		gate := make(chan struct{})
+		renderStarted := make(chan struct{})
+		var startOnce sync.Once
+
+		spy, reg := newSpyImagePipeline(t, func(ctx context.Context) error {
+			startOnce.Do(func() { close(renderStarted) })
+			select {
+			case <-gate:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		})
+		svc, _ := newTestCoverService(t, &armingReadTx{inner: tx}, reg, 5*time.Second)
+		target := assets[0]
+
+		cancelCtx, cancel := context.WithCancel(t.Context())
+		errA := make(chan error, 1)
+		go func() {
+			_, err := svc.GetCover(cancelCtx, principal, domain.ItemTypeVolume, target.VolumeID)
+			errA <- err
+		}()
+		select {
+		case <-renderStarted:
+		case <-time.After(3 * time.Second):
+			t.Fatal("render never started")
+		}
+
+		resB := make(chan *app.CoverRendition, 1)
+		errB := make(chan error, 1)
+		joinedB := make(chan struct{})
+		var joinOnce sync.Once
+		waitCtxB := &waitNotifyContext{
+			Context: t.Context(),
+			onWait:  func() { joinOnce.Do(func() { close(joinedB) }) },
+		}
+		go func() {
+			r, err := svc.GetCover(waitCtxB, principal, domain.ItemTypeVolume, target.VolumeID)
+			resB <- r
+			errB <- err
+		}()
+		select {
+		case <-joinedB:
+		case <-time.After(3 * time.Second):
+			close(gate)
+			t.Fatal("caller B did not join shared task")
+		}
+
+		cancel()
+		select {
+		case err := <-errA:
+			if !errors.Is(err, context.Canceled) {
+				close(gate)
+				t.Fatalf("caller A err = %v, want context.Canceled", err)
+			}
+		case <-time.After(3 * time.Second):
+			close(gate)
+			t.Fatal("caller A did not return after cancel")
+		}
+
+		close(gate)
+		if err := <-errB; err != nil {
+			t.Fatalf("caller B err = %v, want nil", err)
+		}
+		if r := <-resB; r == nil || len(r.Data) == 0 {
+			t.Fatalf("caller B got empty rendition: %+v", r)
+		}
+		if got := spy.calls.Load(); got != 1 {
+			t.Fatalf("total render calls = %d, want 1 (shared generation)", got)
+		}
+	})
+
 	t.Run("concurrent requests for same key share one generation and timeout continues caching", func(t *testing.T) {
 		gate := make(chan struct{})
 		renderStarted := make(chan struct{})
