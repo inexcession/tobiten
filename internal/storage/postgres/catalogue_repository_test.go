@@ -45,24 +45,10 @@ var catalogueReadEnforcementSpecs = map[string]catalogueReadEnforcementSpec{
 			return err
 		},
 	},
-	"ListSeries": {
-		runEnforcement: enforceListSeries,
-		callWithRepo: func(ctx context.Context, repo *postgres.CatalogueRepository, scope storage.CatalogueReadScope) error {
-			_, err := repo.ListSeries(ctx, scope, storage.SeriesReadFilter{})
-			return err
-		},
-	},
 	"ListSeriesPaged": {
 		runEnforcement: enforceListSeriesPaged,
 		callWithRepo: func(ctx context.Context, repo *postgres.CatalogueRepository, scope storage.CatalogueReadScope) error {
 			_, err := repo.ListSeriesPaged(ctx, scope, storage.SeriesReadFilter{})
-			return err
-		},
-	},
-	"CountSeries": {
-		runEnforcement: enforceCountSeries,
-		callWithRepo: func(ctx context.Context, repo *postgres.CatalogueRepository, scope storage.CatalogueReadScope) error {
-			_, err := repo.CountSeries(ctx, scope, storage.SeriesReadFilter{})
 			return err
 		},
 	},
@@ -87,13 +73,6 @@ var catalogueReadEnforcementSpecs = map[string]catalogueReadEnforcementSpec{
 			return err
 		},
 	},
-	"CountVolumes": {
-		runEnforcement: enforceCountVolumes,
-		callWithRepo: func(ctx context.Context, repo *postgres.CatalogueRepository, scope storage.CatalogueReadScope) error {
-			_, err := repo.CountVolumes(ctx, scope, storage.VolumeReadFilter{})
-			return err
-		},
-	},
 	"CountSeriesVolumes": {
 		runEnforcement: enforceCountSeriesVolumes,
 		callWithRepo: func(ctx context.Context, repo *postgres.CatalogueRepository, scope storage.CatalogueReadScope) error {
@@ -105,20 +84,6 @@ var catalogueReadEnforcementSpecs = map[string]catalogueReadEnforcementSpec{
 		runEnforcement: enforceGetAssetByID,
 		callWithRepo: func(ctx context.Context, repo *postgres.CatalogueRepository, scope storage.CatalogueReadScope) error {
 			_, err := repo.GetAssetByID(ctx, scope, "a-any")
-			return err
-		},
-	},
-	"ListAssetsByVolume": {
-		runEnforcement: enforceListAssetsByVolume,
-		callWithRepo: func(ctx context.Context, repo *postgres.CatalogueRepository, scope storage.CatalogueReadScope) error {
-			_, err := repo.ListAssetsByVolume(ctx, scope, "v-any")
-			return err
-		},
-	},
-	"CountAssetsByVolume": {
-		runEnforcement: enforceCountAssetsByVolume,
-		callWithRepo: func(ctx context.Context, repo *postgres.CatalogueRepository, scope storage.CatalogueReadScope) error {
-			_, err := repo.CountAssetsByVolume(ctx, scope, "v-any")
 			return err
 		},
 	},
@@ -370,59 +335,6 @@ func enforceGetSeriesByID(t *testing.T, ec *catalogueEnforcementCtx) {
 	}
 }
 
-func enforceListSeries(t *testing.T, ec *catalogueEnforcementCtx) {
-	assertSeriesIDs := func(name string, scope storage.CatalogueReadScope, filter storage.SeriesReadFilter, want []string) {
-		t.Helper()
-		list, err := ec.repo.ListSeries(ec.ctx, scope, filter)
-		if err != nil {
-			t.Fatalf("%s: ListSeries err: %v", name, err)
-		}
-		got := make([]string, len(list))
-		for i, s := range list {
-			got[i] = s.ID
-		}
-		slices.Sort(got)
-		wantSorted := slices.Clone(want)
-		slices.Sort(wantSorted)
-		if !slices.Equal(got, wantSorted) {
-			t.Fatalf("%s: ListSeries IDs = %v, want %v", name, got, wantSorted)
-		}
-	}
-
-	assertSeriesIDs("nil principal", storage.CatalogueReadScope{IncludeTrashed: true}, storage.SeriesReadFilter{}, nil)
-	assertSeriesIDs("multiRole fail closed", storage.CatalogueReadScope{Principal: ec.multiRole, IncludeTrashed: true}, storage.SeriesReadFilter{}, nil)
-	assertSeriesIDs("timmy ALLOW kids + RESTRICT nsfw", storage.CatalogueReadScope{Principal: ec.timmy}, storage.SeriesReadFilter{}, []string{ec.cat.sKids})
-	assertSeriesIDs("timmy + group ALLOW all-ages", storage.CatalogueReadScope{
-		Principal:     ec.timmy,
-		GroupPolicies: []domain.GroupLabelPolicy{{GroupClaim: "family", LabelID: ec.cat.lblAllAges, Effect: domain.PolicyEffectAllow}},
-	}, storage.SeriesReadFilter{}, []string{ec.cat.sKids, ec.cat.sAllAges})
-	assertSeriesIDs("reader RESTRICT nsfw", storage.CatalogueReadScope{Principal: ec.reader}, storage.SeriesReadFilter{}, []string{
-		ec.cat.sClean, ec.cat.sKids, ec.cat.sAllAges, ec.cat.sUserKidsOnly,
-	})
-	assertSeriesIDs("reader Search=NSFW returns empty", storage.CatalogueReadScope{Principal: ec.reader}, storage.SeriesReadFilter{Search: "NSFW"}, nil)
-	assertSeriesIDs("reader Search=Series excludes restricted/trashed", storage.CatalogueReadScope{Principal: ec.reader}, storage.SeriesReadFilter{Search: "Series"}, []string{
-		ec.cat.sClean, ec.cat.sKids, ec.cat.sAllAges, ec.cat.sUserKidsOnly,
-	})
-	assertSeriesIDs("admin IncludeTrashed=true includes sTrashed", storage.CatalogueReadScope{Principal: ec.admin, IncludeTrashed: true}, storage.SeriesReadFilter{Search: "Trashed"}, []string{ec.cat.sTrashed})
-	assertSeriesIDs("adminPAT IncludeTrashed=true excludes sTrashed", storage.CatalogueReadScope{Principal: ec.adminPAT, IncludeTrashed: true}, storage.SeriesReadFilter{Search: "Trashed"}, nil)
-	// Literal % search wildcard escaping check
-	assertSeriesIDs("Search literal percent matches nothing", storage.CatalogueReadScope{Principal: ec.admin}, storage.SeriesReadFilter{Search: "%"}, nil)
-
-	// Pagination check (Limit + Offset)
-	paged, err := ec.repo.ListSeries(ec.ctx, storage.CatalogueReadScope{Principal: ec.reader}, storage.SeriesReadFilter{Limit: 2, Offset: 1})
-	if err != nil || len(paged) != 2 {
-		t.Fatalf("reader ListSeries(Limit=2, Offset=1) = (%d, %v), want 2", len(paged), err)
-	}
-
-	// Negative pagination fails closed
-	if _, err := ec.repo.ListSeries(ec.ctx, storage.CatalogueReadScope{Principal: ec.admin}, storage.SeriesReadFilter{Limit: -1}); err == nil {
-		t.Fatal("expected error for negative Limit")
-	}
-	if _, err := ec.repo.ListSeries(ec.ctx, storage.CatalogueReadScope{Principal: ec.admin}, storage.SeriesReadFilter{Offset: -1}); err == nil {
-		t.Fatal("expected error for negative Offset")
-	}
-}
-
 func enforceListSeriesPaged(t *testing.T, ec *catalogueEnforcementCtx) {
 	assertPage := func(name string, scope storage.CatalogueReadScope, filter storage.SeriesReadFilter, wantTotal int64, wantLimit int, wantIDs []string) {
 		t.Helper()
@@ -445,14 +357,33 @@ func enforceListSeriesPaged(t *testing.T, ec *catalogueEnforcementCtx) {
 		}
 	}
 
+	nonTrashedSeries := slices.DeleteFunc(slices.Clone(ec.cat.allSeriesIDs), func(id string) bool {
+		return id == ec.cat.sTrashed
+	})
+
 	assertPage("nil principal", storage.CatalogueReadScope{IncludeTrashed: true}, storage.SeriesReadFilter{}, 0, storage.DefaultCataloguePageLimit, nil)
 	assertPage("multiRole fail closed", storage.CatalogueReadScope{Principal: ec.multiRole, IncludeTrashed: true}, storage.SeriesReadFilter{}, 0, storage.DefaultCataloguePageLimit, nil)
 	assertPage("timmy ALLOW kids + RESTRICT nsfw", storage.CatalogueReadScope{Principal: ec.timmy}, storage.SeriesReadFilter{}, 1, storage.DefaultCataloguePageLimit, []string{ec.cat.sKids})
+	assertPage("timmy Search=NSFW", storage.CatalogueReadScope{Principal: ec.timmy}, storage.SeriesReadFilter{Search: "NSFW"}, 0, storage.DefaultCataloguePageLimit, nil)
+	assertPage("timmy + group ALLOW all-ages", storage.CatalogueReadScope{
+		Principal:     ec.timmy,
+		GroupPolicies: []domain.GroupLabelPolicy{{GroupClaim: "family", LabelID: ec.cat.lblAllAges, Effect: domain.PolicyEffectAllow}},
+	}, storage.SeriesReadFilter{}, 2, storage.DefaultCataloguePageLimit, []string{ec.cat.sKids, ec.cat.sAllAges})
 	assertPage("reader RESTRICT nsfw", storage.CatalogueReadScope{Principal: ec.reader}, storage.SeriesReadFilter{Limit: 999}, 4, storage.MaxCataloguePageLimit, []string{
 		ec.cat.sClean, ec.cat.sKids, ec.cat.sAllAges, ec.cat.sUserKidsOnly,
 	})
+	assertPage("reader Search=NSFW returns empty", storage.CatalogueReadScope{Principal: ec.reader}, storage.SeriesReadFilter{Search: "NSFW"}, 0, storage.DefaultCataloguePageLimit, nil)
+	assertPage("reader Search=Series excludes restricted/trashed", storage.CatalogueReadScope{Principal: ec.reader}, storage.SeriesReadFilter{Search: "Series"}, 4, storage.DefaultCataloguePageLimit, []string{
+		ec.cat.sClean, ec.cat.sKids, ec.cat.sAllAges, ec.cat.sUserKidsOnly,
+	})
 	assertPage("reader offset past end retains total_count", storage.CatalogueReadScope{Principal: ec.reader}, storage.SeriesReadFilter{Limit: 2, Offset: 100}, 4, 2, nil)
+	assertPage("admin normal", storage.CatalogueReadScope{Principal: ec.admin}, storage.SeriesReadFilter{}, int64(len(nonTrashedSeries)), storage.DefaultCataloguePageLimit, nonTrashedSeries)
+	assertPage("admin IncludeTrashed=true", storage.CatalogueReadScope{Principal: ec.admin, IncludeTrashed: true}, storage.SeriesReadFilter{}, int64(len(ec.cat.allSeriesIDs)), storage.DefaultCataloguePageLimit, ec.cat.allSeriesIDs)
 	assertPage("admin IncludeTrashed=true Search=Trashed", storage.CatalogueReadScope{Principal: ec.admin, IncludeTrashed: true}, storage.SeriesReadFilter{Search: "Trashed"}, 1, storage.DefaultCataloguePageLimit, []string{ec.cat.sTrashed})
+	assertPage("adminPAT IncludeTrashed=true excludes sTrashed", storage.CatalogueReadScope{Principal: ec.adminPAT, IncludeTrashed: true}, storage.SeriesReadFilter{}, int64(len(nonTrashedSeries)), storage.DefaultCataloguePageLimit, nonTrashedSeries)
+	assertPage("adminPAT IncludeTrashed=true Search=Trashed excludes sTrashed", storage.CatalogueReadScope{Principal: ec.adminPAT, IncludeTrashed: true}, storage.SeriesReadFilter{Search: "Trashed"}, 0, storage.DefaultCataloguePageLimit, nil)
+	// Literal % search wildcard escaping check
+	assertPage("Search literal percent matches nothing", storage.CatalogueReadScope{Principal: ec.admin}, storage.SeriesReadFilter{Search: "%"}, 0, storage.DefaultCataloguePageLimit, nil)
 
 	paged, err := ec.repo.ListSeriesPaged(ec.ctx, storage.CatalogueReadScope{Principal: ec.reader}, storage.SeriesReadFilter{Limit: 2, Offset: 1})
 	if err != nil || len(paged.Items) != 2 || paged.TotalCount != 4 {
@@ -464,28 +395,6 @@ func enforceListSeriesPaged(t *testing.T, ec *catalogueEnforcementCtx) {
 	if _, err := ec.repo.ListSeriesPaged(ec.ctx, storage.CatalogueReadScope{Principal: ec.admin}, storage.SeriesReadFilter{Offset: -1}); err == nil {
 		t.Fatal("expected error for negative Offset")
 	}
-}
-
-func enforceCountSeries(t *testing.T, ec *catalogueEnforcementCtx) {
-	assertCount := func(name string, scope storage.CatalogueReadScope, filter storage.SeriesReadFilter, want int64) {
-		t.Helper()
-		cnt, err := ec.repo.CountSeries(ec.ctx, scope, filter)
-		if err != nil {
-			t.Fatalf("%s: CountSeries err: %v", name, err)
-		}
-		if cnt != want {
-			t.Fatalf("%s: CountSeries = %d, want %d", name, cnt, want)
-		}
-	}
-
-	assertCount("nil principal", storage.CatalogueReadScope{IncludeTrashed: true}, storage.SeriesReadFilter{}, 0)
-	assertCount("multiRole zero policies", storage.CatalogueReadScope{Principal: ec.multiRole}, storage.SeriesReadFilter{}, 0)
-	assertCount("timmy ALLOW kids + RESTRICT nsfw", storage.CatalogueReadScope{Principal: ec.timmy}, storage.SeriesReadFilter{}, 1)
-	assertCount("timmy Search=NSFW", storage.CatalogueReadScope{Principal: ec.timmy}, storage.SeriesReadFilter{Search: "NSFW"}, 0)
-	assertCount("reader RESTRICT nsfw", storage.CatalogueReadScope{Principal: ec.reader}, storage.SeriesReadFilter{}, 4)
-	assertCount("admin normal", storage.CatalogueReadScope{Principal: ec.admin}, storage.SeriesReadFilter{}, int64(len(ec.cat.allSeriesIDs)-1))
-	assertCount("adminPAT IncludeTrashed=true", storage.CatalogueReadScope{Principal: ec.adminPAT, IncludeTrashed: true}, storage.SeriesReadFilter{}, int64(len(ec.cat.allSeriesIDs)-1))
-	assertCount("admin IncludeTrashed=true", storage.CatalogueReadScope{Principal: ec.admin, IncludeTrashed: true}, storage.SeriesReadFilter{}, int64(len(ec.cat.allSeriesIDs)))
 }
 
 func enforceGetVolumeByID(t *testing.T, ec *catalogueEnforcementCtx) {
@@ -567,7 +476,29 @@ func enforceGetVolumeByID(t *testing.T, ec *catalogueEnforcementCtx) {
 		assertNotFound(t, tc.name, err)
 	}
 
-	// Admin trash view sees trashed volumes and trashed asset associations.
+	// Admin trash view sees trashed volumes and all 3 asset variants on vInKids,
+	// whereas normal admin and PAT admin with IncludeTrashed=true hide aKidsTrashed.
+	assertVolumeAssetIDs := func(name string, scope storage.CatalogueReadScope, want []string) {
+		t.Helper()
+		v, err := ec.repo.GetVolumeByID(ec.ctx, scope, ec.cat.vInKids)
+		if err != nil {
+			t.Fatalf("%s: GetVolumeByID(vInKids) err: %v", name, err)
+		}
+		got := make([]string, len(v.Assets))
+		for i, a := range v.Assets {
+			got[i] = a.ID
+		}
+		slices.Sort(got)
+		wantSorted := slices.Clone(want)
+		slices.Sort(wantSorted)
+		if !slices.Equal(got, wantSorted) {
+			t.Fatalf("%s: vInKids Assets = %v, want %v", name, got, wantSorted)
+		}
+	}
+	assertVolumeAssetIDs("admin normal on vInKids hides trashed variant", storage.CatalogueReadScope{Principal: ec.admin}, []string{ec.cat.aKidsClean, ec.cat.aKidsNSFW})
+	assertVolumeAssetIDs("adminPAT IncludeTrashed=true on vInKids hides trashed variant", storage.CatalogueReadScope{Principal: ec.adminPAT, IncludeTrashed: true}, []string{ec.cat.aKidsClean, ec.cat.aKidsNSFW})
+	assertVolumeAssetIDs("admin IncludeTrashed=true on vInKids shows all 3 variants", storage.CatalogueReadScope{Principal: ec.admin, IncludeTrashed: true}, []string{ec.cat.aKidsClean, ec.cat.aKidsNSFW, ec.cat.aKidsTrashed})
+
 	trashed, err := ec.repo.GetVolumeByID(ec.ctx, storage.CatalogueReadScope{Principal: ec.admin, IncludeTrashed: true}, ec.cat.vTrashedInKids)
 	if err != nil || trashed.ID != ec.cat.vTrashedInKids {
 		t.Fatalf("admin trash GetVolumeByID(vTrashedInKids) = (%+v, %v)", trashed, err)
@@ -686,8 +617,16 @@ func enforceListVolumesPaged(t *testing.T, ec *catalogueEnforcementCtx) {
 		}
 	}
 
+	nonTrashedVols := slices.DeleteFunc(slices.Clone(ec.cat.allVolumeIDs), func(id string) bool {
+		return id == ec.cat.vInTrashedSeries || id == ec.cat.vTrashedInKids || id == ec.cat.vStandaloneTrashed
+	})
+
 	assertPage("timmy SeriesID=sClean hides vInKidsAndClean", storage.CatalogueReadScope{Principal: ec.timmy}, storage.VolumeReadFilter{SeriesID: ec.cat.sClean}, 0, storage.DefaultCataloguePageLimit, nil)
+	assertPage("timmy SeriesID=sNSFW (restricted series)", storage.CatalogueReadScope{Principal: ec.timmy}, storage.VolumeReadFilter{SeriesID: ec.cat.sNSFW}, 0, storage.DefaultCataloguePageLimit, nil)
+	assertPage("reader SeriesID=sNSFW", storage.CatalogueReadScope{Principal: ec.reader}, storage.VolumeReadFilter{SeriesID: ec.cat.sNSFW}, 0, storage.DefaultCataloguePageLimit, nil)
 	assertPage("timmy SeriesID=sKids preserves total_count when offset past end", storage.CatalogueReadScope{Principal: ec.timmy}, storage.VolumeReadFilter{SeriesID: ec.cat.sKids, Limit: 2, Offset: 100}, 3, 2, nil)
+	assertPage("adminPAT IncludeTrashed=true excludes 3 trashed volumes", storage.CatalogueReadScope{Principal: ec.adminPAT, IncludeTrashed: true}, storage.VolumeReadFilter{}, int64(len(ec.cat.allVolumeIDs)-3), storage.DefaultCataloguePageLimit, nonTrashedVols)
+	assertPage("admin IncludeTrashed=true sees all volumes", storage.CatalogueReadScope{Principal: ec.admin, IncludeTrashed: true}, storage.VolumeReadFilter{}, int64(len(ec.cat.allVolumeIDs)), storage.DefaultCataloguePageLimit, ec.cat.allVolumeIDs)
 	assertPage("admin IncludeTrashed=true Search=Trashed", storage.CatalogueReadScope{Principal: ec.admin, IncludeTrashed: true}, storage.VolumeReadFilter{Search: "Trashed"}, 3, storage.DefaultCataloguePageLimit, []string{
 		ec.cat.vInTrashedSeries, ec.cat.vTrashedInKids, ec.cat.vStandaloneTrashed,
 	})
@@ -702,28 +641,6 @@ func enforceListVolumesPaged(t *testing.T, ec *catalogueEnforcementCtx) {
 	if _, err := ec.repo.ListVolumesPaged(ec.ctx, storage.CatalogueReadScope{Principal: ec.admin}, storage.VolumeReadFilter{Offset: -1}); err == nil {
 		t.Fatal("expected error for negative Offset")
 	}
-}
-
-func enforceCountVolumes(t *testing.T, ec *catalogueEnforcementCtx) {
-	assertCount := func(name string, scope storage.CatalogueReadScope, filter storage.VolumeReadFilter, want int64) {
-		t.Helper()
-		cnt, err := ec.repo.CountVolumes(ec.ctx, scope, filter)
-		if err != nil {
-			t.Fatalf("%s: CountVolumes err: %v", name, err)
-		}
-		if cnt != want {
-			t.Fatalf("%s: CountVolumes = %d, want %d", name, cnt, want)
-		}
-	}
-
-	assertCount("nil principal", storage.CatalogueReadScope{IncludeTrashed: true}, storage.VolumeReadFilter{}, 0)
-	assertCount("multiRole zero policies", storage.CatalogueReadScope{Principal: ec.multiRole}, storage.VolumeReadFilter{}, 0)
-	assertCount("timmy total", storage.CatalogueReadScope{Principal: ec.timmy}, storage.VolumeReadFilter{}, 4)
-	assertCount("timmy SeriesID=sClean (hidden series)", storage.CatalogueReadScope{Principal: ec.timmy}, storage.VolumeReadFilter{SeriesID: ec.cat.sClean}, 0)
-	assertCount("timmy SeriesID=sNSFW (restricted series)", storage.CatalogueReadScope{Principal: ec.timmy}, storage.VolumeReadFilter{SeriesID: ec.cat.sNSFW}, 0)
-	assertCount("reader SeriesID=sNSFW", storage.CatalogueReadScope{Principal: ec.reader}, storage.VolumeReadFilter{SeriesID: ec.cat.sNSFW}, 0)
-	assertCount("adminPAT IncludeTrashed=true excludes 3 trashed volumes", storage.CatalogueReadScope{Principal: ec.adminPAT, IncludeTrashed: true}, storage.VolumeReadFilter{}, int64(len(ec.cat.allVolumeIDs)-3))
-	assertCount("admin IncludeTrashed=true sees all volumes", storage.CatalogueReadScope{Principal: ec.admin, IncludeTrashed: true}, storage.VolumeReadFilter{}, int64(len(ec.cat.allVolumeIDs)))
 }
 
 func enforceCountSeriesVolumes(t *testing.T, ec *catalogueEnforcementCtx) {
@@ -922,6 +839,14 @@ func enforceListSeriesTrackerBooks(t *testing.T, ec *catalogueEnforcementCtx) {
 	}
 
 	// Verify zero-page and digest-less-only volumes are excluded while a volume with an unusable preferred asset + usable alternate stays included.
+	origSeriesIDs := slices.Clone(ec.cat.allSeriesIDs)
+	origVolumeIDs := slices.Clone(ec.cat.allVolumeIDs)
+	origAssetIDs := slices.Clone(ec.cat.allAssetIDs)
+	t.Cleanup(func() {
+		ec.cat.allSeriesIDs = origSeriesIDs
+		ec.cat.allVolumeIDs = origVolumeIDs
+		ec.cat.allAssetIDs = origAssetIDs
+	})
 	tmpSer := ec.cat.mustCreateSeries(ec.ctx, t, "Tracker Eligibility Series")
 	vZero := ec.cat.mustCreateVolume(ec.ctx, t, "Zero Page Only", []string{tmpSer})
 	vNoDig := ec.cat.mustCreateVolume(ec.ctx, t, "No Digest Only", []string{tmpSer})
@@ -1022,58 +947,6 @@ func enforceGetAssetByID(t *testing.T, ec *catalogueEnforcementCtx) {
 	if err != nil || trashed.ID != ec.cat.aKidsTrashed {
 		t.Fatalf("admin trash GetAssetByID(aKidsTrashed) = (%+v, %v)", trashed, err)
 	}
-}
-
-func enforceListAssetsByVolume(t *testing.T, ec *catalogueEnforcementCtx) {
-	assertAssetIDs := func(name string, scope storage.CatalogueReadScope, volID string, want []string) {
-		t.Helper()
-		list, err := ec.repo.ListAssetsByVolume(ec.ctx, scope, volID)
-		if err != nil {
-			t.Fatalf("%s: ListAssetsByVolume err: %v", name, err)
-		}
-		got := make([]string, len(list))
-		for i, a := range list {
-			got[i] = a.ID
-		}
-		slices.Sort(got)
-		wantSorted := slices.Clone(want)
-		slices.Sort(wantSorted)
-		if !slices.Equal(got, wantSorted) {
-			t.Fatalf("%s: ListAssetsByVolume(%s) = %v, want %v", name, volID, got, wantSorted)
-		}
-	}
-
-	assertAssetIDs("nil principal", storage.CatalogueReadScope{IncludeTrashed: true}, ec.cat.vInKids, nil)
-	assertAssetIDs("multiRole zero policies", storage.CatalogueReadScope{Principal: ec.multiRole}, ec.cat.vInKids, nil)
-	assertAssetIDs("reader RESTRICT nsfw on vInKids returns only clean variant", storage.CatalogueReadScope{Principal: ec.reader}, ec.cat.vInKids, []string{ec.cat.aKidsClean})
-	assertAssetIDs("timmy ALLOW kids + RESTRICT nsfw on vInKids returns only clean variant", storage.CatalogueReadScope{Principal: ec.timmy}, ec.cat.vInKids, []string{ec.cat.aKidsClean})
-	assertAssetIDs("timmy on vAllowedVolInClean returns empty", storage.CatalogueReadScope{Principal: ec.timmy}, ec.cat.vAllowedVolInClean, nil)
-	assertAssetIDs("reader on vAltPathRestrictedSec returns empty", storage.CatalogueReadScope{Principal: ec.reader}, ec.cat.vAltPathRestrictedSec, nil)
-	assertAssetIDs("admin normal on vInKids hides trashed variant", storage.CatalogueReadScope{Principal: ec.admin}, ec.cat.vInKids, []string{ec.cat.aKidsClean, ec.cat.aKidsNSFW})
-	assertAssetIDs("adminPAT IncludeTrashed=true on vInKids hides trashed variant", storage.CatalogueReadScope{Principal: ec.adminPAT, IncludeTrashed: true}, ec.cat.vInKids, []string{ec.cat.aKidsClean, ec.cat.aKidsNSFW})
-	assertAssetIDs("admin IncludeTrashed=true on vInKids shows all 3 variants", storage.CatalogueReadScope{Principal: ec.admin, IncludeTrashed: true}, ec.cat.vInKids, []string{ec.cat.aKidsClean, ec.cat.aKidsNSFW, ec.cat.aKidsTrashed})
-}
-
-func enforceCountAssetsByVolume(t *testing.T, ec *catalogueEnforcementCtx) {
-	assertCount := func(name string, scope storage.CatalogueReadScope, volID string, want int64) {
-		t.Helper()
-		cnt, err := ec.repo.CountAssetsByVolume(ec.ctx, scope, volID)
-		if err != nil {
-			t.Fatalf("%s: CountAssetsByVolume err: %v", name, err)
-		}
-		if cnt != want {
-			t.Fatalf("%s: CountAssetsByVolume(%s) = %d, want %d", name, volID, cnt, want)
-		}
-	}
-
-	assertCount("nil principal", storage.CatalogueReadScope{IncludeTrashed: true}, ec.cat.vInKids, 0)
-	assertCount("multiRole zero policies", storage.CatalogueReadScope{Principal: ec.multiRole}, ec.cat.vInKids, 0)
-	assertCount("reader RESTRICT nsfw on vInKids", storage.CatalogueReadScope{Principal: ec.reader}, ec.cat.vInKids, 1)
-	assertCount("reader RESTRICT nsfw on vInKidsVolRestricted", storage.CatalogueReadScope{Principal: ec.reader}, ec.cat.vInKidsVolRestricted, 0)
-	assertCount("timmy on vAllowedVolInClean", storage.CatalogueReadScope{Principal: ec.timmy}, ec.cat.vAllowedVolInClean, 0)
-	assertCount("admin normal on vInKids", storage.CatalogueReadScope{Principal: ec.admin}, ec.cat.vInKids, 2)
-	assertCount("adminPAT IncludeTrashed=true on vInKids", storage.CatalogueReadScope{Principal: ec.adminPAT, IncludeTrashed: true}, ec.cat.vInKids, 2)
-	assertCount("admin IncludeTrashed=true on vInKids", storage.CatalogueReadScope{Principal: ec.admin, IncludeTrashed: true}, ec.cat.vInKids, 3)
 }
 
 func enforceGetAuthorizedAssetFile(t *testing.T, ec *catalogueEnforcementCtx) {
@@ -1275,6 +1148,7 @@ func enforceListAuthorizedVolumeAssetFiles(t *testing.T, ec *catalogueEnforcemen
 		{"nil principal", storage.CatalogueReadScope{IncludeTrashed: true}, ec.cat.vInKids},
 		{"multiRole zero policies", storage.CatalogueReadScope{Principal: ec.multiRole}, ec.cat.vInKids},
 		{"reader on restricted vInKidsVolRestricted", storage.CatalogueReadScope{Principal: ec.reader}, ec.cat.vInKidsVolRestricted},
+		{"reader on alt-restricted vAltPathRestrictedSec", storage.CatalogueReadScope{Principal: ec.reader}, ec.cat.vAltPathRestrictedSec},
 		{"timmy on vAllowedVolInClean", storage.CatalogueReadScope{Principal: ec.timmy}, ec.cat.vAllowedVolInClean},
 		{"timmy on vZeroAssetsInKids", storage.CatalogueReadScope{Principal: ec.timmy}, ec.cat.vZeroAssetsInKids},
 		{"admin IncludeTrashed=true excludes trashed volume", storage.CatalogueReadScope{Principal: ec.admin, IncludeTrashed: true}, ec.cat.vTrashedInKids},
@@ -1832,13 +1706,8 @@ func TestCatalogueRepository_MissingAndRetiredAssetsExcludedFromAvailableReads(t
 				if _, err := repo.SelectPreferredAssetFileForVolume(ctx, sc, cat.vStandaloneKids); !errors.Is(err, storage.ErrNotFound) {
 					t.Fatalf("SelectPreferredAssetFileForVolume(all missing/retired) = %v, want ErrNotFound", err)
 				}
-				assets, err := repo.ListAssetsByVolume(ctx, sc, cat.vStandaloneKids)
-				if err != nil || len(assets) != 0 {
-					t.Fatalf("ListAssetsByVolume = (%+v, %v), want empty", assets, err)
-				}
-				cnt, err := repo.CountAssetsByVolume(ctx, sc, cat.vStandaloneKids)
-				if err != nil || cnt != 0 {
-					t.Fatalf("CountAssetsByVolume = (%d, %v), want 0", cnt, err)
+				if _, err := repo.ListAuthorizedVolumeAssetFiles(ctx, sc, cat.vStandaloneKids); !errors.Is(err, storage.ErrNotFound) {
+					t.Fatalf("ListAuthorizedVolumeAssetFiles(all missing/retired) = %v, want ErrNotFound", err)
 				}
 				vol, err := repo.GetVolumeByID(ctx, sc, cat.vStandaloneKids)
 				if err != nil {

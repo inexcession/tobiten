@@ -78,13 +78,8 @@ func assertAvailableReadsExcludeAsset(
 	if _, err := catRepo.SelectPreferredAssetFileForVolume(ctx, scope, volumeID); !errors.Is(err, storage.ErrNotFound) {
 		t.Fatalf("SelectPreferredAssetFileForVolume(%s) = %v, want ErrNotFound", volumeID, err)
 	}
-	listAssets, err := catRepo.ListAssetsByVolume(ctx, scope, volumeID)
-	if err != nil || len(listAssets) != 0 {
-		t.Fatalf("ListAssetsByVolume(%s) = (%+v, %v), want empty", volumeID, listAssets, err)
-	}
-	cnt, err := catRepo.CountAssetsByVolume(ctx, scope, volumeID)
-	if err != nil || cnt != 0 {
-		t.Fatalf("CountAssetsByVolume(%s) = (%d, %v), want 0", volumeID, cnt, err)
+	if _, err := catRepo.ListAuthorizedVolumeAssetFiles(ctx, scope, volumeID); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("ListAuthorizedVolumeAssetFiles(%s) = %v, want ErrNotFound", volumeID, err)
 	}
 	vol, err := catRepo.GetVolumeByID(ctx, scope, volumeID)
 	if err != nil {

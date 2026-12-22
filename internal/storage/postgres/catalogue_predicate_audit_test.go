@@ -288,7 +288,7 @@ func (r *CatalogueRepository) ListSeriesNilFragmentFn(ctx context.Context, scope
 	})
 
 	t.Run("rejects new read method missing from enforcement test map", func(t *testing.T) {
-		withExtra := append(slices.Clone([]string{"GetSeriesByID", "ListSeries"}), "CountUnwiredBooks")
+		withExtra := append(slices.Clone([]string{"GetSeriesByID", "ListSeriesPaged"}), "CountUnwiredBooks")
 		if err := checkEnforcementCoverageParity(withExtra, catalogueReadEnforcementSpecs); err == nil {
 			t.Fatal("expected coverage parity error when new read method has no enforcement test spec")
 		}

@@ -215,9 +215,9 @@ type SeriesCoverCandidate struct {
 //     requesting user's authorized LocatorAssetID; clear PreferredAssetID when the referenced
 //     asset is not authorized or not available for scope; and set PageCount from the
 //     selected eligible non-trashed asset per ADR-0018 S5 (or 0 when none).
-//   - GetAssetByID, ListAssetsByVolume, CountAssetsByVolume, GetAuthorizedAssetFile,
-//     ListAuthorizedVolumeAssetFiles, and SelectPreferredAssetFileForVolume operate on
-//     available manifestations only (missing_since IS NULL AND retired_at IS NULL).
+//   - GetAssetByID, GetAuthorizedAssetFile, ListAuthorizedVolumeAssetFiles, and
+//     SelectPreferredAssetFileForVolume operate on available manifestations only
+//     (missing_since IS NULL AND retired_at IS NULL).
 //   - ListAuthorizedVolumeAssetFiles and SelectPreferredAssetFileForVolume always exclude
 //     trashed items (marked_for_deletion), even when scope.IncludeTrashed is true for an admin.
 //   - Reading progress methods bind ownership strictly to the exact scope.Principal.User.ID
@@ -228,19 +228,14 @@ type SeriesCoverCandidate struct {
 //     pagination capped at MaxFolderBrowseLimit.
 type CatalogueRepository interface {
 	GetSeriesByID(ctx context.Context, scope CatalogueReadScope, id string) (*domain.Series, error)
-	ListSeries(ctx context.Context, scope CatalogueReadScope, filter SeriesReadFilter) ([]domain.Series, error)
 	ListSeriesPaged(ctx context.Context, scope CatalogueReadScope, filter SeriesReadFilter) (*SeriesPageResult, error)
-	CountSeries(ctx context.Context, scope CatalogueReadScope, filter SeriesReadFilter) (int64, error)
 
 	GetVolumeByID(ctx context.Context, scope CatalogueReadScope, id string) (*domain.Volume, error)
 	ListVolumes(ctx context.Context, scope CatalogueReadScope, filter VolumeReadFilter) ([]domain.Volume, error)
 	ListVolumesPaged(ctx context.Context, scope CatalogueReadScope, filter VolumeReadFilter) (*VolumePageResult, error)
-	CountVolumes(ctx context.Context, scope CatalogueReadScope, filter VolumeReadFilter) (int64, error)
 	CountSeriesVolumes(ctx context.Context, scope CatalogueReadScope, seriesIDs []string) (map[string]SeriesBookCounts, error)
 
 	GetAssetByID(ctx context.Context, scope CatalogueReadScope, id string) (*domain.MediaAsset, error)
-	ListAssetsByVolume(ctx context.Context, scope CatalogueReadScope, volumeID string) ([]domain.MediaAsset, error)
-	CountAssetsByVolume(ctx context.Context, scope CatalogueReadScope, volumeID string) (int64, error)
 
 	GetAuthorizedAssetFile(ctx context.Context, scope CatalogueReadScope, assetID string) (*AuthorizedAssetFile, error)
 	SelectPreferredAssetFileForVolume(ctx context.Context, scope CatalogueReadScope, volumeID string) (*AuthorizedAssetFile, error)

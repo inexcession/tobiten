@@ -557,25 +557,6 @@ func (r *CatalogueRepository) getSeriesWithPredicate(ctx context.Context, pred *
 	}, scanSeriesRow)
 }
 
-// ListSeries returns series visible under the principal's label predicate matching filter.
-func (r *CatalogueRepository) ListSeries(ctx context.Context, scope storage.CatalogueReadScope, filter storage.SeriesReadFilter) ([]domain.Series, error) {
-	pred, err := r.loadPredicate(ctx, scope)
-	if err != nil {
-		return nil, err
-	}
-	spec := buildSeriesQuerySpec(selectSeriesColumns, filter, " ORDER BY "+buildSeriesOrderBy(filter.Sort, "s"), true)
-	out, err := queryList(ctx, &r.guard, pred, spec, scanSeriesRow)
-	if err != nil {
-		return nil, err
-	}
-	if len(out) > 0 {
-		if err := r.populateSeriesNumberingWithPredicate(ctx, pred, scope, out); err != nil {
-			return nil, err
-		}
-	}
-	return out, nil
-}
-
 // ListSeriesPaged returns one server-paginated slice of visible series together with
 // total_count computed in one guarded snapshot statement, capping page size at MaxCataloguePageLimit.
 func (r *CatalogueRepository) ListSeriesPaged(ctx context.Context, scope storage.CatalogueReadScope, filter storage.SeriesReadFilter) (*storage.SeriesPageResult, error) {
@@ -612,7 +593,7 @@ func (r *CatalogueRepository) ListSeriesPaged(ctx context.Context, scope storage
 			Offset:     filter.Offset,
 		}, nil
 	}
-	spec := buildSeriesQuerySpec(selectSeriesColumns, filter, "", false)
+	spec := buildSeriesQuerySpec(filter)
 	spec.limit = limit
 	spec.offset = filter.Offset
 	spec.pagedTotal = &guardedPagedTotalSpec{
@@ -634,16 +615,6 @@ func (r *CatalogueRepository) ListSeriesPaged(ctx context.Context, scope storage
 		Limit:      limit,
 		Offset:     filter.Offset,
 	}, nil
-}
-
-// CountSeries returns the count of series visible under the principal's label predicate matching filter.
-func (r *CatalogueRepository) CountSeries(ctx context.Context, scope storage.CatalogueReadScope, filter storage.SeriesReadFilter) (int64, error) {
-	pred, err := r.loadPredicate(ctx, scope)
-	if err != nil {
-		return 0, err
-	}
-	spec := buildSeriesQuerySpec("SELECT COUNT(*) FROM series s", filter, "", false)
-	return queryCount(ctx, &r.guard, pred, spec)
 }
 
 // GetVolumeByID retrieves a single volume if visible under the principal's label predicate,
@@ -1247,19 +1218,6 @@ func listAuthorizedAssetItemsByVolumeIDs[T any](
 	return byVol, nil
 }
 
-// CountVolumes returns the count of volumes visible under the principal's label predicate matching filter.
-func (r *CatalogueRepository) CountVolumes(ctx context.Context, scope storage.CatalogueReadScope, filter storage.VolumeReadFilter) (int64, error) {
-	pred, err := r.loadPredicate(ctx, scope)
-	if err != nil {
-		return 0, err
-	}
-	spec, err := buildVolumeQuerySpecWithPredicate(pred, pred, "SELECT COUNT(*) FROM volumes v", filter, "", false, false)
-	if err != nil {
-		return 0, err
-	}
-	return queryCount(ctx, &r.guard, pred, *spec)
-}
-
 // CountSeriesVolumes returns authorized, available (non-missing, non-restricted-out) volume counts
 // and per-user reading progress rollups for the given series IDs through primary memberships only
 // (matching Komga's single-series book assignment rule, KOMGA-ADAPTER §4) in a single guarded snapshot query.
@@ -1334,35 +1292,6 @@ func (r *CatalogueRepository) GetAssetByID(ctx context.Context, scope storage.Ca
 		args:       []any{id},
 		predicates: []predicateClause{{alias: "a", fragmentFn: (*LabelPredicate).AssetFragment}},
 	}, scanAssetRow)
-}
-
-// ListAssetsByVolume returns all visible, available media asset manifestations for volumeID.
-func (r *CatalogueRepository) ListAssetsByVolume(ctx context.Context, scope storage.CatalogueReadScope, volumeID string) ([]domain.MediaAsset, error) {
-	pred, err := r.loadPredicate(ctx, scope)
-	if err != nil {
-		return nil, err
-	}
-	return queryList(ctx, &r.guard, pred, guardedQuerySpec{
-		selectFrom: selectAssetColumns,
-		whereParts: []string{"a.volume_id = $1", "a.missing_since IS NULL", "a.retired_at IS NULL"},
-		args:       []any{volumeID},
-		predicates: []predicateClause{{alias: "a", fragmentFn: (*LabelPredicate).AssetFragment}},
-		orderBy:    " ORDER BY a.created_at ASC, a.id ASC",
-	}, scanAssetRow)
-}
-
-// CountAssetsByVolume returns the count of visible, available media asset manifestations for volumeID.
-func (r *CatalogueRepository) CountAssetsByVolume(ctx context.Context, scope storage.CatalogueReadScope, volumeID string) (int64, error) {
-	pred, err := r.loadPredicate(ctx, scope)
-	if err != nil {
-		return 0, err
-	}
-	return queryCount(ctx, &r.guard, pred, guardedQuerySpec{
-		selectFrom: "SELECT COUNT(*) FROM media_assets a",
-		whereParts: []string{"a.volume_id = $1", "a.missing_since IS NULL", "a.retired_at IS NULL"},
-		args:       []any{volumeID},
-		predicates: []predicateClause{{alias: "a", fragmentFn: (*LabelPredicate).AssetFragment}},
-	})
 }
 
 // GetAuthorizedAssetFile retrieves the root and asset path projection for available assetID
@@ -2301,7 +2230,7 @@ func buildSeriesWithStandalonesQuerySpec(pred *LabelPredicate, userID string, fi
 	}, nil
 }
 
-func buildSeriesQuerySpec(selectFrom string, filter storage.SeriesReadFilter, orderBy string, withPagination bool) guardedQuerySpec {
+func buildSeriesQuerySpec(filter storage.SeriesReadFilter) guardedQuerySpec {
 	var whereParts []string
 	var args []any
 
@@ -2326,18 +2255,12 @@ func buildSeriesQuerySpec(selectFrom string, filter storage.SeriesReadFilter, or
 		))
 	}
 
-	spec := guardedQuerySpec{
-		selectFrom: selectFrom,
+	return guardedQuerySpec{
+		selectFrom: selectSeriesColumns,
 		whereParts: whereParts,
 		args:       args,
 		predicates: []predicateClause{{alias: "s", fragmentFn: (*LabelPredicate).SeriesFragment}},
-		orderBy:    orderBy,
 	}
-	if withPagination {
-		spec.limit = filter.Limit
-		spec.offset = filter.Offset
-	}
-	return spec
 }
 
 func buildNonRestrictedAssetSQL(pred *LabelPredicate, alias, anyAlias, volAlias string, startIdx int) (string, []any, error) {
