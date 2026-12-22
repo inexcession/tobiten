@@ -231,7 +231,9 @@ file:
 LOGIN_JSON="$TOBITEN_DATA_DIR/login.json"
 COOKIE_JAR="$TOBITEN_DATA_DIR/native.cookies"
 CSRF_HEADER="$TOBITEN_DATA_DIR/csrf.header"
-install -m 0600 /dev/null "$LOGIN_JSON" "$COOKIE_JAR" "$CSRF_HEADER"
+install -m 0600 /dev/null "$LOGIN_JSON"
+install -m 0600 /dev/null "$COOKIE_JAR"
+install -m 0600 /dev/null "$CSRF_HEADER"
 
 jq -n '{username: env.ADMIN_USER, password: env.ADMIN_PASS}' > "$LOGIN_JSON"
 
@@ -366,9 +368,14 @@ curl -fsS -K "$KOMGA_CURL_CFG" \
 Fetch the first readable page using 1-based page numbering (`pages/1`):
 
 ```sh
+PAGE1_HEADERS="$TOBITEN_DATA_DIR/page1.headers"
+install -m 0600 /dev/null "$PAGE1_HEADERS"
+
 curl -fsS -K "$KOMGA_CURL_CFG" \
-  -D - -o "$TOBITEN_DATA_DIR/page1.img" \
+  -D "$PAGE1_HEADERS" -o "$TOBITEN_DATA_DIR/page1.img" \
   "$TOBITEN_BASE_URL/komga/api/v1/books/$BOOK_ID/pages/1"
+
+grep -viE '^(set-cookie|x-auth-token):' "$PAGE1_HEADERS"
 ```
 
 Expected response: `200 OK` with the image bytes (`Content-Type: image/png`,
@@ -438,6 +445,7 @@ rm -f \
   "$TOBITEN_DATA_DIR/csrf.header" \
   "$TOBITEN_DATA_DIR/native.cookies" \
   "$TOBITEN_DATA_DIR/komga.curlrc" \
+  "$TOBITEN_DATA_DIR/page1.headers" \
   "$TOBITEN_DATA_DIR/page1.img" \
   "$TOBITEN_DATA_DIR/thumb.jpg" \
   "$TOBITEN_LOG"
