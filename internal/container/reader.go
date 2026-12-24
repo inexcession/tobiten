@@ -27,6 +27,9 @@ var (
 	// ErrUnsupported means the container uses a feature the backend cannot read,
 	// such as an unknown ZIP compression method.
 	ErrUnsupported = errors.New("container: unsupported feature")
+	// ErrExtractionRequired identifies archives requiring shared extraction.
+	// It also matches ErrUnsupported for callers without an extraction path.
+	ErrExtractionRequired = fmt.Errorf("%w: archive requires shared extraction", ErrUnsupported)
 	// ErrEncrypted means an entry is encrypted and cannot be read.
 	ErrEncrypted = errors.New("container: encrypted entry")
 	// ErrEntryNotFound means an entry index is out of range or names a directory.
@@ -40,7 +43,8 @@ type Entry struct {
 	// Index identifies the entry for ContainerReader.Open. It is stable for the
 	// lifetime of the reader and follows the container's own listing order.
 	Index int
-	// NameBytes is the raw entry path exactly as stored. It is the only
+	// NameBytes is the entry path before display formatting. ZIP preserves stored
+	// bytes; formats with UTF-16 names provide decoded UTF-8. It is the only
 	// representation suitable for identity; it may not be valid UTF-8.
 	NameBytes []byte
 	// Name is valid UTF-8 display text derived from NameBytes. Invalid bytes
