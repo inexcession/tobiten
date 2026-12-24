@@ -14,6 +14,8 @@ import (
 
 const (
 	defaultKomgaPageSize = 20
+	maxConditionDepth    = 64
+	maxConditionNodes    = 4096
 )
 
 type searchRequest struct {
@@ -29,50 +31,55 @@ type parsedCondition struct {
 // extractCondition parses both untagged (Keiyoushi Komga extension) and tagged
 // condition trees (KOMGA-ADAPTER §2). Unknown operators and fields are ignored
 // per ADR-0020 §4 so future client additions never break browsing.
-func extractCondition(raw json.RawMessage) parsedCondition {
+func extractCondition(raw json.RawMessage) (parsedCondition, error) {
 	var out parsedCondition
 	trimmed := strings.TrimSpace(string(raw))
 	if trimmed == "" || trimmed == "null" {
-		return out
+		return out, nil
 	}
-	var node map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &node); err != nil {
-		return out
+	node := decodeCondition(raw)
+	if node == nil {
+		return out, nil
 	}
-	walkCondition(node, &out)
-	return out
+	budget := maxConditionNodes
+	if !walkCondition(node, &out, 1, &budget) {
+		return parsedCondition{}, fmt.Errorf("%w: condition traversal limit exceeded", app.ErrInvalidInput)
+	}
+	return out, nil
 }
 
-func walkCondition(node map[string]json.RawMessage, out *parsedCondition) {
+func decodeCondition(raw json.RawMessage) map[string]json.RawMessage {
+	var node map[string]json.RawMessage
+	if json.Unmarshal(raw, &node) != nil {
+		return nil
+	}
+	return node
+}
+
+// Each recursive call consumes a node and checks depth before visiting children.
+func walkCondition(node map[string]json.RawMessage, out *parsedCondition, depth int, budget *int) bool {
+	if depth > maxConditionDepth || *budget == 0 {
+		return false
+	}
+	*budget--
 	if len(node) == 0 {
-		return
+		return true
 	}
 
-	// Tagged form: {"type": "allOf"|"anyOf", "conditions": [...]} or {"type": "libraryId"|"deleted", "operator": ...}
-	if typeRaw, hasType := node["type"]; hasType {
-		var kind string
-		if err := json.Unmarshal(typeRaw, &kind); err == nil {
-			switch kind {
-			case "allOf", "anyOf":
-				walkConditionSlice(node["conditions"], out)
-			case "libraryId":
-				if id := parseOperatorStringValue(node["operator"]); id != "" {
-					appendUnique(&out.libraryIDs, id)
-				}
-			case "deleted":
-				if b, ok := parseDeletedOperator(node["operator"]); ok {
-					out.deleted = &b
-				}
-			}
-		}
+	if !walkTaggedCondition(node, out, depth, budget) {
+		return false
 	}
 
 	// Untagged form (sent by Keiyoushi Komga extension, Aidoku, Komelia).
 	if raw, ok := node["allOf"]; ok {
-		walkConditionSlice(raw, out)
+		if !walkConditionSlice(raw, out, depth, budget) {
+			return false
+		}
 	}
 	if raw, ok := node["anyOf"]; ok {
-		walkConditionSlice(raw, out)
+		if !walkConditionSlice(raw, out, depth, budget) {
+			return false
+		}
 	}
 	if raw, ok := node["libraryId"]; ok {
 		if id := parseLibraryOperator(raw); id != "" {
@@ -84,19 +91,47 @@ func walkCondition(node map[string]json.RawMessage, out *parsedCondition) {
 			out.deleted = &b
 		}
 	}
+	return true
 }
 
-func walkConditionSlice(raw json.RawMessage, out *parsedCondition) {
+func walkTaggedCondition(node map[string]json.RawMessage, out *parsedCondition, depth int, budget *int) bool {
+	// Tagged form: {"type": "allOf"|"anyOf", "conditions": [...]} or {"type": "libraryId"|"deleted", "operator": ...}
+	if typeRaw, hasType := node["type"]; hasType {
+		var kind string
+		if err := json.Unmarshal(typeRaw, &kind); err == nil {
+			switch kind {
+			case "allOf", "anyOf":
+				if !walkConditionSlice(node["conditions"], out, depth, budget) {
+					return false
+				}
+			case "libraryId":
+				if id := parseOperatorStringValue(node["operator"]); id != "" {
+					appendUnique(&out.libraryIDs, id)
+				}
+			case "deleted":
+				if b, ok := parseDeletedOperator(node["operator"]); ok {
+					out.deleted = &b
+				}
+			}
+		}
+	}
+	return true
+}
+
+func walkConditionSlice(raw json.RawMessage, out *parsedCondition, depth int, budget *int) bool {
 	if len(raw) == 0 {
-		return
+		return true
 	}
 	var children []map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &children); err != nil {
-		return
+		return true
 	}
 	for _, child := range children {
-		walkCondition(child, out)
+		if !walkCondition(child, out, depth+1, budget) {
+			return false
+		}
 	}
+	return true
 }
 
 func parseLibraryOperator(raw json.RawMessage) string {

@@ -293,7 +293,11 @@ func (m *Module) handlePostList(w http.ResponseWriter, r *http.Request, serve li
 		return
 	}
 	vals := parseRawQuery(r)
-	cond := extractCondition(body.Condition)
+	cond, err := extractCondition(body.Condition)
+	if err != nil {
+		middleware.WriteAppError(w, r, err)
+		return
+	}
 	search := ""
 	if body.FullTextSearch != nil {
 		search = unescapeLuceneSearch(*body.FullTextSearch)

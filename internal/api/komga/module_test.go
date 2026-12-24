@@ -44,6 +44,7 @@ type fakeLibraryService struct {
 	listSeriesCalls    int
 	listVolumesCalls   int
 	listVolumesErr     error
+	lastPrincipal      *domain.Principal
 }
 
 func (f *fakeLibraryService) ListLibraries(_ context.Context, _ *domain.Principal, filter app.LibraryFilter) (*app.LibraryPage, error) {
@@ -77,8 +78,9 @@ func (f *fakeLibraryService) BrowseFolder(_ context.Context, _ *domain.Principal
 	return &app.FolderBrowseResult{Entries: []app.FolderEntry{}}, nil
 }
 
-func (f *fakeLibraryService) ListSeries(_ context.Context, _ *domain.Principal, filter app.SeriesFilter) (*app.SeriesPage, error) {
+func (f *fakeLibraryService) ListSeries(_ context.Context, principal *domain.Principal, filter app.SeriesFilter) (*app.SeriesPage, error) {
 	f.listSeriesCalls++
+	f.lastPrincipal = principal
 	f.lastSeriesFilter = filter
 	var filtered []app.Series
 	for _, s := range f.series {
@@ -199,8 +201,9 @@ func (f *fakeLibraryService) GetSeries(_ context.Context, _ *domain.Principal, i
 	return nil, app.ErrNotFound
 }
 
-func (f *fakeLibraryService) ListVolumes(_ context.Context, _ *domain.Principal, filter app.VolumeFilter) (*app.VolumePage, error) {
+func (f *fakeLibraryService) ListVolumes(_ context.Context, principal *domain.Principal, filter app.VolumeFilter) (*app.VolumePage, error) {
 	f.listVolumesCalls++
+	f.lastPrincipal = principal
 	f.lastVolumeFilter = filter
 	if f.listVolumesErr != nil {
 		return nil, f.listVolumesErr
@@ -3898,4 +3901,64 @@ func TestKomgaPreStreamClientCancellation(t *testing.T) {
 			t.Errorf("internal cancel log = %v, want ERROR 500", logMap)
 		}
 	})
+}
+
+func TestKomgaPostListConditionBudgets(t *testing.T) {
+	lib, _, _ := seedFixture()
+	handler := komga.NewModule(&app.Services{Library: lib}, komga.Options{}).RouteMounts()[0].Handler
+	restricted := domain.NewPrincipal(domain.User{ID: "restricted"}, []domain.Role{{ID: "reader", Permissions: []domain.Permission{domain.PermissionLibraryRead}, RequiresAllowLabels: true}}, domain.CredentialKindPassword, "", nil)
+	denied := domain.NewPrincipal(domain.User{ID: "denied"}, nil, domain.CredentialKindPassword, "", nil)
+	deep := `{}`
+	for i := 1; i < 65; i++ {
+		deep = `{"allOf":[` + deep + `]}`
+	}
+	wide := `{"allOf":[` + strings.Repeat(`{},`, 4095) + `{}` + `]}`
+	for _, route := range []string{"series", "books"} {
+		for name, condition := range map[string]string{"depth": deep, "nodes": wide} {
+			t.Run(route+"/"+name, func(t *testing.T) {
+				for _, tc := range []struct {
+					principal *domain.Principal
+					status    int
+				}{{nil, http.StatusUnauthorized}, {denied, http.StatusForbidden}, {restricted, http.StatusBadRequest}} {
+					req := httptest.NewRequest(http.MethodPost, "/komga/api/v1/"+route+"/list", strings.NewReader(`{"condition":`+condition+`}`))
+					if tc.principal != nil {
+						req = req.WithContext(domain.ContextWithPrincipal(req.Context(), tc.principal))
+					}
+					rec := httptest.NewRecorder()
+					beforeSeries, beforeVolumes, beforeLibraries := lib.listSeriesCalls, lib.listVolumesCalls, lib.listLibrariesCalls
+					handler.ServeHTTP(rec, req)
+					if rec.Code != tc.status {
+						t.Fatalf("status %d want %d: %s", rec.Code, tc.status, rec.Body.String())
+					}
+					if tc.status == http.StatusBadRequest && !strings.Contains(rec.Body.String(), `"invalid request"`) {
+						t.Fatalf("response: %s", rec.Body.String())
+					}
+					if lib.listSeriesCalls != beforeSeries || lib.listVolumesCalls != beforeVolumes || lib.listLibrariesCalls != beforeLibraries {
+						t.Fatal("catalogue called on rejected request")
+					}
+				}
+			})
+		}
+		t.Run(route+"/valid", func(t *testing.T) {
+			body := `{"condition":{"type":"allOf","conditions":[{"type":"libraryId","operator":"lib-1"}],"anyOf":[{"deleted":"isFalse"}]},"fullTextSearch":"One\\-Punch"}`
+			req := httptest.NewRequest(http.MethodPost, "/komga/api/v1/"+route+"/list?page=1&size=1", strings.NewReader(body))
+			req = req.WithContext(domain.ContextWithPrincipal(req.Context(), restricted))
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK || lib.lastPrincipal != restricted {
+				t.Fatalf("status=%d principal=%p body=%s", rec.Code, lib.lastPrincipal, rec.Body.String())
+			}
+			if route == "series" {
+				f := lib.lastSeriesFilter
+				if !slices.Equal(f.LibraryIDs, []string{"lib-1"}) || f.Search != "One-Punch" || f.Limit != 1 || f.Offset != 1 {
+					t.Fatalf("filter %+v", f)
+				}
+			} else {
+				f := lib.lastVolumeFilter
+				if !slices.Equal(f.LibraryIDs, []string{"lib-1"}) || f.Search != "One-Punch" || f.Limit != 1 || f.Offset != 1 || !f.ExcludeMissing {
+					t.Fatalf("filter %+v", f)
+				}
+			}
+		})
+	}
 }
