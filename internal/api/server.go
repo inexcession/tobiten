@@ -465,7 +465,7 @@ func (s *Server) URL() string {
 		if host == "" || host == "0.0.0.0" || host == "::" {
 			host = "127.0.0.1"
 		}
-		return fmt.Sprintf("http://%s:%s", host, port)
+		return "http://" + net.JoinHostPort(host, port)
 	}
 	return "http://" + addr
 }

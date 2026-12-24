@@ -12,6 +12,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -26,6 +27,53 @@ import (
 type stubPageReadTx struct {
 	file *storage.AuthorizedAssetFile
 	err  error
+}
+
+type recordingPageCloser struct {
+	name  string
+	order *[]string
+	err   error
+}
+
+func (c recordingPageCloser) Close() error {
+	*c.order = append(*c.order, c.name)
+	return c.err
+}
+
+func TestPageStreamBody_Close(t *testing.T) {
+	errs := []error{errors.New("page"), errors.New("archive"), errors.New("file")}
+	for _, tc := range []struct {
+		name     string
+		failures [3]bool
+		want     error
+	}{
+		{"all succeed", [3]bool{}, nil},
+		{"all fail", [3]bool{true, true, true}, errs[0]},
+		{"archive first failure", [3]bool{false, true, true}, errs[1]},
+		{"file first failure", [3]bool{false, false, true}, errs[2]},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var order []string
+			closers := make([]io.Closer, 3)
+			for i, name := range []string{"page", "archive", "file"} {
+				var err error
+				if tc.failures[i] {
+					err = errs[i]
+				}
+				closers[i] = recordingPageCloser{name: name, order: &order, err: err}
+			}
+			body := &pageStreamBody{rc: closers[0], cr: closers[1], f: closers[2]}
+			if got := body.Close(); !errors.Is(got, tc.want) {
+				t.Errorf("Close() = %v, want %v", got, tc.want)
+			}
+			if got := body.Close(); got != nil {
+				t.Errorf("second Close() = %v, want nil", got)
+			}
+			if !slices.Equal(order, []string{"page", "archive", "file"}) {
+				t.Errorf("close order = %v", order)
+			}
+		})
+	}
 }
 
 func (s stubPageReadTx) WithRepeatableReadTx(_ context.Context, fn func(storage.ReadTx) error) error {

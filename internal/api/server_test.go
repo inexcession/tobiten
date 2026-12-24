@@ -334,6 +334,23 @@ func TestServer_CustomListener(t *testing.T) {
 	}
 }
 
+func TestServer_URLListenerAddresses(t *testing.T) {
+	for _, tc := range []struct{ addr, want string }{
+		{"[::1]:8080", "http://[::1]:8080"},
+		{"127.0.0.2:8080", "http://127.0.0.2:8080"},
+		{"[::]:8080", "http://127.0.0.1:8080"},
+		{"0.0.0.0:8080", "http://127.0.0.1:8080"},
+		{":8080", "http://127.0.0.1:8080"},
+	} {
+		t.Run(tc.addr, func(t *testing.T) {
+			srv := &Server{httpServer: &http.Server{Addr: tc.addr}}
+			if got := srv.URL(); got != tc.want {
+				t.Errorf("URL() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestServer_AbsoluteURLBuilder_ForwardedHeadersIgnored(t *testing.T) {
 	testCases := []struct {
 		name         string
@@ -353,7 +370,6 @@ func TestServer_AbsoluteURLBuilder_ForwardedHeadersIgnored(t *testing.T) {
 	}
 
 	for _, tc := range testCases {
-		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := &config.Config{
 				Host:    "127.0.0.1",

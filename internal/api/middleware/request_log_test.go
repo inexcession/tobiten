@@ -134,7 +134,6 @@ func TestRequestLogger_FlushForwarding(t *testing.T) {
 	var buf bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&buf, nil))
 
-	flushed := false
 	handler := RequestLogger(logger)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f, ok := w.(http.Flusher)
 		if !ok {
@@ -149,8 +148,7 @@ func TestRequestLogger_FlushForwarding(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/events", nil)
 	handler.ServeHTTP(rec, req)
 
-	flushed = rec.flushed
-	if !flushed {
+	if !rec.flushed {
 		t.Errorf("expected Flush() to be forwarded to underlying ResponseWriter")
 	}
 }
@@ -160,11 +158,15 @@ func TestRequestLogger_FlushRecordsImplicit200AndIgnoresLateWriteHeader(t *testi
 	logger := slog.New(slog.NewJSONHandler(&buf, nil))
 
 	handler := RequestLogger(logger)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.NewResponseController(w).Flush() //nolint:errcheck
+		if err := http.NewResponseController(w).Flush(); err != nil {
+			t.Fatalf("initial Flush: %v", err)
+		}
 		// Late WriteHeader after Flush must not alter final recorded status.
 		w.WriteHeader(http.StatusInternalServerError)
 		_, _ = w.Write([]byte("event: ping\n\n"))
-		http.NewResponseController(w).Flush() //nolint:errcheck
+		if err := http.NewResponseController(w).Flush(); err != nil {
+			t.Fatalf("second Flush: %v", err)
+		}
 	}))
 
 	rec := &flusherRecorder{

@@ -20,9 +20,20 @@ linters:
     - nilerr
     - errcheck
     - copyloopvar
+    - bidichk
+    - durationcheck
+    - nilnesserr
+    - nosprintfhostport
+    - nolintlint
+    - gochecknoinits
   settings:
     govet:
       enable-all: false
+      enable:
+        - nilness
+    nolintlint:
+      require-explanation: true
+      require-specific: true
     funlen:
       lines: 120
       statements: 70
@@ -71,8 +82,9 @@ linters:
           - gocognit
           - funlen
           - dupl
-          - wastedassign
-          - copyloopvar
+      - path: '^internal/storage/embedded/lock_test\.go$'
+        linters:
+          - gochecknoinits
 formatters:
   enable:
     - gofmt

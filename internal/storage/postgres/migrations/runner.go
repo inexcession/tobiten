@@ -227,7 +227,7 @@ func ensureSchemaMigrationsTable(ctx context.Context, db DB) error {
 	if err != nil {
 		return fmt.Errorf("beginning transaction for schema_migrations init: %w", err)
 	}
-	defer tx.Rollback(ctx) //nolint:errcheck
+	defer tx.Rollback(ctx) //nolint:errcheck // Best-effort cleanup; preserve the primary error or successful commit.
 
 	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", MigrationLockID); err != nil {
 		return fmt.Errorf("acquiring advisory lock for schema_migrations init: %w", err)
@@ -257,7 +257,7 @@ func applyMigration(ctx context.Context, db DB, mig Migration) error {
 	if err != nil {
 		return fmt.Errorf("beginning transaction for migration %s: %w", mig.Name, err)
 	}
-	defer tx.Rollback(ctx) //nolint:errcheck
+	defer tx.Rollback(ctx) //nolint:errcheck // Best-effort cleanup; preserve the primary error or successful commit.
 
 	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", MigrationLockID); err != nil {
 		return fmt.Errorf("acquiring advisory lock for migration %s: %w", mig.Name, err)

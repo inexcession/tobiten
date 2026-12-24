@@ -366,12 +366,10 @@ func TestURLBuilder_URLFromRequest_ForwardedHeadersIgnored(t *testing.T) {
 	}
 
 	for _, bc := range baseConfigs {
-		bc := bc
 		t.Run(bc.name, func(t *testing.T) {
 			ub := MustNewURLBuilder(bc.baseURL)
 
 			for _, pt := range pathsToTest {
-				pt := pt
 				t.Run(pt.ref, func(t *testing.T) {
 					// Construct incoming request with hostile/forwarded headers
 					req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:55555/dummy", nil)

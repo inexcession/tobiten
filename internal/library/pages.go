@@ -994,9 +994,7 @@ func (b *pageStreamBody) Read(p []byte) (int, error) {
 func (b *pageStreamBody) Close() error {
 	var firstErr error
 	if b.rc != nil {
-		if err := b.rc.Close(); err != nil && firstErr == nil {
-			firstErr = err
-		}
+		firstErr = b.rc.Close()
 		b.rc = nil
 	}
 	if b.cr != nil {
