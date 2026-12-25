@@ -116,6 +116,28 @@ func TestPrecedence_TableDriven(t *testing.T) {
 			getVal:      func(c *Config) any { return c.ExtractCacheMaxMB },
 		},
 		{
+			envKey:      "TOBITEN_EXTRACT_WORKERS",
+			flagName:    "extract-workers",
+			defaultVal:  2,
+			envFileVal:  "3",
+			envVal:      "4",
+			flagVal:     "5",
+			expectedEnv: 4,
+			expectedFlg: 5,
+			getVal:      func(c *Config) any { return c.ExtractWorkers },
+		},
+		{
+			envKey:      "TOBITEN_EXTRACT_WAIT_TIMEOUT",
+			flagName:    "extract-wait-timeout",
+			defaultVal:  5 * time.Second,
+			envFileVal:  "4s",
+			envVal:      "8s",
+			flagVal:     "15s",
+			expectedEnv: 8 * time.Second,
+			expectedFlg: 15 * time.Second,
+			getVal:      func(c *Config) any { return c.ExtractWaitTimeout },
+		},
+		{
 			envKey:      "TOBITEN_THUMBNAIL_WAIT_TIMEOUT",
 			flagName:    "thumbnail-wait-timeout",
 			defaultVal:  5 * time.Second,
@@ -445,6 +467,8 @@ func TestBlankValuesUnset(t *testing.T) {
 			"TOBITEN_DATA_DIR",
 			"TOBITEN_THUMB_CACHE_MAX_MB",
 			"TOBITEN_EXTRACT_CACHE_MAX_MB",
+			"TOBITEN_EXTRACT_WORKERS",
+			"TOBITEN_EXTRACT_WAIT_TIMEOUT",
 			"TOBITEN_THUMBNAIL_WAIT_TIMEOUT",
 			"TOBITEN_LOG_LEVEL",
 			"TOBITEN_LOG_FORMAT",
@@ -521,9 +545,9 @@ func TestDocumentedKeysCoverage(t *testing.T) {
 		}
 	}
 
-	// Verify exact counts (23 daemon keys + 1 CLI key = 24 total)
-	if len(daemonKeys) != 23 {
-		t.Errorf("DaemonEnvKeys() length = %d, want 23", len(daemonKeys))
+	// Verify exact counts (25 daemon keys + 1 CLI key = 26 total)
+	if len(daemonKeys) != 25 {
+		t.Errorf("DaemonEnvKeys() length = %d, want 25", len(daemonKeys))
 	}
 	if len(cliKeys) != 1 || cliKeys[0] != "TOBITEN_API_KEY" {
 		t.Errorf("CLIEnvKeys() = %v, want [TOBITEN_API_KEY]", cliKeys)
@@ -866,6 +890,52 @@ func TestOtherValidation(t *testing.T) {
 		_, err := Load([]string{"--thumbnail-wait-timeout=0s"}, WithEnviron(nil), WithoutEnvFile())
 		if !errors.Is(err, ErrInvalidThumbnailWaitTimeout) {
 			t.Errorf("error = %v, want ErrInvalidThumbnailWaitTimeout", err)
+		}
+	})
+
+	t.Run("invalid extract workers and wait timeout values", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			args []string
+			env  []string
+			want error
+		}{
+			{name: "zero workers flag", args: []string{"--extract-workers=0"}, want: ErrInvalidExtractWorkers},
+			{name: "negative workers flag", args: []string{"--extract-workers=-2"}, want: ErrInvalidExtractWorkers},
+			{name: "zero workers env", env: []string{"TOBITEN_EXTRACT_WORKERS=0"}, want: ErrInvalidExtractWorkers},
+			{name: "negative workers env", env: []string{"TOBITEN_EXTRACT_WORKERS=-1"}, want: ErrInvalidExtractWorkers},
+			{name: "zero wait flag", args: []string{"--extract-wait-timeout=0s"}, want: ErrInvalidExtractWaitTimeout},
+			{name: "negative wait flag", args: []string{"--extract-wait-timeout=-1s"}, want: ErrInvalidExtractWaitTimeout},
+			{name: "zero wait env", env: []string{"TOBITEN_EXTRACT_WAIT_TIMEOUT=0s"}, want: ErrInvalidExtractWaitTimeout},
+			{name: "negative wait env", env: []string{"TOBITEN_EXTRACT_WAIT_TIMEOUT=-500ms"}, want: ErrInvalidExtractWaitTimeout},
+			{name: "malformed wait env", env: []string{"TOBITEN_EXTRACT_WAIT_TIMEOUT=not-a-duration"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := Load(tc.args, WithEnviron(tc.env), WithoutEnvFile())
+				if err == nil {
+					t.Fatalf("expected error for %s, got nil", tc.name)
+				}
+				if tc.want != nil && !errors.Is(err, tc.want) {
+					t.Errorf("error = %v, want %v", err, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("extract settings remain independent from thumbnail settings", func(t *testing.T) {
+		cfg, err := Load(nil, WithEnviron([]string{
+			"TOBITEN_EXTRACT_CACHE_MAX_MB=128",
+			"TOBITEN_EXTRACT_WORKERS=4",
+			"TOBITEN_EXTRACT_WAIT_TIMEOUT=9s",
+		}), WithoutEnvFile())
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if cfg.ThumbCacheMaxMB != DefaultThumbCacheMaxMB {
+			t.Errorf("ThumbCacheMaxMB = %d, want %d", cfg.ThumbCacheMaxMB, DefaultThumbCacheMaxMB)
+		}
+		if cfg.ThumbnailWaitTimeout != DefaultThumbnailWaitTimeout {
+			t.Errorf("ThumbnailWaitTimeout = %s, want %s", cfg.ThumbnailWaitTimeout, DefaultThumbnailWaitTimeout)
 		}
 	})
 }
@@ -1851,6 +1921,8 @@ func TestSystemSettings_AcceptedAliases_ResolutionAndReporting(t *testing.T) {
 			{envKey: "TOBITEN_CACHE_DIR", dbVal: "/db/cache", envVal: "/env/cache", wantDBVal: "/db/cache", wantEnvVal: "/env/cache"},
 			{envKey: "TOBITEN_THUMB_CACHE_MAX_MB", dbVal: "1024", envVal: "2048", wantDBVal: 1024, wantEnvVal: 2048},
 			{envKey: "TOBITEN_EXTRACT_CACHE_MAX_MB", dbVal: "512", envVal: "1024", wantDBVal: 512, wantEnvVal: 1024},
+			{envKey: "TOBITEN_EXTRACT_WORKERS", dbVal: "3", envVal: "5", wantDBVal: 3, wantEnvVal: 5},
+			{envKey: "TOBITEN_EXTRACT_WAIT_TIMEOUT", dbVal: "4s", envVal: "11s", wantDBVal: "4s", wantEnvVal: "11s"},
 			{envKey: "TOBITEN_THUMBNAIL_WAIT_TIMEOUT", dbVal: "3s", envVal: "8s", wantDBVal: "3s", wantEnvVal: "8s"},
 			{envKey: "TOBITEN_ADMIN_USER", dbVal: "db_admin", envVal: "env_admin", wantDBVal: "db_admin", wantEnvVal: "env_admin"},
 			{envKey: "TOBITEN_ADMIN_PASS", dbVal: "db_pass", envVal: "env_pass", wantDBVal: "", wantEnvVal: "[REDACTED]", isSecret: true},

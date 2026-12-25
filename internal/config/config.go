@@ -24,6 +24,8 @@ const (
 	DefaultDataDir              = "./data"
 	DefaultThumbCacheMaxMB      = 2048
 	DefaultExtractCacheMaxMB    = 4096
+	DefaultExtractWorkers       = 2
+	DefaultExtractWaitTimeout   = 5 * time.Second
 	DefaultThumbnailWaitTimeout = 5 * time.Second
 	DefaultLogLevel             = "info"
 	DefaultLogFormat            = "json"
@@ -33,7 +35,7 @@ const (
 	DefaultScannerWorkers       = 0
 )
 
-// daemonEnvKeys contains all 23 TOBITEN_* environment variables recognized by tobitend (I-7).
+// daemonEnvKeys contains all 25 TOBITEN_* environment variables recognized by tobitend (I-7).
 var daemonEnvKeys = []string{
 	"TOBITEN_HOST",
 	"TOBITEN_PORT",
@@ -43,6 +45,8 @@ var daemonEnvKeys = []string{
 	"TOBITEN_CACHE_DIR",
 	"TOBITEN_THUMB_CACHE_MAX_MB",
 	"TOBITEN_EXTRACT_CACHE_MAX_MB",
+	"TOBITEN_EXTRACT_WORKERS",
+	"TOBITEN_EXTRACT_WAIT_TIMEOUT",
 	"TOBITEN_THUMBNAIL_WAIT_TIMEOUT",
 	"TOBITEN_ADMIN_USER",
 	"TOBITEN_ADMIN_PASS",
@@ -87,6 +91,8 @@ var (
 	ErrInvalidPort                 = errors.New("invalid port: port must be between 1 and 65535")
 	ErrInvalidBaseURL              = errors.New("invalid base URL: must be an absolute URL with http or https scheme, without query, fragment, or userinfo")
 	ErrInvalidFlag                 = errors.New("invalid CLI flag")
+	ErrInvalidExtractWorkers       = errors.New("invalid extract workers: must be a positive integer")
+	ErrInvalidExtractWaitTimeout   = errors.New("invalid extract wait timeout: must be a positive duration")
 	ErrInvalidThumbnailWaitTimeout = errors.New("invalid thumbnail wait timeout: must be a positive duration")
 )
 
@@ -131,6 +137,8 @@ type Config struct {
 	SecretKeyPath        string        `json:"secret_key_path"`
 	ThumbCacheMaxMB      int           `json:"thumb_cache_max_mb"`
 	ExtractCacheMaxMB    int           `json:"extract_cache_max_mb"`
+	ExtractWorkers       int           `json:"extract_workers"`
+	ExtractWaitTimeout   time.Duration `json:"extract_wait_timeout"`
 	ThumbnailWaitTimeout time.Duration `json:"thumbnail_wait_timeout"`
 
 	// First-Run Admin Bootstrap & Security (ADR-0006, ADR-0014)
@@ -279,6 +287,10 @@ func (c *Config) EffectiveSettings() map[string]EffectiveSetting {
 			val = c.ThumbCacheMaxMB
 		case "TOBITEN_EXTRACT_CACHE_MAX_MB":
 			val = c.ExtractCacheMaxMB
+		case "TOBITEN_EXTRACT_WORKERS":
+			val = c.ExtractWorkers
+		case "TOBITEN_EXTRACT_WAIT_TIMEOUT":
+			val = c.ExtractWaitTimeout.String()
 		case "TOBITEN_THUMBNAIL_WAIT_TIMEOUT":
 			val = c.ThumbnailWaitTimeout.String()
 		case "TOBITEN_ADMIN_USER":
@@ -489,6 +501,28 @@ var systemSettingAppliers = []settingApplier{
 				return fmt.Errorf("invalid integer value for TOBITEN_EXTRACT_CACHE_MAX_MB in system_settings: %q", val)
 			}
 			c.ExtractCacheMaxMB = n
+			return nil
+		},
+	},
+	{
+		envKey: "TOBITEN_EXTRACT_WORKERS",
+		apply: func(c *Config, val string) error {
+			n, err := strconv.Atoi(strings.TrimSpace(val))
+			if err != nil {
+				return fmt.Errorf("invalid integer value for TOBITEN_EXTRACT_WORKERS in system_settings: %q", val)
+			}
+			c.ExtractWorkers = n
+			return nil
+		},
+	},
+	{
+		envKey: "TOBITEN_EXTRACT_WAIT_TIMEOUT",
+		apply: func(c *Config, val string) error {
+			d, err := time.ParseDuration(strings.TrimSpace(val))
+			if err != nil {
+				return fmt.Errorf("invalid duration value for TOBITEN_EXTRACT_WAIT_TIMEOUT in system_settings: %q", val)
+			}
+			c.ExtractWaitTimeout = d
 			return nil
 		},
 	},
@@ -721,6 +755,15 @@ func (c *Config) Validate() error {
 	if c.ExtractCacheMaxMB < 0 {
 		return fmt.Errorf("extract_cache_max_mb cannot be negative: %d", c.ExtractCacheMaxMB)
 	}
+	if int64(c.ExtractCacheMaxMB) > (1<<63-1)/(1024*1024) {
+		return fmt.Errorf("extract_cache_max_mb overflows byte capacity: %d", c.ExtractCacheMaxMB)
+	}
+	if c.ExtractWorkers <= 0 {
+		return fmt.Errorf("%w: %d", ErrInvalidExtractWorkers, c.ExtractWorkers)
+	}
+	if c.ExtractWaitTimeout <= 0 {
+		return fmt.Errorf("%w: %s", ErrInvalidExtractWaitTimeout, c.ExtractWaitTimeout)
+	}
 	if c.ThumbnailWaitTimeout <= 0 {
 		return fmt.Errorf("%w: %s", ErrInvalidThumbnailWaitTimeout, c.ThumbnailWaitTimeout)
 	}
@@ -826,6 +869,8 @@ type flagValues struct {
 	cacheDir             string
 	thumbCacheMaxMB      int
 	extractCacheMaxMB    int
+	extractWorkers       int
+	extractWaitTimeout   time.Duration
 	thumbnailWaitTimeout time.Duration
 	adminUser            string
 	trustedProxies       string
@@ -852,6 +897,8 @@ func registerFlags(fs *flag.FlagSet, fv *flagValues) {
 	fs.StringVar(&fv.cacheDir, "cache-dir", "", "path to ephemeral cache directory")
 	fs.IntVar(&fv.thumbCacheMaxMB, "thumb-cache-max-mb", 0, "max disk budget for preview thumbnails in MB")
 	fs.IntVar(&fv.extractCacheMaxMB, "extract-cache-max-mb", 0, "max disk budget for extracted pages in MB")
+	fs.IntVar(&fv.extractWorkers, "extract-workers", 0, "solid archive extraction worker concurrency")
+	fs.DurationVar(&fv.extractWaitTimeout, "extract-wait-timeout", 0, "maximum wait duration for shared solid archive extraction")
 	fs.DurationVar(&fv.thumbnailWaitTimeout, "thumbnail-wait-timeout", 0, "maximum wait duration for on-demand thumbnail generation")
 	fs.StringVar(&fv.adminUser, "admin-user", "", "first-run admin bootstrap username")
 	fs.StringVar(&fv.trustedProxies, "trusted-proxies", "", "trusted reverse-proxy CIDRs")
@@ -1045,6 +1092,14 @@ func resolveNetworkAndStorage(cfg *Config, in *loadInputs) error {
 		return err
 	}
 	cfg.ExtractCacheMaxMB, err = in.integer("extract-cache-max-mb", in.fv.extractCacheMaxMB, "TOBITEN_EXTRACT_CACHE_MAX_MB", DefaultExtractCacheMaxMB, cfg.sources)
+	if err != nil {
+		return err
+	}
+	cfg.ExtractWorkers, err = in.integer("extract-workers", in.fv.extractWorkers, "TOBITEN_EXTRACT_WORKERS", DefaultExtractWorkers, cfg.sources)
+	if err != nil {
+		return err
+	}
+	cfg.ExtractWaitTimeout, err = in.duration("extract-wait-timeout", in.fv.extractWaitTimeout, "TOBITEN_EXTRACT_WAIT_TIMEOUT", DefaultExtractWaitTimeout, cfg.sources)
 	if err != nil {
 		return err
 	}
@@ -1297,6 +1352,8 @@ var envKeyAliases = map[string][]string{
 	"TOBITEN_CACHE_DIR":              {"storage.cache_dir", "cache_dir"},
 	"TOBITEN_THUMB_CACHE_MAX_MB":     {"cache.thumb_max_mb", "thumb_cache_max_mb"},
 	"TOBITEN_EXTRACT_CACHE_MAX_MB":   {"cache.extract_max_mb", "extract_cache_max_mb"},
+	"TOBITEN_EXTRACT_WORKERS":        {"extract.workers", "extract_workers"},
+	"TOBITEN_EXTRACT_WAIT_TIMEOUT":   {"extract.wait_timeout", "extract_wait_timeout"},
 	"TOBITEN_THUMBNAIL_WAIT_TIMEOUT": {"thumbnail.wait_timeout", "thumbnail_wait_timeout"},
 	"TOBITEN_ADMIN_USER":             {"admin.user", "admin_user"},
 	"TOBITEN_ADMIN_PASS":             {"admin.pass", "admin_pass"},

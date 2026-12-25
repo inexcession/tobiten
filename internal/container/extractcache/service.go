@@ -1,0 +1,512 @@
+package extractcache
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/inexcession/tobiten/internal/config"
+	"github.com/inexcession/tobiten/internal/container"
+	"github.com/inexcession/tobiten/internal/container/rar"
+	"github.com/inexcession/tobiten/internal/container/sevenzip"
+)
+
+// Options configures a Service combining Store, Budget, Pool, and sequential
+// archive visitors. MaxBytes==0 explicitly disables extraction cache admission.
+type Options struct {
+	RootDir     string
+	MaxBytes    int64
+	Workers     int
+	QueueSize   int
+	WaitTimeout time.Duration
+	Visitors    map[string]container.SequentialVisitor
+	Now         func() time.Time
+}
+
+// OptionsFromConfig maps independent extraction cache settings from cfg into
+// Service Options with checked MiB-to-byte conversion. Thumbnail cache limits
+// and wait timeouts are never consulted.
+func OptionsFromConfig(cfg *config.Config) (Options, error) {
+	if cfg == nil {
+		return Options{}, fmt.Errorf("%w: nil config", ErrInvalidConfig)
+	}
+	maxBytes, err := MBToBytes(cfg.ExtractCacheMaxMB)
+	if err != nil {
+		return Options{}, err
+	}
+	return Options{
+		RootDir:     cfg.ExtractCacheDir(),
+		MaxBytes:    maxBytes,
+		Workers:     cfg.ExtractWorkers,
+		WaitTimeout: cfg.ExtractWaitTimeout,
+	}, nil
+}
+
+// AcquireRequest describes one caller acquisition against an already resolved
+// source revision. The service never retains OpenSource or ValidateSource
+// beyond the request/job lifetime.
+type AcquireRequest struct {
+	Revision       Revision
+	OpenSource     SourceOpener
+	ValidateSource SourceValidator
+	Visit          container.SequentialVisitor
+	WaitTimeout    time.Duration
+}
+
+// Service coordinates verified disk storage, LRU byte budgeting, reader
+// pinning, and bounded shared extraction work.
+type Service struct {
+	store    *Store
+	budget   *Budget
+	pool     *Pool
+	visitors map[string]container.SequentialVisitor
+	now      func() time.Time
+}
+
+// DefaultVisitors returns a copy of the built-in sequential archive visitors
+// registered for solid extraction (cbr and cb7).
+func DefaultVisitors() map[string]container.SequentialVisitor {
+	return map[string]container.SequentialVisitor{
+		rar.FormatName:      rar.VisitSolid,
+		sevenzip.FormatName: sevenzip.VisitSolid,
+	}
+}
+
+// NewService opens the cache store, reconciles any prior state, seeds LRU
+// accounting, and prepares (without starting) the bounded extraction pool.
+// Call Start(ctx) to begin accepting work and Stop() on shutdown.
+func NewService(opts Options) (*Service, error) {
+	if opts.MaxBytes < 0 {
+		return nil, fmt.Errorf("%w: negative max bytes %d", ErrInvalidConfig, opts.MaxBytes)
+	}
+	store, err := OpenStore(opts.RootDir)
+	if err != nil {
+		return nil, err
+	}
+	budget, err := NewBudget(opts.MaxBytes, store.Remove)
+	if err != nil {
+		_ = store.Close()
+		return nil, err
+	}
+	pool, err := NewPool(PoolOptions{
+		Workers:     opts.Workers,
+		QueueSize:   opts.QueueSize,
+		WaitTimeout: opts.WaitTimeout,
+	})
+	if err != nil {
+		_ = store.Close()
+		return nil, err
+	}
+	visitors := DefaultVisitors()
+	if opts.Visitors != nil {
+		maps.Copy(visitors, opts.Visitors)
+	}
+	nowFn := opts.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+
+	return &Service{
+		store:    store,
+		budget:   budget,
+		pool:     pool,
+		visitors: visitors,
+		now:      nowFn,
+	}, nil
+}
+
+// NewServiceFromConfig constructs a Service using cfg's independent extraction
+// cache directory, budget, worker count, and wait timeout settings.
+func NewServiceFromConfig(cfg *config.Config) (*Service, error) {
+	opts, err := OptionsFromConfig(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return NewService(opts)
+}
+
+// Store returns the underlying Store for inspection and diagnostics.
+func (s *Service) Store() *Store { return s.store }
+
+// Budget returns the underlying Budget for accounting inspection.
+func (s *Service) Budget() *Budget { return s.budget }
+
+// Pool returns the underlying bounded worker Pool.
+func (s *Service) Pool() *Pool { return s.pool }
+
+// Reconcile cleans owned incomplete stages on startup, validates existing
+// generations, and seeds LRU accounting in oldest-to-newest access order.
+// Overflowing generations (e.g. after a smaller budget is configured) are
+// removed best-effort. Unsafe entries (symlinks) are reported as an error
+// without following them.
+func (s *Service) Reconcile(ctx context.Context) (ReconcileResult, error) {
+	res, err := s.store.Reconcile(ctx)
+	overflow := s.budget.SeedCommitted(res.Valid)
+	var removeErrs []error
+	for _, key := range overflow {
+		if rerr := s.store.Remove(key); rerr != nil {
+			removeErrs = append(removeErrs, rerr)
+		}
+	}
+	return res, errors.Join(err, errors.Join(removeErrs...))
+}
+
+// Start launches the bounded worker pool bound to ctx. Call Reconcile before
+// Start (or when initializing a fresh daemon) to recover prior disk state.
+func (s *Service) Start(ctx context.Context) error {
+	return s.pool.Start(ctx)
+}
+
+// Stop cancels pending and active extraction jobs, wakes waiters, and waits for
+// worker cleanup. It does not close the store until Close is called.
+func (s *Service) Stop() {
+	s.pool.Stop()
+}
+
+// Close stops the pool and closes the underlying store handle.
+func (s *Service) Close() error {
+	s.pool.Stop()
+	return s.store.Close()
+}
+
+// Acquire validates warm hits or joins/enqueues a bounded shared cold job for
+// req.Revision, returning a pinned Lease safe for concurrent indexed reads.
+// Callers must Close the returned Lease exactly once.
+func (s *Service) Acquire(ctx context.Context, req AcquireRequest) (*Lease, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	rev, err := req.Revision.Normalize()
+	if err != nil {
+		return nil, err
+	}
+	key, err := rev.Key()
+	if err != nil {
+		return nil, err
+	}
+	if err := s.checkAdmission(rev.Size); err != nil {
+		return nil, err
+	}
+
+	if lease, ok, err := s.tryWarmHit(ctx, key, rev, req.ValidateSource); err != nil {
+		return nil, err
+	} else if ok {
+		return lease, nil
+	}
+
+	if req.OpenSource == nil {
+		return nil, fmt.Errorf("%w: missing source opener for cache miss", ErrInvalidConfig)
+	}
+	visit := req.Visit
+	if visit == nil {
+		var ok bool
+		visit, ok = s.visitors[strings.ToLower(rev.Format)]
+		if !ok {
+			return nil, fmt.Errorf("%w: no sequential visitor for format %q", container.ErrUnsupported, rev.Format)
+		}
+	}
+
+	openFn := req.OpenSource
+	validateFn := req.ValidateSource
+	info, pin, err := s.pool.Acquire(ctx, key, req.WaitTimeout, func(jobCtx context.Context) (PoolResult, error) {
+		return s.runColdJob(jobCtx, key, rev, openFn, validateFn, visit)
+	})
+	if err != nil {
+		return nil, err
+	}
+	s.store.TouchAccess(key, s.now())
+	return newLease(s.store, info, pin), nil
+}
+
+func (s *Service) checkAdmission(sourceSize int64) error {
+	maxBytes := s.budget.MaxBytes()
+	if maxBytes == 0 {
+		return &LimitError{Reason: "cache_disabled", Limit: 0, Required: sourceSize}
+	}
+	return nil
+}
+
+func (s *Service) tryWarmHit(
+	ctx context.Context,
+	key Key,
+	rev Revision,
+	validateFn SourceValidator,
+) (*Lease, bool, error) {
+	pin, ok := s.budget.TryPin(key)
+	if !ok {
+		return nil, false, nil
+	}
+	if validateFn != nil {
+		if err := validateFn(ctx, rev, nil, rev.Size); err != nil {
+			pin.Release()
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return nil, false, err
+			}
+			if errors.Is(err, ErrStaleSource) {
+				return nil, false, err
+			}
+			return nil, false, fmt.Errorf("%w: %v", ErrStaleSource, err)
+		}
+	}
+	info, err := s.store.Open(ctx, key)
+	if err != nil {
+		pin.Release()
+		if errors.Is(err, ErrCacheMiss) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	if info.Revision != rev {
+		pin.Release()
+		return nil, false, fmt.Errorf("%w: cached revision mismatch", ErrStaleSource)
+	}
+	s.store.TouchAccess(key, s.now())
+	return newLease(s.store, info, pin), true, nil
+}
+
+func (s *Service) runColdJob(
+	jobCtx context.Context,
+	key Key,
+	rev Revision,
+	openFn SourceOpener,
+	validateFn SourceValidator,
+	visit container.SequentialVisitor,
+) (PoolResult, error) {
+	if err := jobCtx.Err(); err != nil {
+		return PoolResult{}, err
+	}
+	// Fast path: an earlier completed job may have populated the cache before this job started.
+	if pin, ok := s.budget.TryPin(key); ok {
+		info, err := s.store.Open(jobCtx, key)
+		if err == nil && info.Revision == rev {
+			return PoolResult{Info: info, Pin: pin}, nil
+		}
+		pin.Release()
+		if err != nil && !errors.Is(err, ErrCacheMiss) {
+			return PoolResult{}, err
+		}
+	}
+
+	maxBytes := s.budget.MaxBytes()
+	if maxBytes == 0 {
+		return PoolResult{}, &LimitError{Reason: "cache_disabled", Limit: 0, Required: rev.Size}
+	}
+
+	handle, size, err := openFn(jobCtx)
+	if err != nil {
+		return PoolResult{}, err
+	}
+	defer func() { _ = handle.Close() }()
+
+	if size != rev.Size {
+		return PoolResult{}, fmt.Errorf("%w: source size changed (%d != %d)", ErrStaleSource, size, rev.Size)
+	}
+	initialInfo, _ := StatFileInfo(handle)
+
+	res, err := s.budget.BeginReservation(key, 0)
+	if err != nil {
+		return PoolResult{}, err
+	}
+	defer res.Release()
+
+	stage, err := s.store.BeginStage(jobCtx, rev)
+	if err != nil {
+		return PoolResult{}, err
+	}
+	defer func() { _ = stage.Abort() }()
+
+	visitErr := visit(jobCtx, handle, size, maxBytes, func(entry container.Entry, r io.Reader) error {
+		_, werr := stage.WriteMember(jobCtx, entry, r, res.Reserve)
+		return werr
+	})
+	if visitErr != nil {
+		if errors.Is(visitErr, container.ErrExtractionLimit) && !errors.Is(visitErr, ErrExtractionLimit) {
+			return PoolResult{}, &LimitError{Reason: "archive_exceeds_budget", Limit: maxBytes, Err: visitErr}
+		}
+		return PoolResult{}, visitErr
+	}
+
+	if err := s.validateBeforePublish(jobCtx, rev, handle, size, initialInfo, validateFn); err != nil {
+		return PoolResult{}, err
+	}
+
+	genInfo, err := stage.Commit(jobCtx, res.Reserve)
+	if err != nil {
+		return PoolResult{}, err
+	}
+	pin, err := res.CommitAndPin(genInfo.DiskBytes)
+	if err != nil {
+		return PoolResult{}, err
+	}
+	return PoolResult{Info: genInfo, Pin: pin}, nil
+}
+
+func (s *Service) validateBeforePublish(
+	ctx context.Context,
+	rev Revision,
+	handle SourceHandle,
+	size int64,
+	initialInfo os.FileInfo,
+	validateFn SourceValidator,
+) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := ValidateSourceIdentity(ctx, rev, handle, size, initialInfo); err != nil {
+		return err
+	}
+	if validateFn != nil {
+		if err := validateFn(ctx, rev, handle, size); err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return err
+			}
+			if errors.Is(err, ErrStaleSource) {
+				return err
+			}
+			return fmt.Errorf("%w: %v", ErrStaleSource, err)
+		}
+	}
+	return nil
+}
+
+// Lease owns a single pin preventing eviction of a committed generation.
+// Entries are returned cloned; open member readers hold independent child pins
+// so closing the Lease does not allow eviction before open streams close.
+type Lease struct {
+	store   *Store
+	key     Key
+	rev     Revision
+	entries []container.Entry
+	pin     *Pin
+
+	mu     sync.Mutex
+	closed bool
+}
+
+func newLease(store *Store, info GenerationInfo, pin *Pin) *Lease {
+	return &Lease{
+		store:   store,
+		key:     info.Key,
+		rev:     info.Revision,
+		entries: info.CloneEntries(),
+		pin:     pin,
+	}
+}
+
+// Key returns the opaque generation key.
+func (l *Lease) Key() Key { return l.key }
+
+// Revision returns the verified source revision.
+func (l *Lease) Revision() Revision { return l.rev }
+
+// Entries returns a fresh deep copy of all archive entries in ordinal order
+// (including directories and empty entries).
+func (l *Lease) Entries() []container.Entry {
+	out := make([]container.Entry, len(l.entries))
+	for i, e := range l.entries {
+		out[i] = e.Clone()
+	}
+	return out
+}
+
+// Open returns a read-only stream for the archive member at ordinal index.
+// Directories and out-of-range indices fail with ErrInvalidMemberIndex (and
+// container.ErrEntryNotFound). Empty regular entries return an EOF reader.
+// Open streams remain pinned until their Close is called.
+func (l *Lease) Open(index int) (io.ReadCloser, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed {
+		return nil, ErrLeaseClosed
+	}
+	if index < 0 || index >= len(l.entries) {
+		return nil, &memberIndexError{index: index, reason: "out of range"}
+	}
+	entry := l.entries[index]
+	if entry.IsDir {
+		return nil, &memberIndexError{index: index, reason: "entry is a directory"}
+	}
+	childPin := l.pin.Dup()
+	if entry.Size == 0 {
+		return &pinnedEmptyReader{pin: childPin}, nil
+	}
+	f, err := l.store.OpenMember(l.key, entry)
+	if err != nil {
+		childPin.Release()
+		return nil, err
+	}
+	return &pinnedFileReader{f: f, pin: childPin}, nil
+}
+
+// Close releases the lease's own pin idempotently. Any already-opened member
+// streams remain pinned until individually closed.
+func (l *Lease) Close() error {
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		return nil
+	}
+	l.closed = true
+	pin := l.pin
+	l.pin = nil
+	l.mu.Unlock()
+	pin.Release()
+	return nil
+}
+
+type memberIndexError struct {
+	index  int
+	reason string
+}
+
+func (e *memberIndexError) Error() string {
+	return fmt.Sprintf("%s: index %d (%s)", ErrInvalidMemberIndex, e.index, e.reason)
+}
+
+func (e *memberIndexError) Unwrap() []error {
+	return []error{ErrInvalidMemberIndex, container.ErrEntryNotFound}
+}
+
+type pinnedEmptyReader struct {
+	pin  *Pin
+	once sync.Once
+}
+
+func (r *pinnedEmptyReader) Read([]byte) (int, error) {
+	return 0, io.EOF
+}
+
+func (r *pinnedEmptyReader) Close() error {
+	r.once.Do(func() {
+		r.pin.Release()
+	})
+	return nil
+}
+
+type pinnedFileReader struct {
+	f    io.ReadCloser
+	pin  *Pin
+	once sync.Once
+	err  error
+}
+
+func (r *pinnedFileReader) Read(p []byte) (int, error) {
+	return r.f.Read(p)
+}
+
+func (r *pinnedFileReader) Close() error {
+	r.once.Do(func() {
+		r.err = r.f.Close()
+		r.pin.Release()
+	})
+	return r.err
+}

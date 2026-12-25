@@ -1,0 +1,252 @@
+package extractcache
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func waitForWaiters(t *testing.T, p *Pool, key Key, want int) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		p.mu.Lock()
+		task := p.inflight[key]
+		count := 0
+		if task != nil {
+			count = len(task.waiters)
+		}
+		p.mu.Unlock()
+		if count == want {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %d waiters on key %s", want, key)
+}
+
+func TestPool_CoalescingWaiterExpiryAndRetry(t *testing.T) {
+	p, err := NewPool(PoolOptions{Workers: 2, WaitTimeout: 2 * time.Second})
+	if err != nil {
+		t.Fatalf("NewPool: %v", err)
+	}
+	if p.QueueSize() != 4 {
+		t.Fatalf("default QueueSize = %d, want 4", p.QueueSize())
+	}
+	if err := p.Start(t.Context()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer p.Stop()
+
+	k := testKey(t, "shared")
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var runs atomic.Int32
+
+	runShared := func(jobCtx context.Context) (PoolResult, error) {
+		if runs.Add(1) == 1 {
+			close(started)
+		}
+		select {
+		case <-release:
+			return PoolResult{Info: GenerationInfo{Key: k}}, nil
+		case <-jobCtx.Done():
+			return PoolResult{}, jobCtx.Err()
+		}
+	}
+
+	// Waiter 1 cancels early; waiter 2 and waiter 3 remain and must share the single run.
+	ctx1, cancel1 := context.WithCancel(t.Context())
+	var wg sync.WaitGroup
+	errCh1 := make(chan error, 1)
+	errCh2 := make(chan error, 1)
+	errCh3 := make(chan error, 1)
+
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		_, _, err := p.Acquire(ctx1, k, 2*time.Second, runShared)
+		errCh1 <- err
+	}()
+	<-started
+
+	go func() {
+		defer wg.Done()
+		_, _, err := p.Acquire(t.Context(), k, 2*time.Second, runShared)
+		errCh2 <- err
+	}()
+	go func() {
+		defer wg.Done()
+		_, _, err := p.Acquire(t.Context(), k, 2*time.Second, runShared)
+		errCh3 <- err
+	}()
+
+	waitForWaiters(t, p, k, 3)
+	cancel1()
+	if err := <-errCh1; !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled waiter err = %v, want context.Canceled", err)
+	}
+	waitForWaiters(t, p, k, 2)
+	close(release)
+	if err := <-errCh2; err != nil {
+		t.Fatalf("waiter 2 err = %v", err)
+	}
+	if err := <-errCh3; err != nil {
+		t.Fatalf("waiter 3 err = %v", err)
+	}
+	wg.Wait()
+
+	if got := runs.Load(); got != 1 {
+		t.Fatalf("shared job runs = %d, want 1", got)
+	}
+
+	// Failed job is retryable.
+	kFail := testKey(t, "retry")
+	var attempts atomic.Int32
+	boom := errors.New("boom")
+	_, _, err = p.Acquire(t.Context(), kFail, time.Second, func(context.Context) (PoolResult, error) {
+		if attempts.Add(1) == 1 {
+			return PoolResult{}, boom
+		}
+		return PoolResult{Info: GenerationInfo{Key: kFail}}, nil
+	})
+	if !errors.Is(err, boom) {
+		t.Fatalf("first attempt err = %v, want boom", err)
+	}
+	if _, _, err := p.Acquire(t.Context(), kFail, time.Second, func(context.Context) (PoolResult, error) {
+		attempts.Add(1)
+		return PoolResult{Info: GenerationInfo{Key: kFail}}, nil
+	}); err != nil {
+		t.Fatalf("retry attempt err = %v", err)
+	}
+	if attempts.Load() != 2 {
+		t.Fatalf("attempts = %d, want 2", attempts.Load())
+	}
+}
+
+func TestPool_QueueCapJoinDoesNotConsumeSlotAndShutdown(t *testing.T) {
+	p, err := NewPool(PoolOptions{Workers: 1, QueueSize: 1, WaitTimeout: 5 * time.Second})
+	if err != nil {
+		t.Fatalf("NewPool: %v", err)
+	}
+	if err := p.Start(t.Context()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	kActive := testKey(t, "active")
+	kQueued := testKey(t, "queued")
+	kOverflow := testKey(t, "overflow")
+
+	activeStarted := make(chan struct{})
+	releaseActive := make(chan struct{})
+	var cleanedUp atomic.Bool
+
+	activeErr := make(chan error, 1)
+	go func() {
+		_, _, err := p.Acquire(t.Context(), kActive, 5*time.Second, func(jobCtx context.Context) (PoolResult, error) {
+			close(activeStarted)
+			select {
+			case <-releaseActive:
+				return PoolResult{}, nil
+			case <-jobCtx.Done():
+				cleanedUp.Store(true)
+				return PoolResult{}, jobCtx.Err()
+			}
+		})
+		activeErr <- err
+	}()
+	<-activeStarted
+
+	// Fill the single queue slot with kQueued.
+	queuedErr := make(chan error, 1)
+	go func() {
+		_, _, err := p.Acquire(t.Context(), kQueued, 5*time.Second, func(context.Context) (PoolResult, error) {
+			return PoolResult{}, nil
+		})
+		queuedErr <- err
+	}()
+
+	// Wait deterministically until kQueued occupies the queue slot.
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		p.mu.Lock()
+		qlen := len(p.queue)
+		p.mu.Unlock()
+		if qlen == 1 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// Joining kActive must NOT consume a queue slot.
+	joinErr := make(chan error, 1)
+	go func() {
+		_, _, err := p.Acquire(t.Context(), kActive, 5*time.Second, func(context.Context) (PoolResult, error) {
+			return PoolResult{}, nil
+		})
+		joinErr <- err
+	}()
+	waitForWaiters(t, p, kActive, 2)
+
+	// Distinct kOverflow must fail with ErrQueueFull.
+	if _, _, err := p.Acquire(t.Context(), kOverflow, time.Second, func(context.Context) (PoolResult, error) {
+		return PoolResult{}, nil
+	}); !errors.Is(err, ErrQueueFull) {
+		t.Fatalf("overflow err = %v, want ErrQueueFull", err)
+	}
+
+	p.Stop()
+
+	if !cleanedUp.Load() {
+		t.Fatal("Stop returned before active worker completed cleanup")
+	}
+	for name, ch := range map[string]chan error{"active": activeErr, "queued": queuedErr, "join": joinErr} {
+		if err := <-ch; !errors.Is(err, ErrShutdown) {
+			t.Errorf("%s err = %v, want ErrShutdown", name, err)
+		}
+	}
+	if _, _, err := p.Acquire(t.Context(), kOverflow, time.Second, func(context.Context) (PoolResult, error) {
+		return PoolResult{}, nil
+	}); !errors.Is(err, ErrShutdown) {
+		t.Fatalf("post-Stop err = %v, want ErrShutdown", err)
+	}
+	close(releaseActive)
+}
+
+func TestPool_WaitTimeoutLeavesSharedJobRunning(t *testing.T) {
+	p, err := NewPool(PoolOptions{Workers: 1, WaitTimeout: 20 * time.Millisecond})
+	if err != nil {
+		t.Fatalf("NewPool: %v", err)
+	}
+	if err := p.Start(t.Context()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer p.Stop()
+
+	k := testKey(t, "slow")
+	release := make(chan struct{})
+	completed := make(chan struct{})
+
+	_, _, err = p.Acquire(t.Context(), k, 15*time.Millisecond, func(jobCtx context.Context) (PoolResult, error) {
+		select {
+		case <-release:
+			close(completed)
+			return PoolResult{}, nil
+		case <-jobCtx.Done():
+			return PoolResult{}, jobCtx.Err()
+		}
+	})
+	var timeoutErr *WaitTimeoutError
+	if !errors.As(err, &timeoutErr) || !errors.Is(err, ErrWaitTimeout) || !timeoutErr.IsTimeout() {
+		t.Fatalf("expected WaitTimeoutError, got %v", err)
+	}
+	close(release)
+	select {
+	case <-completed:
+	case <-time.After(time.Second):
+		t.Fatal("shared job did not continue to completion after waiter timeout")
+	}
+}

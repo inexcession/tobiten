@@ -1,0 +1,30 @@
+[
+  {
+    "name": "empty-cbr",
+    "format": "cbr",
+    "payload_hex": "",
+    "digest_hex": "99aa06d3014798d86001c324468d497f",
+    "key_hex": "fbb6e15a16460d393fac02e7028cdf161289dd6a087198d7ae689fe87bcfc68e"
+  },
+  {
+    "name": "empty-cb7",
+    "format": "cb7",
+    "payload_hex": "",
+    "digest_hex": "99aa06d3014798d86001c324468d497f",
+    "key_hex": "0b208765279896bc9e32eb1e16a386c6c5c0a996ebd7b39b2eff5255308f57cf"
+  },
+  {
+    "name": "hello-cbr",
+    "format": "cbr",
+    "payload_hex": "746f626974656e2d736f6c69642d617263686976652d766563746f722d7631",
+    "digest_hex": "8e3c6ee9d8c57e6997bafd6eaaebfe84",
+    "key_hex": "a06e7d490fdd19a7ceaffe6c4a6bb1ee4c24f6962eddee47b0b448297c782121"
+  },
+  {
+    "name": "hello-cb7",
+    "format": "cb7",
+    "payload_hex": "746f626974656e2d736f6c69642d617263686976652d766563746f722d7631",
+    "digest_hex": "8e3c6ee9d8c57e6997bafd6eaaebfe84",
+    "key_hex": "1ee9fe9b16ca3b58bf1d3705fb51d7f65a4135f08f2ce2d0aa002b446f5d989c"
+  }
+]
