@@ -65,6 +65,8 @@ const (
 	SkipReasonBrokenSymlink SkipReason = "broken_symlink"
 	// SkipReasonSymlinkCycle indicates a directory symlink pointing to an ancestor in the active walk path.
 	SkipReasonSymlinkCycle SkipReason = "symlink_cycle"
+	// SkipReasonDepthLimit indicates a directory excluded by the traversal limit.
+	SkipReasonDepthLimit SkipReason = "depth_limit"
 	// SkipReasonIndexFailed indicates a file whose inspection succeeded but whose catalogue indexing failed.
 	SkipReasonIndexFailed SkipReason = "index_failed"
 )
@@ -622,6 +624,12 @@ func (rt *walkRuntime) dispatchResolved(
 				RelPath: relID,
 				IsDir:   true,
 				Reason:  SkipReasonSymlinkCycle,
+			})
+		}
+		if directoryDepth(relID.Bytes) > maxDirectoryDepth {
+			rt.recordIncompletePrefix(relID, SkipReasonDepthLimit, ErrDirectoryDepthLimit)
+			return emitSkipped(ctx, resultsCh, SkippedEntry{
+				RelPath: relID, IsDir: true, Reason: SkipReasonDepthLimit, Err: ErrDirectoryDepthLimit,
 			})
 		}
 		nextAncestry := append(slices.Clone(ancestry), info)

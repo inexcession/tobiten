@@ -1156,3 +1156,59 @@ func (s *sliceTestDirStream) ReadDir(n int) ([]os.DirEntry, error) {
 }
 
 func (s *sliceTestDirStream) Close() error { return nil }
+
+type depthCountedStream struct {
+	*os.File
+	active *int
+}
+
+func (s *depthCountedStream) Close() error {
+	*s.active--
+	return s.File.Close()
+}
+
+func TestPreCheckLibrary_DirectoryDepthBoundaryAndRecovery(t *testing.T) {
+	_, transactor := setupIndexerTestDB(t)
+	ctx := context.Background()
+	root := t.TempDir()
+	atLimit := depthFixture(t, root, 128)
+	overLimit := depthFixture(t, root, 129)
+	writeDiskFile(t, filepath.Join(overLimit, "excluded.cbz"), []byte("file"))
+	lib, _ := seedLibrary(t, transactor, "Depth precheck", nil, []byte(root))
+	sc := mustScanner(t, transactor, scanner.Options{})
+	opened := false
+	active, maxActive := 0, 0
+	opts := scanner.PreCheckOptions{OpenDir: func(raw []byte) (scanner.DirStream, error) {
+		if string(raw) == overLimit {
+			opened = true
+		}
+		f, err := os.Open(string(raw))
+		if err != nil {
+			return nil, err
+		}
+		active++
+		if active > maxActive {
+			maxActive = active
+		}
+		return &depthCountedStream{File: f, active: &active}, nil
+	}}
+	res, err := sc.PreCheckLibrary(ctx, lib.ID, opts)
+	if err != nil || res.ShouldScan || len(res.Roots) != 1 || !errors.Is(res.Roots[0].Err, scanner.ErrDirectoryDepthLimit) || opened {
+		t.Fatalf("over-limit precheck: result=%+v error=%v opened=%v", res, err, opened)
+	}
+	if active != 0 || maxActive != 129 {
+		t.Fatalf("directory stream count: active=%d max=%d", active, maxActive)
+	}
+	writeDiskFile(t, filepath.Join(atLimit, "eligible.cbz"), []byte("file"))
+	// os.ReadDir sorts children, ensuring the excluded d directory precedes eligible.cbz.
+	opts = scanner.PreCheckOptions{ReadDir: func(raw []byte) ([]os.DirEntry, error) {
+		if string(raw) == overLimit {
+			opened = true
+		}
+		return os.ReadDir(string(raw))
+	}}
+	res, err = sc.PreCheckLibrary(ctx, lib.ID, opts)
+	if err != nil || !res.ShouldScan || opened {
+		t.Fatalf("boundary recovery: result=%+v error=%v opened=%v", res, err, opened)
+	}
+}

@@ -475,6 +475,9 @@ func checkDirForFile(
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
+	if len(ancestry)-1 > maxDirectoryDepth {
+		return false, ErrDirectoryDepthLimit
+	}
 	ds, err := probe.openDir(absDir)
 	if err != nil {
 		return handleOpenDirFailure(ctx, isRoot, err)
@@ -490,6 +493,7 @@ func checkDirForFile(
 		return false, nil
 	}
 
+	depthExceeded := false
 	for {
 		if err := ctx.Err(); err != nil {
 			return false, err
@@ -497,6 +501,10 @@ func checkDirForFile(
 		entries, readErr := ds.ReadDir(1)
 		for _, de := range entries {
 			found, err := checkDirEntryForFile(ctx, absDir, ancestry, isRoot, de, probe)
+			if errors.Is(err, ErrDirectoryDepthLimit) {
+				depthExceeded = true
+				continue
+			}
 			if err != nil {
 				return false, err
 			}
@@ -505,12 +513,20 @@ func checkDirForFile(
 			}
 		}
 		if readErr != nil {
-			return handleReadDirStreamError(ctx, isRoot, readErr)
+			err := handleReadDirStreamError(ctx, isRoot, readErr)
+			if err != nil {
+				return false, err
+			}
+			break
 		}
 		if len(entries) == 0 {
-			return false, nil
+			break
 		}
 	}
+	if depthExceeded {
+		return false, ErrDirectoryDepthLimit
+	}
+	return false, nil
 }
 
 func handleOpenDirFailure(ctx context.Context, isRoot bool, err error) (bool, error) {
@@ -523,17 +539,17 @@ func handleOpenDirFailure(ctx context.Context, isRoot bool, err error) (bool, er
 	return false, nil
 }
 
-func handleReadDirStreamError(ctx context.Context, isRoot bool, readErr error) (bool, error) {
+func handleReadDirStreamError(ctx context.Context, isRoot bool, readErr error) error {
 	if errors.Is(readErr, io.EOF) {
-		return false, nil
+		return nil
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
-		return false, ctxErr
+		return ctxErr
 	}
 	if isRoot {
-		return false, fmt.Errorf("read root directory: %w", readErr)
+		return fmt.Errorf("read root directory: %w", readErr)
 	}
-	return false, nil
+	return nil
 }
 
 func verifyOpenStreamIsDir(ds DirStream, isRoot bool) error {

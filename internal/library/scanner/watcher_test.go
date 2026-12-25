@@ -2844,3 +2844,125 @@ func TestWatcher_OSWatchedRootReprobesMountAndRebuildsOnChange(t *testing.T) {
 		assertAutomaticScanRequest(t, reqs[1], "lib-real-rebuild")
 	})
 }
+
+type depthTestHandle struct {
+	paths map[string]bool
+}
+
+func (h *depthTestHandle) Add(name string) error    { h.paths[name] = true; return nil }
+func (h *depthTestHandle) Remove(name string) error { delete(h.paths, name); return nil }
+func (h *depthTestHandle) Close() error             { return nil }
+func (h *depthTestHandle) WatchList() []string {
+	var paths []string
+	for path := range h.paths {
+		paths = append(paths, path)
+	}
+	return paths
+}
+func (h *depthTestHandle) Events() <-chan fsnotify.Event { return nil }
+func (h *depthTestHandle) Errors() <-chan error          { return nil }
+
+func TestWatcher_DirectoryDepthCoverageAndRecovery(t *testing.T) {
+	rootDir := t.TempDir()
+	boundary := rootDir
+	for i := 0; i < maxDirectoryDepth; i++ {
+		boundary = filepath.Join(boundary, "d")
+	}
+	excluded := filepath.Join(boundary, "x")
+	runtimeDir := filepath.Join(filepath.Dir(filepath.Dir(boundary)), "runtime")
+	runtimeBoundary := filepath.Join(runtimeDir, "child")
+	runtimeSibling := filepath.Join(runtimeDir, "sibling")
+	runtimeExcluded := filepath.Join(runtimeBoundary, "deep")
+	if err := os.MkdirAll(excluded, 0700); err != nil {
+		t.Fatal(err)
+	}
+	writeWatcherFile(t, filepath.Join(boundary, "eligible.cbz"), []byte("ok"), time.Time{})
+	writeWatcherFile(t, filepath.Join(excluded, "hidden.cbz"), []byte("ok"), time.Time{})
+	root := makeWatcherTestRoot(t, "lib-depth", "root-depth", rootDir)
+	logs := &memoryLogHandler{}
+	readDir := func(raw []byte) ([]os.DirEntry, error) {
+		if string(raw) == excluded || string(raw) == runtimeExcluded {
+			t.Errorf("opened excluded directory: %s", raw)
+		}
+		return os.ReadDir(string(raw))
+	}
+	w, err := NewWatcher(WatcherOptions{Trigger: &recordedTrigger{}, Logger: slog.New(logs), ReadDir: readDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wr := &watchedRoot{root: root}
+	if w.pollWatchedRoot(t.Context(), wr) {
+		t.Fatal("baseline triggered a scan")
+	}
+	if _, ok := wr.snapshot.entries[strings.TrimPrefix(filepath.Join(boundary, "eligible.cbz"), rootDir+"/")]; !ok {
+		t.Fatal("boundary file missing from snapshot")
+	}
+	if w.pollWatchedRoot(t.Context(), wr) {
+		t.Fatal("unchanged partial snapshot triggered a scan")
+	}
+	count := 0
+	for _, rec := range logs.snapshotRecords() {
+		if strings.Contains(rec.Message, "depth limit") {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatalf("depth diagnostics = %d, want 1", count)
+	}
+
+	h := &depthTestHandle{paths: make(map[string]bool)}
+	changes, repairs := 0, 0
+	f := newFSNotifyOSWatcher(fsnotifyOSWatcherOptions{
+		newHandle: func() (fsnotifyHandle, error) { return h, nil },
+		readDir:   readDir, stat: func(raw []byte) (os.FileInfo, error) { return os.Stat(string(raw)) },
+		logger: slog.New(logs), onChange: func(string) { changes++ }, onRepair: func(string) { repairs++ }, onOverflow: func() {},
+	})
+	defer func() {
+		if err := f.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	if err := f.AddRootContext(t.Context(), root); err != nil {
+		t.Fatal(err)
+	}
+	if !h.paths[boundary] || h.paths[excluded] {
+		t.Fatalf("unexpected boundary watches: boundary=%v excluded=%v", h.paths[boundary], h.paths[excluded])
+	}
+	f.handleEvent(h, fsnotify.Event{Name: excluded, Op: fsnotify.Create})
+	if h.paths[excluded] || repairs != 0 || changes != 1 {
+		t.Fatalf("runtime boundary: watched=%v repairs=%d changes=%d", h.paths[excluded], repairs, changes)
+	}
+
+	// Moving the subtree back inside the limit restores polling and OS coverage.
+	recovered := filepath.Join(rootDir, "recovered")
+	if err := os.Rename(excluded, recovered); err != nil {
+		t.Fatal(err)
+	}
+	if !w.pollWatchedRoot(t.Context(), wr) {
+		t.Fatal("recovery did not change the snapshot")
+	}
+	if w.pollWatchedRoot(t.Context(), wr) {
+		t.Fatal("unchanged recovered snapshot triggered a scan")
+	}
+	f.handleEvent(h, fsnotify.Event{Name: recovered, Op: fsnotify.Create})
+	if !h.paths[recovered] || repairs != 0 || changes != 2 {
+		t.Fatalf("recovered watch=%v repairs=%d changes=%d", h.paths[recovered], repairs, changes)
+	}
+	// A runtime event starts below the root and contains a boundary crossing.
+	if err := os.MkdirAll(runtimeExcluded, 0700); err != nil {
+		t.Fatal(err)
+	}
+	writeWatcherFile(t, filepath.Join(runtimeBoundary, "eligible.cbz"), []byte("ok"), time.Time{})
+	writeWatcherFile(t, filepath.Join(runtimeSibling, "eligible.cbz"), []byte("ok"), time.Time{})
+	writeWatcherFile(t, filepath.Join(runtimeExcluded, "excluded.cbz"), []byte("ok"), time.Time{})
+	f.handleEvent(h, fsnotify.Event{Name: runtimeDir, Op: fsnotify.Create})
+	if !h.paths[runtimeDir] || !h.paths[runtimeBoundary] || !h.paths[runtimeSibling] || h.paths[runtimeExcluded] || repairs != 0 || changes != 3 {
+		t.Fatalf("nested runtime watches=%v,%v,%v repairs=%d changes=%d", h.paths[runtimeDir], h.paths[runtimeBoundary], h.paths[runtimeExcluded], repairs, changes)
+	}
+	if err := f.RemoveRoot(root.ID); err != nil {
+		t.Fatal(err)
+	}
+	if len(h.paths) != 0 {
+		t.Fatalf("leaked watches: %v", h.paths)
+	}
+}

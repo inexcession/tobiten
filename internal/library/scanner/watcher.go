@@ -148,11 +148,12 @@ type WatcherOptions struct {
 }
 
 type pollEntry struct {
-	isDir      bool
-	isMarker   bool
-	unreadable bool
-	size       int64
-	mtime      time.Time
+	isDir        bool
+	isMarker     bool
+	unreadable   bool
+	depthLimited bool
+	size         int64
+	mtime        time.Time
 }
 
 type rootSnapshot struct {
@@ -1263,6 +1264,19 @@ func (w *Watcher) visitSnapshotEntry(
 		if hasSameFile(ancestry, info) {
 			return nil
 		}
+		if directoryDepth(relBytes) > maxDirectoryDepth {
+			out[relKey] = pollEntry{isDir: true, depthLimited: true}
+			nextUnreadable[relKey] = struct{}{}
+			if _, seen := wr.unreadableSubpaths[relKey]; !seen {
+				w.logger.Warn("library watch poll reached directory depth limit",
+					slog.String("library_id", wr.root.LibraryID),
+					slog.String("library_root_id", wr.root.ID),
+					slog.String("rel_path", relKey),
+					logging.Err(ErrDirectoryDepthLimit),
+				)
+			}
+			return nil
+		}
 		out[relKey] = pollEntry{isDir: true}
 		nextAncestry := append(slices.Clone(ancestry), info)
 		return w.walkSnapshotDir(ctx, wr, relBytes, absBytes, nextAncestry, false, out, nextUnreadable)
@@ -1286,7 +1300,7 @@ func snapshotsEqual(a, b rootSnapshot) bool {
 		if !ok {
 			return false
 		}
-		if va.isDir != vb.isDir || va.isMarker != vb.isMarker || va.unreadable != vb.unreadable || va.size != vb.size || !va.mtime.Equal(vb.mtime) {
+		if va.isDir != vb.isDir || va.isMarker != vb.isMarker || va.unreadable != vb.unreadable || va.depthLimited != vb.depthLimited || va.size != vb.size || !va.mtime.Equal(vb.mtime) {
 			return false
 		}
 	}

@@ -2252,3 +2252,100 @@ func TestMissing_LoopingDirectorySymlinkProtectsActiveAssetAndKeepsCopySeparate(
 		}
 	}
 }
+
+func TestMissing_DirectoryDepthProtectsAssetsAndRecovers(t *testing.T) {
+	db, transactor := setupIndexerTestDB(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+	defer cancel()
+	rootDir := t.TempDir()
+	activeBytes := buildDeterministicZip(t, "", zipEntry{name: "001.jpg", data: []byte("active depth"), method: zip.Store})
+	missingBytes := buildDeterministicZip(t, "", zipEntry{name: "001.jpg", data: []byte("missing depth"), method: zip.Store})
+	keepBytes := buildDeterministicZip(t, "", zipEntry{name: "001.jpg", data: []byte("healthy depth"), method: zip.Store})
+	deletedBytes := buildDeterministicZip(t, "", zipEntry{name: "001.jpg", data: []byte("deleted depth"), method: zip.Store})
+	writeDiskFile(t, filepath.Join(rootDir, "active.cbz"), activeBytes)
+	writeDiskFile(t, filepath.Join(rootDir, "missing.cbz"), missingBytes)
+	writeDiskFile(t, filepath.Join(rootDir, "keep.cbz"), keepBytes)
+	writeDiskFile(t, filepath.Join(rootDir, "deleted.cbz"), deletedBytes)
+	lib, roots := seedLibrary(t, transactor, "Directory depth protection", nil, []byte(rootDir))
+	clock := newFakeClock(time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC))
+	sc := mustScanner(t, transactor, scanner.Options{Now: clock.Now})
+	if res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{}); err != nil || res.IndexedCount != 4 {
+		t.Fatalf("initial scan: %+v, %v", res, err)
+	}
+	assets := listAssetsForRoot(ctx, t, transactor, roots[0].ID)
+	active := findAssetByRelPath(t, assets, "active.cbz")
+	missing := findAssetByRelPath(t, assets, "missing.cbz")
+	deleted := findAssetByRelPath(t, assets, "deleted.cbz")
+	if err := os.Remove(filepath.Join(rootDir, "missing.cbz")); err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(time.Hour)
+	if res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{}); err != nil || res.MissingCount != 1 {
+		t.Fatalf("mark missing: %+v, %v", res, err)
+	}
+
+	// Seed paths that an older version could have indexed beyond the new limit.
+	excluded := depthFixture(t, rootDir, 129)
+	for _, item := range []struct{ assetID, name string }{{active.ID, "active.cbz"}, {missing.ID, "missing.cbz"}} {
+		rel, err := filepath.Rel(rootDir, filepath.Join(excluded, item.name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		rel = filepath.ToSlash(rel)
+		if _, err := db.Exec(ctx, `UPDATE media_assets SET rel_path_bytes=$1, rel_path_display=$2, rel_path_match=$2 WHERE id=$3`, []byte(rel), rel, item.assetID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Rename(filepath.Join(rootDir, "active.cbz"), filepath.Join(excluded, "active.cbz")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(rootDir, "deleted.cbz")); err != nil {
+		t.Fatal(err)
+	}
+	writeDiskFile(t, filepath.Join(rootDir, "copy.cbz"), missingBytes)
+	writeDiskFile(t, filepath.Join(rootDir, "copy-active.cbz"), activeBytes)
+	clock.Advance(8 * 24 * time.Hour)
+	before := snapshotTree(t, rootDir)
+	res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{})
+	if err != nil || res.Complete || !res.ApplyRemovals || res.MissingCount != 1 || res.RetiredCount != 0 || res.MovedCount != 0 || len(res.IncompletePrefixes) != 1 || res.IncompletePrefixes[0].Reason != scanner.SkipReasonDepthLimit {
+		t.Fatalf("protected scan: %+v, %v", res, err)
+	}
+	assertTreeUnchanged(t, "depth tree", rootDir, before)
+	cw := postgres.NewCatalogueWriteRepository(db.Pool)
+	gotActive, err := cw.GetAssetByID(ctx, active.ID)
+	if err != nil || !gotActive.IsAvailable() {
+		t.Fatalf("active protection: %+v, %v", gotActive, err)
+	}
+	gotMissing, err := cw.GetAssetByID(ctx, missing.ID)
+	if err != nil || gotMissing.MissingSince == nil || gotMissing.RetiredAt != nil {
+		t.Fatalf("missing protection: %+v, %v", gotMissing, err)
+	}
+	gotDeleted, err := cw.GetAssetByID(ctx, deleted.ID)
+	if err != nil || !gotDeleted.IsMissing() {
+		t.Fatalf("healthy sibling: %+v, %v", gotDeleted, err)
+	}
+	copyAsset := findAssetByRelPath(t, listAssetsForRoot(ctx, t, transactor, roots[0].ID), "copy.cbz")
+	if copyAsset.ID == missing.ID {
+		t.Fatal("protected missing asset reassigned to copy")
+	}
+	activeCopy := findAssetByRelPath(t, listAssetsForRoot(ctx, t, transactor, roots[0].ID), "copy-active.cbz")
+	if activeCopy.ID == active.ID {
+		t.Fatal("protected active asset reassigned to copy")
+	}
+
+	// Bring content back into range; the scanner can reconcile it again.
+	if err := os.Rename(filepath.Join(excluded, "active.cbz"), filepath.Join(rootDir, "returned.cbz")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(excluded); err != nil {
+		t.Fatal(err)
+	}
+	res, err = sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{})
+	if err != nil || !res.Complete || res.MovedCount != 1 {
+		t.Fatalf("recovery scan: %+v, %v", res, err)
+	}
+	gotActive, err = cw.GetAssetByID(ctx, active.ID)
+	if err != nil || !gotActive.IsAvailable() || gotActive.RelPathDisplay != "returned.cbz" {
+		t.Fatalf("recovered asset: %+v, %v", gotActive, err)
+	}
+}

@@ -1830,3 +1830,77 @@ func TestWalkRoot_CapsRetainedSkippedSampleAndPreservesReasonCounts(t *testing.T
 		t.Fatalf("streamed SkippedByReason = %+v, want {non_cbz: 200, temporary: 50}", streamRes.SkippedByReason)
 	}
 }
+
+// depthFixture returns a directory at the specified root-relative depth.
+func depthFixture(t *testing.T, root string, depth int) string {
+	t.Helper()
+	path := root
+	for range depth {
+		path = filepath.Join(path, "d")
+	}
+	if err := os.MkdirAll(path, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestWalkRoot_DirectoryDepthBoundary(t *testing.T) {
+	root := t.TempDir()
+	atLimit := depthFixture(t, root, 128)
+	overLimit := depthFixture(t, root, 129)
+	book := buildDeterministicZip(t, "", zipEntry{name: "001.jpg", data: []byte("page"), method: zip.Store})
+	writeDiskFile(t, filepath.Join(atLimit, "boundary.cbz"), book)
+	writeDiskFile(t, filepath.Join(overLimit, "excluded.cbz"), book)
+	writeDiskFile(t, filepath.Join(root, "sibling.cbz"), book)
+	var openedOverLimit bool
+	res, err := scanner.WalkRoot(context.Background(), []byte(root), scanner.WalkOptions{
+		ReadDir: func(raw []byte) ([]os.DirEntry, error) {
+			if string(raw) == overLimit {
+				openedOverLimit = true
+			}
+			return os.ReadDir(string(raw))
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if openedOverLimit || res.Complete || len(res.IncompletePrefixes) != 1 || res.IncompletePrefixes[0].Reason != scanner.SkipReasonDepthLimit {
+		t.Fatalf("boundary walk: opened excluded=%v, result=%+v", openedOverLimit, res)
+	}
+	rel, err := filepath.Rel(root, overLimit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(res.IncompletePrefixes[0].RelPath.Bytes) != filepath.ToSlash(rel) {
+		t.Fatalf("unexpected prefix: %+v", res.IncompletePrefixes)
+	}
+	if len(res.Files) != 2 {
+		t.Fatalf("expected boundary and sibling files: %+v", res.Files)
+	}
+}
+
+func TestWalkRoot_DirectoryDepthSymlinkAndCancellation(t *testing.T) {
+	root := t.TempDir()
+	parent := depthFixture(t, root, 127)
+	target := t.TempDir()
+	book := buildDeterministicZip(t, "", zipEntry{name: "001.jpg", data: []byte("linked"), method: zip.Store})
+	writeDiskFile(t, filepath.Join(target, "inside.cbz"), book)
+	writeDiskFile(t, filepath.Join(target, "deeper", "excluded.cbz"), book)
+	mustSymlink(t, target, filepath.Join(parent, "link"))
+	mustSymlink(t, root, filepath.Join(target, "cycle"))
+	res, err := scanner.WalkRoot(context.Background(), []byte(root), scanner.WalkOptions{})
+	if err != nil || res.Complete || len(res.Files) != 1 || len(res.IncompletePrefixes) != 1 || res.IncompletePrefixes[0].Reason != scanner.SkipReasonDepthLimit || res.SkippedByReason[scanner.SkipReasonSymlinkCycle] != 1 {
+		t.Fatalf("linked boundary: %+v, %v", res, err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	res, err = scanner.WalkRoot(ctx, []byte(root), scanner.WalkOptions{ReadDir: func(raw []byte) ([]os.DirEntry, error) {
+		if string(raw) == filepath.Join(parent, "link") {
+			cancel()
+		}
+		return os.ReadDir(string(raw))
+	}})
+	if !errors.Is(err, context.Canceled) || res.Complete {
+		t.Fatalf("cancellation: %+v, %v", res, err)
+	}
+}

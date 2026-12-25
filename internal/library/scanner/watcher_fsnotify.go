@@ -353,6 +353,10 @@ func (f *fsnotifyOSWatcher) watchInitialDir(
 		return err
 	}
 	dirStr := string(absDir)
+	if dirStr != candidate.rootPath && directoryDepth([]byte(relativeToRootPath(dirStr, candidate.rootPath))) > maxDirectoryDepth {
+		f.logDepthLimit(rootID, dirStr)
+		return nil
+	}
 	if !f.stageInitialWatch(rootID, candidate, dirStr, true, false, true) {
 		return fsnotify.ErrClosed
 	}
@@ -606,6 +610,10 @@ func (f *fsnotifyOSWatcher) handleRootEvent(h fsnotifyHandle, m matchedOSRoot, e
 	}
 
 	relPath := relativeToRootPath(evPath, m.rootPath)
+	// Files directly inside a boundary directory remain eligible.
+	if directoryDepth([]byte(relPath)) > maxDirectoryDepth+1 {
+		return
+	}
 	switch classifyWatchRelPath(relPath) {
 	case watchRelIgnored:
 		return
@@ -690,6 +698,14 @@ func (f *fsnotifyOSWatcher) handleChildPathEvent(h fsnotifyHandle, rootID, evPat
 	}
 }
 
+func (f *fsnotifyOSWatcher) logDepthLimit(rootID, path string) {
+	f.logger.Warn("OS watch reached directory depth limit; coverage is incomplete",
+		slog.String("library_root_id", rootID),
+		slog.String("path", path),
+		logging.Err(ErrDirectoryDepthLimit),
+	)
+}
+
 func (f *fsnotifyOSWatcher) watchRuntimeDirTree(
 	h fsnotifyHandle,
 	rootID string,
@@ -697,6 +713,21 @@ func (f *fsnotifyOSWatcher) watchRuntimeDirTree(
 	ancestry []os.FileInfo,
 ) (bool, error) {
 	dirStr := string(absDir)
+	f.mu.Lock()
+	root, exists := f.roots[rootID]
+	rootPath := ""
+	if exists && !root.removed {
+		rootPath = root.rootPath
+	}
+	f.mu.Unlock()
+	if rootPath == "" || (dirStr != rootPath && !isSubpathOf(dirStr, rootPath)) {
+		return false, nil
+	}
+	if dirStr != rootPath && directoryDepth([]byte(relativeToRootPath(dirStr, rootPath))) > maxDirectoryDepth {
+		f.logDepthLimit(rootID, dirStr)
+		// The scan must observe and protect the newly excluded subtree.
+		return true, nil
+	}
 	entry, ok := f.stageRuntimeWatch(rootID, dirStr, true, false, true)
 	if !ok {
 		return false, nil
