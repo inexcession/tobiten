@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"time"
 )
@@ -16,8 +17,18 @@ import (
 // PinnedMajor is the exact PostgreSQL major version required by Tobiten for embedded mode (ADR-0001 §4).
 const PinnedMajor = 18
 
-// RequiredBinaries are the PostgreSQL binaries required for embedded supervisor execution (ADR-0001).
-var RequiredBinaries = []string{"pg_ctl", "initdb", "postgres"}
+const (
+	defaultVersionProbeTimeout = 3 * time.Second
+	versionProbeWaitDelay      = 500 * time.Millisecond
+)
+
+// requiredBinaries are the PostgreSQL binaries required for embedded supervisor execution (ADR-0001).
+var requiredBinaries = []string{"pg_ctl", "initdb", "postgres"}
+
+// RequiredBinaries returns a copy of the PostgreSQL binary names required for embedded supervisor execution (ADR-0001).
+func RequiredBinaries() []string {
+	return slices.Clone(requiredBinaries)
+}
 
 var versionRegex = regexp.MustCompile(`(?i)(?:postgres(?:ql)?|pg_ctl|initdb)\s+(?:\([^\)]+\)\s+)?(\d+)(?:\.(\d+))?`)
 
@@ -39,11 +50,31 @@ func ParsePgMajorVersion(versionStr string) (int, error) {
 // (pg_ctl, initdb, postgres), that each binary is an executable regular file,
 // and that each binary's major version satisfies the match predicate.
 func ValidateBinDir(dir string, match func(major int) bool) error {
+	return ValidateBinDirContext(context.Background(), dir, match)
+}
+
+// ValidateBinDirContext verifies that dir contains the complete set of required PostgreSQL binaries
+// while honoring caller cancellation before each binary check and subprocess probe.
+func ValidateBinDirContext(ctx context.Context, dir string, match func(major int) bool) error {
+	return validateBinDirWithTimeout(ctx, dir, match, defaultVersionProbeTimeout)
+}
+
+func validateBinDirWithTimeout(ctx context.Context, dir string, match func(major int) bool, probeTimeout time.Duration) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if dir == "" {
 		return errors.New("binary directory path is empty")
 	}
 
-	for _, name := range RequiredBinaries {
+	for _, name := range requiredBinaries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
 		binPath := filepath.Join(dir, name)
 		fi, err := os.Stat(binPath)
 		if err != nil {
@@ -59,17 +90,9 @@ func ValidateBinDir(dir string, match func(major int) bool) error {
 			return fmt.Errorf("binary %q in %s is not executable", name, dir)
 		}
 
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		cmd := exec.CommandContext(ctx, binPath, "--version")
-		out, err := cmd.Output()
-		cancel()
+		major, err := runVersionProbe(ctx, binPath, name, probeTimeout)
 		if err != nil {
-			return fmt.Errorf("failed to run %s --version: %w", name, err)
-		}
-
-		major, err := ParsePgMajorVersion(string(out))
-		if err != nil {
-			return fmt.Errorf("failed to parse version for %s: %w", name, err)
+			return err
 		}
 
 		if match != nil && !match(major) {
@@ -78,6 +101,37 @@ func ValidateBinDir(dir string, match func(major int) bool) error {
 	}
 
 	return nil
+}
+
+func runVersionProbe(ctx context.Context, binPath, name string, timeout time.Duration) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if timeout <= 0 {
+		timeout = defaultVersionProbeTimeout
+	}
+
+	cmdCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(cmdCtx, binPath, "--version")
+	cmd.WaitDelay = versionProbeWaitDelay
+	out, err := cmd.Output()
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return 0, fmt.Errorf("failed to run %s --version: %w", name, ctxErr)
+		}
+		if cmdErr := cmdCtx.Err(); cmdErr != nil {
+			return 0, fmt.Errorf("failed to run %s --version: %w", name, cmdErr)
+		}
+		return 0, fmt.Errorf("failed to run %s --version: %w", name, err)
+	}
+
+	major, err := ParsePgMajorVersion(string(out))
+	if err != nil {
+		return 0, fmt.Errorf("failed to parse version for %s: %w", name, err)
+	}
+	return major, nil
 }
 
 // IsValidBinDir reports whether ValidateBinDir returns nil.
@@ -103,7 +157,12 @@ func candidateDirs(major int) []string {
 // 5. Debian/Ubuntu: /usr/lib/postgresql/18/bin
 // 6. PATH lookup for pg_ctl
 func FindBinDir(explicitBinDir string) (string, error) {
-	return FindBinDirMatching(explicitBinDir, func(major int) bool {
+	return FindBinDirContext(context.Background(), explicitBinDir)
+}
+
+// FindBinDirContext discovers PostgreSQL binaries matching PinnedMajor while honoring caller cancellation.
+func FindBinDirContext(ctx context.Context, explicitBinDir string) (string, error) {
+	return FindBinDirMatchingContext(ctx, explicitBinDir, func(major int) bool {
 		return major == PinnedMajor
 	})
 }
@@ -111,19 +170,40 @@ func FindBinDir(explicitBinDir string) (string, error) {
 // FindBinDirAtLeast discovers PostgreSQL binaries with major version >= minMajor.
 // Used by test harnesses and tools that accept newer PostgreSQL installations.
 func FindBinDirAtLeast(minMajor int, explicitBinDir string) (string, error) {
-	return FindBinDirMatching(explicitBinDir, func(major int) bool {
+	return FindBinDirAtLeastContext(context.Background(), minMajor, explicitBinDir)
+}
+
+// FindBinDirAtLeastContext discovers PostgreSQL binaries with major version >= minMajor while honoring caller cancellation.
+func FindBinDirAtLeastContext(ctx context.Context, minMajor int, explicitBinDir string) (string, error) {
+	return FindBinDirMatchingContext(ctx, explicitBinDir, func(major int) bool {
 		return major >= minMajor
 	})
 }
 
 // FindBinDirMatching discovers PostgreSQL binaries using a custom version validation predicate.
 func FindBinDirMatching(explicitBinDir string, match func(major int) bool) (string, error) {
+	return FindBinDirMatchingContext(context.Background(), explicitBinDir, match)
+}
+
+// FindBinDirMatchingContext discovers PostgreSQL binaries using a custom version validation predicate
+// while honoring caller cancellation before each candidate and version probe without falling back.
+func FindBinDirMatchingContext(ctx context.Context, explicitBinDir string, match func(major int) bool) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+
 	if explicitBinDir != "" {
 		clean, err := filepath.Abs(explicitBinDir)
 		if err != nil {
 			return "", fmt.Errorf("failed to resolve absolute path for %q: %w", explicitBinDir, err)
 		}
-		if err := ValidateBinDir(clean, match); err != nil {
+		if err := ValidateBinDirContext(ctx, clean, match); err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return "", ctxErr
+			}
 			return "", fmt.Errorf("explicit binary directory %q is invalid: %w", explicitBinDir, err)
 		}
 		return clean, nil
@@ -142,6 +222,9 @@ func FindBinDirMatching(explicitBinDir string, match func(major int) bool) (stri
 
 	seen := make(map[string]bool)
 	for _, dir := range candidates {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
 		clean, err := filepath.Abs(dir)
 		if err != nil {
 			clean = filepath.Clean(dir)
@@ -151,8 +234,12 @@ func FindBinDirMatching(explicitBinDir string, match func(major int) bool) (stri
 		}
 		seen[clean] = true
 
-		if err := ValidateBinDir(clean, match); err == nil {
+		err = ValidateBinDirContext(ctx, clean, match)
+		if err == nil {
 			return clean, nil
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "", ctxErr
 		}
 	}
 

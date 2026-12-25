@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -32,8 +33,8 @@ const (
 	DefaultScannerWorkers       = 0
 )
 
-// DaemonEnvKeys contains all 23 TOBITEN_* environment variables recognized by tobitend (I-7).
-var DaemonEnvKeys = []string{
+// daemonEnvKeys contains all 23 TOBITEN_* environment variables recognized by tobitend (I-7).
+var daemonEnvKeys = []string{
 	"TOBITEN_HOST",
 	"TOBITEN_PORT",
 	"TOBITEN_BASE_URL",
@@ -59,9 +60,19 @@ var DaemonEnvKeys = []string{
 	"TOBITEN_INTAKE_MODE",
 }
 
-// CLIEnvKeys contains environment variables owned by the CLI rather than the daemon (I-7).
-var CLIEnvKeys = []string{
+// cliEnvKeys contains environment variables owned by the CLI rather than the daemon (I-7).
+var cliEnvKeys = []string{
 	"TOBITEN_API_KEY",
+}
+
+// DaemonEnvKeys returns a copy of all TOBITEN_* environment variables recognized by tobitend (I-7).
+func DaemonEnvKeys() []string {
+	return slices.Clone(daemonEnvKeys)
+}
+
+// CLIEnvKeys returns a copy of environment variables owned by the CLI rather than the daemon (I-7).
+func CLIEnvKeys() []string {
+	return slices.Clone(cliEnvKeys)
 }
 
 // Sentinel errors for configuration and validation failures.
@@ -248,7 +259,7 @@ func (c *Config) EffectiveSettings() map[string]EffectiveSetting {
 		return m
 	}
 
-	for _, envKey := range DaemonEnvKeys {
+	for _, envKey := range daemonEnvKeys {
 		var val any
 		isSecret := false
 		switch envKey {

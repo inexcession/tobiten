@@ -300,16 +300,22 @@ func (s *Supervisor) cleanupLaunchedPostmaster(pid int) error {
 	return nil
 }
 
-func (s *Supervisor) validateBinaries() error {
+func (s *Supervisor) validateBinaries(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	binDir := s.binDir
 	if binDir == "" {
-		discovered, err := FindBinDir("")
+		discovered, err := FindBinDirContext(ctx, "")
 		if err != nil {
 			return err
 		}
 		binDir = discovered
 	}
-	if err := ValidateBinDir(binDir, func(m int) bool { return m == PinnedMajor }); err != nil {
+	if err := ValidateBinDirContext(ctx, binDir, func(m int) bool { return m == PinnedMajor }); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		return fmt.Errorf("invalid postgresql binary set: %w", err)
 	}
 	s.binDir = binDir
@@ -434,7 +440,7 @@ func (s *Supervisor) validateStartPreconditions() error {
 
 func (s *Supervisor) prepareClusterForStart(ctx context.Context) error {
 	// 1. Validate complete PostgreSQL 18 binary set (pg_ctl, initdb, postgres) before data mutation
-	if err := s.validateBinaries(); err != nil {
+	if err := s.validateBinaries(ctx); err != nil {
 		return err
 	}
 

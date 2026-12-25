@@ -884,6 +884,70 @@ func TestProbeCompression_MissingBinary(t *testing.T) {
 	}
 }
 
+func TestProbeCompressionWithTimeout_PreCancelledDiscoveryLaunchesNoProbes(t *testing.T) {
+	tmpDir := t.TempDir()
+	fakeDir := filepath.Join(tmpDir, "fake")
+	if err := os.MkdirAll(fakeDir, 0755); err != nil {
+		t.Fatalf("mkdir fake: %v", err)
+	}
+	marker := filepath.Join(tmpDir, "invoked.log")
+	for _, name := range RequiredBinaries() {
+		createMarkerDummyBinary(t, fakeDir, name, marker)
+	}
+
+	t.Setenv("TOBITEN_PG_BIN", fakeDir)
+	t.Setenv("PATH", fakeDir)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if _, err := ProbeCompressionWithTimeout(ctx, "", "", DefaultProbeTimeout); !errors.Is(err, context.Canceled) {
+		t.Fatalf("ProbeCompressionWithTimeout(cancelled) err = %v, want context.Canceled", err)
+	}
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		data, _ := os.ReadFile(marker)
+		t.Fatalf("pre-cancelled compression discovery launched version probes:\n%s", string(data))
+	}
+}
+
+func TestSupervisor_ValidateBinariesPropagatesContext(t *testing.T) {
+	tmpDir := t.TempDir()
+	binDir := filepath.Join(tmpDir, "bins")
+	if err := os.MkdirAll(binDir, 0755); err != nil {
+		t.Fatalf("mkdir binDir: %v", err)
+	}
+	marker := filepath.Join(tmpDir, "invoked.log")
+	for _, name := range RequiredBinaries() {
+		createMarkerDummyBinary(t, binDir, name, marker)
+	}
+
+	dataDir := filepath.Join(tmpDir, "pgdata")
+	if err := os.MkdirAll(dataDir, 0700); err != nil {
+		t.Fatalf("mkdir dataDir: %v", err)
+	}
+
+	s, err := New(Options{
+		BinDir:            binDir,
+		DataDir:           dataDir,
+		isRoot:            func() bool { return false },
+		resolvePIDTimeout: 10 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("New supervisor failed: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if err := s.Start(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Start(cancelled) err = %v, want context.Canceled", err)
+	}
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		data, _ := os.ReadFile(marker)
+		t.Fatalf("cancelled supervisor start launched version probes:\n%s", string(data))
+	}
+}
+
 func TestProbeCompression_RealHostPostgres(t *testing.T) {
 	binDir, err := FindBinDir("")
 	if err != nil {

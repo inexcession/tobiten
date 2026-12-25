@@ -498,13 +498,15 @@ func TestDocumentedKeysCoverage(t *testing.T) {
 		t.Fatalf("failed to parse .env.example: %v", err)
 	}
 
+	daemonKeys := DaemonEnvKeys()
 	daemonKeyMap := make(map[string]bool)
-	for _, k := range DaemonEnvKeys {
+	for _, k := range daemonKeys {
 		daemonKeyMap[k] = true
 	}
 
+	cliKeys := CLIEnvKeys()
 	cliKeyMap := make(map[string]bool)
-	for _, k := range CLIEnvKeys {
+	for _, k := range cliKeys {
 		cliKeyMap[k] = true
 	}
 
@@ -515,16 +517,48 @@ func TestDocumentedKeysCoverage(t *testing.T) {
 		isDaemon := daemonKeyMap[k]
 		isCLI := cliKeyMap[k]
 		if !isDaemon && !isCLI {
-			t.Errorf(".env.example contains %q which is neither in DaemonEnvKeys nor in CLIEnvKeys", k)
+			t.Errorf(".env.example contains %q which is neither in DaemonEnvKeys() nor in CLIEnvKeys()", k)
 		}
 	}
 
 	// Verify exact counts (23 daemon keys + 1 CLI key = 24 total)
-	if len(DaemonEnvKeys) != 23 {
-		t.Errorf("DaemonEnvKeys length = %d, want 23", len(DaemonEnvKeys))
+	if len(daemonKeys) != 23 {
+		t.Errorf("DaemonEnvKeys() length = %d, want 23", len(daemonKeys))
 	}
-	if len(CLIEnvKeys) != 1 || CLIEnvKeys[0] != "TOBITEN_API_KEY" {
-		t.Errorf("CLIEnvKeys = %v, want [TOBITEN_API_KEY]", CLIEnvKeys)
+	if len(cliKeys) != 1 || cliKeys[0] != "TOBITEN_API_KEY" {
+		t.Errorf("CLIEnvKeys() = %v, want [TOBITEN_API_KEY]", cliKeys)
+	}
+}
+
+func TestEnvKeysReturnedAsCopies(t *testing.T) {
+	daemonFirst := DaemonEnvKeys()
+	daemonOrig := daemonFirst[0]
+	daemonFirst[0] = "MUTATED_DAEMON_KEY"
+
+	daemonSecond := DaemonEnvKeys()
+	if daemonSecond[0] != daemonOrig {
+		t.Fatalf("mutating DaemonEnvKeys() leaked to next caller: got %q, want %q", daemonSecond[0], daemonOrig)
+	}
+
+	cfg, err := Load(nil, WithEnviron(nil), WithoutEnvFile())
+	if err != nil {
+		t.Fatalf("Load() unexpected error: %v", err)
+	}
+	eff := cfg.EffectiveSettings()
+	if _, ok := eff[daemonOrig]; !ok {
+		t.Errorf("EffectiveSettings() missing %q after caller mutated DaemonEnvKeys() copy", daemonOrig)
+	}
+	if _, ok := eff["MUTATED_DAEMON_KEY"]; ok {
+		t.Errorf("EffectiveSettings() unexpectedly contains mutated key")
+	}
+
+	cliFirst := CLIEnvKeys()
+	cliOrig := cliFirst[0]
+	cliFirst[0] = "MUTATED_CLI_KEY"
+
+	cliSecond := CLIEnvKeys()
+	if cliSecond[0] != cliOrig {
+		t.Fatalf("mutating CLIEnvKeys() leaked to next caller: got %q, want %q", cliSecond[0], cliOrig)
 	}
 }
 

@@ -41,11 +41,15 @@ const (
 	MaxKeyLength      uint32 = 64 // bytes
 	MinEncodedHashLen        = 30
 	MaxEncodedHashLen        = 512
+
+	defaultArgon2idMemory      uint32 = 64 * 1024 // 65536 KiB = 64 MiB
+	defaultArgon2idIterations  uint32 = 3
+	defaultArgon2idParallelism uint8  = 4
+	defaultArgon2idSaltLength  uint32 = 16
+	defaultArgon2idKeyLength   uint32 = 32
 )
 
-// argon2idKDF points to the Argon2id key derivation function, defaulting to argon2.IDKey.
-// It can be replaced in unit tests to deterministically verify that invalid inputs never trigger key derivation.
-var argon2idKDF = argon2.IDKey
+type argon2idKDFFunc func(password, salt []byte, time, memory uint32, threads uint8, keyLen uint32) []byte
 
 // Argon2idParams holds the cost parameters for Argon2id password hashing (RFC 9106).
 type Argon2idParams struct {
@@ -63,7 +67,7 @@ type Argon2idParams struct {
 	Version int
 }
 
-// DefaultArgon2idParams defines the production cost parameters for Tobiten passwords,
+// DefaultArgon2idParams returns a fresh copy of the production cost parameters for Tobiten passwords,
 // following RFC 9106 §7.4 and OWASP recommendations for interactive password hashing.
 //
 // Documented parameters (ADR-0006 §3, ADR-0014 §1):
@@ -73,27 +77,33 @@ type Argon2idParams struct {
 //   - SaltLength: 16 bytes (128-bit cryptographically secure random salt)
 //   - KeyLength: 32 bytes (256-bit derived key digest)
 //   - Version: 0x13 (19)
-var DefaultArgon2idParams = Argon2idParams{
-	Memory:      64 * 1024, // 65536 KiB = 64 MiB
-	Iterations:  3,
-	Parallelism: 4,
-	SaltLength:  16,
-	KeyLength:   32,
-	Version:     argon2.Version,
+func DefaultArgon2idParams() Argon2idParams {
+	return Argon2idParams{
+		Memory:      defaultArgon2idMemory,
+		Iterations:  defaultArgon2idIterations,
+		Parallelism: defaultArgon2idParallelism,
+		SaltLength:  defaultArgon2idSaltLength,
+		KeyLength:   defaultArgon2idKeyLength,
+		Version:     argon2.Version,
+	}
 }
 
-// HashPassword hashes a plaintext password using Argon2id with DefaultArgon2idParams.
+// HashPassword hashes a plaintext password using Argon2id with DefaultArgon2idParams().
 // It returns a standard PHC-formatted string:
 //
 //	$argon2id$v=19$m=65536,t=3,p=4$<base64-salt>$<base64-key>
 func HashPassword(password string) (string, error) {
-	return HashPasswordWithParams(password, DefaultArgon2idParams)
+	return HashPasswordWithParams(password, DefaultArgon2idParams())
 }
 
 // HashPasswordWithParams hashes a plaintext password using Argon2id with custom parameters.
 // If params.Version is 0, it normalizes to argon2.Version (19).
 // Unsupported versions (e.g. 16) are rejected before hashing.
 func HashPasswordWithParams(password string, params Argon2idParams) (string, error) {
+	return hashPasswordWithKDF(password, params, argon2.IDKey)
+}
+
+func hashPasswordWithKDF(password string, params Argon2idParams, kdf argon2idKDFFunc) (string, error) {
 	if params.Version == 0 {
 		params.Version = argon2.Version
 	}
@@ -123,7 +133,10 @@ func HashPasswordWithParams(password string, params Argon2idParams) (string, err
 		return "", fmt.Errorf("failed to generate random salt: %w", err)
 	}
 
-	key := argon2idKDF([]byte(password), salt, params.Iterations, params.Memory, params.Parallelism, params.KeyLength)
+	if kdf == nil {
+		kdf = argon2.IDKey
+	}
+	key := kdf([]byte(password), salt, params.Iterations, params.Memory, params.Parallelism, params.KeyLength)
 
 	b64Salt := base64.RawStdEncoding.EncodeToString(salt)
 	b64Key := base64.RawStdEncoding.EncodeToString(key)
@@ -327,12 +340,19 @@ func parseComponent(s string, minRaw, maxRaw int, name string) ([]byte, error) {
 // It returns (true, nil) on match, (false, nil) on mismatch, or (false, err) if the hash is malformed.
 // It uses constant-time comparison (subtle.ConstantTimeCompare) to prevent timing side-channel attacks.
 func VerifyPassword(password, encodedHash string) (bool, error) {
+	return verifyPasswordWithKDF(password, encodedHash, argon2.IDKey)
+}
+
+func verifyPasswordWithKDF(password, encodedHash string, kdf argon2idKDFFunc) (bool, error) {
 	params, salt, expectedKey, err := ParseArgon2idHash(encodedHash)
 	if err != nil {
 		return false, err
 	}
 
-	derivedKey := argon2idKDF(
+	if kdf == nil {
+		kdf = argon2.IDKey
+	}
+	derivedKey := kdf(
 		[]byte(password),
 		salt,
 		params.Iterations,
@@ -361,30 +381,31 @@ func ComparePassword(password, encodedHash string) error {
 }
 
 // NeedsRehash reports whether the encoded hash was created with parameters different
-// from targetParams (or DefaultArgon2idParams if targetParams is omitted).
+// from targetParams (or DefaultArgon2idParams() if targetParams is omitted).
 // Target parameters are normalized: Version=0 defaults to argon2.Version,
-// and SaltLength=0 or KeyLength=0 default to DefaultArgon2idParams.
+// and zero-valued fields default to DefaultArgon2idParams().
 func NeedsRehash(encodedHash string, targetParams ...Argon2idParams) bool {
-	target := DefaultArgon2idParams
+	defaults := DefaultArgon2idParams()
+	target := defaults
 	if len(targetParams) > 0 {
 		target = targetParams[0]
 		if target.Version == 0 {
 			target.Version = argon2.Version
 		}
 		if target.SaltLength == 0 {
-			target.SaltLength = DefaultArgon2idParams.SaltLength
+			target.SaltLength = defaults.SaltLength
 		}
 		if target.KeyLength == 0 {
-			target.KeyLength = DefaultArgon2idParams.KeyLength
+			target.KeyLength = defaults.KeyLength
 		}
 		if target.Memory == 0 {
-			target.Memory = DefaultArgon2idParams.Memory
+			target.Memory = defaults.Memory
 		}
 		if target.Iterations == 0 {
-			target.Iterations = DefaultArgon2idParams.Iterations
+			target.Iterations = defaults.Iterations
 		}
 		if target.Parallelism == 0 {
-			target.Parallelism = DefaultArgon2idParams.Parallelism
+			target.Parallelism = defaults.Parallelism
 		}
 	}
 

@@ -102,9 +102,19 @@ func ProbeCompression(ctx context.Context, binDir, dataDir string) (CompressionC
 
 // ProbeCompressionWithTimeout detects compression capabilities with an explicit per-setting timeout.
 func ProbeCompressionWithTimeout(ctx context.Context, binDir, _ string, timeout time.Duration) (CompressionCapabilities, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return CompressionCapabilities{}, err
+	}
+
 	if binDir == "" {
-		discovered, err := FindBinDir("")
+		discovered, err := FindBinDirContext(ctx, "")
 		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return CompressionCapabilities{}, ctxErr
+			}
 			return CompressionCapabilities{}, fmt.Errorf("failed to locate postgresql binaries: %w", err)
 		}
 		binDir = discovered

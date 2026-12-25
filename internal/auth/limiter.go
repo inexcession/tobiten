@@ -41,7 +41,7 @@ const (
 	maxThrottleLogAttrBytes = 128
 )
 
-// Valid PHC-formatted Argon2id hash with DefaultArgon2idParams used for constant-work
+// Valid PHC-formatted Argon2id hash with DefaultArgon2idParams() used for constant-work
 // dummy verification when a credential or user does not exist.
 const dummyArgon2idHash = "$argon2id$v=19$m=65536,t=3,p=4$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 

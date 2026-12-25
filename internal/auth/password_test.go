@@ -21,26 +21,27 @@ func TestArgon2id_DocumentedParameters(t *testing.T) {
 		expectedVersion     int    = 19        // 0x13 per RFC 9106
 	)
 
-	if DefaultArgon2idParams.Memory != expectedMemory {
-		t.Errorf("expected Memory=%d, got %d", expectedMemory, DefaultArgon2idParams.Memory)
+	defaults := DefaultArgon2idParams()
+	if defaults.Memory != expectedMemory {
+		t.Errorf("expected Memory=%d, got %d", expectedMemory, defaults.Memory)
 	}
-	if DefaultArgon2idParams.Iterations != expectedIterations {
-		t.Errorf("expected Iterations=%d, got %d", expectedIterations, DefaultArgon2idParams.Iterations)
+	if defaults.Iterations != expectedIterations {
+		t.Errorf("expected Iterations=%d, got %d", expectedIterations, defaults.Iterations)
 	}
-	if DefaultArgon2idParams.Parallelism != expectedParallelism {
-		t.Errorf("expected Parallelism=%d, got %d", expectedParallelism, DefaultArgon2idParams.Parallelism)
+	if defaults.Parallelism != expectedParallelism {
+		t.Errorf("expected Parallelism=%d, got %d", expectedParallelism, defaults.Parallelism)
 	}
-	if DefaultArgon2idParams.SaltLength != expectedSaltLength {
-		t.Errorf("expected SaltLength=%d, got %d", expectedSaltLength, DefaultArgon2idParams.SaltLength)
+	if defaults.SaltLength != expectedSaltLength {
+		t.Errorf("expected SaltLength=%d, got %d", expectedSaltLength, defaults.SaltLength)
 	}
-	if DefaultArgon2idParams.KeyLength != expectedKeyLength {
-		t.Errorf("expected KeyLength=%d, got %d", expectedKeyLength, DefaultArgon2idParams.KeyLength)
+	if defaults.KeyLength != expectedKeyLength {
+		t.Errorf("expected KeyLength=%d, got %d", expectedKeyLength, defaults.KeyLength)
 	}
-	if DefaultArgon2idParams.Version != expectedVersion {
-		t.Errorf("expected Version=%d, got %d", expectedVersion, DefaultArgon2idParams.Version)
+	if defaults.Version != expectedVersion {
+		t.Errorf("expected Version=%d, got %d", expectedVersion, defaults.Version)
 	}
-	if DefaultArgon2idParams.Version != argon2.Version {
-		t.Errorf("expected Version to match argon2.Version (%d), got %d", argon2.Version, DefaultArgon2idParams.Version)
+	if defaults.Version != argon2.Version {
+		t.Errorf("expected Version to match argon2.Version (%d), got %d", argon2.Version, defaults.Version)
 	}
 	if AlgorithmArgon2id != "argon2id" {
 		t.Errorf("expected AlgorithmArgon2id to be %q, got %q", "argon2id", AlgorithmArgon2id)
@@ -94,7 +95,63 @@ func TestArgon2id_RoundTrip(t *testing.T) {
 	}
 }
 
+func TestArgon2id_DefaultParamsIsolated(t *testing.T) {
+	first := DefaultArgon2idParams()
+	original := first
+
+	first.Memory = 1024
+	first.Iterations = 1
+	first.Parallelism = 1
+	first.SaltLength = 8
+	first.KeyLength = 16
+	first.Version = 16
+
+	second := DefaultArgon2idParams()
+	if second != original {
+		t.Fatalf("mutating returned defaults affected another caller: got %+v, want %+v", second, original)
+	}
+
+	encoded, err := HashPassword("isolation-check")
+	if err != nil {
+		t.Fatalf("HashPassword failed: %v", err)
+	}
+	if NeedsRehash(encoded) {
+		t.Errorf("expected NeedsRehash=false after caller mutated its copy of defaults")
+	}
+	parsed, _, _, err := ParseArgon2idHash(encoded)
+	if err != nil {
+		t.Fatalf("ParseArgon2idHash failed: %v", err)
+	}
+	if *parsed != original {
+		t.Errorf("HashPassword used %+v, want %+v", *parsed, original)
+	}
+}
+
+func TestArgon2id_DummyHashMatchesDefaultsAndRunsKDF(t *testing.T) {
+	defaults := DefaultArgon2idParams()
+	parsed, _, _, err := ParseArgon2idHash(dummyArgon2idHash)
+	if err != nil {
+		t.Fatalf("ParseArgon2idHash(dummyArgon2idHash) failed: %v", err)
+	}
+	if *parsed != defaults {
+		t.Fatalf("dummyArgon2idHash params = %+v, want %+v", *parsed, defaults)
+	}
+
+	var kdfCalled bool
+	spy := func(_, _ []byte, _, _ uint32, _ uint8, keyLen uint32) []byte {
+		kdfCalled = true
+		return make([]byte, keyLen)
+	}
+	if _, err := verifyPasswordWithKDF("nonexistent-user-password", dummyArgon2idHash, spy); err != nil {
+		t.Fatalf("verifyPasswordWithKDF(dummyArgon2idHash) failed: %v", err)
+	}
+	if !kdfCalled {
+		t.Fatal("expected dummy verification to invoke key derivation")
+	}
+}
+
 func TestArgon2id_ParseAndDocumentedValues(t *testing.T) {
+	defaults := DefaultArgon2idParams()
 	password := "admin-bootstrap-password-42"
 	encoded, err := HashPassword(password)
 	if err != nil {
@@ -106,30 +163,30 @@ func TestArgon2id_ParseAndDocumentedValues(t *testing.T) {
 		t.Fatalf("ParseArgon2idHash failed: %v", err)
 	}
 
-	if params.Memory != DefaultArgon2idParams.Memory {
-		t.Errorf("expected Memory=%d, got %d", DefaultArgon2idParams.Memory, params.Memory)
+	if params.Memory != defaults.Memory {
+		t.Errorf("expected Memory=%d, got %d", defaults.Memory, params.Memory)
 	}
-	if params.Iterations != DefaultArgon2idParams.Iterations {
-		t.Errorf("expected Iterations=%d, got %d", DefaultArgon2idParams.Iterations, params.Iterations)
+	if params.Iterations != defaults.Iterations {
+		t.Errorf("expected Iterations=%d, got %d", defaults.Iterations, params.Iterations)
 	}
-	if params.Parallelism != DefaultArgon2idParams.Parallelism {
-		t.Errorf("expected Parallelism=%d, got %d", DefaultArgon2idParams.Parallelism, params.Parallelism)
+	if params.Parallelism != defaults.Parallelism {
+		t.Errorf("expected Parallelism=%d, got %d", defaults.Parallelism, params.Parallelism)
 	}
-	if params.SaltLength != DefaultArgon2idParams.SaltLength {
-		t.Errorf("expected SaltLength=%d, got %d", DefaultArgon2idParams.SaltLength, params.SaltLength)
+	if params.SaltLength != defaults.SaltLength {
+		t.Errorf("expected SaltLength=%d, got %d", defaults.SaltLength, params.SaltLength)
 	}
-	if params.KeyLength != DefaultArgon2idParams.KeyLength {
-		t.Errorf("expected KeyLength=%d, got %d", DefaultArgon2idParams.KeyLength, params.KeyLength)
+	if params.KeyLength != defaults.KeyLength {
+		t.Errorf("expected KeyLength=%d, got %d", defaults.KeyLength, params.KeyLength)
 	}
-	if params.Version != DefaultArgon2idParams.Version {
-		t.Errorf("expected Version=%d, got %d", DefaultArgon2idParams.Version, params.Version)
+	if params.Version != defaults.Version {
+		t.Errorf("expected Version=%d, got %d", defaults.Version, params.Version)
 	}
 
-	if len(salt) != int(DefaultArgon2idParams.SaltLength) {
-		t.Errorf("expected salt length %d, got %d", DefaultArgon2idParams.SaltLength, len(salt))
+	if len(salt) != int(defaults.SaltLength) {
+		t.Errorf("expected salt length %d, got %d", defaults.SaltLength, len(salt))
 	}
-	if len(key) != int(DefaultArgon2idParams.KeyLength) {
-		t.Errorf("expected key length %d, got %d", DefaultArgon2idParams.KeyLength, len(key))
+	if len(key) != int(defaults.KeyLength) {
+		t.Errorf("expected key length %d, got %d", defaults.KeyLength, len(key))
 	}
 }
 
@@ -155,8 +212,9 @@ func TestArgon2id_CostValidation_BoundedTime(t *testing.T) {
 	}
 	verifyDuration := time.Since(verifyStart)
 
+	defaults := DefaultArgon2idParams()
 	t.Logf("Argon2id cost validation: hash=%v, verify=%v (memory=%d KiB, iterations=%d, parallelism=%d)",
-		hashDuration, verifyDuration, DefaultArgon2idParams.Memory, DefaultArgon2idParams.Iterations, DefaultArgon2idParams.Parallelism)
+		hashDuration, verifyDuration, defaults.Memory, defaults.Iterations, defaults.Parallelism)
 
 	// Bounded time assertions:
 	// - Lower bound (5ms): proves non-trivial memory-hard work was actually executed.
@@ -416,15 +474,6 @@ func TestArgon2id_Verification_MalformedAndErrors(t *testing.T) {
 }
 
 func TestArgon2id_InvalidInputsNeverReachKDF(t *testing.T) {
-	var kdfCalled bool
-	originalKDF := argon2idKDF
-	argon2idKDF = func(password, salt []byte, time, memory uint32, threads uint8, keyLen uint32) []byte {
-		kdfCalled = true
-		t.Fatalf("argon2idKDF was unexpectedly invoked with time=%d, memory=%d on invalid input", time, memory)
-		return nil
-	}
-	defer func() { argon2idKDF = originalKDF }()
-
 	validSalt := base64.RawStdEncoding.EncodeToString([]byte("0123456789abcdef"))
 	validKey := base64.RawStdEncoding.EncodeToString(make([]byte, 32))
 
@@ -447,8 +496,13 @@ func TestArgon2id_InvalidInputsNeverReachKDF(t *testing.T) {
 
 	for _, tc := range invalidHashes {
 		t.Run(tc.name, func(t *testing.T) {
-			kdfCalled = false
-			match, err := VerifyPassword("password", tc.hash)
+			var kdfCalled bool
+			spy := func(_, _ []byte, time, memory uint32, _ uint8, _ uint32) []byte {
+				kdfCalled = true
+				t.Fatalf("injected KDF was unexpectedly invoked with time=%d, memory=%d on invalid input", time, memory)
+				return nil
+			}
+			match, err := verifyPasswordWithKDF("password", tc.hash, spy)
 			if match {
 				t.Errorf("expected match=false, got true")
 			}
@@ -460,18 +514,21 @@ func TestArgon2id_InvalidInputsNeverReachKDF(t *testing.T) {
 			}
 		})
 	}
+
+	// Positive control: a valid hash reaches the per-call injected KDF without affecting other callers.
+	var validCalled bool
+	validHash := "$argon2id$v=19$m=65536,t=3,p=4$" + validSalt + "$" + validKey
+	spy := func(_, _ []byte, _, _ uint32, _ uint8, keyLen uint32) []byte {
+		validCalled = true
+		return make([]byte, keyLen)
+	}
+	match, err := verifyPasswordWithKDF("password", validHash, spy)
+	if err != nil || !match || !validCalled {
+		t.Fatalf("positive control failed: match=%v, err=%v, called=%v", match, err, validCalled)
+	}
 }
 
 func TestArgon2id_InvalidGenerationParamsNeverReachKDF(t *testing.T) {
-	var kdfCalled bool
-	originalKDF := argon2idKDF
-	argon2idKDF = func(password, salt []byte, time, memory uint32, threads uint8, keyLen uint32) []byte {
-		kdfCalled = true
-		t.Fatalf("argon2idKDF was unexpectedly invoked during invalid generation")
-		return nil
-	}
-	defer func() { argon2idKDF = originalKDF }()
-
 	invalidParams := []struct {
 		name   string
 		params Argon2idParams
@@ -487,8 +544,13 @@ func TestArgon2id_InvalidGenerationParamsNeverReachKDF(t *testing.T) {
 
 	for _, tc := range invalidParams {
 		t.Run(tc.name, func(t *testing.T) {
-			kdfCalled = false
-			_, err := HashPasswordWithParams("pass", tc.params)
+			var kdfCalled bool
+			spy := func(_, _ []byte, _, _ uint32, _ uint8, _ uint32) []byte {
+				kdfCalled = true
+				t.Fatalf("injected KDF was unexpectedly invoked during invalid generation")
+				return nil
+			}
+			_, err := hashPasswordWithKDF("pass", tc.params, spy)
 			if err == nil {
 				t.Errorf("expected error, got nil")
 			}
@@ -496,6 +558,19 @@ func TestArgon2id_InvalidGenerationParamsNeverReachKDF(t *testing.T) {
 				t.Errorf("KDF spy was invoked on invalid generation params %s", tc.name)
 			}
 		})
+	}
+
+	// Positive control: valid parameters reach the per-call injected KDF.
+	var validCalled bool
+	spy := func(_, _ []byte, _, _ uint32, _ uint8, keyLen uint32) []byte {
+		validCalled = true
+		return make([]byte, keyLen)
+	}
+	if _, err := hashPasswordWithKDF("pass", DefaultArgon2idParams(), spy); err != nil {
+		t.Fatalf("positive control hashPasswordWithKDF failed: %v", err)
+	}
+	if !validCalled {
+		t.Fatal("expected valid generation params to invoke injected KDF")
 	}
 }
 
@@ -603,8 +678,8 @@ func TestArgon2id_NeedsRehash(t *testing.T) {
 		t.Errorf("expected NeedsRehash=false when target SaltLength matches (8B), got true")
 	}
 
-	// Also verify against DefaultArgon2idParams: short salt (8B) with identical production parameters.
-	shortSaltProdParams := DefaultArgon2idParams
+	// Also verify against DefaultArgon2idParams(): short salt (8B) with identical production parameters.
+	shortSaltProdParams := DefaultArgon2idParams()
 	shortSaltProdParams.SaltLength = 8
 	shortSaltProdHash, err := HashPasswordWithParams("test-password", shortSaltProdParams)
 	if err != nil {
