@@ -36,6 +36,8 @@ type StagedGeneration struct {
 
 	mu           sync.Mutex
 	closed       bool
+	renamed      bool
+	cleaned      bool
 	members      []ManifestMember
 	entries      []container.Entry
 	payloadBytes int64
@@ -294,23 +296,25 @@ func (g *StagedGeneration) Commit(
 		return GenerationInfo{}, fmt.Errorf("extractcache: publish generation rename: %w", err)
 	}
 	g.closed = true
-	if err := g.store.ops.syncDir(g.store.root, g.parentRel); err != nil {
-		return GenerationInfo{}, fmt.Errorf("extractcache: sync parent dir after publish: %w", err)
-	}
-
-	var modTime = g.finalModTime()
+	g.renamed = true
+	g.cleaned = true
+	modTime := g.finalModTime()
 	entries := make([]container.Entry, len(g.entries))
 	for i, e := range g.entries {
 		entries[i] = e.Clone()
 	}
-	return GenerationInfo{
+	genInfo := GenerationInfo{
 		Key:               g.key,
 		Revision:          g.rev,
 		Entries:           entries,
 		TotalPayloadBytes: g.payloadBytes,
 		DiskBytes:         g.payloadBytes + manifestBytes,
 		LastAccess:        modTime,
-	}, nil
+	}
+	if err := g.store.ops.syncDir(g.store.root, g.parentRel); err != nil {
+		return genInfo, fmt.Errorf("extractcache: sync parent dir after publish: %w", err)
+	}
+	return genInfo, nil
 }
 
 func (g *StagedGeneration) writeManifest(data []byte) error {
@@ -352,17 +356,31 @@ func (g *StagedGeneration) finalModTime() (t time.Time) {
 	return time.Now()
 }
 
+func (g *StagedGeneration) wasRenamed() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.renamed
+}
+
 // Abort removes the staging directory if Commit has not already renamed it.
-// Safe to call multiple times, including after Commit.
+// If removal fails, Abort remains retryable until deletion succeeds or the
+// directory is confirmed absent. Safe to call multiple times, including after Commit.
 func (g *StagedGeneration) Abort() error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.closed {
+	g.closed = true
+	if g.renamed || g.cleaned {
 		return nil
 	}
-	g.closed = true
+	if _, err := g.store.checkShardAncestors(g.key); errors.Is(err, os.ErrNotExist) {
+		g.cleaned = true
+		return nil
+	} else if err != nil {
+		return err
+	}
 	info, err := g.store.root.Lstat(g.stageRel)
 	if errors.Is(err, os.ErrNotExist) {
+		g.cleaned = true
 		return nil
 	}
 	if err != nil {
@@ -371,7 +389,11 @@ func (g *StagedGeneration) Abort() error {
 	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 		return fmt.Errorf("%w: stage %q is not a real directory", ErrInvalidRoot, g.stageRel)
 	}
-	return g.store.removeSafeStageDir(g.stageRel)
+	if err := g.store.removeSafeStageDir(g.stageRel); err != nil {
+		return err
+	}
+	g.cleaned = true
+	return nil
 }
 
 func randomNonceHex(n int) (string, error) {

@@ -138,3 +138,332 @@ func TestService_StaleSourceBeforeHitAndBeforePublish(t *testing.T) {
 		t.Fatalf("stale warm hit err = %v, want ErrStaleSource", err)
 	}
 }
+
+func TestReviewCoalescedStaleWaiter(t *testing.T) {
+	svc, err := NewService(Options{
+		RootDir:  filepath.Join(t.TempDir(), "extract"),
+		MaxBytes: 1 << 20,
+		Workers:  2,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	defer func() { _ = svc.Close() }()
+	if err := svc.Start(t.Context()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	srcBytes := []byte("coalesced-source")
+	rev, err := ComputeRevision(t.Context(), "cbr", bytes.NewReader(srcBytes), int64(len(srcBytes)))
+	if err != nil {
+		t.Fatalf("ComputeRevision: %v", err)
+	}
+	key, _ := rev.Key()
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	visit := func(_ context.Context, _ io.ReaderAt, _, _ int64, v container.MemberVisitor) error {
+		close(entered)
+		<-release
+		return v(container.Entry{Index: 0, NameBytes: []byte("1.png"), Size: 5}, bytes.NewReader([]byte("hello")))
+	}
+	opener := newMemOpener(srcBytes)
+
+	type acqResult struct {
+		lease *Lease
+		err   error
+	}
+	res1Ch := make(chan acqResult, 1)
+	res2Ch := make(chan acqResult, 1)
+
+	go func() {
+		l, err := svc.Acquire(t.Context(), AcquireRequest{Revision: rev, OpenSource: opener, Visit: visit})
+		res1Ch <- acqResult{lease: l, err: err}
+	}()
+	<-entered
+
+	go func() {
+		l, err := svc.Acquire(t.Context(), AcquireRequest{
+			Revision:   rev,
+			OpenSource: opener,
+			Visit:      visit,
+			ValidateSource: func(context.Context, Revision, SourceHandle, int64) error {
+				return ErrStaleSource
+			},
+		})
+		res2Ch <- acqResult{lease: l, err: err}
+	}()
+
+	waitForWaiters(t, svc.Pool(), key, 2)
+	close(release)
+
+	r1 := <-res1Ch
+	r2 := <-res2Ch
+	if r1.err != nil || r1.lease == nil {
+		t.Fatalf("valid caller failed: lease=%v err=%v", r1.lease, r1.err)
+	}
+	if !errors.Is(r2.err, ErrStaleSource) || r2.lease != nil {
+		if r2.lease != nil {
+			_ = r2.lease.Close()
+		}
+		t.Fatalf("stale coalesced caller = (lease=%v, err=%v), want (nil, ErrStaleSource)", r2.lease, r2.err)
+	}
+	// Only the valid caller should hold a pin.
+	if u := svc.Budget().Usage(); u.PinnedCount != 1 {
+		t.Fatalf("PinnedCount = %d, want 1", u.PinnedCount)
+	}
+	_ = r1.lease.Close()
+	if u := svc.Budget().Usage(); u.PinnedCount != 0 {
+		t.Fatalf("PinnedCount after close = %d, want 0", u.PinnedCount)
+	}
+}
+
+func TestReviewParentSyncFailureAccountingAndRetry(t *testing.T) {
+	svc, err := NewService(Options{
+		RootDir:  filepath.Join(t.TempDir(), "extract"),
+		MaxBytes: 1 << 20,
+		Workers:  2,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	defer func() { _ = svc.Close() }()
+	if err := svc.Start(t.Context()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	srcBytes := []byte("parent-sync-source")
+	rev, err := ComputeRevision(t.Context(), "cbr", bytes.NewReader(srcBytes), int64(len(srcBytes)))
+	if err != nil {
+		t.Fatalf("ComputeRevision: %v", err)
+	}
+	key, _ := rev.Key()
+	parentRel := generationParentRel(key)
+	injected := errors.New("injected parent sync failure")
+
+	origSyncDir := svc.Store().ops.syncDir
+	failParent := true
+	svc.Store().ops.syncDir = func(root *os.Root, name string) error {
+		if failParent && name == parentRel {
+			return injected
+		}
+		return origSyncDir(root, name)
+	}
+
+	visit := func(_ context.Context, _ io.ReaderAt, _, _ int64, v container.MemberVisitor) error {
+		return v(container.Entry{Index: 0, NameBytes: []byte("1.png"), Size: 5}, bytes.NewReader([]byte("hello")))
+	}
+	opener := newMemOpener(srcBytes)
+
+	if _, err := svc.Acquire(t.Context(), AcquireRequest{Revision: rev, OpenSource: opener, Visit: visit}); !errors.Is(err, injected) {
+		t.Fatalf("Acquire err = %v, want injected parent sync error", err)
+	}
+	genInfo, err := svc.Store().Open(t.Context(), key)
+	if err != nil {
+		t.Fatalf("expected complete generation after rename+sync failure, got %v", err)
+	}
+	if u := svc.Budget().Usage(); u.CommittedBytes != genInfo.DiskBytes || u.ReservedBytes != 0 || u.PinnedCount != 0 {
+		t.Fatalf("budget diverged after parent sync failure: usage=%+v diskBytes=%d", u, genInfo.DiskBytes)
+	}
+
+	// While parent sync still fails, retry must still fail without serving success.
+	if _, err := svc.Acquire(t.Context(), AcquireRequest{Revision: rev, OpenSource: opener, Visit: visit}); !errors.Is(err, injected) {
+		t.Fatalf("retry while sync still fails err = %v, want injected error", err)
+	}
+
+	// Once normal fs ops return, retry succeeds cleanly without double accounting.
+	failParent = false
+	lease, err := svc.Acquire(t.Context(), AcquireRequest{Revision: rev, OpenSource: opener, Visit: visit})
+	if err != nil {
+		t.Fatalf("retry after sync recovery failed: %v", err)
+	}
+	rc, err := lease.Open(0)
+	if err != nil {
+		t.Fatalf("lease.Open(0): %v", err)
+	}
+	got, err := io.ReadAll(rc)
+	_ = rc.Close()
+	_ = lease.Close()
+	if err != nil || string(got) != "hello" {
+		t.Fatalf("read = (%q, %v), want (\"hello\", nil)", got, err)
+	}
+	if u := svc.Budget().Usage(); u.CommittedBytes != genInfo.DiskBytes || u.EntryCount != 1 || u.ReservedBytes != 0 {
+		t.Fatalf("unexpected usage after retry: %+v", u)
+	}
+}
+
+func TestReviewAbortDeletionFailureRetainsAccounting(t *testing.T) {
+	const maxBytes = 8
+	svc, err := NewService(Options{
+		RootDir:  filepath.Join(t.TempDir(), "extract"),
+		MaxBytes: maxBytes,
+		Workers:  1,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	defer func() { _ = svc.Close() }()
+	if err := svc.Start(t.Context()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	src1 := []byte("abort-fail-1")
+	rev1, _ := ComputeRevision(t.Context(), "cbr", bytes.NewReader(src1), int64(len(src1)))
+	visitErr := errors.New("visitor aborted")
+	rmErr := errors.New("injected removeAll failure")
+
+	origRemoveAll := svc.Store().ops.removeAll
+	failRemove := true
+	svc.Store().ops.removeAll = func(root *os.Root, name string) error {
+		if failRemove {
+			return rmErr
+		}
+		return origRemoveAll(root, name)
+	}
+
+	_, err = svc.Acquire(t.Context(), AcquireRequest{
+		Revision:   rev1,
+		OpenSource: newMemOpener(src1),
+		Visit: func(_ context.Context, _ io.ReaderAt, _, _ int64, v container.MemberVisitor) error {
+			if verr := v(container.Entry{Index: 0, NameBytes: []byte("1.png"), Size: 5}, bytes.NewReader([]byte("hello"))); verr != nil {
+				return verr
+			}
+			return visitErr
+		},
+	})
+	if !errors.Is(err, visitErr) || !errors.Is(err, rmErr) {
+		t.Fatalf("Acquire err = %v, want both visitor and removeAll errors", err)
+	}
+	if u := svc.Budget().Usage(); u.ReservedBytes != 5 {
+		t.Fatalf("orphan reserved bytes = %d, want 5", u.ReservedBytes)
+	}
+
+	// Another distinct generation needing 4 bytes (5 orphan + 4 > 8) must be rejected with ErrCapacity.
+	src2 := []byte("abort-fail-2")
+	rev2, _ := ComputeRevision(t.Context(), "cbr", bytes.NewReader(src2), int64(len(src2)))
+	_, err = svc.Acquire(t.Context(), AcquireRequest{
+		Revision:   rev2,
+		OpenSource: newMemOpener(src2),
+		Visit: func(_ context.Context, _ io.ReaderAt, _, _ int64, v container.MemberVisitor) error {
+			return v(container.Entry{Index: 0, NameBytes: []byte("1.png"), Size: 4}, bytes.NewReader([]byte("1234")))
+		},
+	})
+	if !errors.Is(err, ErrCapacity) {
+		t.Fatalf("distinct generation under orphan pressure err = %v, want ErrCapacity", err)
+	}
+
+	// Once RemoveAll recovers, reclaiming frees the orphan bytes and lets subsequent work proceed.
+	failRemove = false
+	svc.reclaimOrphans()
+	if u := svc.Budget().Usage(); u.ReservedBytes != 0 {
+		t.Fatalf("reserved bytes after orphan cleanup = %d, want 0", u.ReservedBytes)
+	}
+}
+
+func TestReviewCorruptHitRetry(t *testing.T) {
+	rootDir := filepath.Join(t.TempDir(), "extract")
+	svc, err := NewService(Options{
+		RootDir:  rootDir,
+		MaxBytes: 1 << 20,
+		Workers:  2,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	defer func() { _ = svc.Close() }()
+	if err := svc.Start(t.Context()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	srcBytes := []byte("corrupt-retry-source")
+	rev, _ := ComputeRevision(t.Context(), "cbr", bytes.NewReader(srcBytes), int64(len(srcBytes)))
+	key, _ := rev.Key()
+	visit := func(_ context.Context, _ io.ReaderAt, _, _ int64, v container.MemberVisitor) error {
+		return v(container.Entry{Index: 0, NameBytes: []byte("1.png"), Size: 5}, bytes.NewReader([]byte("hello")))
+	}
+	opener := newMemOpener(srcBytes)
+
+	lease1, err := svc.Acquire(t.Context(), AcquireRequest{Revision: rev, OpenSource: opener, Visit: visit})
+	if err != nil {
+		t.Fatalf("initial Acquire: %v", err)
+	}
+	openStream, err := lease1.Open(0)
+	if err != nil {
+		t.Fatalf("open stream: %v", err)
+	}
+	_ = lease1.Close()
+
+	// Overwrite cached member with same-length corrupt payload.
+	s1, s2 := key.Shards()
+	memberPath := filepath.Join(rootDir, s1, s2, string(key), membersDirName, "0")
+	if err := os.WriteFile(memberPath, []byte("xxxxx"), 0o600); err != nil {
+		t.Fatalf("corrupt member: %v", err)
+	}
+
+	// While an open reader stream still holds a pin, repair must return retryable ErrCapacity.
+	if _, err := svc.Acquire(t.Context(), AcquireRequest{Revision: rev, OpenSource: opener, Visit: visit}); !errors.Is(err, ErrCapacity) {
+		t.Fatalf("corrupt hit while pinned err = %v, want ErrCapacity", err)
+	}
+	_ = openStream.Close()
+
+	// Once unpinned, same-key Acquire repairs cleanly without restart.
+	lease2, err := svc.Acquire(t.Context(), AcquireRequest{Revision: rev, OpenSource: opener, Visit: visit})
+	if err != nil {
+		t.Fatalf("corrupt hit retry after unpin: %v", err)
+	}
+	rc, err := lease2.Open(0)
+	if err != nil {
+		t.Fatalf("repaired Open(0): %v", err)
+	}
+	got, err := io.ReadAll(rc)
+	_ = rc.Close()
+	_ = lease2.Close()
+	if err != nil || string(got) != "hello" {
+		t.Fatalf("repaired read = (%q, %v), want (\"hello\", nil)", got, err)
+	}
+	if u := svc.Budget().Usage(); u.EntryCount != 1 || u.PinnedCount != 0 || u.ReservedBytes != 0 {
+		t.Fatalf("unexpected usage after repair: %+v", u)
+	}
+}
+
+func TestReviewStoppedServiceRejectsWarmAcquire(t *testing.T) {
+	svc, err := NewService(Options{
+		RootDir:  filepath.Join(t.TempDir(), "extract"),
+		MaxBytes: 1 << 20,
+		Workers:  2,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	defer func() { _ = svc.Store().Close() }()
+	if err := svc.Start(t.Context()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	srcBytes := []byte("stopped-warm-source")
+	rev, _ := ComputeRevision(t.Context(), "cbr", bytes.NewReader(srcBytes), int64(len(srcBytes)))
+	visit := func(_ context.Context, _ io.ReaderAt, _, _ int64, v container.MemberVisitor) error {
+		return v(container.Entry{Index: 0, NameBytes: []byte("1.png"), Size: 5}, bytes.NewReader([]byte("hello")))
+	}
+	lease, err := svc.Acquire(t.Context(), AcquireRequest{Revision: rev, OpenSource: newMemOpener(srcBytes), Visit: visit})
+	if err != nil {
+		t.Fatalf("warm seed Acquire: %v", err)
+	}
+	// Keep an open member stream across Stop and confirm it still reads and closes cleanly.
+	stream, err := lease.Open(0)
+	if err != nil {
+		t.Fatalf("open stream: %v", err)
+	}
+	_ = lease.Close()
+
+	svc.Stop()
+
+	if _, err := svc.Acquire(t.Context(), AcquireRequest{Revision: rev}); !errors.Is(err, ErrShutdown) {
+		t.Fatalf("warm Acquire after Stop err = %v, want ErrShutdown", err)
+	}
+	got, err := io.ReadAll(stream)
+	closeErr := stream.Close()
+	if err != nil || closeErr != nil || string(got) != "hello" {
+		t.Fatalf("existing stream after Stop read=(%q, %v) close=%v", got, err, closeErr)
+	}
+}

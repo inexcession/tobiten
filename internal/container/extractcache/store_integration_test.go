@@ -297,6 +297,91 @@ func newMemOpener(raw []byte) SourceOpener {
 	}
 }
 
+func TestIntegration_ReducedBudgetRestartAndFailedRemoval(t *testing.T) {
+	rootDir := filepath.Join(t.TempDir(), "extract")
+	base := time.Now().Add(-10 * time.Minute).Truncate(time.Second)
+
+	svc1, err := NewService(Options{RootDir: rootDir, MaxBytes: 64 * 1024, Workers: 2})
+	if err != nil {
+		t.Fatalf("NewService 1: %v", err)
+	}
+	if err := svc1.Start(t.Context()); err != nil {
+		t.Fatalf("Start 1: %v", err)
+	}
+
+	fx := solidFixtures()[0]
+	raw, err := os.ReadFile(fx.path)
+	if err != nil {
+		t.Fatalf("read fixture: %v", err)
+	}
+	_, _, revOld := readFixtureExpected(t, fx)
+	keyOld, _ := revOld.Key()
+	lOld, err := svc1.Acquire(t.Context(), AcquireRequest{Revision: revOld, OpenSource: newMemOpener(raw)})
+	if err != nil {
+		t.Fatalf("Acquire old: %v", err)
+	}
+	_ = lOld.Close()
+
+	fx2 := solidFixtures()[2]
+	raw2, err := os.ReadFile(fx2.path)
+	if err != nil {
+		t.Fatalf("read fixture 2: %v", err)
+	}
+	_, _, revNew := readFixtureExpected(t, fx2)
+	keyNew, _ := revNew.Key()
+	lNew, err := svc1.Acquire(t.Context(), AcquireRequest{Revision: revNew, OpenSource: newMemOpener(raw2)})
+	if err != nil {
+		t.Fatalf("Acquire new: %v", err)
+	}
+	_ = lNew.Close()
+
+	svc1.Store().TouchAccess(keyOld, base.Add(1*time.Minute))
+	svc1.Store().TouchAccess(keyNew, base.Add(5*time.Minute))
+	infoOld, _ := svc1.Store().Open(t.Context(), keyOld)
+	infoNew, _ := svc1.Store().Open(t.Context(), keyNew)
+	if err := svc1.Close(); err != nil {
+		t.Fatalf("Close 1: %v", err)
+	}
+
+	// Restart with a reduced budget that fits only the newer generation, while RemoveAll fails.
+	reducedCap := infoNew.DiskBytes
+	svc2, err := NewService(Options{RootDir: rootDir, MaxBytes: reducedCap, Workers: 2})
+	if err != nil {
+		t.Fatalf("NewService 2: %v", err)
+	}
+	defer func() { _ = svc2.Close() }()
+	rmErr := errors.New("injected overflow removal error")
+	origRemoveAll := svc2.Store().ops.removeAll
+	svc2.Store().ops.removeAll = func(*os.Root, string) error { return rmErr }
+
+	if _, err := svc2.Reconcile(t.Context()); !errors.Is(err, rmErr) {
+		t.Fatalf("Reconcile err = %v, want injected overflow removal error", err)
+	}
+	if u := svc2.Budget().Usage(); u.CommittedBytes != infoNew.DiskBytes || u.ReservedBytes != infoOld.DiskBytes {
+		t.Fatalf("expected newest committed and failed-removal oldest retained as orphan: %+v (old=%d new=%d)",
+			u, infoOld.DiskBytes, infoNew.DiskBytes)
+	}
+	if err := svc2.Start(t.Context()); err != nil {
+		t.Fatalf("Start 2: %v", err)
+	}
+	// Newest must remain a warm hit.
+	warmNew, err := svc2.Acquire(t.Context(), AcquireRequest{Revision: revNew})
+	if err != nil {
+		t.Fatalf("Acquire retained newest: %v", err)
+	}
+	_ = warmNew.Close()
+
+	// Restore removal and confirm orphan cleans up cleanly.
+	svc2.Store().ops.removeAll = origRemoveAll
+	svc2.reclaimOrphans()
+	if u := svc2.Budget().Usage(); u.CommittedBytes != infoNew.DiskBytes || u.ReservedBytes != 0 {
+		t.Fatalf("unexpected usage after orphan cleanup: %+v", u)
+	}
+	if _, err := svc2.Store().Open(t.Context(), keyOld); !errors.Is(err, ErrCacheMiss) {
+		t.Fatalf("old generation should be removed after cleanup, got %v", err)
+	}
+}
+
 func firstPositiveIndex(entries []container.Entry) int {
 	for i, e := range entries {
 		if !e.IsDir && e.Size > 0 {

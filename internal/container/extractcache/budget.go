@@ -47,6 +47,7 @@ type Budget struct {
 	committedBytes int64
 	reservedBytes  int64
 	entries        map[Key]*budgetEntry
+	evictingKeys   map[Key]bool
 	order          *list.List // MRU at Front, LRU at Back
 	reservations   map[uint64]*Reservation
 	nextResID      uint64
@@ -71,6 +72,7 @@ func NewBudget(maxBytes int64, evictFn func(key Key) error) (*Budget, error) {
 		maxBytes:     maxBytes,
 		evictFn:      evictFn,
 		entries:      make(map[Key]*budgetEntry),
+		evictingKeys: make(map[Key]bool),
 		order:        list.New(),
 		reservations: make(map[uint64]*Reservation),
 	}, nil
@@ -112,15 +114,16 @@ func (b *Budget) EvictionOrder() []Key {
 	return out
 }
 
-// SeedCommitted registers generations recovered on startup in oldest-to-newest
-// access order so the oldest ends up at the LRU tail. Entries that cannot fit
-// within maxBytes (e.g. after a budget reduction or budget==0) are returned
-// for best-effort cleanup.
+// SeedCommitted registers generations recovered on startup. gens is ordered
+// oldest-to-newest (matching Store.Reconcile); SeedCommitted retains the most
+// recent entries that fit within maxBytes (keeping them ordered MRU->LRU) and
+// returns older overflow entries for cleanup.
 func (b *Budget) SeedCommitted(gens []GenerationInfo) []Key {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	var overflow []Key
-	for _, g := range gens {
+	for i := len(gens) - 1; i >= 0; i-- {
+		g := gens[i]
 		if g.Key.Validate() != nil || g.DiskBytes < 0 {
 			overflow = append(overflow, g.Key)
 			continue
@@ -136,11 +139,90 @@ func (b *Budget) SeedCommitted(gens []GenerationInfo) []Key {
 			key:       g.Key,
 			diskBytes: g.DiskBytes,
 		}
-		entry.elem = b.order.PushFront(entry)
+		entry.elem = b.order.PushBack(entry)
 		b.entries[g.Key] = entry
 		b.committedBytes += g.DiskBytes
 	}
 	return overflow
+}
+
+// recordOrphan reserves bytes already present on disk (such as a failed-to-remove
+// startup overflow generation) without evicting existing entries or failing on
+// an already-exceeded budget. Calling Release decrements reservedBytes once cleanup succeeds.
+func (b *Budget) recordOrphan(key Key, diskBytes int64) *Reservation {
+	if diskBytes < 0 {
+		diskBytes = 0
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.nextResID++
+	res := &Reservation{
+		budget: b,
+		id:     b.nextResID,
+		key:    key,
+		bytes:  diskBytes,
+	}
+	b.reservations[res.id] = res
+	b.reservedBytes += diskBytes
+	return res
+}
+
+func (b *Budget) isEvicting(key Key) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.evictingKeys[key]
+}
+
+// removeIfUnpinned deletes key from disk and budget accounting only when it is
+// not pinned and not already being evicted. If a pin or concurrent eviction blocks
+// removal, it returns ErrCapacity. If evictFn returns ErrInvalidRoot, that error
+// is preserved and bytes remain accounted.
+func (b *Budget) removeIfUnpinned(key Key) error {
+	b.mu.Lock()
+	if b.evictingKeys[key] {
+		b.mu.Unlock()
+		return fmt.Errorf("%w: generation %s is currently being evicted", ErrCapacity, key)
+	}
+	entry, ok := b.entries[key]
+	if ok && entry.pinCount > 0 {
+		b.mu.Unlock()
+		return fmt.Errorf("%w: generation %s is pinned", ErrCapacity, key)
+	}
+	if ok {
+		entry.evicting = true
+	}
+	b.evictingKeys[key] = true
+	evictFn := b.evictFn
+	b.mu.Unlock()
+
+	var evictErr error
+	if evictFn != nil {
+		evictErr = evictFn(key)
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	delete(b.evictingKeys, key)
+	if cur, stillThere := b.entries[key]; stillThere {
+		cur.evicting = false
+		if evictErr != nil {
+			if errors.Is(evictErr, ErrInvalidRoot) {
+				return evictErr
+			}
+			return fmt.Errorf("%w: remove generation %s: %v", ErrCapacity, key, evictErr)
+		}
+		b.committedBytes -= cur.diskBytes
+		b.order.Remove(cur.elem)
+		delete(b.entries, key)
+		return nil
+	}
+	if evictErr != nil {
+		if errors.Is(evictErr, ErrInvalidRoot) {
+			return evictErr
+		}
+		return fmt.Errorf("%w: remove generation %s: %v", ErrCapacity, key, evictErr)
+	}
+	return nil
 }
 
 // TryPin atomically pins a committed generation that is not currently being
@@ -250,6 +332,9 @@ func (b *Budget) BeginReservation(key Key, initialBytes int64) (*Reservation, er
 	if b.maxBytes == 0 {
 		return nil, &LimitError{Reason: "cache_disabled", Limit: 0, Required: initialBytes}
 	}
+	if b.evictingKeys[key] {
+		return nil, fmt.Errorf("%w: generation %s is currently being evicted", ErrCapacity, key)
+	}
 	if initialBytes > b.maxBytes {
 		return nil, &LimitError{Reason: "oversized_generation", Limit: b.maxBytes, Required: initialBytes}
 	}
@@ -311,6 +396,9 @@ func (r *Reservation) CommitAndPin(diskBytes int64) (*Pin, error) {
 
 	if r.released {
 		return nil, errors.New("extractcache: reservation already released")
+	}
+	if b.evictingKeys[r.key] {
+		return nil, fmt.Errorf("%w: generation %s is currently being evicted", ErrCapacity, r.key)
 	}
 	if diskBytes > b.maxBytes {
 		return nil, &LimitError{Reason: "oversized_generation", Limit: b.maxBytes, Required: diskBytes}
@@ -393,6 +481,7 @@ func (b *Budget) ensureFreeLocked(need int64) error {
 		}
 		victim.evicting = true
 		victimKey := victim.key
+		b.evictingKeys[victimKey] = true
 		evictFn := b.evictFn
 
 		b.mu.Unlock()
@@ -401,6 +490,7 @@ func (b *Budget) ensureFreeLocked(need int64) error {
 			evictErr = evictFn(victimKey)
 		}
 		b.mu.Lock()
+		delete(b.evictingKeys, victimKey)
 
 		cur, ok := b.entries[victimKey]
 		if !ok {

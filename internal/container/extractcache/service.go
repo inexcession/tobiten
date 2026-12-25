@@ -59,6 +59,12 @@ type AcquireRequest struct {
 	WaitTimeout    time.Duration
 }
 
+type orphanEntry struct {
+	stage *StagedGeneration
+	key   Key
+	res   *Reservation
+}
+
 // Service coordinates verified disk storage, LRU byte budgeting, reader
 // pinning, and bounded shared extraction work.
 type Service struct {
@@ -67,6 +73,10 @@ type Service struct {
 	pool     *Pool
 	visitors map[string]container.SequentialVisitor
 	now      func() time.Time
+
+	stateMu           sync.Mutex
+	pendingParentSync map[Key]bool
+	orphans           []orphanEntry
 }
 
 // DefaultVisitors returns a copy of the built-in sequential archive visitors
@@ -89,11 +99,6 @@ func NewService(opts Options) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
-	budget, err := NewBudget(opts.MaxBytes, store.Remove)
-	if err != nil {
-		_ = store.Close()
-		return nil, err
-	}
 	pool, err := NewPool(PoolOptions{
 		Workers:     opts.Workers,
 		QueueSize:   opts.QueueSize,
@@ -112,13 +117,20 @@ func NewService(opts Options) (*Service, error) {
 		nowFn = time.Now
 	}
 
-	return &Service{
-		store:    store,
-		budget:   budget,
-		pool:     pool,
-		visitors: visitors,
-		now:      nowFn,
-	}, nil
+	svc := &Service{
+		store:             store,
+		pool:              pool,
+		visitors:          visitors,
+		now:               nowFn,
+		pendingParentSync: make(map[Key]bool),
+	}
+	budget, err := NewBudget(opts.MaxBytes, svc.removeAndClearSync)
+	if err != nil {
+		_ = store.Close()
+		return nil, err
+	}
+	svc.budget = budget
+	return svc, nil
 }
 
 // NewServiceFromConfig constructs a Service using cfg's independent extraction
@@ -140,17 +152,114 @@ func (s *Service) Budget() *Budget { return s.budget }
 // Pool returns the underlying bounded worker Pool.
 func (s *Service) Pool() *Pool { return s.pool }
 
+func (s *Service) removeAndClearSync(key Key) error {
+	if err := s.store.Remove(key); err != nil {
+		return err
+	}
+	s.clearParentSyncPending(key)
+	return nil
+}
+
+func (s *Service) markParentSyncPending(key Key) {
+	s.stateMu.Lock()
+	s.pendingParentSync[key] = true
+	s.stateMu.Unlock()
+}
+
+func (s *Service) clearParentSyncPending(key Key) {
+	s.stateMu.Lock()
+	delete(s.pendingParentSync, key)
+	s.stateMu.Unlock()
+}
+
+func (s *Service) isParentSyncPending(key Key) bool {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	return s.pendingParentSync[key]
+}
+
+func (s *Service) flushParentSync(key Key) error {
+	if !s.isParentSyncPending(key) {
+		return nil
+	}
+	if err := s.store.syncParentDir(key); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			s.clearParentSyncPending(key)
+			return ErrCacheMiss
+		}
+		return err
+	}
+	s.clearParentSyncPending(key)
+	return nil
+}
+
+func (s *Service) addOrphan(entry orphanEntry) {
+	s.stateMu.Lock()
+	s.orphans = append(s.orphans, entry)
+	s.stateMu.Unlock()
+}
+
+func (s *Service) reclaimOrphans() {
+	s.stateMu.Lock()
+	if len(s.orphans) == 0 {
+		s.stateMu.Unlock()
+		return
+	}
+	pending := s.orphans
+	s.orphans = nil
+	s.stateMu.Unlock()
+
+	var remaining []orphanEntry
+	for _, o := range pending {
+		var err error
+		if o.stage != nil {
+			err = o.stage.Abort()
+		} else {
+			err = s.removeAndClearSync(o.key)
+		}
+		if err != nil {
+			remaining = append(remaining, o)
+			continue
+		}
+		o.res.Release()
+	}
+	if len(remaining) > 0 {
+		s.stateMu.Lock()
+		s.orphans = append(remaining, s.orphans...)
+		s.stateMu.Unlock()
+	}
+}
+
+func (s *Service) abortAndAccount(stage *StagedGeneration, res *Reservation, origErr error) error {
+	abortErr := stage.Abort()
+	if abortErr == nil {
+		res.Release()
+		return origErr
+	}
+	// Keep staged bytes conservatively accounted until cleanup or restart succeeds.
+	s.addOrphan(orphanEntry{stage: stage, res: res})
+	return errors.Join(origErr, abortErr)
+}
+
 // Reconcile cleans owned incomplete stages on startup, validates existing
-// generations, and seeds LRU accounting in oldest-to-newest access order.
-// Overflowing generations (e.g. after a smaller budget is configured) are
-// removed best-effort. Unsafe entries (symlinks) are reported as an error
+// generations, and seeds LRU accounting retaining the most-recently-used entries.
+// Overflowing generations whose removal fails remain conservatively accounted
+// as reserved orphan bytes. Unsafe entries (symlinks) are reported as an error
 // without following them.
 func (s *Service) Reconcile(ctx context.Context) (ReconcileResult, error) {
 	res, err := s.store.Reconcile(ctx)
+	sizeByKey := make(map[Key]int64, len(res.Valid))
+	for _, g := range res.Valid {
+		sizeByKey[g.Key] = g.DiskBytes
+	}
 	overflow := s.budget.SeedCommitted(res.Valid)
 	var removeErrs []error
 	for _, key := range overflow {
-		if rerr := s.store.Remove(key); rerr != nil {
+		if rerr := s.removeAndClearSync(key); rerr != nil {
+			if sz := sizeByKey[key]; sz > 0 {
+				orphanRes := s.budget.recordOrphan(key, sz)
+				s.addOrphan(orphanEntry{key: key, res: orphanRes})
+			}
 			removeErrs = append(removeErrs, rerr)
 		}
 	}
@@ -193,6 +302,9 @@ func (s *Service) Acquire(ctx context.Context, req AcquireRequest) (*Lease, erro
 	if err != nil {
 		return nil, err
 	}
+	if err := s.pool.checkOpen(); err != nil {
+		return nil, err
+	}
 	if err := s.checkAdmission(rev.Size); err != nil {
 		return nil, err
 	}
@@ -223,8 +335,32 @@ func (s *Service) Acquire(ctx context.Context, req AcquireRequest) (*Lease, erro
 	if err != nil {
 		return nil, err
 	}
+	if err := validateCaller(ctx, rev, req.ValidateSource); err != nil {
+		pin.Release()
+		return nil, err
+	}
+	if err := s.pool.checkOpen(); err != nil {
+		pin.Release()
+		return nil, err
+	}
 	s.store.TouchAccess(key, s.now())
 	return newLease(s.store, info, pin), nil
+}
+
+func validateCaller(ctx context.Context, rev Revision, validateFn SourceValidator) error {
+	if validateFn == nil {
+		return nil
+	}
+	if err := validateFn(ctx, rev, nil, rev.Size); err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return err
+		}
+		if errors.Is(err, ErrStaleSource) {
+			return err
+		}
+		return fmt.Errorf("%w: %v", ErrStaleSource, err)
+	}
+	return nil
 }
 
 func (s *Service) checkAdmission(sourceSize int64) error {
@@ -245,17 +381,16 @@ func (s *Service) tryWarmHit(
 	if !ok {
 		return nil, false, nil
 	}
-	if validateFn != nil {
-		if err := validateFn(ctx, rev, nil, rev.Size); err != nil {
-			pin.Release()
-			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-				return nil, false, err
-			}
-			if errors.Is(err, ErrStaleSource) {
-				return nil, false, err
-			}
-			return nil, false, fmt.Errorf("%w: %v", ErrStaleSource, err)
+	if err := validateCaller(ctx, rev, validateFn); err != nil {
+		pin.Release()
+		return nil, false, err
+	}
+	if err := s.flushParentSync(key); err != nil {
+		pin.Release()
+		if errors.Is(err, ErrCacheMiss) {
+			return nil, false, nil
 		}
+		return nil, false, err
 	}
 	info, err := s.store.Open(ctx, key)
 	if err != nil {
@@ -268,6 +403,10 @@ func (s *Service) tryWarmHit(
 	if info.Revision != rev {
 		pin.Release()
 		return nil, false, fmt.Errorf("%w: cached revision mismatch", ErrStaleSource)
+	}
+	if err := s.pool.checkOpen(); err != nil {
+		pin.Release()
+		return nil, false, err
 	}
 	s.store.TouchAccess(key, s.now())
 	return newLease(s.store, info, pin), true, nil
@@ -284,16 +423,11 @@ func (s *Service) runColdJob(
 	if err := jobCtx.Err(); err != nil {
 		return PoolResult{}, err
 	}
-	// Fast path: an earlier completed job may have populated the cache before this job started.
-	if pin, ok := s.budget.TryPin(key); ok {
-		info, err := s.store.Open(jobCtx, key)
-		if err == nil && info.Revision == rev {
-			return PoolResult{Info: info, Pin: pin}, nil
-		}
-		pin.Release()
-		if err != nil && !errors.Is(err, ErrCacheMiss) {
-			return PoolResult{}, err
-		}
+	if res, handled, err := s.checkOrRepairExisting(jobCtx, key, rev); handled || err != nil {
+		return res, err
+	}
+	if s.budget.isEvicting(key) {
+		return PoolResult{}, fmt.Errorf("%w: generation %s is currently being evicted", ErrCapacity, key)
 	}
 
 	maxBytes := s.budget.MaxBytes()
@@ -312,17 +446,18 @@ func (s *Service) runColdJob(
 	}
 	initialInfo, _ := StatFileInfo(handle)
 
+	s.reclaimOrphans()
+
 	res, err := s.budget.BeginReservation(key, 0)
 	if err != nil {
 		return PoolResult{}, err
 	}
-	defer res.Release()
 
 	stage, err := s.store.BeginStage(jobCtx, rev)
 	if err != nil {
+		res.Release()
 		return PoolResult{}, err
 	}
-	defer func() { _ = stage.Abort() }()
 
 	visitErr := visit(jobCtx, handle, size, maxBytes, func(entry container.Entry, r io.Reader) error {
 		_, werr := stage.WriteMember(jobCtx, entry, r, res.Reserve)
@@ -330,24 +465,65 @@ func (s *Service) runColdJob(
 	})
 	if visitErr != nil {
 		if errors.Is(visitErr, container.ErrExtractionLimit) && !errors.Is(visitErr, ErrExtractionLimit) {
-			return PoolResult{}, &LimitError{Reason: "archive_exceeds_budget", Limit: maxBytes, Err: visitErr}
+			visitErr = &LimitError{Reason: "archive_exceeds_budget", Limit: maxBytes, Err: visitErr}
 		}
-		return PoolResult{}, visitErr
+		return PoolResult{}, s.abortAndAccount(stage, res, visitErr)
 	}
 
 	if err := s.validateBeforePublish(jobCtx, rev, handle, size, initialInfo, validateFn); err != nil {
-		return PoolResult{}, err
+		return PoolResult{}, s.abortAndAccount(stage, res, err)
 	}
 
 	genInfo, err := stage.Commit(jobCtx, res.Reserve)
 	if err != nil {
-		return PoolResult{}, err
+		if stage.wasRenamed() {
+			s.markParentSyncPending(key)
+			pin, cErr := res.CommitAndPin(genInfo.DiskBytes)
+			if cErr != nil {
+				s.addOrphan(orphanEntry{key: key, res: res})
+				return PoolResult{}, errors.Join(err, cErr)
+			}
+			pin.Release()
+			return PoolResult{}, err
+		}
+		return PoolResult{}, s.abortAndAccount(stage, res, err)
 	}
 	pin, err := res.CommitAndPin(genInfo.DiskBytes)
 	if err != nil {
+		s.markParentSyncPending(key)
+		s.addOrphan(orphanEntry{key: key, res: res})
 		return PoolResult{}, err
 	}
+	s.clearParentSyncPending(key)
 	return PoolResult{Info: genInfo, Pin: pin}, nil
+}
+
+func (s *Service) checkOrRepairExisting(jobCtx context.Context, key Key, rev Revision) (PoolResult, bool, error) {
+	pin, ok := s.budget.TryPin(key)
+	if !ok {
+		return PoolResult{}, false, nil
+	}
+	if err := s.flushParentSync(key); err != nil {
+		pin.Release()
+		if errors.Is(err, ErrCacheMiss) {
+			return PoolResult{}, false, s.budget.removeIfUnpinned(key)
+		}
+		return PoolResult{}, false, err
+	}
+	info, err := s.store.Open(jobCtx, key)
+	if err == nil && info.Revision == rev {
+		return PoolResult{Info: info, Pin: pin}, true, nil
+	}
+	pin.Release()
+	if err != nil && !errors.Is(err, ErrCacheMiss) {
+		return PoolResult{}, false, err
+	}
+	// Invalid or missing tracked generation: remove safely if unpinned before re-staging.
+	if remErr := s.budget.removeIfUnpinned(key); remErr != nil {
+		return PoolResult{}, false, remErr
+	}
+	s.clearParentSyncPending(key)
+	return PoolResult{}, false, nil
 }
 
 func (s *Service) validateBeforePublish(

@@ -250,3 +250,91 @@ func TestPool_WaitTimeoutLeavesSharedJobRunning(t *testing.T) {
 		t.Fatal("shared job did not continue to completion after waiter timeout")
 	}
 }
+
+func TestReviewShutdownWakesActiveWaiterBeforeWorkerCleanup(t *testing.T) {
+	for _, mode := range []string{"stop", "parent_cancel"} {
+		t.Run(mode, func(t *testing.T) {
+			p, err := NewPool(PoolOptions{Workers: 1, QueueSize: 1, WaitTimeout: 5 * time.Second})
+			if err != nil {
+				t.Fatalf("NewPool: %v", err)
+			}
+			poolCtx, cancelPool := context.WithCancel(t.Context())
+			defer cancelPool()
+			if err := p.Start(poolCtx); err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+
+			kActive := testKey(t, "active-cleanup-"+mode)
+			kQueued := testKey(t, "queued-cleanup-"+mode)
+			workerStarted := make(chan struct{})
+			cancelObserved := make(chan struct{})
+			cleanupBarrier := make(chan struct{})
+			cleanupFinished := make(chan struct{})
+
+			activeErrCh := make(chan error, 1)
+			go func() {
+				_, pin, err := p.Acquire(t.Context(), kActive, 5*time.Second, func(jobCtx context.Context) (PoolResult, error) {
+					close(workerStarted)
+					<-jobCtx.Done()
+					close(cancelObserved)
+					<-cleanupBarrier
+					close(cleanupFinished)
+					return PoolResult{}, jobCtx.Err()
+				})
+				if pin != nil {
+					pin.Release()
+				}
+				activeErrCh <- err
+			}()
+			<-workerStarted
+
+			queuedErrCh := make(chan error, 1)
+			go func() {
+				_, pin, err := p.Acquire(t.Context(), kQueued, 5*time.Second, func(context.Context) (PoolResult, error) {
+					return PoolResult{}, nil
+				})
+				if pin != nil {
+					pin.Release()
+				}
+				queuedErrCh <- err
+			}()
+			waitForWaiters(t, p, kQueued, 1)
+
+			stopDone := make(chan struct{})
+			go func() {
+				if mode == "stop" {
+					p.Stop()
+				} else {
+					cancelPool()
+					p.Stop()
+				}
+				close(stopDone)
+			}()
+
+			<-cancelObserved
+
+			// Both active and queued waiters must wake with ErrShutdown BEFORE cleanupBarrier opens.
+			for name, ch := range map[string]chan error{"active": activeErrCh, "queued": queuedErrCh} {
+				select {
+				case err := <-ch:
+					if !errors.Is(err, ErrShutdown) {
+						t.Fatalf("%s waiter err = %v, want ErrShutdown", name, err)
+					}
+				case <-time.After(time.Second):
+					t.Fatalf("%s waiter stayed blocked while worker awaited cleanup barrier", name)
+				}
+			}
+
+			// Stop must still be waiting on real worker cleanup.
+			select {
+			case <-stopDone:
+				t.Fatal("Stop returned before active worker completed cleanup")
+			default:
+			}
+
+			close(cleanupBarrier)
+			<-cleanupFinished
+			<-stopDone
+		})
+	}
+}

@@ -299,3 +299,83 @@ func TestStore_ReconcileAccessOrder(t *testing.T) {
 		}
 	}
 }
+
+func TestReviewEvictionRefusesSymlinkAncestor(t *testing.T) {
+	rootDir := filepath.Join(t.TempDir(), "extract")
+	store, err := OpenStore(rootDir)
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	rev, err := ComputeRevision(t.Context(), "cbr", bytes.NewReader([]byte("ancestor-sym")), 12)
+	if err != nil {
+		t.Fatalf("ComputeRevision: %v", err)
+	}
+	st, err := store.BeginStage(t.Context(), rev)
+	if err != nil {
+		t.Fatalf("BeginStage: %v", err)
+	}
+	if _, err := st.WriteMember(t.Context(), container.Entry{Index: 0, NameBytes: []byte("1.png"), Size: 5}, strings.NewReader("hello"), nil); err != nil {
+		t.Fatalf("WriteMember: %v", err)
+	}
+	info, err := st.Commit(t.Context(), nil)
+	if err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+
+	s1, s2 := info.Key.Shards()
+	// Case 1: first shard renamed within root and replaced by relative symlink.
+	movedS1 := filepath.Join(rootDir, "moved-shard1")
+	origS1 := filepath.Join(rootDir, s1)
+	if err := os.Rename(origS1, movedS1); err != nil {
+		t.Fatalf("rename s1: %v", err)
+	}
+	if err := os.Symlink("moved-shard1", origS1); err != nil {
+		t.Fatalf("symlink s1: %v", err)
+	}
+	targetGen := filepath.Join(movedS1, s2, string(info.Key))
+	if err := store.Remove(info.Key); !errors.Is(err, ErrInvalidRoot) {
+		t.Fatalf("Remove with symlinked s1 err = %v, want ErrInvalidRoot", err)
+	}
+	if _, err := os.Stat(filepath.Join(targetGen, manifestFileName)); err != nil {
+		t.Fatalf("same-root symlink target was damaged: %v", err)
+	}
+	store.TouchAccess(info.Key, time.Now().Add(time.Hour))
+
+	// Restore s1, then replace s2 with a symlink pointing outside the cache root.
+	if err := os.Remove(origS1); err != nil {
+		t.Fatalf("remove symlink s1: %v", err)
+	}
+	if err := os.Rename(movedS1, origS1); err != nil {
+		t.Fatalf("restore s1: %v", err)
+	}
+	outsideS2 := filepath.Join(t.TempDir(), "outside-s2")
+	origS2 := filepath.Join(origS1, s2)
+	if err := os.Rename(origS2, outsideS2); err != nil {
+		t.Fatalf("rename s2 outside: %v", err)
+	}
+	if err := os.Symlink(outsideS2, origS2); err != nil {
+		t.Fatalf("symlink s2 outside: %v", err)
+	}
+	if err := store.Remove(info.Key); !errors.Is(err, ErrInvalidRoot) {
+		t.Fatalf("Remove with outside symlinked s2 err = %v, want ErrInvalidRoot", err)
+	}
+	if _, err := os.Stat(filepath.Join(outsideS2, string(info.Key), manifestFileName)); err != nil {
+		t.Fatalf("outside symlink target was damaged: %v", err)
+	}
+
+	// Restore real directory and confirm normal eviction still succeeds.
+	if err := os.Remove(origS2); err != nil {
+		t.Fatalf("remove symlink s2: %v", err)
+	}
+	if err := os.Rename(outsideS2, origS2); err != nil {
+		t.Fatalf("restore s2: %v", err)
+	}
+	if err := store.Remove(info.Key); err != nil {
+		t.Fatalf("normal Remove after restore: %v", err)
+	}
+	if _, err := store.Open(t.Context(), info.Key); !errors.Is(err, ErrCacheMiss) {
+		t.Fatalf("Open after Remove = %v, want ErrCacheMiss", err)
+	}
+}

@@ -6,6 +6,7 @@ import (
 	"math"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/inexcession/tobiten/internal/container"
 )
@@ -163,5 +164,48 @@ func TestBudget_EvictionOrderPinnedReadersAndFailedEvict(t *testing.T) {
 	}
 	if u := b.Usage(); u.CommittedBytes != 80 || u.ReservedBytes != 0 || u.PinnedCount != 0 {
 		t.Fatalf("final usage = %+v", u)
+	}
+}
+
+func TestReviewReducedBudgetRetainsMostRecent(t *testing.T) {
+	oldest := testKey(t, "oldest")
+	middle := testKey(t, "middle")
+	newest := testKey(t, "newest")
+
+	b, err := NewBudget(100, nil)
+	if err != nil {
+		t.Fatalf("NewBudget: %v", err)
+	}
+	base := time.Now().Add(-10 * time.Minute)
+	gens := []GenerationInfo{
+		{Key: oldest, DiskBytes: 60, LastAccess: base.Add(1 * time.Minute)},
+		{Key: newest, DiskBytes: 60, LastAccess: base.Add(2 * time.Minute)},
+	}
+	overflow := b.SeedCommitted(gens)
+	if !slices.Equal(overflow, []Key{oldest}) {
+		t.Fatalf("overflow = %v, want [%s]", overflow, oldest)
+	}
+	if order := b.EvictionOrder(); !slices.Equal(order, []Key{newest}) {
+		t.Fatalf("order = %v, want [%s]", order, newest)
+	}
+	if u := b.Usage(); u.CommittedBytes != 60 || u.EntryCount != 1 {
+		t.Fatalf("usage = %+v, want committed=60 count=1", u)
+	}
+
+	// Three entries where two fit: keep [newest, middle] in MRU->LRU order.
+	b2, err := NewBudget(120, nil)
+	if err != nil {
+		t.Fatalf("NewBudget 2: %v", err)
+	}
+	overflow2 := b2.SeedCommitted([]GenerationInfo{
+		{Key: oldest, DiskBytes: 60, LastAccess: base.Add(1 * time.Minute)},
+		{Key: middle, DiskBytes: 60, LastAccess: base.Add(2 * time.Minute)},
+		{Key: newest, DiskBytes: 60, LastAccess: base.Add(3 * time.Minute)},
+	})
+	if !slices.Equal(overflow2, []Key{oldest}) {
+		t.Fatalf("overflow2 = %v, want [%s]", overflow2, oldest)
+	}
+	if order := b2.EvictionOrder(); !slices.Equal(order, []Key{newest, middle}) {
+		t.Fatalf("order2 = %v, want [%s %s]", order, newest, middle)
 	}
 }

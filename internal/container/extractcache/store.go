@@ -297,11 +297,6 @@ func generationParentRel(key Key) string {
 	return path.Join(s1, s2)
 }
 
-func generationRel(key Key) string {
-	s1, s2 := key.Shards()
-	return path.Join(s1, s2, string(key))
-}
-
 func (s *Store) ensureShardParent(key Key) (string, error) {
 	s1, s2 := key.Shards()
 	if err := s.ensureDir(s1, ".", dirPerm); err != nil {
@@ -376,6 +371,50 @@ func (s *Store) checkRealDirOrMissing(rel string) error {
 	}
 	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 		return fmt.Errorf("%w: %q is not a real directory", ErrInvalidRoot, rel)
+	}
+	return nil
+}
+
+// checkShardAncestors verifies that both shard directory components exist as
+// real non-symlink directories beneath os.Root. It returns os.ErrNotExist when
+// either shard is absent and ErrInvalidRoot when a symlink or non-directory is
+// encountered.
+func (s *Store) checkShardAncestors(key Key) (string, error) {
+	s1, s2 := key.Shards()
+	if err := s.checkRealDir(s1); err != nil {
+		return "", err
+	}
+	parent := path.Join(s1, s2)
+	if err := s.checkRealDir(parent); err != nil {
+		return "", err
+	}
+	return parent, nil
+}
+
+func (s *Store) checkRealDir(rel string) error {
+	info, err := s.root.Lstat(rel)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return os.ErrNotExist
+		}
+		return fmt.Errorf("%w: lstat %q: %v", ErrInvalidRoot, rel, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return fmt.Errorf("%w: %q is not a real directory", ErrInvalidRoot, rel)
+	}
+	return nil
+}
+
+func (s *Store) syncParentDir(key Key) error {
+	if err := key.Validate(); err != nil {
+		return err
+	}
+	parent, err := s.checkShardAncestors(key)
+	if err != nil {
+		return err
+	}
+	if err := s.ops.syncDir(s.root, parent); err != nil {
+		return fmt.Errorf("extractcache: sync parent dir %q: %w", parent, err)
 	}
 	return nil
 }
@@ -457,7 +496,11 @@ func (s *Store) TouchAccess(key Key, at time.Time) {
 	if key.Validate() != nil {
 		return
 	}
-	rel := generationRel(key)
+	parent, err := s.checkShardAncestors(key)
+	if err != nil {
+		return
+	}
+	rel := path.Join(parent, string(key))
 	info, err := s.root.Lstat(rel)
 	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 		return
@@ -465,13 +508,20 @@ func (s *Store) TouchAccess(key Key, at time.Time) {
 	_ = s.root.Chtimes(rel, at, at)
 }
 
-// Remove deletes a committed generation directory if it exists as a real
-// directory without symlinks, and syncs its parent shard directory.
+// Remove deletes a committed generation directory if all owned shard ancestors
+// and the target directory are real directories without symlinks, and syncs
+// its parent shard directory.
 func (s *Store) Remove(key Key) error {
 	if err := key.Validate(); err != nil {
 		return err
 	}
-	parent := generationParentRel(key)
+	parent, err := s.checkShardAncestors(key)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
 	genRel := path.Join(parent, string(key))
 	info, err := s.root.Lstat(genRel)
 	if errors.Is(err, os.ErrNotExist) {

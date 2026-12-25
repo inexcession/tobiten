@@ -194,14 +194,27 @@ func (p *Pool) Stop() {
 
 func (p *Pool) closeQueueLocked() {
 	p.closed = true
-	for _, task := range p.queue {
-		if p.inflight[task.key] == task {
-			delete(p.inflight, task.key)
-		}
+	for key, task := range p.inflight {
+		delete(p.inflight, key)
 		p.finishTaskLocked(task, PoolResult{}, ErrShutdown)
 	}
 	p.queue = nil
 	p.cond.Broadcast()
+}
+
+func (p *Pool) checkOpen() error {
+	if p == nil {
+		return ErrNotRunning
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return ErrShutdown
+	}
+	if !p.running {
+		return ErrNotRunning
+	}
+	return nil
 }
 
 // Acquire joins an existing in-flight job for key (without consuming a queue
