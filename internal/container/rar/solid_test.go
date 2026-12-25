@@ -344,3 +344,58 @@ func TestVisitSolidValidationArgs(t *testing.T) {
 		t.Fatalf("SFX signature = %v", err)
 	}
 }
+
+func TestListSolidHeaderOnlyAndErrors(t *testing.T) {
+	data, err := os.ReadFile("testdata/solid-control.cbr")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Corrupt first positive payload bytes: header-only ListSolid must still succeed
+	// without decoding ordinary packed payloads.
+	corruptPayload := bytes.Clone(data)
+	off := findFirstFilePayloadOffset(t, corruptPayload)
+	corruptPayload[off] ^= 0xff
+	src := &countingReader{Reader: bytes.NewReader(corruptPayload)}
+	entries, err := rar.ListSolid(context.Background(), src, int64(len(corruptPayload)))
+	if err != nil {
+		t.Fatalf("ListSolid with corrupt payload = %v, want nil", err)
+	}
+	if len(entries) != 7 {
+		t.Fatalf("entry count = %d, want 7", len(entries))
+	}
+	if entries[0].Name != ".hidden/skip.txt" || entries[2].Name != "1.png" || entries[6].Name != "empty-dir" || !entries[6].IsDir {
+		t.Fatalf("unexpected entries: %+v", entries)
+	}
+
+	// Verify validation and error cases.
+	//nolint:staticcheck // deliberately passing nil context to verify guard
+	if _, err := rar.ListSolid(nil, bytes.NewReader(data), int64(len(data))); err == nil {
+		t.Error("expected error for nil context")
+	}
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := rar.ListSolid(cancelled, bytes.NewReader(data), int64(len(data))); !errors.Is(err, context.Canceled) {
+		t.Errorf("cancelled ListSolid = %v, want context.Canceled", err)
+	}
+	if _, err := rar.ListSolid(context.Background(), nil, 10); !errors.Is(err, container.ErrCorrupt) {
+		t.Errorf("nil ra ListSolid = %v, want ErrCorrupt", err)
+	}
+	if _, err := rar.ListSolid(context.Background(), bytes.NewReader(data), -1); !errors.Is(err, container.ErrCorrupt) {
+		t.Errorf("negative size ListSolid = %v, want ErrCorrupt", err)
+	}
+	mv := patchRAR5MultiVolume(t, data)
+	if _, err := rar.ListSolid(context.Background(), bytes.NewReader(mv), int64(len(mv))); !errors.Is(err, container.ErrUnsupported) {
+		t.Errorf("multi-volume ListSolid = %v, want ErrUnsupported", err)
+	}
+	encHdr, err := os.ReadFile("testdata/encrypted-header.cbr")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rar.ListSolid(context.Background(), bytes.NewReader(encHdr), int64(len(encHdr))); !errors.Is(err, container.ErrEncrypted) {
+		t.Errorf("encrypted header ListSolid = %v, want ErrEncrypted", err)
+	}
+	trunc := data[:8]
+	if _, err := rar.ListSolid(context.Background(), bytes.NewReader(trunc), int64(len(trunc))); !errors.Is(err, container.ErrCorrupt) {
+		t.Errorf("truncated ListSolid = %v, want ErrCorrupt", err)
+	}
+}

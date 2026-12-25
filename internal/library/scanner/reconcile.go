@@ -1172,6 +1172,7 @@ func promoteHistoricalMoveDigest(
 	fresh.CoverPageIndex = inspected.CoverPageIndex
 	fresh.SuppressedPages = slices.Clone(inspected.SuppressedPages)
 	fresh.Diagnostics.ImageCodecs = slices.Clone(inspected.ImageCodecs)
+	fresh.Diagnostics.SolidArchive = inspected.SolidArchive
 
 	vol := lockedVolumes[fresh.VolumeID]
 	if shouldSyncMovedVolumePageCount(vol, fresh.ID, inspected.PageCount) {
@@ -1392,6 +1393,7 @@ func (s *Scanner) persistExternalModifyAsset(
 	updated.CoverPageIndex = inspected.CoverPageIndex
 	updated.SuppressedPages = slices.Clone(inspected.SuppressedPages)
 	updated.Diagnostics.ImageCodecs = slices.Clone(inspected.ImageCodecs)
+	updated.Diagnostics.SolidArchive = inspected.SolidArchive
 	updated.Diagnostics.InvalidUTF8Path = relPath.InvalidUTF8
 	updated.MissingSince = nil
 	updated.RetiredAt = nil

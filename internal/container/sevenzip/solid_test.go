@@ -679,3 +679,49 @@ func TestVisitSolidRetainedReaderInvalidated(t *testing.T) {
 		}
 	}
 }
+
+func TestListSolidHeaderOnlyAndErrors(t *testing.T) {
+	for _, file := range []string{"solid-deflate.cb7", "solid-dups.cb7", "solid-zstd.cb7"} {
+		t.Run(file, func(t *testing.T) {
+			base := readFixture(t, file)
+			pStart, pEnd := packedRegion(base)
+			corrupt := bytes.Clone(base)
+			corrupt[pStart] ^= 0xff
+			src := &recordingReaderAt{Reader: bytes.NewReader(corrupt)}
+			entries, err := sevenzip.ListSolid(context.Background(), src, int64(len(corrupt)))
+			if err != nil {
+				t.Fatalf("ListSolid(%s) with corrupt payload = %v, want nil", file, err)
+			}
+			if len(entries) == 0 {
+				t.Fatalf("ListSolid(%s) returned zero entries", file)
+			}
+			if got := src.readsStartingAt(pStart, pEnd); got != 0 {
+				t.Fatalf("ListSolid(%s) decoded packed region (%d reads starting in [%d,%d))", file, got, pStart, pEnd)
+			}
+			if src.closed {
+				t.Fatalf("ListSolid(%s) closed caller-owned source", file)
+			}
+		})
+	}
+
+	data := readFixture(t, "solid-deflate.cb7")
+	//nolint:staticcheck // intentionally testing nil context rejection
+	if _, err := sevenzip.ListSolid(nil, bytes.NewReader(data), int64(len(data))); err == nil {
+		t.Error("expected error for nil context")
+	}
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := sevenzip.ListSolid(cancelled, bytes.NewReader(data), int64(len(data))); !errors.Is(err, context.Canceled) {
+		t.Errorf("cancelled ListSolid = %v, want context.Canceled", err)
+	}
+	if _, err := sevenzip.ListSolid(context.Background(), nil, int64(len(data))); !errors.Is(err, container.ErrCorrupt) {
+		t.Errorf("nil ra ListSolid = %v, want ErrCorrupt", err)
+	}
+	if _, err := sevenzip.ListSolid(context.Background(), bytes.NewReader(data), -1); !errors.Is(err, container.ErrCorrupt) {
+		t.Errorf("negative size ListSolid = %v, want ErrCorrupt", err)
+	}
+	trunc := data[:6]
+	if _, err := sevenzip.ListSolid(context.Background(), bytes.NewReader(trunc), int64(len(trunc))); !errors.Is(err, container.ErrCorrupt) {
+		t.Errorf("truncated ListSolid = %v, want ErrCorrupt", err)
+	}
+}

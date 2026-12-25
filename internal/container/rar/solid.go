@@ -12,6 +12,44 @@ import (
 
 var _ container.SequentialVisitor = VisitSolid
 
+// ListSolid lists all members of a single-volume RAR archive in archive order
+// using packed-header inspection without decoding ordinary packed payloads,
+// opening member paths, or probing continuation volumes.
+func ListSolid(ctx context.Context, ra io.ReaderAt, size int64) ([]container.Entry, error) {
+	if ctx == nil {
+		return nil, errors.New("container: nil context")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if ra == nil {
+		return nil, fmt.Errorf("%w: nil source", container.ErrCorrupt)
+	}
+	if size < 0 {
+		return nil, fmt.Errorf("%w: negative archive size", container.ErrCorrupt)
+	}
+	cra := container.ContextReaderAt(ctx, ra, size, wrapSourceErr)
+	if err := verifySignature(cra, size); err != nil {
+		return nil, err
+	}
+	files, err := listSolidFiles(ctx, cra, size)
+	if err != nil {
+		return nil, err
+	}
+	entries := make([]container.Entry, len(files))
+	for i, f := range files {
+		if f.UnKnownSize {
+			return nil, fmt.Errorf("%w: unknown uncompressed size for %q", container.ErrUnsupported, f.Name)
+		}
+		if f.UnPackedSize < 0 {
+			return nil, fmt.Errorf("%w: negative uncompressed size for %q", container.ErrCorrupt, f.Name)
+		}
+		entry, _ := buildEntry(i, &f.FileHeader)
+		entries[i] = entry
+	}
+	return entries, nil
+}
+
 // VisitSolid preflights a single-volume RAR archive with packed-header listing
 // and then traverses it once sequentially via rardecode.NewReader, delivering
 // each member in archive order to visit while enforcing maxBytes across all
@@ -38,7 +76,7 @@ func VisitSolid(ctx context.Context, ra io.ReaderAt, size, maxBytes int64, visit
 	return traverseSolid(ctx, rr, entries, maxBytes, visit)
 }
 
-func preflightSolid(ctx context.Context, ra io.ReaderAt, size, maxBytes int64) ([]container.Entry, error) {
+func listSolidFiles(ctx context.Context, ra io.ReaderAt, size int64) ([]*rardecode.File, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -47,6 +85,14 @@ func preflightSolid(ctx context.Context, ra io.ReaderAt, size, maxBytes int64) (
 		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return files, nil
+}
+
+func preflightSolid(ctx context.Context, ra io.ReaderAt, size, maxBytes int64) ([]container.Entry, error) {
+	files, err := listSolidFiles(ctx, ra, size)
+	if err != nil {
 		return nil, err
 	}
 	entries := make([]container.Entry, len(files))

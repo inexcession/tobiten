@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -735,6 +737,62 @@ func TestPartialFingerprint_GoldenVectors(t *testing.T) {
 			}
 			if ref := referenceLayoutHex(t, tc.data, tc.zipCD); ref != tc.want {
 				t.Errorf("reference wire layout produced %q, want %q", ref, tc.want)
+			}
+		})
+	}
+}
+
+func TestPartialFingerprint_ArchiveFixturesUseTrailingWindow(t *testing.T) {
+	fixtures := []string{
+		"non-solid-comic.cbr",
+		"solid-comic.cbr",
+		"solid-no-meta.cbr",
+		"rar4-stored-comic.cbr",
+		"non-solid-comic.cb7",
+		"solid-comic.cb7",
+		"solid-no-meta.cb7",
+	}
+	for _, name := range fixtures {
+		t.Run(name, func(t *testing.T) {
+			data, err := os.ReadFile(filepath.Join("testdata", name))
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := scanner.PartialFingerprint(bytes.NewReader(data), int64(len(data)))
+			if err != nil {
+				t.Fatalf("PartialFingerprint(%s): %v", name, err)
+			}
+			want := referenceLayoutHex(t, data, false)
+			if got != want {
+				t.Fatalf("%s fingerprint = %q, want trailing-window digest %q", name, got, want)
+			}
+
+			// Pad beyond 2*PartialSegmentBytes to verify non-ZIP containers only
+			// hash the head and trailing 4 KB window, ignoring middle bytes.
+			padded := make([]byte, 0, len(data)+12*1024)
+			padded = append(padded, data...)
+			padded = append(padded, deterministicPattern(12*1024, 77)...)
+			basePadded, err := scanner.PartialFingerprint(bytes.NewReader(padded), int64(len(padded)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			midMut := append([]byte(nil), padded...)
+			midMut[scanner.PartialSegmentBytes+16] ^= 0xff
+			gotMid, err := scanner.PartialFingerprint(bytes.NewReader(midMut), int64(len(midMut)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if gotMid != basePadded {
+				t.Fatalf("%s middle mutation changed trailing-window fingerprint: %q != %q", name, gotMid, basePadded)
+			}
+			tailMut := append([]byte(nil), padded...)
+			tailMut[len(tailMut)-1] ^= 0x01
+			gotTail, err := scanner.PartialFingerprint(bytes.NewReader(tailMut), int64(len(tailMut)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if gotTail == basePadded {
+				t.Fatalf("%s tail mutation did not change fingerprint %q", name, basePadded)
 			}
 		})
 	}

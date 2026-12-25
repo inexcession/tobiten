@@ -37,7 +37,13 @@ var (
 
 // Format provides a registry entry; registration is deliberately left to callers.
 func Format() container.Format {
-	return container.Format{Name: FormatName, Sniff: Sniff, Open: Open}
+	return container.Format{
+		Name:       FormatName,
+		Sniff:      Sniff,
+		Open:       Open,
+		ListSolid:  ListSolid,
+		VisitSolid: VisitSolid,
+	}
 }
 
 // Sniff reports whether header starts with an ordinary RAR4 or RAR5 signature

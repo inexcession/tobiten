@@ -2477,3 +2477,165 @@ func TestRelocateRoot_ThrottledCancelProbeBoundedQueriesAndStopWithinInterval(t 
 		}
 	})
 }
+
+func TestRelocateRoot_PreservesCBRAndCB7FormatAndDiagnostics(t *testing.T) {
+	t.Parallel()
+	db, transactor, svc, admin := setupConfigServiceTestDB(t, roots.ConfigServiceOptions{})
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	if admin != nil && admin.User.ID != "" {
+		if _, err := db.Exec(ctx, `
+			INSERT INTO users (id, username, created_at, updated_at)
+			VALUES ($1, $2, NOW(), NOW())
+			ON CONFLICT (id) DO NOTHING
+		`, admin.User.ID, admin.User.Username); err != nil {
+			t.Fatalf("ensure admin user: %v", err)
+		}
+	}
+
+	canonBase := roots.CanonTempDir(t)
+	oldDir := filepath.Join(canonBase, "old-root")
+	newDir := filepath.Join(canonBase, "new-root")
+
+	cbrBytes, err := os.ReadFile(filepath.Join("..", "scanner", "testdata", "solid-comic.cbr"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cb7Bytes, err := os.ReadFile(filepath.Join("..", "scanner", "testdata", "non-solid-comic.cb7"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	writeRelocateTestFile(t, filepath.Join(oldDir, "solid.cbr"), cbrBytes)
+	writeRelocateTestFile(t, filepath.Join(oldDir, "direct.cb7"), cb7Bytes)
+
+	cbrDigest, err := scanner.PartialFingerprint(bytes.NewReader(cbrBytes), int64(len(cbrBytes)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cb7Digest, err := scanner.PartialFingerprint(bytes.NewReader(cb7Bytes), int64(len(cb7Bytes)))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	created, err := svc.CreateLibrary(ctx, admin, app.CreateLibraryRequest{
+		Name:  "Relocate Archives " + domain.MustNewID(),
+		Mode:  domain.LibraryModeVirtual,
+		Roots: [][]byte{[]byte(oldDir)},
+	})
+	if err != nil {
+		t.Fatalf("CreateLibrary: %v", err)
+	}
+	libID := created.Library.ID
+	rootID := created.Roots[0].ID
+
+	var cbrID, cb7ID string
+	if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
+		now := time.Now().UTC().Truncate(time.Microsecond)
+		cw := tx.CatalogueWrites()
+		for _, spec := range []struct {
+			rel    string
+			format domain.MediaFormat
+			size   int64
+			digest string
+			solid  bool
+			target *string
+		}{
+			{"solid.cbr", domain.MediaFormatCBR, int64(len(cbrBytes)), cbrDigest, true, &cbrID},
+			{"direct.cb7", domain.MediaFormatCB7, int64(len(cb7Bytes)), cb7Digest, false, &cb7ID},
+		} {
+			vol := domain.Volume{
+				ID:          domain.MustNewID(),
+				LibraryID:   libID,
+				Kind:        domain.VolumeKindVolume,
+				PageCount:   3,
+				ExternalIDs: map[string]any{},
+				CreatedAt:   now,
+				UpdatedAt:   now,
+			}
+			if err := cw.CreateVolume(ctx, &vol); err != nil {
+				return err
+			}
+			rp := domain.NewPathIdentity([]byte(spec.rel))
+			asset := domain.MediaAsset{
+				ID:             domain.MustNewID(),
+				VolumeID:       vol.ID,
+				LibraryRootID:  rootID,
+				RelPathBytes:   rp.Bytes,
+				RelPathDisplay: rp.Display,
+				RelPathMatch:   rp.Match,
+				FileSize:       spec.size,
+				Format:         spec.format,
+				PageCount:      3,
+				Diagnostics: domain.AssetDiagnostics{
+					SolidArchive: spec.solid,
+					ImageCodecs:  []string{"jxl", "avif"},
+				},
+				Digests: []domain.AssetDigest{{
+					Kind:       domain.DigestKindXXH364Partial,
+					Value:      spec.digest,
+					IsCurrent:  true,
+					Reason:     domain.DigestReasonScan,
+					RecordedAt: now,
+				}},
+				CreatedAt: now,
+				UpdatedAt: now,
+			}
+			if err := cw.CreateAsset(ctx, &asset); err != nil {
+				return err
+			}
+			*spec.target = asset.ID
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed relocate archives: %v", err)
+	}
+
+	if err := os.Rename(oldDir, newDir); err != nil {
+		t.Fatal(err)
+	}
+
+	jobID, err := svc.RelocateRoot(ctx, admin, app.RelocateRootRequest{
+		RootID: rootID,
+		Path:   []byte(newDir),
+	})
+	if err != nil {
+		t.Fatalf("RelocateRoot: %v", err)
+	}
+
+	rel, err := roots.NewRelocator(transactor, roots.RelocatorOptions{})
+	if err != nil {
+		t.Fatalf("NewRelocator: %v", err)
+	}
+	jobRepo := postgres.NewJobRepository(db.Pool)
+	runner := newRootsRunner(t, jobRepo, rel)
+	if _, err := runner.ClaimAndRunNext(ctx, domain.JobKindRelocateRoot); err != nil {
+		t.Fatalf("ClaimAndRunNext: %v", err)
+	}
+	job, err := jobRepo.GetJobByID(ctx, jobID)
+	if err != nil || job.State != domain.JobStateSucceeded {
+		t.Fatalf("relocate job = (%+v, %v), want SUCCEEDED", job, err)
+	}
+
+	for _, tc := range []struct {
+		id     string
+		format domain.MediaFormat
+		solid  bool
+	}{
+		{cbrID, domain.MediaFormatCBR, true},
+		{cb7ID, domain.MediaFormatCB7, false},
+	} {
+		var got *domain.MediaAsset
+		if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
+			var getErr error
+			got, getErr = tx.CatalogueWrites().GetAssetByID(ctx, tc.id)
+			return getErr
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if got.Format != tc.format || got.Diagnostics.SolidArchive != tc.solid || !slices.Equal(got.Diagnostics.ImageCodecs, []string{"jxl", "avif"}) {
+			t.Fatalf("relocated asset %s = %+v, want format=%s solid=%v codecs=[jxl avif]", tc.id, got, tc.format, tc.solid)
+		}
+	}
+}

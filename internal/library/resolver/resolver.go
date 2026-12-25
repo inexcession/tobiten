@@ -352,6 +352,9 @@ func stripFileExtensionBytes(name []byte) []byte {
 }
 
 func isPlausibleExtension(ext []byte) bool {
+	if bytes.EqualFold(ext, []byte("7z")) {
+		return true
+	}
 	if !isASCIILetter(ext[0]) {
 		return false
 	}

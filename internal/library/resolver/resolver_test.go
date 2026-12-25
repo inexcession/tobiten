@@ -1017,3 +1017,45 @@ func TestResolve_ValidationErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestResolve_ComicArchiveSuffixes(t *testing.T) {
+	tests := []struct {
+		name       string
+		relPath    string
+		wantSeries string
+		wantKind   domain.VolumeKind
+		wantNum    float64
+	}{
+		{"cbz", "Series A v01.cbz", "Series A", domain.VolumeKindVolume, 1},
+		{"cbr", "Series A v02.cbr", "Series A", domain.VolumeKindVolume, 2},
+		{"RAR uppercase", "Series A c003.RAR", "Series A", domain.VolumeKindChapter, 3},
+		{"cb7", "Series A #04.cb7", "Series A", domain.VolumeKindIssue, 4},
+		{"7z lowercase", "Series A v05.7z", "Series A", domain.VolumeKindVolume, 5},
+		{"7Z uppercase", "Series A SP06.7Z", "Series A", domain.VolumeKindSpecial, 6},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := Resolve(nil, relPathID(t, []byte(tc.relPath)), domain.DefaultResolverChain())
+			if err != nil {
+				t.Fatalf("Resolve(%q): %v", tc.relPath, err)
+			}
+			if res.Standalone || res.Series == nil {
+				t.Fatalf("Resolve(%q) unexpectedly standalone: %+v", tc.relPath, res)
+			}
+			if res.Series.Title != tc.wantSeries {
+				t.Errorf("Series.Title = %q, want %q", res.Series.Title, tc.wantSeries)
+			}
+			if res.VolumeKind != tc.wantKind {
+				t.Errorf("VolumeKind = %s, want %s", res.VolumeKind, tc.wantKind)
+			}
+			assertNumberPtr(t, res.Number, false, tc.wantNum)
+		})
+	}
+
+	// Ensure numeric non-archive suffixes like ".5" are still preserved.
+	res, err := Resolve(nil, relPathID(t, []byte("Numeric Title v01.5")), domain.DefaultResolverChain())
+	if err != nil {
+		t.Fatalf("Resolve numeric suffix: %v", err)
+	}
+	assertNumberPtr(t, res.Number, false, 1.5)
+}

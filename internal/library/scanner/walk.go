@@ -53,7 +53,7 @@ const (
 	SkipReasonHidden SkipReason = "hidden"
 	// SkipReasonTemporary indicates a temporary or in-progress download/write file.
 	SkipReasonTemporary SkipReason = "temporary"
-	// SkipReasonNonCBZ indicates a regular file whose extension is not .cbz.
+	// SkipReasonNonCBZ indicates a regular file whose extension is not supported by the active format registry.
 	SkipReasonNonCBZ SkipReason = "non_cbz"
 	// SkipReasonNonRegular indicates a special filesystem object (FIFO, socket, device).
 	SkipReasonNonRegular SkipReason = "non_regular"
@@ -112,6 +112,7 @@ type InspectedFile struct {
 	CoverPageIndex       int
 	SuppressedPages      []int
 	ImageCodecs          []string
+	SolidArchive         bool
 	ArchiveInvalidUTF8   bool
 	ComicInfo            *comicinfo.Metadata
 	ComicInfoDiagnostics []comicinfo.Diagnostic
@@ -211,6 +212,7 @@ type walkRuntime struct {
 	root               []byte
 	workers            int
 	formats            *container.FormatRegistry
+	eligibleSuffixes   [][]byte
 	readDir            func([]byte) ([]os.DirEntry, error)
 	stat               func([]byte) (os.FileInfo, error)
 	open               func(context.Context, []byte) (ReadAtCloser, error)
@@ -364,14 +366,15 @@ func newWalkRuntime(rootBytes []byte, opts WalkOptions) (*walkRuntime, error) {
 	}
 
 	return &walkRuntime{
-		opts:          opts,
-		root:          trimTrailingSlashes(rootBytes),
-		workers:       workers,
-		formats:       formats,
-		readDir:       readDirFn,
-		stat:          statFn,
-		open:          openFn,
-		knownPrefixes: buildKnownPrefixes(opts.Known, opts.KnownPaths),
+		opts:             opts,
+		root:             trimTrailingSlashes(rootBytes),
+		workers:          workers,
+		formats:          formats,
+		eligibleSuffixes: eligibleSuffixesForRegistry(formats),
+		readDir:          readDirFn,
+		stat:             statFn,
+		open:             openFn,
+		knownPrefixes:    buildKnownPrefixes(opts.Known, opts.KnownPaths),
 	}, nil
 }
 
@@ -567,7 +570,7 @@ func (rt *walkRuntime) visitEntry(
 				Reason:  SkipReasonNonRegular,
 			})
 		}
-		if !isCBZName(nameBytes) {
+		if !hasEligibleArchiveSuffix(nameBytes, rt.eligibleSuffixes) {
 			return emitSkipped(ctx, resultsCh, SkippedEntry{
 				RelPath: relID,
 				Reason:  SkipReasonNonCBZ,
@@ -641,7 +644,7 @@ func (rt *walkRuntime) dispatchResolved(
 			Reason:  SkipReasonNonRegular,
 		})
 	}
-	if !isCBZName(nameBytes) {
+	if !hasEligibleArchiveSuffix(nameBytes, rt.eligibleSuffixes) {
 		return emitSkipped(ctx, resultsCh, SkippedEntry{
 			RelPath: relID,
 			Reason:  SkipReasonNonCBZ,
@@ -777,10 +780,51 @@ func (rt *walkRuntime) inspectFile(ctx context.Context, task inspectTask) (WalkE
 		return skippedEntry(task.relPath, SkipReasonUnreadable, err), false
 	}
 
-	cr, err := rt.formats.Open(f, size)
+	return rt.inspectArchiveContent(ctx, task, f, size, mtime, digest)
+}
+
+func (rt *walkRuntime) inspectArchiveContent(
+	ctx context.Context,
+	task inspectTask,
+	f ReadAtCloser,
+	size int64,
+	mtime time.Time,
+	digest string,
+) (WalkEntry, bool) {
+	matched, err := rt.formats.Sniff(f, size)
 	if err != nil {
-		if ctx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+		if isContextAbortErr(ctx, err) {
 			return WalkEntry{}, true
+		}
+		return skippedEntry(task.relPath, classifyOpenArchiveError(err), err), false
+	}
+	mediaFormat, ok := mediaFormatForContainer(matched.Name)
+	if !ok {
+		return skippedEntry(task.relPath, SkipReasonCorruptArchive, fmt.Errorf("%w: %q", container.ErrUnknownFormat, matched.Name)), false
+	}
+
+	cr, err := matched.Open(f, size)
+	if err != nil {
+		if isContextAbortErr(ctx, err) {
+			return WalkEntry{}, true
+		}
+		if errors.Is(err, container.ErrExtractionRequired) {
+			solid, cancelled, solidErr := inspectSolidArchive(ctx, f, size, matched, mediaFormat, maxSolidScanMetadataBytes)
+			if cancelled {
+				return WalkEntry{}, true
+			}
+			if solidErr != nil {
+				return skippedEntry(task.relPath, classifyOpenArchiveError(solidErr), solidErr), false
+			}
+			solid.RelPath = task.relPath
+			solid.Size = size
+			solid.Mtime = mtime
+			solid.DigestKind = domain.DigestKindXXH364Partial
+			solid.Digest = digest
+			return WalkEntry{
+				Kind:      EntryInspected,
+				Inspected: solid,
+			}, false
 		}
 		return skippedEntry(task.relPath, classifyOpenArchiveError(err), err), false
 	}
@@ -788,6 +832,17 @@ func (rt *walkRuntime) inspectFile(ctx context.Context, task inspectTask) (WalkE
 		_ = cr.Close()
 	}()
 
+	return inspectDirectArchive(task, size, mtime, digest, mediaFormat, cr), false
+}
+
+func inspectDirectArchive(
+	task inspectTask,
+	size int64,
+	mtime time.Time,
+	digest string,
+	mediaFormat domain.MediaFormat,
+	cr container.ContainerReader,
+) WalkEntry {
 	pages := cr.Pages()
 	diag := cr.Diagnostics()
 
@@ -798,7 +853,7 @@ func (rt *walkRuntime) inspectFile(ctx context.Context, task inspectTask) (WalkE
 	if ciEntry, hasCI := cr.ComicInfo(); hasCI {
 		meta, diags, readErr, parseErr := readComicInfoEntry(cr, ciEntry.Index)
 		if readErr != nil {
-			return skippedEntry(task.relPath, classifyOpenArchiveError(readErr), readErr), false
+			return skippedEntry(task.relPath, classifyOpenArchiveError(readErr), readErr)
 		}
 		if parseErr != nil {
 			ciErr = parseErr
@@ -819,7 +874,7 @@ func (rt *walkRuntime) inspectFile(ctx context.Context, task inspectTask) (WalkE
 			RelPath:              task.relPath,
 			Size:                 size,
 			Mtime:                mtime,
-			Format:               domain.MediaFormatCBZ,
+			Format:               mediaFormat,
 			DigestKind:           domain.DigestKindXXH364Partial,
 			Digest:               digest,
 			PageCount:            len(pages),
@@ -831,7 +886,7 @@ func (rt *walkRuntime) inspectFile(ctx context.Context, task inspectTask) (WalkE
 			ComicInfoDiagnostics: ciDiags,
 			ComicInfoErr:         ciErr,
 		},
-	}, false
+	}
 }
 
 func readComicInfoEntry(cr container.ContainerReader, index int) (comicinfo.Metadata, []comicinfo.Diagnostic, error, error) {
@@ -1013,13 +1068,6 @@ func isTemporaryName(name []byte) bool {
 		}
 	}
 	return false
-}
-
-func isCBZName(name []byte) bool {
-	if len(name) <= 4 {
-		return false
-	}
-	return bytes.EqualFold(name[len(name)-4:], []byte(".cbz"))
 }
 
 func classifyStatError(err error) SkipReason {

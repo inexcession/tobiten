@@ -170,6 +170,7 @@ type watchedRoot struct {
 	osWatched          bool
 	hasBaseline        bool
 	unreadable         bool
+	retryOSWatch       bool
 	unreadableSubpaths map[string]struct{}
 	snapshot           rootSnapshot
 }
@@ -570,6 +571,26 @@ func (w *Watcher) recoverRootWatch(ctx context.Context, wr *watchedRoot) {
 	}
 	w.clearRemovedRootDirty(wr.root.ID)
 	_ = w.osWatcher.RemoveRoot(wr.root.ID)
+	w.applyWatchMode(wr, resolved)
+	w.baselineFallbackRoot(ctx, wr)
+	if resolved.transientError && !wr.unreadable && ctx.Err() == nil {
+		// The root returned between the transient disappearance during mount/watch
+		// probing and fallback baselining (for example, rename+mkdir replacement).
+		// Retry OS watch registration immediately so the root is not stranded in polling mode.
+		retryResolved, retryOK := w.resolveRootWatchMode(ctx, wr.root)
+		if !retryOK || ctx.Err() != nil {
+			return
+		}
+		w.applyWatchMode(wr, retryResolved)
+		if retryResolved.mode == WatchModeOS {
+			return
+		}
+		if retryResolved.transientError {
+			wr.unreadable = true
+			return
+		}
+		resolved = retryResolved
+	}
 	if !resolved.mountDetected && !resolved.isNetwork {
 		w.logger.Warn("failed to register OS watch; falling back to polling",
 			slog.String("library_id", wr.root.LibraryID),
@@ -577,8 +598,6 @@ func (w *Watcher) recoverRootWatch(ctx context.Context, wr *watchedRoot) {
 			slog.String("path", wr.root.Path.Display),
 		)
 	}
-	w.applyWatchMode(wr, resolved)
-	w.baselineFallbackRoot(ctx, wr)
 }
 
 func (w *Watcher) baselineFallbackRoot(ctx context.Context, wr *watchedRoot) {
@@ -885,12 +904,13 @@ type removedRootWatch struct {
 }
 
 type resolvedWatchMode struct {
-	mode          WatchMode
-	fsType        string
-	deviceID      string
-	isNetwork     bool
-	mountDetected bool
-	osWatched     bool
+	mode           WatchMode
+	fsType         string
+	deviceID       string
+	isNetwork      bool
+	mountDetected  bool
+	osWatched      bool
+	transientError bool
 }
 
 func (w *Watcher) syncRoots(ctx context.Context, pending map[string]*pendingScan) ([]*watchedRoot, error) {
@@ -1025,8 +1045,9 @@ func (w *Watcher) resolveRootWatchMode(ctx context.Context, r domain.LibraryRoot
 	}
 	if err != nil {
 		return resolvedWatchMode{
-			mode:          WatchModePoll,
-			mountDetected: false,
+			mode:           WatchModePoll,
+			mountDetected:  false,
+			transientError: isTransientDisappearance(err),
 		}, true
 	}
 	return w.resolveWatchModeFromMountInfo(ctx, r, info)
@@ -1055,12 +1076,15 @@ func (w *Watcher) resolveWatchModeFromMountInfo(
 		if ctx.Err() != nil {
 			return resolvedWatchMode{}, false
 		}
-		w.logger.Warn("failed to register OS watch; falling back to polling",
-			slog.String("library_id", r.LibraryID),
-			slog.String("library_root_id", r.ID),
-			slog.String("path", r.Path.Display),
-			logging.Err(err),
-		)
+		resolved.transientError = isTransientDisappearance(err)
+		if !resolved.transientError {
+			w.logger.Warn("failed to register OS watch; falling back to polling",
+				slog.String("library_id", r.LibraryID),
+				slog.String("library_root_id", r.ID),
+				slog.String("path", r.Path.Display),
+				logging.Err(err),
+			)
+		}
 		return resolved, true
 	}
 	resolved.mode = WatchModeOS
@@ -1077,6 +1101,7 @@ func (w *Watcher) applyWatchMode(wr *watchedRoot, resolved resolvedWatchMode) {
 	wr.isNetwork = resolved.isNetwork
 	wr.mountDetected = resolved.mountDetected
 	wr.osWatched = resolved.osWatched
+	wr.retryOSWatch = resolved.transientError
 }
 
 func (w *Watcher) pollWatchedRoot(ctx context.Context, wr *watchedRoot) bool {
@@ -1104,18 +1129,23 @@ func (w *Watcher) pollWatchedRoot(ctx context.Context, wr *watchedRoot) bool {
 
 	wr.unreadableSubpaths = nextUnreadable
 
-	if wr.unreadable {
-		if !wr.mountDetected {
+	if wr.unreadable || wr.retryOSWatch {
+		wasUnreadable := wr.unreadable
+		if !wr.mountDetected || wr.retryOSWatch {
 			resolved, ok := w.resolveRootWatchMode(ctx, wr.root)
 			if !ok {
 				return false
 			}
 			w.applyWatchMode(wr, resolved)
+			if resolved.transientError {
+				return false
+			}
 		}
 		wr.unreadable = false
+		changed := wasUnreadable || !wr.hasBaseline || !snapshotsEqual(wr.snapshot, snap)
 		wr.snapshot = snap
 		wr.hasBaseline = true
-		return true
+		return changed
 	}
 
 	if !wr.hasBaseline {

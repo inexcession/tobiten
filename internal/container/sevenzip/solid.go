@@ -11,7 +11,6 @@ import (
 
 	sz "github.com/bodgit/sevenzip"
 	"github.com/inexcession/tobiten/internal/container"
-	"github.com/inexcession/tobiten/internal/domain"
 )
 
 func wrapSourceErr(err error) error { return &sourceError{err: err} }
@@ -24,6 +23,41 @@ func classifySolid(err error) error {
 		return err
 	}
 	return classify(err)
+}
+
+// ListSolid lists all members of a CB7 archive in archive order using header
+// inspection without decoding ordinary packed member payloads (apart from a 7z
+// encoded header itself) or opening member paths on disk.
+func ListSolid(ctx context.Context, ra io.ReaderAt, size int64) ([]container.Entry, error) {
+	if ctx == nil {
+		return nil, errors.New("container: nil context")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if ra == nil {
+		return nil, fmt.Errorf("%w: nil source", container.ErrCorrupt)
+	}
+	if size < 0 {
+		return nil, fmt.Errorf("%w: negative archive size", container.ErrCorrupt)
+	}
+	cra := container.ContextReaderAt(ctx, ra, size, wrapSourceErr)
+	zr, err := sz.NewReader(cra, size)
+	if err != nil {
+		return nil, classify(err)
+	}
+	entries := make([]container.Entry, len(zr.File))
+	for i, f := range zr.File {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if f.UncompressedSize > math.MaxInt64 {
+			return nil, fmt.Errorf("%w: entry %d size exceeds int64", container.ErrUnsupported, i)
+		}
+		entry, _ := buildEntry(i, f)
+		entries[i] = entry
+	}
+	return entries, nil
 }
 
 // VisitSolid traverses all members of a CB7 archive in listing order over a
@@ -74,15 +108,8 @@ func preflightSolidEntries(ctx context.Context, files []*sz.File, maxBytes int64
 		if err != nil {
 			return nil, err
 		}
-		name := []byte(f.Name)
-		display, _ := domain.FormatPathDisplay(name)
-		entries[i] = container.Entry{
-			Index:     i,
-			NameBytes: name,
-			Name:      display,
-			Size:      int64(f.UncompressedSize),
-			IsDir:     f.FileInfo().IsDir(),
-		}
+		entry, _ := buildEntry(i, f)
+		entries[i] = entry
 	}
 	return entries, nil
 }

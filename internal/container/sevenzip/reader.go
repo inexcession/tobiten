@@ -19,7 +19,15 @@ const FormatName = "cb7"
 var signature = []byte{'7', 'z', 0xbc, 0xaf, 0x27, 0x1c}
 
 // Format provides a registry entry; registration is deliberately left to callers.
-func Format() container.Format { return container.Format{Name: FormatName, Sniff: Sniff, Open: Open} }
+func Format() container.Format {
+	return container.Format{
+		Name:       FormatName,
+		Sniff:      Sniff,
+		Open:       Open,
+		ListSolid:  ListSolid,
+		VisitSolid: VisitSolid,
+	}
+}
 func Sniff(header []byte) bool { return bytes.HasPrefix(header, signature) }
 func Open(ra io.ReaderAt, size int64) (container.ContainerReader, error) {
 	r, err := NewReader(ra, size)
@@ -69,7 +77,6 @@ func NewReader(ra io.ReaderAt, size int64) (*Reader, error) {
 		if f.UncompressedSize > math.MaxInt64 {
 			return nil, fmt.Errorf("%w: entry size exceeds int64", container.ErrUnsupported)
 		}
-		dir := f.FileInfo().IsDir()
 		// The decoder reports Stream=0 for streamless members as well as the
 		// first stream. Only positive-size members count as payloads; count all
 		// of them, including directories, hidden files, and non-page members.
@@ -79,19 +86,30 @@ func NewReader(ra io.ReaderAt, size int64) (*Reader, error) {
 			}
 			streams[f.Stream] = true
 		}
-		name := []byte(f.Name)
-		display, invalid := domain.FormatPathDisplay(name)
+		entry, invalid := buildEntry(i, f)
 		if invalid {
 			r.diagnostics.InvalidUTF8Path = true
 		}
-		r.entries[i] = container.Entry{Index: i, NameBytes: name, Name: display, Size: int64(f.UncompressedSize), IsDir: dir}
-		if r.comicInfo < 0 && !dir && !container.IsHiddenPath(name) && bytes.EqualFold(name, []byte("ComicInfo.xml")) {
+		r.entries[i] = entry
+		if r.comicInfo < 0 && !entry.IsDir && !container.IsHiddenPath(entry.NameBytes) && bytes.EqualFold(entry.NameBytes, []byte("ComicInfo.xml")) {
 			r.comicInfo = i
 		}
 	}
 	r.pages = container.SelectPages(r.entries)
 	r.diagnostics.ImageCodecs = container.DiagnoseCodecs(r.pages)
 	return r, nil
+}
+
+func buildEntry(index int, f *sz.File) (container.Entry, bool) {
+	name := []byte(f.Name)
+	display, invalid := domain.FormatPathDisplay(name)
+	return container.Entry{
+		Index:     index,
+		NameBytes: name,
+		Name:      display,
+		Size:      int64(f.UncompressedSize),
+		IsDir:     f.FileInfo().IsDir(),
+	}, invalid
 }
 
 func classify(err error) error {

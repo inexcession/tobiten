@@ -2966,3 +2966,161 @@ func TestWatcher_DirectoryDepthCoverageAndRecovery(t *testing.T) {
 		t.Fatalf("leaked watches: %v", h.paths)
 	}
 }
+
+func TestWatcher_RootReplacementRecoversFromTransientProbeAndAddRace(t *testing.T) {
+	// Deterministically reproduce both Linux CI timing windows during rename+mkdir
+	// root replacement:
+	//  1. mountDetector.Detect sees ENOENT while the root is absent, then MkdirAll
+	//     completes before baselineFallbackRoot runs.
+	//  2. mountDetector.Detect succeeds on the old root, then AddRootContext sees
+	//     ENOENT while the root is absent, then MkdirAll completes.
+	for _, tc := range []struct {
+		name              string
+		failMountOnce     bool
+		failAddStatOnce   bool
+		expectPollOnRetry bool
+	}{
+		{name: "transient-mount-probe", failMountOnce: true},
+		{name: "transient-add-stat", failAddStatOnce: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "watched-root")
+			writeWatcherFile(t, filepath.Join(dir, "vol01.cbr"), []byte("v1"), time.Time{})
+			root := makeWatcherTestRoot(t, "lib-race", "root-race", dir)
+			trig := &recordedTrigger{}
+
+			var (
+				mu           sync.Mutex
+				injectActive bool
+				injected     bool
+				hookEntered  = make(chan struct{})
+				releaseHook  = make(chan struct{})
+				releaseOnce  sync.Once
+				movedRoot    = filepath.Join(t.TempDir(), "moved-root")
+				replacedSub  = filepath.Join(dir, "replaced-sub")
+			)
+			t.Cleanup(func() { releaseOnce.Do(func() { close(releaseHook) }) })
+
+			w := startWatcher(t, WatcherOptions{
+				StaticRoots:    []domain.LibraryRoot{root},
+				Trigger:        trig,
+				PollInterval:   25 * time.Millisecond,
+				DebounceWindow: 35 * time.Millisecond,
+				MountDetector: MountDetectorFunc(func(rawPath []byte) (mount.FilesystemInfo, error) {
+					mu.Lock()
+					fire := tc.failMountOnce && injectActive && !injected
+					if fire {
+						injected = true
+					}
+					mu.Unlock()
+					if fire {
+						close(hookEntered)
+						<-releaseHook
+						return mount.FilesystemInfo{}, syscall.ENOENT
+					}
+					return mount.FilesystemInfo{Type: "apfs", DeviceID: "dev1", IsNetwork: false}, nil
+				}),
+				Stat: func(rawPath []byte) (os.FileInfo, error) {
+					mu.Lock()
+					fire := tc.failAddStatOnce && injectActive && !injected && string(rawPath) == dir
+					if fire {
+						injected = true
+					}
+					mu.Unlock()
+					if fire {
+						close(hookEntered)
+						<-releaseHook
+						return nil, syscall.ENOENT
+					}
+					return os.Stat(string(rawPath))
+				},
+			})
+
+			waitForOSWatchedRoot(t, w, root.ID)
+			mu.Lock()
+			injectActive = true
+			mu.Unlock()
+
+			if err := os.Rename(dir, movedRoot); err != nil {
+				t.Fatalf("Rename root: %v", err)
+			}
+			select {
+			case <-hookEntered:
+			case <-time.After(3 * time.Second):
+				t.Fatal("timed out waiting for transient root-replacement hook")
+			}
+			if err := os.MkdirAll(replacedSub, 0o755); err != nil {
+				t.Fatalf("MkdirAll(%s): %v", replacedSub, err)
+			}
+			releaseOnce.Do(func() { close(releaseHook) })
+
+			reqs := waitForTriggerCount(t, trig, 1)
+			assertAutomaticScanRequest(t, reqs[0], "lib-race")
+			waitForWatchedPathsContain(t, w, dir, replacedSub)
+			st, ok := w.RootStatus(root.ID)
+			if !ok || st.Mode != WatchModeOS {
+				t.Fatalf("root status after replacement = %+v (ok=%v), want Mode=os", st, ok)
+			}
+
+			// Verify subsequent recognized archive edit triggers OS notification.
+			writeWatcherFile(t, filepath.Join(replacedSub, "after.7z"), []byte("cb7"), time.Time{})
+			reqs = waitForTriggerCount(t, trig, 2)
+			assertAutomaticScanRequest(t, reqs[1], "lib-race")
+		})
+	}
+}
+
+func TestWatcher_RecognizedArchiveSuffixChangesNotifyAndPoll(t *testing.T) {
+	suffixes := []string{".cbr", ".RAR", ".cb7", ".7Z"}
+
+	t.Run("os-notify", func(t *testing.T) {
+		dir := t.TempDir()
+		root := makeWatcherTestRoot(t, "lib-suffix-os", "root-suffix-os", dir)
+		trig := &recordedTrigger{}
+		w := startWatcher(t, WatcherOptions{
+			StaticRoots:    []domain.LibraryRoot{root},
+			Trigger:        trig,
+			PollInterval:   time.Hour,
+			DebounceWindow: 25 * time.Millisecond,
+		})
+		waitForOSWatchedRoot(t, w, root.ID)
+		for i, ext := range suffixes {
+			writeWatcherFile(t, filepath.Join(dir, "issue"+ext), []byte("payload"), time.Time{})
+			reqs := waitForTriggerCount(t, trig, i+1)
+			assertAutomaticScanRequest(t, reqs[i], "lib-suffix-os")
+		}
+	})
+
+	t.Run("poll", func(t *testing.T) {
+		dir := t.TempDir()
+		root := makeWatcherTestRoot(t, "lib-suffix-poll", "root-suffix-poll", dir)
+		trig := &recordedTrigger{}
+		pollCh := make(chan struct{}, 16)
+		startWatcher(t, WatcherOptions{
+			StaticRoots:    []domain.LibraryRoot{root},
+			Trigger:        trig,
+			MountDetector:  networkMountDetector("nfs"),
+			PollInterval:   20 * time.Millisecond,
+			DebounceWindow: 25 * time.Millisecond,
+			OnPoll: func() {
+				select {
+				case pollCh <- struct{}{}:
+				default:
+				}
+			},
+		})
+		waitForPollCount := func() {
+			select {
+			case <-pollCh:
+			case <-time.After(3 * time.Second):
+				t.Fatal("timed out waiting for poll tick")
+			}
+		}
+		waitForPollCount()
+		for i, ext := range suffixes {
+			writeWatcherFile(t, filepath.Join(dir, "issue"+ext), []byte("payload"), time.Time{})
+			reqs := waitForTriggerCount(t, trig, i+1)
+			assertAutomaticScanRequest(t, reqs[i], "lib-suffix-poll")
+		}
+	})
+}

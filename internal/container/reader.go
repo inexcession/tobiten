@@ -5,6 +5,7 @@
 package container
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -112,6 +113,14 @@ type Format struct {
 	Sniff func(header []byte) bool
 	// Open returns a reader over size bytes of ra.
 	Open func(ra io.ReaderAt, size int64) (ContainerReader, error)
+	// ListSolid optionally lists all archive members (including non-pages,
+	// directories, empties, and duplicate names) in archive order using bounded
+	// header inspection without decoding packed member payloads. When set,
+	// VisitSolid must also be set.
+	ListSolid func(context.Context, io.ReaderAt, int64) ([]Entry, error)
+	// VisitSolid optionally traverses an archive sequentially in archive order.
+	// When set, ListSolid must also be set.
+	VisitSolid SequentialVisitor
 }
 
 // FormatRegistry resolves content to a container backend by sniffing.
@@ -134,6 +143,9 @@ func (r *FormatRegistry) Register(f Format) error {
 	}
 	if f.Sniff == nil || f.Open == nil {
 		return fmt.Errorf("container: format %q requires Sniff and Open", f.Name)
+	}
+	if (f.ListSolid == nil) != (f.VisitSolid == nil) {
+		return fmt.Errorf("container: format %q requires both ListSolid and VisitSolid when either is set", f.Name)
 	}
 
 	r.mu.Lock()

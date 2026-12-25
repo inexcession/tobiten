@@ -20,6 +20,81 @@ var (
 	_ container.SequentialVisitor = sevenzip.VisitSolid
 )
 
+func TestFormatRegistrySolidPairValidation(t *testing.T) {
+	noopSniff := func([]byte) bool { return false }
+	noopOpen := func(io.ReaderAt, int64) (container.ContainerReader, error) { return nil, container.ErrUnknownFormat }
+	noopList := func(context.Context, io.ReaderAt, int64) ([]container.Entry, error) { return nil, nil }
+	noopVisit := func(context.Context, io.ReaderAt, int64, int64, container.MemberVisitor) error { return nil }
+
+	for _, tc := range []struct {
+		name    string
+		format  container.Format
+		wantErr bool
+	}{
+		{"neither", container.Format{Name: "a", Sniff: noopSniff, Open: noopOpen}, false},
+		{"both", container.Format{Name: "b", Sniff: noopSniff, Open: noopOpen, ListSolid: noopList, VisitSolid: noopVisit}, false},
+		{"list-only", container.Format{Name: "c", Sniff: noopSniff, Open: noopOpen, ListSolid: noopList}, true},
+		{"visit-only", container.Format{Name: "d", Sniff: noopSniff, Open: noopOpen, VisitSolid: noopVisit}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reg := container.NewFormatRegistry()
+			err := reg.Register(tc.format)
+			if tc.wantErr && err == nil {
+				t.Fatalf("Register(%s) = nil, want error", tc.name)
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("Register(%s) = %v, want nil", tc.name, err)
+			}
+		})
+	}
+
+	for _, f := range []container.Format{rar.Format(), sevenzip.Format()} {
+		if f.ListSolid == nil || f.VisitSolid == nil {
+			t.Fatalf("format %q missing ListSolid/VisitSolid pair", f.Name)
+		}
+	}
+}
+
+func TestListSolidMatchesVisitSolidOrdinals(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		f    container.Format
+		file string
+	}{
+		{"cbr-solid", rar.Format(), "rar/testdata/solid-control.cbr"},
+		{"cbr-solid-dups", rar.Format(), "rar/testdata/solid-duplicates.cbr"},
+		{"cbr-empty-only", rar.Format(), "rar/testdata/empty-only.cbr"},
+		{"cb7-solid-deflate", sevenzip.Format(), "sevenzip/testdata/solid-deflate.cb7"},
+		{"cb7-solid-dups", sevenzip.Format(), "sevenzip/testdata/solid-dups.cb7"},
+		{"cb7-solid-zstd", sevenzip.Format(), "sevenzip/testdata/solid-zstd.cb7"},
+		{"cb7-empty-only", sevenzip.Format(), "sevenzip/testdata/empty-only.cb7"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := loadFixture(t, tc.file)
+			listed, err := tc.f.ListSolid(context.Background(), bytes.NewReader(data), int64(len(data)))
+			if err != nil {
+				t.Fatalf("ListSolid: %v", err)
+			}
+			var total int64
+			for _, e := range listed {
+				total += e.Size
+			}
+			var visited []container.Entry
+			err = tc.f.VisitSolid(context.Background(), bytes.NewReader(data), int64(len(data)), total, func(e container.Entry, r io.Reader) error {
+				visited = append(visited, e)
+				_, err := io.Copy(io.Discard, r)
+				return err
+			})
+			if err != nil {
+				t.Fatalf("VisitSolid: %v", err)
+			}
+			if !reflect.DeepEqual(listed, visited) {
+				t.Fatalf("ListSolid entries =\n%+v\nwant VisitSolid entries\n%+v", listed, visited)
+			}
+		})
+	}
+}
+
 type solidBackend struct {
 	name      string
 	visit     container.SequentialVisitor

@@ -436,6 +436,7 @@ func createIndexedAsset(
 		SuppressedPages: slices.Clone(inspected.SuppressedPages),
 		Diagnostics: domain.AssetDiagnostics{
 			ImageCodecs:     slices.Clone(inspected.ImageCodecs),
+			SolidArchive:    inspected.SolidArchive,
 			InvalidUTF8Path: relPath.InvalidUTF8,
 		},
 		Digests: []domain.AssetDigest{
