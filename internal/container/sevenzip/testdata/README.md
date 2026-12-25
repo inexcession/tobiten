@@ -44,3 +44,26 @@ and refreshes both header CRCs. This preserves a nested decoy before two
 differently cased root ComicInfo entries on case-insensitive filesystems, plus
 two JXL and two AVIF pages. The tests consume committed fixtures and do not
 invoke Python or 7z.
+
+## Solid traversal fixtures (M2-T1.2)
+
+Run `python3 generate-solid.py` in this directory (requires 7-Zip 26.06 at
+`/opt/local/bin/7z` and `zstd` at `/opt/local/bin/zstd`) to recreate:
+
+- `solid-dups.cb7` (360 bytes): one solid Deflate block with two directories
+  (`.hidden/`, `empty-dir/`), one zero-byte file (`empty`), a hidden payload
+  (`.hidden/skip.png`), `ComicInfo.xml`, two distinct `dup.png` entries patched
+  from equal-length UTF-16LE placeholders (`aa1.png`, `aa2.png`), and
+  `notes.txt`.
+- `solid-zstd.cb7` (404 bytes): one solid Zstandard block using the
+  7-Zip-zstd coder ID (`04 f7 11 01` with 5-byte property block
+  `01 04 03 00 00`). Built from a 7z solid Deflate archive by decompressing
+  its single stream, recompressing with `zstd -q -3 -c`, updating `PackInfo`
+  and coder bytes, and refreshing both header CRCs. Contains `.hidden/`,
+  `empty-dir/`, `empty`, `.hidden/meta.txt`, `1.png`, `2.png`, `ComicInfo.xml`,
+  and `notes.txt`.
+- `mixed-streams.cb7` (252 bytes): three blocks across two codecs — Block 0 is
+  a solid Deflate stream (`1.png`, `2.png`), while Blocks 1 and 2 are Copy
+  streams (`ComicInfo.xml`, `notes.txt`).
+- `empty-only.cb7` (94 bytes): directory (`empty-dir/`) and zero-byte file (`empty`)
+  with zero total payload bytes, for zero-budget acceptance testing.

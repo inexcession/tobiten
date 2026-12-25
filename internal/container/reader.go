@@ -30,6 +30,9 @@ var (
 	// ErrExtractionRequired identifies archives requiring shared extraction.
 	// It also matches ErrUnsupported for callers without an extraction path.
 	ErrExtractionRequired = fmt.Errorf("%w: archive requires shared extraction", ErrUnsupported)
+	// ErrExtractionLimit means a container exceeds a caller's extraction byte
+	// budget or declares a size that cannot be safely bounded.
+	ErrExtractionLimit = errors.New("container: extraction size limit exceeded")
 	// ErrEncrypted means an entry is encrypted and cannot be read.
 	ErrEncrypted = errors.New("container: encrypted entry")
 	// ErrEntryNotFound means an entry index is out of range or names a directory.
