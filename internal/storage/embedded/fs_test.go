@@ -306,12 +306,16 @@ func TestSupervisor_NetworkFilesystemLoudWarning(t *testing.T) {
 			var logBuf bytes.Buffer
 			logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
 
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
 			s, err := New(Options{
 				BinDir:  binDir,
 				DataDir: dataDir,
 				Logger:  logger,
 				isRoot:  func() bool { return false },
 				fsProbe: func(path string) (string, bool, error) {
+					cancel()
 					return fsType, true, nil
 				},
 			})
@@ -319,11 +323,10 @@ func TestSupervisor_NetworkFilesystemLoudWarning(t *testing.T) {
 				t.Fatalf("unexpected error creating supervisor: %v", err)
 			}
 
-			// Pre-cancelled context stops Start right after pre-checks (before running pg_ctl)
-			ctx, cancel := context.WithCancel(context.Background())
-			cancel()
-
-			_ = s.Start(ctx)
+			// Cancel inside fsProbe so discovery runs while the test stops before initdb/pg_ctl.
+			if err := s.Start(ctx); !errors.Is(err, context.Canceled) {
+				t.Fatalf("Start() error = %v, want context.Canceled", err)
+			}
 
 			// 1. Verify diagnostic reporting
 			if !s.IsNetworkFS() {
@@ -366,12 +369,16 @@ func TestSupervisor_LocalFilesystemNoWarning(t *testing.T) {
 	var logBuf bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
 
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
 	s, err := New(Options{
 		BinDir:  binDir,
 		DataDir: dataDir,
 		Logger:  logger,
 		isRoot:  func() bool { return false },
 		fsProbe: func(path string) (string, bool, error) {
+			cancel()
 			return "apfs", false, nil
 		},
 	})
@@ -379,9 +386,9 @@ func TestSupervisor_LocalFilesystemNoWarning(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	_ = s.Start(ctx)
+	if err := s.Start(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Start() error = %v, want context.Canceled", err)
+	}
 
 	if s.IsNetworkFS() {
 		t.Fatal("expected IsNetworkFS() == false for local filesystem")

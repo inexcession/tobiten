@@ -1,15 +1,17 @@
 package embedded
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -182,28 +184,124 @@ func createMarkerDummyBinary(t *testing.T, dir, name, markerPath string) {
 	}
 }
 
-func waitForFile(t *testing.T, path string, timeout time.Duration) {
-	t.Helper()
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		if _, err := os.Stat(path); err == nil {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Fatalf("timed out waiting for marker file %s", path)
+func shellSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'"
 }
 
-func killRecordedPID(path string) {
-	data, err := os.ReadFile(path)
+func writeDiscoveryHelperScript(t *testing.T, dir, name, mode, addr string) {
+	t.Helper()
+	testBin, err := os.Executable()
 	if err != nil {
+		t.Fatalf("resolve test executable: %v", err)
+	}
+	script := fmt.Sprintf(
+		"#!/bin/sh\nTOBITEN_DISCOVERY_HELPER=%s TOBITEN_DISCOVERY_ADDR=%s exec %s -test.run=^TestDiscoveryHelperProcess$\n",
+		shellSingleQuote(mode),
+		shellSingleQuote(addr),
+		shellSingleQuote(testBin),
+	)
+	if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0755); err != nil {
+		t.Fatalf("write helper script %s: %v", name, err)
+	}
+}
+
+func listenLoopback(t *testing.T) *net.TCPListener {
+	t.Helper()
+	ln, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatalf("listen loopback: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	return ln
+}
+
+func acceptWithTimeout(t *testing.T, ln *net.TCPListener, timeout time.Duration) net.Conn {
+	t.Helper()
+	if err := ln.SetDeadline(time.Now().Add(timeout)); err != nil {
+		t.Fatalf("set accept deadline: %v", err)
+	}
+	conn, err := ln.Accept()
+	if err != nil {
+		t.Fatalf("accept helper connection: %v", err)
+	}
+	return conn
+}
+
+// TestDiscoveryHelperProcess acts as a disposable, bounded fake PostgreSQL executable
+// for cancellation and inherited-pipe tests without relying on PATH or PID-file signals.
+func TestDiscoveryHelperProcess(t *testing.T) {
+	mode := os.Getenv("TOBITEN_DISCOVERY_HELPER")
+	if mode == "" {
 		return
 	}
-	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
-	if err != nil || pid <= 0 {
-		return
+	os.Exit(runDiscoveryHelper(mode, os.Getenv("TOBITEN_DISCOVERY_ADDR")))
+}
+
+func runDiscoveryHelper(mode, addr string) int {
+	if addr == "" {
+		return 2
 	}
-	_ = syscall.Kill(pid, syscall.SIGKILL)
+
+	conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
+	if err != nil {
+		return 3
+	}
+	defer func() { _ = conn.Close() }()
+
+	switch mode {
+	case "slow":
+		_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+		_, _ = io.WriteString(conn, "started\n")
+		var buf [1]byte
+		_, _ = conn.Read(buf[:])
+		return 0
+
+	case "pipe_probe":
+		self, err := os.Executable()
+		if err != nil {
+			return 4
+		}
+		holderEnv := make([]string, 0, len(os.Environ())+2)
+		for _, kv := range os.Environ() {
+			if strings.HasPrefix(kv, "TOBITEN_DISCOVERY_HELPER=") || strings.HasPrefix(kv, "TOBITEN_DISCOVERY_ADDR=") {
+				continue
+			}
+			holderEnv = append(holderEnv, kv)
+		}
+		holderEnv = append(holderEnv, "TOBITEN_DISCOVERY_HELPER=pipe_holder", "TOBITEN_DISCOVERY_ADDR="+addr)
+
+		cmd := exec.Command(self, "-test.run=^TestDiscoveryHelperProcess$")
+		cmd.Env = holderEnv
+		cmd.Stdout = os.Stdout // Deliberately inherit the probe stdout pipe.
+		if err := cmd.Start(); err != nil {
+			return 5
+		}
+		_, _ = io.WriteString(conn, "probe\n")
+
+		// Wait until killed by CommandContext (or finite safety bound).
+		_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+		var buf [1]byte
+		_, _ = conn.Read(buf[:])
+		return 0
+
+	case "pipe_holder":
+		_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+		_, _ = io.WriteString(conn, "holder\n")
+		scanner := bufio.NewScanner(conn)
+		for scanner.Scan() {
+			switch scanner.Text() {
+			case "ping":
+				_, _ = io.WriteString(conn, "alive\n")
+			case "stop":
+				_, _ = io.WriteString(conn, "stopped\n")
+				return 0
+			}
+		}
+		return 0
+
+	default:
+		return 6
+	}
 }
 
 func TestFindBinDirContext_PreCancelledLaunchesNoProbes(t *testing.T) {
@@ -250,14 +348,10 @@ func TestFindBinDirContext_InFlightCancellationStopsFakeProbe(t *testing.T) {
 		t.Fatalf("mkdir fallbackDir: %v", err)
 	}
 
-	pidFile := filepath.Join(tmpDir, "probe.pid")
-	startedMarker := filepath.Join(tmpDir, "probe.started")
+	ln := listenLoopback(t)
 	fallbackMarker := filepath.Join(tmpDir, "fallback.invoked")
 
-	slowScript := fmt.Sprintf("#!/bin/sh\necho $$ > \"%s\"\necho started > \"%s\"\nexec sleep 10\n", pidFile, startedMarker)
-	if err := os.WriteFile(filepath.Join(slowDir, "pg_ctl"), []byte(slowScript), 0755); err != nil {
-		t.Fatalf("write slow pg_ctl: %v", err)
-	}
+	writeDiscoveryHelperScript(t, slowDir, "pg_ctl", "slow", ln.Addr().String())
 	createMarkerDummyBinary(t, slowDir, "initdb", fallbackMarker)
 	createMarkerDummyBinary(t, slowDir, "postgres", fallbackMarker)
 
@@ -265,55 +359,67 @@ func TestFindBinDirContext_InFlightCancellationStopsFakeProbe(t *testing.T) {
 		createMarkerDummyBinary(t, fallbackDir, name, fallbackMarker)
 	}
 
-	t.Cleanup(func() { killRecordedPID(pidFile) })
 	t.Setenv("TOBITEN_PG_BIN", slowDir)
 	t.Setenv("PATH", fallbackDir)
 
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 
-	type result struct {
-		dir string
-		err error
-	}
-	resCh := make(chan result, 1)
+	var resDir string
+	var resErr error
+	done := make(chan struct{})
 	go func() {
-		dir, err := FindBinDirContext(ctx, "")
-		resCh <- result{dir: dir, err: err}
+		defer close(done)
+		resDir, resErr = FindBinDirContext(ctx, "")
+	}()
+	defer func() {
+		cancel()
+		<-done
 	}()
 
-	waitForFile(t, startedMarker, 2*time.Second)
+	conn := acceptWithTimeout(t, ln, 2*time.Second)
+	defer func() { _ = conn.Close() }()
+
+	if err := conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatalf("set read deadline: %v", err)
+	}
+	line, err := bufio.NewReader(conn).ReadString('\n')
+	if err != nil || strings.TrimSpace(line) != "started" {
+		t.Fatalf("expected fake probe started handshake, got (%q, %v)", line, err)
+	}
+
+	select {
+	case <-done:
+		t.Fatalf("FindBinDirContext exited before cancellation: (%q, %v)", resDir, resErr)
+	default:
+	}
+
 	startCancel := time.Now()
 	cancel()
 
-	var res result
 	select {
-	case res = <-resCh:
+	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("FindBinDirContext did not return promptly after cancellation")
 	}
 	if elapsed := time.Since(startCancel); elapsed > 1500*time.Millisecond {
 		t.Fatalf("cancellation took too long: %v", elapsed)
 	}
-	if res.dir != "" || !errors.Is(res.err, context.Canceled) {
-		t.Fatalf("FindBinDirContext = (%q, %v), want (\"\", context.Canceled)", res.dir, res.err)
+	if resDir != "" || !errors.Is(resErr, context.Canceled) {
+		t.Fatalf("FindBinDirContext = (%q, %v), want (\"\", context.Canceled)", resDir, resErr)
+	}
+
+	// Verify the OS closed the live helper socket when CommandContext stopped the probe.
+	if err := conn.SetReadDeadline(time.Now().Add(1 * time.Second)); err != nil {
+		t.Fatalf("set EOF deadline: %v", err)
+	}
+	var buf [1]byte
+	if n, err := conn.Read(buf[:]); err == nil || n != 0 {
+		t.Fatalf("expected fake probe connection to close after cancellation, got n=%d err=%v", n, err)
 	}
 
 	if _, err := os.Stat(fallbackMarker); !errors.Is(err, os.ErrNotExist) {
 		data, _ := os.ReadFile(fallbackMarker)
 		t.Fatalf("cancelled discovery fell back or continued probing:\n%s", string(data))
-	}
-
-	pidData, err := os.ReadFile(pidFile)
-	if err != nil {
-		t.Fatalf("read pidFile: %v", err)
-	}
-	pid, err := strconv.Atoi(strings.TrimSpace(string(pidData)))
-	if err != nil || pid <= 0 {
-		t.Fatalf("invalid recorded probe pid %q: %v", string(pidData), err)
-	}
-	if err := syscall.Kill(pid, 0); !errors.Is(err, syscall.ESRCH) {
-		t.Fatalf("expected fake probe pid %d to be stopped after cancellation, got kill(0) err = %v", pid, err)
 	}
 }
 
@@ -324,36 +430,114 @@ func TestValidateBinDirContext_PerProbeTimeoutAndWaitDelay(t *testing.T) {
 		t.Fatalf("mkdir binDir: %v", err)
 	}
 
-	grandchildPIDFile := filepath.Join(tmpDir, "grandchild.pid")
-	probePIDFile := filepath.Join(tmpDir, "probe.pid")
-	t.Cleanup(func() {
-		killRecordedPID(grandchildPIDFile)
-		killRecordedPID(probePIDFile)
-	})
-
-	// Spawn a child inheriting stdout so the pipe stays open until WaitDelay bounds the wait.
-	script := fmt.Sprintf("#!/bin/sh\necho $$ > \"%s\"\nsleep 4 &\necho $! > \"%s\"\nexec sleep 4\n", probePIDFile, grandchildPIDFile)
-	if err := os.WriteFile(filepath.Join(binDir, "pg_ctl"), []byte(script), 0755); err != nil {
-		t.Fatalf("write pg_ctl: %v", err)
-	}
+	ln := listenLoopback(t)
+	writeDiscoveryHelperScript(t, binDir, "pg_ctl", "pipe_probe", ln.Addr().String())
 	createDummyBinary(t, binDir, "initdb", "18.6", true)
 	createDummyBinary(t, binDir, "postgres", "18.6", true)
 
-	parentCtx, parentCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	parentCtx, parentCancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer parentCancel()
 
+	var (
+		probeConn  net.Conn
+		holderConn net.Conn
+	)
+	defer func() {
+		if holderConn != nil {
+			_ = holderConn.SetWriteDeadline(time.Now().Add(500 * time.Millisecond))
+			_, _ = io.WriteString(holderConn, "stop\n")
+			_ = holderConn.Close()
+		}
+		if probeConn != nil {
+			_ = probeConn.Close()
+		}
+	}()
+
 	start := time.Now()
-	err := validateBinDirWithTimeout(parentCtx, binDir, func(m int) bool { return m == PinnedMajor }, 100*time.Millisecond)
+	var validateErr error
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		validateErr = validateBinDirWithTimeout(parentCtx, binDir, func(m int) bool { return m == PinnedMajor }, 800*time.Millisecond)
+	}()
+	defer func() {
+		parentCancel()
+		<-done
+	}()
+
+	// Accept both the probe and its inherited-pipe child in either order.
+	for range 2 {
+		c := acceptWithTimeout(t, ln, 3*time.Second)
+		if err := c.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+			_ = c.Close()
+			t.Fatalf("set handshake deadline: %v", err)
+		}
+		line, err := bufio.NewReader(c).ReadString('\n')
+		if err != nil {
+			_ = c.Close()
+			t.Fatalf("read helper handshake: %v", err)
+		}
+		switch strings.TrimSpace(line) {
+		case "probe":
+			probeConn = c
+		case "holder":
+			holderConn = c
+		default:
+			_ = c.Close()
+			t.Fatalf("unexpected helper handshake %q", line)
+		}
+	}
+
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("validateBinDirWithTimeout did not return promptly under per-probe timeout and WaitDelay")
+	}
 	elapsed := time.Since(start)
 
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("validateBinDirWithTimeout err = %v, want context.DeadlineExceeded", err)
+	if !errors.Is(validateErr, context.DeadlineExceeded) {
+		t.Fatalf("validateBinDirWithTimeout err = %v, want context.DeadlineExceeded", validateErr)
 	}
 	if parentCtx.Err() != nil {
 		t.Fatalf("expected parent context to remain active, got %v", parentCtx.Err())
 	}
-	if elapsed > 2*time.Second {
-		t.Fatalf("expected per-probe timeout and WaitDelay to bound pipe wait (< 2s), took %v", elapsed)
+	if elapsed > 3*time.Second {
+		t.Fatalf("expected per-probe timeout and WaitDelay to bound pipe wait (< 3s), took %v", elapsed)
+	}
+
+	// Verify the direct probe terminated.
+	if err := probeConn.SetReadDeadline(time.Now().Add(1 * time.Second)); err != nil {
+		t.Fatalf("set probe EOF deadline: %v", err)
+	}
+	var buf [1]byte
+	if n, err := probeConn.Read(buf[:]); err == nil || n != 0 {
+		t.Fatalf("expected direct probe connection to close at timeout, got n=%d err=%v", n, err)
+	}
+
+	// Confirm the child was still holding the stdout pipe after WaitDelay returned,
+	// proving WaitDelay (not child exit) bounded the pipe wait.
+	holderRW := bufio.NewReader(holderConn)
+	if err := holderConn.SetDeadline(time.Now().Add(1 * time.Second)); err != nil {
+		t.Fatalf("set ping deadline: %v", err)
+	}
+	if _, err := io.WriteString(holderConn, "ping\n"); err != nil {
+		t.Fatalf("send ping to pipe holder: %v", err)
+	}
+	reply, err := holderRW.ReadString('\n')
+	if err != nil || strings.TrimSpace(reply) != "alive" {
+		t.Fatalf("expected pipe holder to still be alive after WaitDelay, got (%q, %v)", reply, err)
+	}
+
+	// Cleanly stop the bounded pipe holder and confirm completion.
+	if _, err := io.WriteString(holderConn, "stop\n"); err != nil {
+		t.Fatalf("send stop to pipe holder: %v", err)
+	}
+	reply, err = holderRW.ReadString('\n')
+	if err != nil || strings.TrimSpace(reply) != "stopped" {
+		t.Fatalf("expected pipe holder stop confirmation, got (%q, %v)", reply, err)
+	}
+	if _, err := holderRW.ReadByte(); !errors.Is(err, io.EOF) {
+		t.Fatalf("expected pipe holder connection EOF after stop, got %v", err)
 	}
 }
 
@@ -364,11 +548,9 @@ func TestValidateBinDirContext_ParentDeadlineIdentity(t *testing.T) {
 		t.Fatalf("mkdir binDir: %v", err)
 	}
 
+	ln := listenLoopback(t)
 	otherMarker := filepath.Join(tmpDir, "other.invoked")
-	script := "#!/bin/sh\nexec sleep 5\n"
-	if err := os.WriteFile(filepath.Join(binDir, "pg_ctl"), []byte(script), 0755); err != nil {
-		t.Fatalf("write pg_ctl: %v", err)
-	}
+	writeDiscoveryHelperScript(t, binDir, "pg_ctl", "slow", ln.Addr().String())
 	createMarkerDummyBinary(t, binDir, "initdb", otherMarker)
 	createMarkerDummyBinary(t, binDir, "postgres", otherMarker)
 
