@@ -363,37 +363,49 @@ func (p *Pool) completeTask(task *poolTask, res PoolResult, err error) {
 	if p.inflight[task.key] == task {
 		delete(p.inflight, task.key)
 	}
-	p.finishTaskLocked(task, res, err)
+	waiters, outcomes := p.prepareTaskOutcomesLocked(task, res, err)
 	p.mu.Unlock()
 
-	// Release the job's own base pin after every still-attached waiter received
-	// its independent Dup() pin inside finishTaskLocked.
+	// Release the worker-owned base pin before signaling waiters so a waiter
+	// that closes its own lease immediately never observes a leftover pin.
 	if res.Pin != nil {
 		res.Pin.Release()
 	}
+
+	for i, w := range waiters {
+		w.ch <- outcomes[i]
+	}
 }
 
-func (p *Pool) finishTaskLocked(task *poolTask, res PoolResult, err error) {
+func (p *Pool) prepareTaskOutcomesLocked(task *poolTask, res PoolResult, err error) ([]*poolWaiter, []poolOutcome) {
 	if task.done {
-		return
+		return nil, nil
 	}
 	task.done = true
-	for _, w := range task.waiters {
-		var out poolOutcome
+	waiters := task.waiters
+	task.waiters = nil
+	outcomes := make([]poolOutcome, len(waiters))
+	for i, w := range waiters {
 		if err != nil {
-			out = poolOutcome{err: err}
+			outcomes[i] = poolOutcome{err: err}
 		} else {
 			var waiterPin *Pin
 			if res.Pin != nil {
 				waiterPin = res.Pin.Dup()
 			}
-			out = poolOutcome{
+			outcomes[i] = poolOutcome{
 				info: res.Info,
 				pin:  waiterPin,
 			}
 		}
 		w.delivered = true
-		w.ch <- out
 	}
-	task.waiters = nil
+	return waiters, outcomes
+}
+
+func (p *Pool) finishTaskLocked(task *poolTask, res PoolResult, err error) {
+	waiters, outcomes := p.prepareTaskOutcomesLocked(task, res, err)
+	for i, w := range waiters {
+		w.ch <- outcomes[i]
+	}
 }

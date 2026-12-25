@@ -1031,6 +1031,7 @@ func (w *Watcher) initWatchedRoot(ctx context.Context, r domain.LibraryRoot) (*w
 		isNetwork:          resolved.isNetwork,
 		mountDetected:      resolved.mountDetected,
 		osWatched:          resolved.osWatched,
+		retryOSWatch:       resolved.transientError,
 		unreadableSubpaths: make(map[string]struct{}),
 	}, true
 }
@@ -1131,18 +1132,16 @@ func (w *Watcher) pollWatchedRoot(ctx context.Context, wr *watchedRoot) bool {
 
 	if wr.unreadable || wr.retryOSWatch {
 		wasUnreadable := wr.unreadable
+		hadBaseline := wr.hasBaseline
 		if !wr.mountDetected || wr.retryOSWatch {
 			resolved, ok := w.resolveRootWatchMode(ctx, wr.root)
 			if !ok {
 				return false
 			}
 			w.applyWatchMode(wr, resolved)
-			if resolved.transientError {
-				return false
-			}
 		}
 		wr.unreadable = false
-		changed := wasUnreadable || !wr.hasBaseline || !snapshotsEqual(wr.snapshot, snap)
+		changed := wasUnreadable || (hadBaseline && !snapshotsEqual(wr.snapshot, snap))
 		wr.snapshot = snap
 		wr.hasBaseline = true
 		return changed

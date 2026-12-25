@@ -338,3 +338,173 @@ func TestReviewShutdownWakesActiveWaiterBeforeWorkerCleanup(t *testing.T) {
 		})
 	}
 }
+
+func TestPool_WorkerBasePinReleasedBeforeWaiterDelivery(t *testing.T) {
+	budget, err := NewBudget(1024, nil)
+	if err != nil {
+		t.Fatalf("NewBudget: %v", err)
+	}
+	p, err := NewPool(PoolOptions{Workers: 1, QueueSize: 2, WaitTimeout: 2 * time.Second})
+	if err != nil {
+		t.Fatalf("NewPool: %v", err)
+	}
+	if err := p.Start(t.Context()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer p.Stop()
+
+	// Repeat fan-out delivery with a real budget pin: the single waiter must
+	// never observe the worker's base pin (PinnedCount must be 1, not 2, and
+	// immediately 0 after closing its own pin).
+	for i := range 50 {
+		k := testKey(t, "handoff-"+string(rune('a'+i%26))+"-"+time.Now().String())
+		resv, err := budget.BeginReservation(k, 100)
+		if err != nil {
+			t.Fatalf("iter %d BeginReservation: %v", i, err)
+		}
+		basePin, err := resv.CommitAndPin(100)
+		if err != nil {
+			t.Fatalf("iter %d CommitAndPin: %v", i, err)
+		}
+		_, waiterPin, err := p.Acquire(t.Context(), k, 2*time.Second, func(context.Context) (PoolResult, error) {
+			return PoolResult{Info: GenerationInfo{Key: k, DiskBytes: 100}, Pin: basePin}, nil
+		})
+		if err != nil {
+			t.Fatalf("iter %d Acquire: %v", i, err)
+		}
+		if u := budget.Usage(); u.PinnedCount != 1 {
+			waiterPin.Release()
+			t.Fatalf("iter %d: PinnedCount immediately after Acquire = %d, want 1 (base pin still held)", i, u.PinnedCount)
+		}
+		waiterPin.Release()
+		if u := budget.Usage(); u.PinnedCount != 0 {
+			t.Fatalf("iter %d: PinnedCount immediately after waiter release = %d, want 0", i, u.PinnedCount)
+		}
+		if err := budget.removeIfUnpinned(k); err != nil {
+			t.Fatalf("iter %d removeIfUnpinned: %v", i, err)
+		}
+	}
+
+	// Coalesced waiters: both waiters receive independent pins with no extra base pin.
+	kShared := testKey(t, "handoff-coalesced")
+	resv, err := budget.BeginReservation(kShared, 100)
+	if err != nil {
+		t.Fatalf("BeginReservation shared: %v", err)
+	}
+	sharedBase, err := resv.CommitAndPin(100)
+	if err != nil {
+		t.Fatalf("CommitAndPin shared: %v", err)
+	}
+	started := make(chan struct{})
+	release := make(chan struct{})
+	pinsCh := make(chan *Pin, 2)
+	errsCh := make(chan error, 2)
+	for range 2 {
+		go func() {
+			_, wp, acqErr := p.Acquire(t.Context(), kShared, 2*time.Second, func(context.Context) (PoolResult, error) {
+				close(started)
+				<-release
+				return PoolResult{Info: GenerationInfo{Key: kShared, DiskBytes: 100}, Pin: sharedBase}, nil
+			})
+			errsCh <- acqErr
+			pinsCh <- wp
+		}()
+	}
+	<-started
+	waitForWaiters(t, p, kShared, 2)
+	close(release)
+	for range 2 {
+		if acqErr := <-errsCh; acqErr != nil {
+			t.Fatalf("coalesced Acquire: %v", acqErr)
+		}
+	}
+	entryPinCount := func(key Key) int {
+		budget.mu.Lock()
+		defer budget.mu.Unlock()
+		e := budget.entries[key]
+		if e == nil {
+			return 0
+		}
+		return e.pinCount
+	}
+	if got := entryPinCount(kShared); got != 2 {
+		t.Fatalf("coalesced pinCount after delivery = %d, want 2 (no base pin leak)", got)
+	}
+	if u := budget.Usage(); u.PinnedCount != 1 {
+		t.Fatalf("coalesced PinnedCount after delivery = %d, want 1", u.PinnedCount)
+	}
+	(<-pinsCh).Release()
+	if got := entryPinCount(kShared); got != 1 {
+		t.Fatalf("coalesced pinCount after first release = %d, want 1", got)
+	}
+	if u := budget.Usage(); u.PinnedCount != 1 {
+		t.Fatalf("coalesced PinnedCount after first release = %d, want 1", u.PinnedCount)
+	}
+	(<-pinsCh).Release()
+	if got := entryPinCount(kShared); got != 0 {
+		t.Fatalf("coalesced pinCount after second release = %d, want 0", got)
+	}
+	if u := budget.Usage(); u.PinnedCount != 0 {
+		t.Fatalf("coalesced PinnedCount after second release = %d, want 0", u.PinnedCount)
+	}
+}
+
+func TestPool_ShutdownReleasesLateWorkerBasePin(t *testing.T) {
+	budget, err := NewBudget(1024, nil)
+	if err != nil {
+		t.Fatalf("NewBudget: %v", err)
+	}
+	p, err := NewPool(PoolOptions{Workers: 1, QueueSize: 1, WaitTimeout: 2 * time.Second})
+	if err != nil {
+		t.Fatalf("NewPool: %v", err)
+	}
+	if err := p.Start(t.Context()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	k := testKey(t, "handoff-late-shutdown")
+	resv, err := budget.BeginReservation(k, 100)
+	if err != nil {
+		t.Fatalf("BeginReservation: %v", err)
+	}
+	basePin, err := resv.CommitAndPin(100)
+	if err != nil {
+		t.Fatalf("CommitAndPin: %v", err)
+	}
+
+	started := make(chan struct{})
+	cancelSeen := make(chan struct{})
+	release := make(chan struct{})
+	errCh := make(chan error, 1)
+	go func() {
+		_, wp, acqErr := p.Acquire(t.Context(), k, 2*time.Second, func(jobCtx context.Context) (PoolResult, error) {
+			close(started)
+			<-jobCtx.Done()
+			close(cancelSeen)
+			<-release
+			// Return a pinned result after Stop has already finished the task with ErrShutdown.
+			return PoolResult{Info: GenerationInfo{Key: k, DiskBytes: 100}, Pin: basePin}, nil
+		})
+		if wp != nil {
+			wp.Release()
+		}
+		errCh <- acqErr
+	}()
+	<-started
+
+	stopDone := make(chan struct{})
+	go func() {
+		p.Stop()
+		close(stopDone)
+	}()
+	<-cancelSeen
+	if acqErr := <-errCh; !errors.Is(acqErr, ErrShutdown) {
+		t.Fatalf("waiter err = %v, want ErrShutdown", acqErr)
+	}
+	close(release)
+	<-stopDone
+
+	if u := budget.Usage(); u.PinnedCount != 0 {
+		t.Fatalf("PinnedCount after late shutdown completion = %d, want 0", u.PinnedCount)
+	}
+}

@@ -3124,3 +3124,128 @@ func TestWatcher_RecognizedArchiveSuffixChangesNotifyAndPoll(t *testing.T) {
 		}
 	})
 }
+
+func TestWatcher_InitialWatchTransientRegistrationRecovers(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "init-transient-root")
+	writeWatcherFile(t, filepath.Join(dir, "vol01.cbz"), []byte("v1"), time.Time{})
+	root := makeWatcherTestRoot(t, "lib-init-transient", "root-init-transient", dir)
+	trig := &recordedTrigger{}
+
+	var (
+		mu       sync.Mutex
+		failOnce = true
+	)
+	w := startWatcher(t, WatcherOptions{
+		StaticRoots:    []domain.LibraryRoot{root},
+		Trigger:        trig,
+		PollInterval:   25 * time.Millisecond,
+		DebounceWindow: 25 * time.Millisecond,
+		MountDetector: MountDetectorFunc(func([]byte) (mount.FilesystemInfo, error) {
+			return mount.FilesystemInfo{Type: "apfs", DeviceID: "dev1", IsNetwork: false}, nil
+		}),
+		Stat: func(rawPath []byte) (os.FileInfo, error) {
+			mu.Lock()
+			fire := failOnce && string(rawPath) == dir
+			if fire {
+				failOnce = false
+			}
+			mu.Unlock()
+			if fire {
+				return nil, syscall.ENOENT
+			}
+			return os.Stat(string(rawPath))
+		},
+	})
+
+	waitForOSWatchedRoot(t, w, root.ID)
+	waitForWatchedPathsContain(t, w, dir)
+
+	// No spurious startup scan from baselining an initially healthy root.
+	time.Sleep(60 * time.Millisecond)
+	if got := len(trig.snapshot()); got != 0 {
+		t.Fatalf("initial transient registration recovery triggered %d scans, want 0", got)
+	}
+
+	// Subsequent recognized archive edit must notify via OS watch.
+	writeWatcherFile(t, filepath.Join(dir, "after.7z"), []byte("cb7"), time.Time{})
+	reqs := waitForTriggerCount(t, trig, 1)
+	assertAutomaticScanRequest(t, reqs[0], "lib-init-transient")
+}
+
+func TestWatcher_PollingChangesWhileWatchRetryIsTransient(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "retry-poll-root")
+	writeWatcherFile(t, filepath.Join(dir, "base.cbr"), []byte("v1"), time.Time{})
+	root := makeWatcherTestRoot(t, "lib-retry-poll", "root-retry-poll", dir)
+	trig := &recordedTrigger{}
+
+	var (
+		mu        sync.Mutex
+		failMount = true
+	)
+	w, err := NewWatcher(WatcherOptions{
+		StaticRoots:    []domain.LibraryRoot{root},
+		Trigger:        trig,
+		PollInterval:   time.Hour,
+		DebounceWindow: 25 * time.Millisecond,
+		MountDetector: MountDetectorFunc(func([]byte) (mount.FilesystemInfo, error) {
+			mu.Lock()
+			fail := failMount
+			mu.Unlock()
+			if fail {
+				return mount.FilesystemInfo{}, syscall.ENOENT
+			}
+			return mount.FilesystemInfo{Type: "apfs", DeviceID: "dev1", IsNetwork: false}, nil
+		}),
+	})
+	if err != nil {
+		t.Fatalf("NewWatcher: %v", err)
+	}
+	t.Cleanup(w.Stop)
+
+	wr, ok := w.initWatchedRoot(t.Context(), root)
+	if !ok {
+		t.Fatal("initWatchedRoot returned false")
+	}
+	if wr.mode != WatchModePoll || !wr.retryOSWatch {
+		t.Fatalf("initial watchedRoot = (mode=%s retryOSWatch=%v), want (poll, true)", wr.mode, wr.retryOSWatch)
+	}
+
+	// 1. Initial baseline succeeds even while retry returns ENOENT; no spurious change.
+	if w.pollWatchedRoot(t.Context(), wr) {
+		t.Fatal("initial baseline poll reported change, want false")
+	}
+	if !wr.hasBaseline || wr.unreadable || !wr.retryOSWatch || wr.mode != WatchModePoll {
+		t.Fatalf("after baseline = (baseline=%v unreadable=%v retry=%v mode=%s)", wr.hasBaseline, wr.unreadable, wr.retryOSWatch, wr.mode)
+	}
+
+	// 2. File change during repeated transient refusal must still be detected by polling.
+	writeWatcherFile(t, filepath.Join(dir, "other.7z"), []byte("changed"), time.Time{})
+	if !w.pollWatchedRoot(t.Context(), wr) {
+		t.Fatal("pollWatchedRoot suppressed readable fallback change while watch retry returned ENOENT")
+	}
+	if !wr.retryOSWatch || wr.mode != WatchModePoll || wr.unreadable {
+		t.Fatalf("after changed transient poll = (retry=%v mode=%s unreadable=%v), want (true, poll, false)",
+			wr.retryOSWatch, wr.mode, wr.unreadable)
+	}
+
+	// 3. Repeated unchanged poll while still transient must not duplicate triggers.
+	if w.pollWatchedRoot(t.Context(), wr) {
+		t.Fatal("unchanged poll during continued transient refusal reported change, want false")
+	}
+	if !wr.retryOSWatch {
+		t.Fatal("retryOSWatch cleared despite continued transient refusal")
+	}
+
+	// 4. Once mount detection recovers, poll attaches OS watch cleanly without duplicate scan.
+	mu.Lock()
+	failMount = false
+	mu.Unlock()
+	if w.pollWatchedRoot(t.Context(), wr) {
+		t.Fatal("unchanged recovery poll reported change, want false")
+	}
+	if wr.mode != WatchModeOS || wr.retryOSWatch || !wr.osWatched {
+		t.Fatalf("after recovery = (mode=%s retry=%v osWatched=%v), want (os, false, true)",
+			wr.mode, wr.retryOSWatch, wr.osWatched)
+	}
+	waitForWatchedPathsContain(t, w, dir)
+}
