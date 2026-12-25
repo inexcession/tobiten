@@ -463,6 +463,7 @@ func (idx *Indexer) appendIndexEvents(
 	libraryID string,
 	asset domain.MediaAsset,
 ) (*domain.DomainEvent, error) {
+	diag := asset.Diagnostics.CompatibilityDiagnostics()
 	payload := domain.AssetEventPayloadV1{
 		AssetID:       asset.ID,
 		VolumeID:      asset.VolumeID,
@@ -470,6 +471,7 @@ func (idx *Indexer) appendIndexEvents(
 		LibraryRootID: asset.LibraryRootID,
 		Format:        asset.Format,
 		PathDisplay:   asset.RelPathDisplay,
+		Diagnostics:   &diag,
 	}
 	if _, err := idx.outbox.AppendPayload(
 		ctx,

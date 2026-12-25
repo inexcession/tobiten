@@ -853,6 +853,35 @@ type AssetDiagnostics struct {
 	InvalidUTF8Path bool     `json:"invalid_utf8_path,omitempty"`
 }
 
+// AssetCompatibilityDiagnostics projects an asset's observed container and codec
+// compatibility snapshot for API responses and V1 domain events without conflating
+// observed codecs with server or client decoding capability.
+type AssetCompatibilityDiagnostics struct {
+	ImageCodecs  []string `json:"image_codecs"`
+	SolidArchive bool     `json:"solid_archive"`
+}
+
+// CompatibilityDiagnostics returns an independent compatibility snapshot derived
+// from d. Observed assets without diagnosed codecs emit a non-nil empty slice.
+func (d AssetDiagnostics) CompatibilityDiagnostics() AssetCompatibilityDiagnostics {
+	codecs := make([]string, len(d.ImageCodecs))
+	copy(codecs, d.ImageCodecs)
+	return AssetCompatibilityDiagnostics{
+		ImageCodecs:  codecs,
+		SolidArchive: d.SolidArchive,
+	}
+}
+
+// Clone returns an independent copy of d with a non-nil ImageCodecs slice.
+func (d AssetCompatibilityDiagnostics) Clone() AssetCompatibilityDiagnostics {
+	codecs := make([]string, len(d.ImageCodecs))
+	copy(codecs, d.ImageCodecs)
+	return AssetCompatibilityDiagnostics{
+		ImageCodecs:  codecs,
+		SolidArchive: d.SolidArchive,
+	}
+}
+
 // MediaAsset represents a digital file manifestation of a Volume (ADR-0003, ADR-0018 S5).
 type MediaAsset struct {
 	ID              string           `json:"id"`

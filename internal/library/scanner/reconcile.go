@@ -1203,6 +1203,7 @@ func (s *Scanner) appendAssetEvent(
 	libraryID string,
 	asset domain.MediaAsset,
 ) error {
+	diag := asset.Diagnostics.CompatibilityDiagnostics()
 	payload := domain.AssetEventPayloadV1{
 		AssetID:       asset.ID,
 		VolumeID:      asset.VolumeID,
@@ -1210,6 +1211,7 @@ func (s *Scanner) appendAssetEvent(
 		LibraryRootID: asset.LibraryRootID,
 		Format:        asset.Format,
 		PathDisplay:   asset.RelPathDisplay,
+		Diagnostics:   &diag,
 	}
 	_, err := s.outbox.AppendPayload(
 		ctx,
@@ -1229,6 +1231,7 @@ func (s *Scanner) appendMoveEvents(
 	libraryID string,
 	ev pendingMoveEvent,
 ) error {
+	diag := ev.asset.Diagnostics.CompatibilityDiagnostics()
 	movedPayload := domain.AssetEventPayloadV1{
 		AssetID:             ev.asset.ID,
 		VolumeID:            ev.asset.VolumeID,
@@ -1237,6 +1240,7 @@ func (s *Scanner) appendMoveEvents(
 		Format:              ev.asset.Format,
 		PathDisplay:         ev.asset.RelPathDisplay,
 		PreviousPathDisplay: ev.prevDisplay,
+		Diagnostics:         &diag,
 	}
 	if _, err := s.outbox.AppendPayload(
 		ctx,

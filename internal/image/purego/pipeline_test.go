@@ -520,6 +520,9 @@ func TestRenderCover_JXLAndAVIFReturnPlaceholderWithCodec(t *testing.T) {
 			if !bytes.Equal(res.Data, resDirect.Data) {
 				t.Error("expected deterministic placeholder bytes")
 			}
+			if got := reg.ServerCodecSupport(tc.wantCodec); got != tobitenimage.CodecSupportPlaceholder {
+				t.Errorf("ServerCodecSupport(%q) = %q, want placeholder", tc.wantCodec, got)
+			}
 		})
 	}
 }

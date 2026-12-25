@@ -3,6 +3,7 @@ package postgres_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"math"
 	"slices"
@@ -2424,5 +2425,209 @@ func TestCatalogueRepository_ListSeriesPagedIncludeStandalones(t *testing.T) {
 		if p.TotalCount != 1 || p.Items[0].ID != tc.wantID || p.Items[0].Title != tc.wantTitle || p.Items[0].TitleSort != tc.wantSort {
 			t.Fatalf("search %q = %+v, want [%s %q sort=%q]", tc.query, p.Items, tc.wantID, tc.wantTitle, tc.wantSort)
 		}
+	}
+}
+
+func TestCatalogueRepository_AssetDiagnosticsAuthorization(t *testing.T) {
+	t.Parallel()
+	db, transactor := setupCatalogueWriteTestDB(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	readerRole := domain.BuiltInRoles()[1]
+	adminUser := domain.User{ID: "u-diag-admin", Username: "diag-admin"}
+	readerUser := domain.User{ID: "u-diag-reader", Username: "diag-reader"}
+
+	if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
+		for _, u := range []domain.User{adminUser, readerUser} {
+			usr := u
+			if err := tx.Users().CreateUser(ctx, &usr); err != nil {
+				return err
+			}
+		}
+		lib, root := seedTestLibraryAndRoot(ctx, t, tx, "Diag Read", []byte("/srv/diag-read"))
+		cw := tx.CatalogueWrites()
+		prefID := "ast-diag-restricted"
+		vol := domain.Volume{
+			ID:               "vol-diag-auth",
+			LibraryID:        lib.ID,
+			Kind:             domain.VolumeKindVolume,
+			PreferredAssetID: &prefID,
+			CreatedAt:        now,
+			UpdatedAt:        now,
+		}
+		volOnlyRestricted := domain.Volume{
+			ID:        "vol-diag-hidden-only",
+			LibraryID: lib.ID,
+			Kind:      domain.VolumeKindVolume,
+			CreatedAt: now.Add(time.Second),
+			UpdatedAt: now.Add(time.Second),
+		}
+		if err := cw.CreateVolume(ctx, &vol); err != nil {
+			return err
+		}
+		if err := cw.CreateVolume(ctx, &volOnlyRestricted); err != nil {
+			return err
+		}
+		for _, a := range []struct {
+			id      string
+			volID   string
+			rel     string
+			format  domain.MediaFormat
+			pages   int
+			diag    domain.AssetDiagnostics
+			created time.Time
+		}{
+			{
+				id:      "ast-diag-cbz",
+				volID:   vol.ID,
+				rel:     "ordinary.cbz",
+				format:  domain.MediaFormatCBZ,
+				pages:   12,
+				created: now,
+			},
+			{
+				id:      "ast-diag-restricted",
+				volID:   vol.ID,
+				rel:     "restricted-solid.cb7",
+				format:  domain.MediaFormatCB7,
+				pages:   24,
+				diag:    domain.AssetDiagnostics{SolidArchive: true, ImageCodecs: []string{"jxl", "avif"}},
+				created: now.Add(time.Second),
+			},
+			{
+				id:      "ast-diag-only-restricted",
+				volID:   volOnlyRestricted.ID,
+				rel:     "only-restricted.cbr",
+				format:  domain.MediaFormatCBR,
+				pages:   8,
+				diag:    domain.AssetDiagnostics{SolidArchive: true, ImageCodecs: []string{"avif"}},
+				created: now,
+			},
+		} {
+			ident := mustRelPath(t, []byte(a.rel))
+			asset := domain.MediaAsset{
+				ID:             a.id,
+				VolumeID:       a.volID,
+				LibraryRootID:  root.ID,
+				RelPathBytes:   ident.Bytes,
+				RelPathDisplay: ident.Display,
+				RelPathMatch:   ident.Match,
+				FileSize:       100,
+				Format:         a.format,
+				PageCount:      a.pages,
+				Diagnostics:    a.diag,
+				CreatedAt:      a.created,
+				UpdatedAt:      a.created,
+			}
+			if err := cw.CreateAsset(ctx, &asset); err != nil {
+				return err
+			}
+		}
+
+		labels := tx.Labels()
+		if err := labels.EnsureBuiltInServerLabels(ctx); err != nil {
+			return err
+		}
+		nsfw := domain.Label{ID: "lbl-diag-nsfw", Name: "DiagNSFW", Scope: domain.LabelScopeServer}
+		if err := labels.CreateLabel(ctx, &nsfw); err != nil {
+			return err
+		}
+		if err := labels.SetUserLabelPolicy(ctx, &domain.UserLabelPolicy{
+			UserID:  readerUser.ID,
+			LabelID: nsfw.ID,
+			Effect:  domain.PolicyEffectRestrict,
+		}); err != nil {
+			return err
+		}
+		for _, id := range []string{"ast-diag-restricted", "ast-diag-only-restricted"} {
+			il := domain.ItemLabel{LabelID: nsfw.ID, ItemType: domain.ItemTypeAsset, ItemID: id}
+			if err := labels.AssignItemLabel(ctx, &il); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed auth diagnostics: %v", err)
+	}
+
+	repo := postgres.NewCatalogueRepository(db.Pool)
+	adminPrincipal := domain.NewPrincipal(adminUser, []domain.Role{domain.BuiltInRoles()[0]}, domain.CredentialKindPassword, "c-admin", nil)
+	readerPrincipal := domain.NewPrincipal(readerUser, []domain.Role{readerRole}, domain.CredentialKindPassword, "c-reader", nil)
+
+	// Admin sees the preferred solid JXL/AVIF variant diagnostics.
+	adminVol, err := repo.GetVolumeByID(ctx, storage.CatalogueReadScope{Principal: adminPrincipal}, "vol-diag-auth")
+	if err != nil {
+		t.Fatalf("admin GetVolumeByID: %v", err)
+	}
+	adminDTO := app.VolumeFromDomain(*adminVol)
+	if adminDTO.Diagnostics == nil || adminDTO.Diagnostics.AssetID != "ast-diag-restricted" ||
+		!adminDTO.Diagnostics.SolidArchive || !slices.Equal(adminDTO.Diagnostics.ImageCodecs, []string{"jxl", "avif"}) {
+		t.Fatalf("admin diagnostics = %+v, want ast-diag-restricted solid [jxl avif]", adminDTO.Diagnostics)
+	}
+
+	// Reader with restriction on preferred asset must see only ordinary CBZ diagnostics across detail and paged list.
+	readerVol, err := repo.GetVolumeByID(ctx, storage.CatalogueReadScope{Principal: readerPrincipal}, "vol-diag-auth")
+	if err != nil {
+		t.Fatalf("reader GetVolumeByID: %v", err)
+	}
+	if readerVol.PreferredAssetID != nil {
+		t.Fatalf("expected restricted PreferredAssetID cleared for reader, got %v", *readerVol.PreferredAssetID)
+	}
+	readerDTO := app.VolumeFromDomain(*readerVol)
+	if readerDTO.Diagnostics == nil || readerDTO.Diagnostics.AssetID != "ast-diag-cbz" ||
+		readerDTO.Diagnostics.SolidArchive || readerDTO.Diagnostics.ImageCodecs == nil || len(readerDTO.Diagnostics.ImageCodecs) != 0 {
+		t.Fatalf("reader detail diagnostics = %#v, want ordinary ast-diag-cbz", readerDTO.Diagnostics)
+	}
+
+	list, err := repo.ListVolumesPaged(ctx, storage.CatalogueReadScope{Principal: readerPrincipal}, storage.VolumeReadFilter{Limit: 10})
+	if err != nil {
+		t.Fatalf("reader ListVolumesPaged: %v", err)
+	}
+	if len(list.Items) != 2 {
+		t.Fatalf("reader ListVolumesPaged count = %d, want 2 (auth + empty-visible)", len(list.Items))
+	}
+	byID := make(map[string]domain.Volume, len(list.Items))
+	for _, item := range list.Items {
+		byID[item.ID] = item
+	}
+	listDTO := app.VolumeFromDomain(byID["vol-diag-auth"])
+	if listDTO.Diagnostics == nil || listDTO.Diagnostics.AssetID != "ast-diag-cbz" || listDTO.Diagnostics.SolidArchive {
+		t.Fatalf("reader list diagnostics = %+v, want ast-diag-cbz", listDTO.Diagnostics)
+	}
+	hiddenOnlyDTO := app.VolumeFromDomain(byID["vol-diag-hidden-only"])
+	if hiddenOnlyDTO.Diagnostics != nil || hiddenOnlyDTO.AssetCount != 0 || !hiddenOnlyDTO.IsMissing {
+		t.Fatalf("reader hidden-only diagnostics = %+v (assets=%d missing=%v), want nil/0/true",
+			hiddenOnlyDTO.Diagnostics, hiddenOnlyDTO.AssetCount, hiddenOnlyDTO.IsMissing)
+	}
+
+	// Verify restricted locator asset is also never surfaced when preferred_asset_id is nil.
+	if _, err := db.Exec(ctx, `UPDATE volumes SET preferred_asset_id = NULL WHERE id = 'vol-diag-auth'`); err != nil {
+		t.Fatal(err)
+	}
+	page1 := 1
+	pc24 := 24
+	locRaw, err := json.Marshal(domain.Locator{Type: domain.LocatorTypePage, Page: &page1, PageCount: &pc24, AssetID: "ast-diag-restricted"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(ctx, `
+		INSERT INTO reading_progress (user_id, volume_id, locator, total_progression, source, completed)
+		VALUES ($1, 'vol-diag-auth', $2, 0.1, 'NATIVE', FALSE)`,
+		readerUser.ID, locRaw,
+	); err != nil {
+		t.Fatal(err)
+	}
+	readerLocVol, err := repo.GetVolumeByID(ctx, storage.CatalogueReadScope{Principal: readerPrincipal}, "vol-diag-auth")
+	if err != nil {
+		t.Fatalf("reader locator GetVolumeByID: %v", err)
+	}
+	if readerLocVol.LocatorAssetID != "" {
+		t.Fatalf("expected restricted LocatorAssetID cleared for reader, got %q", readerLocVol.LocatorAssetID)
+	}
+	readerLocDTO := app.VolumeFromDomain(*readerLocVol)
+	if readerLocDTO.Diagnostics == nil || readerLocDTO.Diagnostics.AssetID != "ast-diag-cbz" || readerLocDTO.Diagnostics.SolidArchive {
+		t.Fatalf("reader locator diagnostics = %+v, want ast-diag-cbz", readerLocDTO.Diagnostics)
 	}
 }

@@ -420,3 +420,73 @@ func TestJobLifecycleEventKindAndProgressTick(t *testing.T) {
 		}
 	}
 }
+
+func TestAssetEventPayloadV1DiagnosticsCompatibility(t *testing.T) {
+	now := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+
+	// Legacy V1 payload lacking diagnostics remains valid with nil Diagnostics.
+	legacy, err := NewDomainEvent(EventAssetAdded, EventVersion1, AggregateTypeAsset, "asset-legacy",
+		json.RawMessage(`{"asset_id":"asset-legacy","volume_id":"vol-1","library_id":"lib-1","library_root_id":"root-1","format":"CBZ","path_display":"a.cbz"}`), now)
+	if err != nil {
+		t.Fatalf("NewDomainEvent legacy: %v", err)
+	}
+	gotLegacy, err := DecodeEventPayload[AssetEventPayloadV1](legacy)
+	if err != nil {
+		t.Fatalf("DecodeEventPayload legacy: %v", err)
+	}
+	if gotLegacy.Diagnostics != nil {
+		t.Fatalf("legacy Diagnostics = %+v, want nil", gotLegacy.Diagnostics)
+	}
+
+	// Explicit empty diagnostics snapshot serializes both fields (non-nil empty slice + false).
+	cleared := (AssetDiagnostics{}).CompatibilityDiagnostics()
+	clearedEv, err := NewDomainEvent(EventAssetModified, EventVersion1, AggregateTypeAsset, "asset-cleared", AssetEventPayloadV1{
+		AssetID:       "asset-cleared",
+		VolumeID:      "vol-1",
+		LibraryID:     "lib-1",
+		LibraryRootID: "root-1",
+		Format:        MediaFormatCBZ,
+		PathDisplay:   "a.cbz",
+		Diagnostics:   &cleared,
+	}, now)
+	if err != nil {
+		t.Fatalf("NewDomainEvent cleared: %v", err)
+	}
+	if string(clearedEv.Payload) == "" || !json.Valid(clearedEv.Payload) {
+		t.Fatalf("invalid payload JSON: %s", clearedEv.Payload)
+	}
+	var rawMap map[string]json.RawMessage
+	if err := json.Unmarshal(clearedEv.Payload, &rawMap); err != nil {
+		t.Fatalf("unmarshal payload map: %v", err)
+	}
+	if got := string(rawMap["diagnostics"]); got != `{"image_codecs":[],"solid_archive":false}` {
+		t.Fatalf("cleared diagnostics JSON = %s, want explicit empty snapshot", got)
+	}
+	gotCleared, err := DecodeEventPayload[AssetEventPayloadV1](clearedEv)
+	if err != nil || gotCleared.Diagnostics == nil || gotCleared.Diagnostics.ImageCodecs == nil ||
+		len(gotCleared.Diagnostics.ImageCodecs) != 0 || gotCleared.Diagnostics.SolidArchive {
+		t.Fatalf("decoded cleared payload = %+v, err = %v", gotCleared, err)
+	}
+
+	// Multi-codec solid snapshot round-trips in order.
+	mixed := (AssetDiagnostics{ImageCodecs: []string{"jxl", "avif"}, SolidArchive: true}).CompatibilityDiagnostics()
+	mixedEv, err := NewDomainEvent(EventAssetMoved, EventVersion1, AggregateTypeAsset, "asset-mixed", AssetEventPayloadV1{
+		AssetID:             "asset-mixed",
+		VolumeID:            "vol-2",
+		LibraryID:           "lib-1",
+		LibraryRootID:       "root-1",
+		Format:              MediaFormatCBR,
+		PathDisplay:         "new.cbr",
+		PreviousPathDisplay: "old.cbr",
+		Diagnostics:         &mixed,
+	}, now)
+	if err != nil {
+		t.Fatalf("NewDomainEvent mixed: %v", err)
+	}
+	gotMixed, err := DecodeEventPayload[AssetEventPayloadV1](mixedEv)
+	if err != nil || gotMixed.Diagnostics == nil ||
+		!reflect.DeepEqual(gotMixed.Diagnostics.ImageCodecs, []string{"jxl", "avif"}) ||
+		!gotMixed.Diagnostics.SolidArchive {
+		t.Fatalf("decoded mixed payload = %+v, err = %v", gotMixed, err)
+	}
+}

@@ -89,6 +89,15 @@ type SeriesMembership struct {
 	Position  *float64 `json:"position"`
 }
 
+// VolumeDiagnostics exposes observed container and codec compatibility diagnostics
+// for the actual authorized selected asset of a volume (ADR-0004 §3, ADR-0009 §2).
+// Observed codecs are informational and distinct from server or client decode capability.
+type VolumeDiagnostics struct {
+	AssetID      string   `json:"asset_id"`
+	ImageCodecs  []string `json:"image_codecs"`
+	SolidArchive bool     `json:"solid_archive"`
+}
+
 // Volume represents a bibliographic unit with zero or more manifestations (ADR-0018 S5, ADR-0020 §4).
 // SeriesID is derived from the volume's visible primary membership (null when standalone or hidden);
 // SeriesMemberships exposes every authorized membership including secondary series (ADR-0008 §5).
@@ -110,6 +119,7 @@ type Volume struct {
 	PageCount          int                `json:"page_count"`
 	AssetCount         int                `json:"asset_count"`
 	PreferredAssetID   *string            `json:"preferred_asset_id"`
+	Diagnostics        *VolumeDiagnostics `json:"diagnostics"`
 	IsMissing          bool               `json:"is_missing"`
 	CreatedAt          time.Time          `json:"created_at"`
 	UpdatedAt          time.Time          `json:"updated_at"`

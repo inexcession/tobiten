@@ -2,6 +2,7 @@ package app
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -352,5 +353,107 @@ func TestVolumeFromDomain_SelectedAssetNamePreservesPOSIXBasename(t *testing.T) 
 		if dto.SelectedAssetName != tc.want {
 			t.Fatalf("SelectedAssetName(%q) = %q, want %q", tc.relPath, dto.SelectedAssetName, tc.want)
 		}
+	}
+}
+
+func TestVolumeFromDomain_DiagnosticsSelectionAndIsolation(t *testing.T) {
+	t0 := time.Date(2026, 12, 25, 0, 0, 0, 0, time.UTC)
+	t1 := t0.Add(time.Minute)
+	t2 := t1.Add(time.Minute)
+
+	oldest := domain.MediaAsset{
+		ID:            "ast-plain",
+		VolumeID:      "vol-diag",
+		LibraryRootID: "r1",
+		RelPathBytes:  []byte("plain.cbz"),
+		Format:        domain.MediaFormatCBZ,
+		PageCount:     10,
+		CreatedAt:     t0,
+	}
+	locator := domain.MediaAsset{
+		ID:            "ast-rar4",
+		VolumeID:      "vol-diag",
+		LibraryRootID: "r1",
+		RelPathBytes:  []byte("rar4.cbr"),
+		Format:        domain.MediaFormatCBR,
+		PageCount:     12,
+		Diagnostics:   domain.AssetDiagnostics{ImageCodecs: []string{"jxl"}, SolidArchive: false},
+		CreatedAt:     t1,
+	}
+	manual := domain.MediaAsset{
+		ID:            "ast-solid",
+		VolumeID:      "vol-diag",
+		LibraryRootID: "r1",
+		RelPathBytes:  []byte("solid.cb7"),
+		Format:        domain.MediaFormatCB7,
+		PageCount:     20,
+		Diagnostics:   domain.AssetDiagnostics{ImageCodecs: []string{"jxl", "avif"}, SolidArchive: true},
+		CreatedAt:     t2,
+	}
+
+	// 1. Selected preferred asset emits only its own diagnostics (no aggregation).
+	vol := domain.Volume{
+		ID:               "vol-diag",
+		LibraryID:        "lib-1",
+		Kind:             domain.VolumeKindVolume,
+		PreferredAssetID: &manual.ID,
+		LocatorAssetID:   locator.ID,
+		Assets:           []domain.MediaAsset{oldest, locator, manual},
+		CreatedAt:        t0,
+		UpdatedAt:        t2,
+	}
+	dto := VolumeFromDomain(vol)
+	if dto.Diagnostics == nil || dto.Diagnostics.AssetID != "ast-solid" ||
+		!slices.Equal(dto.Diagnostics.ImageCodecs, []string{"jxl", "avif"}) || !dto.Diagnostics.SolidArchive {
+		t.Fatalf("unexpected preferred diagnostics: %+v", dto.Diagnostics)
+	}
+	// Mutating DTO slice must not mutate the domain asset.
+	dto.Diagnostics.ImageCodecs[0] = "tampered"
+	if vol.Assets[2].Diagnostics.ImageCodecs[0] != "jxl" {
+		t.Fatalf("mutating DTO diagnostics leaked into domain asset: %v", vol.Assets[2].Diagnostics.ImageCodecs)
+	}
+
+	// 2. When preferred asset is trashed, locator asset diagnostics win.
+	vol.Assets[2].Trashed = true
+	dtoLoc := VolumeFromDomain(vol)
+	if dtoLoc.Diagnostics == nil || dtoLoc.Diagnostics.AssetID != "ast-rar4" ||
+		!slices.Equal(dtoLoc.Diagnostics.ImageCodecs, []string{"jxl"}) || dtoLoc.Diagnostics.SolidArchive {
+		t.Fatalf("unexpected locator diagnostics: %+v", dtoLoc.Diagnostics)
+	}
+
+	// 3. When both preferred and locator are trashed, ordinary CBZ emits empty [] and false.
+	vol.Assets[1].Trashed = true
+	dtoFallback := VolumeFromDomain(vol)
+	if dtoFallback.Diagnostics == nil || dtoFallback.Diagnostics.AssetID != "ast-plain" ||
+		dtoFallback.Diagnostics.ImageCodecs == nil || len(dtoFallback.Diagnostics.ImageCodecs) != 0 ||
+		dtoFallback.Diagnostics.SolidArchive {
+		t.Fatalf("unexpected fallback diagnostics: %#v", dtoFallback.Diagnostics)
+	}
+	rawFallback, err := json.Marshal(dtoFallback)
+	if err != nil {
+		t.Fatalf("marshal fallback: %v", err)
+	}
+	if !strings.Contains(string(rawFallback), `"diagnostics":{"asset_id":"ast-plain","image_codecs":[],"solid_archive":false}`) {
+		t.Fatalf("unexpected fallback diagnostics JSON: %s", rawFallback)
+	}
+
+	// 4. With no available authorized asset, emit explicit JSON null.
+	noAsset := domain.Volume{
+		ID:        "vol-empty",
+		LibraryID: "lib-1",
+		Kind:      domain.VolumeKindVolume,
+		CreatedAt: t0,
+		UpdatedAt: t0,
+	}
+	dtoEmpty := VolumeFromDomain(noAsset)
+	if dtoEmpty.Diagnostics != nil {
+		t.Fatalf("expected nil Diagnostics with no asset, got %+v", dtoEmpty.Diagnostics)
+	}
+	rawEmpty, err := json.Marshal(dtoEmpty)
+	if err != nil {
+		t.Fatalf("marshal empty: %v", err)
+	}
+	if !strings.Contains(string(rawEmpty), `"diagnostics":null`) {
+		t.Fatalf("expected explicit null diagnostics in JSON, got %s", rawEmpty)
 	}
 }

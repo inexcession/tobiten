@@ -110,13 +110,14 @@ type JobEventPayloadV1 struct {
 // asset.moved, asset.missing, asset.restored, asset.removed, and asset.invalid_utf8_path
 // domain events (ADR-0003 §7, ADR-0018 S3).
 type AssetEventPayloadV1 struct {
-	AssetID             string      `json:"asset_id"`
-	VolumeID            string      `json:"volume_id"`
-	LibraryID           string      `json:"library_id"`
-	LibraryRootID       string      `json:"library_root_id"`
-	Format              MediaFormat `json:"format,omitempty"`
-	PathDisplay         string      `json:"path_display,omitempty"`
-	PreviousPathDisplay string      `json:"previous_path_display,omitempty"`
+	AssetID             string                         `json:"asset_id"`
+	VolumeID            string                         `json:"volume_id"`
+	LibraryID           string                         `json:"library_id"`
+	LibraryRootID       string                         `json:"library_root_id"`
+	Format              MediaFormat                    `json:"format,omitempty"`
+	PathDisplay         string                         `json:"path_display,omitempty"`
+	PreviousPathDisplay string                         `json:"previous_path_display,omitempty"`
+	Diagnostics         *AssetCompatibilityDiagnostics `json:"diagnostics,omitempty"`
 }
 
 // VolumeEventPayloadV1 is the version 1 payload for volume.removed,

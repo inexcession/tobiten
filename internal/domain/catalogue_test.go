@@ -1,9 +1,11 @@
 package domain
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
@@ -777,5 +779,48 @@ func TestMediaAssetValidateAndDigests(t *testing.T) {
 	}
 	if _, ok := asset.CurrentDigest(DigestKindXXH3128Full); ok {
 		t.Fatal("did not expect XXH3_128_FULL digest")
+	}
+}
+
+func TestAssetCompatibilityDiagnosticsSnapshotAndJSON(t *testing.T) {
+	obs := AssetDiagnostics{
+		SolidArchive:    true,
+		ImageCodecs:     []string{"jxl", "avif"},
+		InvalidUTF8Path: true,
+	}
+	snap := obs.CompatibilityDiagnostics()
+	if !snap.SolidArchive || !slices.Equal(snap.ImageCodecs, []string{"jxl", "avif"}) {
+		t.Fatalf("unexpected snapshot: %+v", snap)
+	}
+	raw, err := json.Marshal(snap)
+	if err != nil {
+		t.Fatalf("json.Marshal snapshot: %v", err)
+	}
+	if string(raw) != `{"image_codecs":["jxl","avif"],"solid_archive":true}` {
+		t.Fatalf("snapshot JSON = %s", raw)
+	}
+
+	// Mutating the snapshot or a clone must not mutate the source observation.
+	snap.ImageCodecs[0] = "mutated"
+	if obs.ImageCodecs[0] != "jxl" {
+		t.Fatalf("mutating snapshot altered source observation: %v", obs.ImageCodecs)
+	}
+	cloned := snap.Clone()
+	cloned.ImageCodecs[1] = "other"
+	if snap.ImageCodecs[1] != "avif" {
+		t.Fatalf("mutating clone altered snapshot: %v", snap.ImageCodecs)
+	}
+
+	// Empty observation emits non-nil [] and explicit false.
+	empty := (AssetDiagnostics{}).CompatibilityDiagnostics()
+	if empty.ImageCodecs == nil || len(empty.ImageCodecs) != 0 || empty.SolidArchive {
+		t.Fatalf("unexpected empty snapshot: %#v", empty)
+	}
+	emptyRaw, err := json.Marshal(empty)
+	if err != nil {
+		t.Fatalf("json.Marshal empty snapshot: %v", err)
+	}
+	if string(emptyRaw) != `{"image_codecs":[],"solid_archive":false}` {
+		t.Fatalf("empty snapshot JSON = %s", emptyRaw)
 	}
 }

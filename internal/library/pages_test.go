@@ -650,3 +650,61 @@ func TestPageService_OpenVolumeFile(t *testing.T) {
 		t.Fatalf("expected weak ETag to change on observed comment edit + mtime advance, stayed %q", cs1.ETag)
 	}
 }
+
+func TestPageService_Tier1PreservesJXLAndAVIFBytesAndRejectsConversion(t *testing.T) {
+	jxlBytes := []byte{0xFF, 0x0A, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C}
+	avifBytes := []byte("\x00\x00\x00\x18ftypavif\x00\x00\x00\x00avifmif1")
+
+	file := buildTestPageFixture(t, []struct {
+		name      string
+		data      []byte
+		encrypted bool
+	}{
+		{"001.jxl", jxlBytes, false},
+		{"002.avif", avifBytes, false},
+	})
+
+	svc, err := NewPageService(stubPageReadTx{file: file}, PageServiceOptions{})
+	if err != nil {
+		t.Fatalf("NewPageService: %v", err)
+	}
+
+	cases := []struct {
+		page      int
+		mediaType string
+		want      []byte
+	}{
+		{page: 1, mediaType: "image/jxl", want: jxlBytes},
+		{page: 2, mediaType: "image/avif", want: avifBytes},
+	}
+
+	manifest, err := svc.ListVolumePages(context.Background(), testPagePrincipal(), "vol-1")
+	if err != nil {
+		t.Fatalf("ListVolumePages: %v", err)
+	}
+	if len(manifest) != len(cases) {
+		t.Fatalf("manifest len = %d, want %d", len(manifest), len(cases))
+	}
+
+	for i, tc := range cases {
+		if manifest[i].MediaType != tc.mediaType {
+			t.Fatalf("manifest[%d].MediaType = %q, want %q", i, manifest[i].MediaType, tc.mediaType)
+		}
+		stream, err := svc.OpenVolumePage(context.Background(), testPagePrincipal(), "vol-1", tc.page, app.PageReadOptions{})
+		if err != nil {
+			t.Fatalf("OpenVolumePage(%d): %v", tc.page, err)
+		}
+		got, readErr := io.ReadAll(stream.Body)
+		closeErr := stream.Body.Close()
+		if readErr != nil || closeErr != nil {
+			t.Fatalf("page %d read/close: read=%v close=%v", tc.page, readErr, closeErr)
+		}
+		if stream.Converted || stream.MediaType != tc.mediaType || !bytes.Equal(got, tc.want) {
+			t.Fatalf("page %d = (converted=%v mediaType=%q len=%d), want (false %q len=%d) byte-exact",
+				tc.page, stream.Converted, stream.MediaType, len(got), tc.mediaType, len(tc.want))
+		}
+		if _, err := svc.OpenVolumePage(context.Background(), testPagePrincipal(), "vol-1", tc.page, app.PageReadOptions{Convert: "png"}); !errors.Is(err, app.ErrUnsupportedMediaType) {
+			t.Fatalf("page %d convert=png err = %v, want ErrUnsupportedMediaType", tc.page, err)
+		}
+	}
+}

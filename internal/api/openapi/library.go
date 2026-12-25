@@ -601,12 +601,20 @@ func parseJSONPathPair(raw, rawHex *string, field, hexField string, required boo
 	return decoded, nil
 }
 
+var errEncodeLibraryJSON = errors.New("failed to encode library JSON response")
+
 func writeLibraryJSON(w http.ResponseWriter, r *http.Request, v any) {
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(v); err != nil {
+		middleware.WriteAppError(w, r, errEncodeLibraryJSON)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
-	if r.Method != http.MethodHead {
-		_ = json.NewEncoder(w).Encode(v)
+	if r != nil && r.Method == http.MethodHead {
+		return
 	}
+	_, _ = w.Write(buf.Bytes())
 }
 
 func requireIDParam(r *http.Request) (string, error) {

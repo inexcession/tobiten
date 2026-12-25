@@ -144,6 +144,7 @@ func VolumeFromDomain(v domain.Volume) Volume {
 	var selectedAssetDigest *domain.LocatorDigest
 	var selectedSize int64
 	var selectedFormat, selectedName string
+	var diagnostics *VolumeDiagnostics
 	if chosen, ok := v.SelectServedAsset(v.LocatorAssetID, func(a domain.MediaAsset) bool {
 		return a.IsAvailable() && !a.Trashed
 	}); ok && chosen != nil {
@@ -159,37 +160,17 @@ func VolumeFromDomain(v domain.Volume) Volume {
 		if idx := strings.LastIndexByte(selectedName, '/'); idx >= 0 && idx+1 < len(selectedName) {
 			selectedName = selectedName[idx+1:]
 		}
+		compat := chosen.Diagnostics.CompatibilityDiagnostics()
+		diagnostics = &VolumeDiagnostics{
+			AssetID:      chosen.ID,
+			ImageCodecs:  compat.ImageCodecs,
+			SolidArchive: compat.SolidArchive,
+		}
 	}
 
 	var readProgress *ReadingProgress
 	if v.ReadingProgress != nil {
-		rp := v.ReadingProgress
-		resolvedPage, _ := domain.ResolvePageProgressForAsset(rp, selectedAssetID, selectedAssetDigest, pageCount)
-		var device string
-		if rp.Device != nil {
-			device = *rp.Device
-		}
-		loc := Locator{
-			Type: string(domain.LocatorTypePage),
-			Page: resolvedPage,
-		}
-		if selectedAssetID != "" && pageCount > 0 {
-			loc.AssetID = selectedAssetID
-			loc.PageCount = pageCount
-			if selectedAssetDigest != nil && selectedAssetDigest.Validate() == nil {
-				loc.AssetDigest = selectedAssetDigest.String()
-			}
-		}
-		readProgress = &ReadingProgress{
-			UserID:           rp.UserID,
-			VolumeID:         rp.VolumeID,
-			Completed:        rp.Completed,
-			TotalProgression: rp.TotalProgression,
-			Locator:          loc,
-			Device:           device,
-			Source:           rp.Source,
-			UpdatedAt:        rp.UpdatedAt,
-		}
+		readProgress = projectVolumeReadingProgress(v.ReadingProgress, selectedAssetID, selectedAssetDigest, pageCount)
 	}
 
 	memberships := make([]SeriesMembership, 0, len(v.Memberships))
@@ -229,6 +210,7 @@ func VolumeFromDomain(v domain.Volume) Volume {
 		PageCount:                    pageCount,
 		AssetCount:                   len(v.AvailableAssets()),
 		PreferredAssetID:             cloneStringPtr(v.PreferredAssetID),
+		Diagnostics:                  diagnostics,
 		IsMissing:                    v.IsMissing(),
 		CreatedAt:                    v.CreatedAt,
 		UpdatedAt:                    v.UpdatedAt,
@@ -239,6 +221,35 @@ func VolumeFromDomain(v domain.Volume) Volume {
 		SeriesHasUnknownRange:        seriesHasUnknownRange,
 		SeriesUnknownUnrepresentable: seriesUnknownUnrep,
 		ReadProgress:                 readProgress,
+	}
+}
+
+func projectVolumeReadingProgress(rp *domain.ReadingProgress, selectedAssetID string, selectedAssetDigest *domain.LocatorDigest, pageCount int) *ReadingProgress {
+	resolvedPage, _ := domain.ResolvePageProgressForAsset(rp, selectedAssetID, selectedAssetDigest, pageCount)
+	var device string
+	if rp.Device != nil {
+		device = *rp.Device
+	}
+	loc := Locator{
+		Type: string(domain.LocatorTypePage),
+		Page: resolvedPage,
+	}
+	if selectedAssetID != "" && pageCount > 0 {
+		loc.AssetID = selectedAssetID
+		loc.PageCount = pageCount
+		if selectedAssetDigest != nil && selectedAssetDigest.Validate() == nil {
+			loc.AssetDigest = selectedAssetDigest.String()
+		}
+	}
+	return &ReadingProgress{
+		UserID:           rp.UserID,
+		VolumeID:         rp.VolumeID,
+		Completed:        rp.Completed,
+		TotalProgression: rp.TotalProgression,
+		Locator:          loc,
+		Device:           device,
+		Source:           rp.Source,
+		UpdatedAt:        rp.UpdatedAt,
 	}
 }
 
