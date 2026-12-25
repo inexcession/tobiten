@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -119,5 +121,29 @@ func TestStartupIdentityPinnedSources(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestStartupStorageIdentityContextCanceled(t *testing.T) {
+	binDir := fakePGBinaries(t)
+	cfg, err := config.Load(
+		[]string{"--data-dir=" + t.TempDir(), "--storage-mode=local", "--pg-bin=" + binDir},
+		config.WithEnviron(nil),
+		config.WithoutEnvFile(),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	frozen, err := identifyStorageContext(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := identifyStorageContext(canceled, cfg); !errors.Is(err, context.Canceled) {
+		t.Fatalf("identifyStorageContext(canceled) err = %v, want context.Canceled", err)
+	}
+	if err := applyStartupSettingsContext(canceled, cfg, nil, frozen); !errors.Is(err, context.Canceled) {
+		t.Fatalf("applyStartupSettingsContext(canceled) err = %v, want context.Canceled", err)
 	}
 }

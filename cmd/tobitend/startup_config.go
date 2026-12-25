@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"path/filepath"
 
@@ -15,6 +16,13 @@ type storageIdentity struct {
 }
 
 func identifyStorage(cfg *config.Config) (storageIdentity, error) {
+	return identifyStorageContext(context.Background(), cfg)
+}
+
+func identifyStorageContext(ctx context.Context, cfg *config.Config) (storageIdentity, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	identity := storageIdentity{mode: cfg.StorageMode}
 	var err error
 	identity.dataDir, err = embedded.CanonicalPath(cfg.DataDir)
@@ -22,7 +30,7 @@ func identifyStorage(cfg *config.Config) (storageIdentity, error) {
 		return identity, fmt.Errorf("resolving data directory: %w", err)
 	}
 	if cfg.StorageMode == "local" {
-		binDir, err := embedded.FindBinDir(cfg.PgBin)
+		binDir, err := embedded.FindBinDirContext(ctx, cfg.PgBin)
 		if err != nil {
 			return identity, err
 		}
@@ -37,11 +45,15 @@ func identifyStorage(cfg *config.Config) (storageIdentity, error) {
 }
 
 func applyStartupSettings(cfg *config.Config, settings map[string]string, frozen storageIdentity) error {
+	return applyStartupSettingsContext(context.Background(), cfg, settings, frozen)
+}
+
+func applyStartupSettingsContext(ctx context.Context, cfg *config.Config, settings map[string]string, frozen storageIdentity) error {
 	candidate := *cfg
 	if err := candidate.ApplySystemSettings(settings); err != nil {
 		return fmt.Errorf("persisted startup settings are invalid (configure bootstrap flags/environment/.env and restart): %w", err)
 	}
-	identity, err := identifyStorage(&candidate)
+	identity, err := identifyStorageContext(ctx, &candidate)
 	if err != nil {
 		return fmt.Errorf("persisted storage identity is invalid (configure bootstrap flags/environment/.env and restart): %w", err)
 	}

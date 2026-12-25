@@ -75,17 +75,18 @@ func assertJSONLifecycle(t *testing.T, output string, count int) {
 }
 
 func TestLifecycleErrorsUseConfiguredStructuredLogging(t *testing.T) {
-	original := startDaemon
-	t.Cleanup(func() { startDaemon = original })
 	for _, format := range []string{"json", "text", "table"} {
 		t.Run(format, func(t *testing.T) {
-			startDaemon = func(_ context.Context, cfg *config.Config, _ func(context.Context, *config.Config, *slog.Logger, *app.Services) error) error {
+			deps := defaultDaemonDependencies()
+			deps.startDaemon = func(_ context.Context, cfg *config.Config, _ func(context.Context, *config.Config, *slog.Logger, *app.Services) error) error {
 				if err := setupLogging(cfg); err != nil {
 					return err
 				}
 				return errors.Join(errors.New("server failure"), errors.New("cleanup failure"))
 			}
-			code, out, stderr := captureLifecycleOutput(t, func() int { return runContext(t.Context(), []string{"--log-format=" + format}) })
+			code, out, stderr := captureLifecycleOutput(t, func() int {
+				return runContextWithDependencies(t.Context(), []string{"--log-format=" + format}, deps)
+			})
 			if code != 1 || stderr != "" {
 				t.Fatalf("code=%d stderr=%q", code, stderr)
 			}
@@ -100,16 +101,15 @@ func TestLifecycleErrorsUseConfiguredStructuredLogging(t *testing.T) {
 }
 
 func TestBootstrapLogsCarryServiceAndStructuredErrors(t *testing.T) {
-	original := newLocalPostgres
-	t.Cleanup(func() { newLocalPostgres = original })
-	newLocalPostgres = func(opts embedded.Options) (localPostgres, error) {
+	deps := defaultDaemonDependencies()
+	deps.newLocalPostgres = func(opts embedded.Options) (localPostgres, error) {
 		opts.Logger.Warn("bootstrap diagnostic")
 		return nil, errors.Join(errors.New("bootstrap failed"), errors.New("second cause"))
 	}
 	t.Setenv("TOBITEN_DATABASE_URL", "")
 	t.Setenv("TOBITEN_ADMIN_PASS", "do-not-log-bootstrap-password")
 	code, out, stderr := captureLifecycleOutput(t, func() int {
-		return runContext(t.Context(), []string{"--data-dir=" + t.TempDir(), "--pg-bin=" + fakePGBinaries(t), "--storage-mode=local"})
+		return runContextWithDependencies(t.Context(), []string{"--data-dir=" + t.TempDir(), "--pg-bin=" + fakePGBinaries(t), "--storage-mode=local"}, deps)
 	})
 	if code != 1 || stderr != "" {
 		t.Fatalf("code=%d stderr=%q", code, stderr)

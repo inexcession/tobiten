@@ -46,10 +46,11 @@ func TestStorageRootAliasesProvisionActualPGDATA(t *testing.T) {
 			if err != nil || frozenBefore != target {
 				t.Fatalf("root=%s want=%s err=%v", frozenBefore, target, err)
 			}
-			originalFactory, originalLogger := newLocalPostgres, slog.Default()
-			t.Cleanup(func() { newLocalPostgres = originalFactory; slog.SetDefault(originalLogger) })
+			originalLogger := slog.Default()
+			t.Cleanup(func() { slog.SetDefault(originalLogger) })
 			var supervisor *embedded.Supervisor
-			newLocalPostgres = func(opts embedded.Options) (localPostgres, error) {
+			deps := defaultDaemonDependencies()
+			deps.newLocalPostgres = func(opts embedded.Options) (localPostgres, error) {
 				s, err := embedded.New(opts)
 				supervisor = s
 				return s, err
@@ -67,7 +68,7 @@ func TestStorageRootAliasesProvisionActualPGDATA(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				err = runDaemon(t.Context(), cfg, func(ctx context.Context, cfg *config.Config, _ *slog.Logger, _ *app.Services) error {
+				err = deps.runDaemon(t.Context(), cfg, func(ctx context.Context, cfg *config.Config, _ *slog.Logger, _ *app.Services) error {
 					conn, err := pgx.Connect(ctx, supervisor.DatabaseURL())
 					if err != nil {
 						t.Fatal(err)

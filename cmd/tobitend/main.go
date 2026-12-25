@@ -149,22 +149,7 @@ func BuildRegistryWithDeps(cfg *config.Config, services *app.Services, deps Regi
 	return reg
 }
 
-var startServer = func(ctx context.Context, cfg *config.Config, logger *slog.Logger, services *app.Services) error {
-	reg := BuildRegistryWithServices(cfg, services)
-	srv, err := api.NewServer(api.ServerOptions{
-		Config:   cfg,
-		Logger:   logger,
-		Registry: reg,
-	})
-	if err != nil {
-		return err
-	}
-	return srv.Run(ctx)
-}
-
-var startDaemon = runDaemon
-
-func runContext(ctx context.Context, args []string) int {
+func runContextWithDependencies(ctx context.Context, args []string, deps daemonDependencies) int {
 	cfg, err := config.Load(args)
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -188,7 +173,7 @@ func runContext(ctx context.Context, args []string) int {
 		return 0
 	}
 	slog.SetDefault(bootstrapLogger())
-	if err := startDaemon(ctx, cfg, startServer); err != nil {
+	if err := deps.runConfiguredDaemon(ctx, cfg); err != nil {
 		slog.Error("server error", logging.Err(err))
 		return 1
 	}
@@ -196,10 +181,18 @@ func runContext(ctx context.Context, args []string) int {
 	return 0
 }
 
-func run(args []string) int {
+func runContext(ctx context.Context, args []string) int {
+	return runContextWithDependencies(ctx, args, defaultDaemonDependencies())
+}
+
+func runWithDependencies(args []string, deps daemonDependencies) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	return runContext(ctx, args)
+	return runContextWithDependencies(ctx, args, deps)
+}
+
+func run(args []string) int {
+	return runWithDependencies(args, defaultDaemonDependencies())
 }
 
 func main() {

@@ -222,15 +222,13 @@ func TestRunStorageModeRefusal(t *testing.T) {
 }
 
 func TestRunLoggingWiring(t *testing.T) {
-	bypassStorageForHTTPTest(t)
+	deps := bypassStorageForHTTPTest(t)
 	origLogger := slog.Default()
 	defer slog.SetDefault(origLogger)
 
-	origStartServer := startServer
-	startServer = func(ctx context.Context, cfg *config.Config, logger *slog.Logger, _ *app.Services) error {
+	deps.startServer = func(ctx context.Context, cfg *config.Config, logger *slog.Logger, _ *app.Services) error {
 		return nil
 	}
-	defer func() { startServer = origStartServer }()
 
 	t.Run("flags wire format and level", func(t *testing.T) {
 		r, w, err := os.Pipe()
@@ -240,7 +238,7 @@ func TestRunLoggingWiring(t *testing.T) {
 		origStdout := os.Stdout
 		os.Stdout = w
 
-		exitCode := run([]string{"--log-format=table", "--log-level=debug"})
+		exitCode := runWithDependencies([]string{"--log-format=table", "--log-level=debug"}, deps)
 
 		_ = w.Close()
 		os.Stdout = origStdout
@@ -271,7 +269,7 @@ func TestRunLoggingWiring(t *testing.T) {
 		origStdout := os.Stdout
 		os.Stdout = w
 
-		exitCode := run([]string{})
+		exitCode := runWithDependencies([]string{}, deps)
 
 		_ = w.Close()
 		os.Stdout = origStdout
@@ -302,7 +300,7 @@ func TestRunLoggingWiring(t *testing.T) {
 		origStderr := os.Stderr
 		os.Stderr = w
 
-		exitCode := run([]string{"--log-format=invalid_fmt"})
+		exitCode := runWithDependencies([]string{"--log-format=invalid_fmt"}, deps)
 
 		_ = w.Close()
 		os.Stderr = origStderr
@@ -327,7 +325,7 @@ func TestRunLoggingWiring(t *testing.T) {
 		origStderr := os.Stderr
 		os.Stderr = w
 
-		exitCode := run([]string{"--log-level=invalid_lvl"})
+		exitCode := runWithDependencies([]string{"--log-level=invalid_lvl"}, deps)
 
 		_ = w.Close()
 		os.Stderr = origStderr
@@ -346,19 +344,17 @@ func TestRunLoggingWiring(t *testing.T) {
 }
 
 func TestRunLoggingTableColorWiring(t *testing.T) {
-	bypassStorageForHTTPTest(t)
+	deps := bypassStorageForHTTPTest(t)
 	origLogger := slog.Default()
 	defer slog.SetDefault(origLogger)
 
-	origStartServer := startServer
-	startServer = func(ctx context.Context, cfg *config.Config, logger *slog.Logger, _ *app.Services) error {
+	deps.startServer = func(ctx context.Context, cfg *config.Config, logger *slog.Logger, _ *app.Services) error {
 		return nil
 	}
-	defer func() { startServer = origStartServer }()
 
 	t.Run("NO_COLOR disables color in table format", func(t *testing.T) {
 		t.Setenv("NO_COLOR", "1")
-		exitCode := run([]string{"--log-format=table"})
+		exitCode := runWithDependencies([]string{"--log-format=table"}, deps)
 		if exitCode != 0 {
 			t.Fatalf("run exit code = %d", exitCode)
 		}
@@ -373,7 +369,7 @@ func TestRunLoggingTableColorWiring(t *testing.T) {
 		origStdout := os.Stdout
 		os.Stdout = w
 
-		exitCode := run([]string{"--log-format=table"})
+		exitCode := runWithDependencies([]string{"--log-format=table"}, deps)
 
 		_ = w.Close()
 		os.Stdout = origStdout
@@ -396,21 +392,18 @@ func getFreePort(t *testing.T) int {
 }
 
 func TestRunServer_GracefulShutdown(t *testing.T) {
-	bypassStorageForHTTPTest(t)
+	deps := bypassStorageForHTTPTest(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	port := getFreePort(t)
 	args := []string{fmt.Sprintf("--port=%d", port)}
 
-	origStartServer := startServer
-	defer func() { startServer = origStartServer }()
-
 	started := make(chan struct{})
 	var srvURL string
 
-	startServer = func(ctx context.Context, cfg *config.Config, logger *slog.Logger, _ *app.Services) error {
-		srv, err := api.NewServer(api.ServerOptions{
+	deps.startServer = func(ctx context.Context, cfg *config.Config, logger *slog.Logger, _ *app.Services) error {
+		srv, err := api.NewServerContext(ctx, api.ServerOptions{
 			Config: cfg,
 			Logger: logger,
 		})
@@ -424,7 +417,7 @@ func TestRunServer_GracefulShutdown(t *testing.T) {
 
 	done := make(chan int, 1)
 	go func() {
-		done <- runContext(ctx, args)
+		done <- runContextWithDependencies(ctx, args, deps)
 	}()
 
 	select {
@@ -607,14 +600,14 @@ func TestBuildRegistry(t *testing.T) {
 }
 
 // These tests isolate CLI logging/HTTP behavior; startup_test covers real storage.
-func bypassStorageForHTTPTest(t *testing.T) {
+func bypassStorageForHTTPTest(t *testing.T) daemonDependencies {
 	t.Helper()
-	original := startDaemon
-	t.Cleanup(func() { startDaemon = original })
-	startDaemon = func(ctx context.Context, cfg *config.Config, serve func(context.Context, *config.Config, *slog.Logger, *app.Services) error) error {
+	deps := defaultDaemonDependencies()
+	deps.startDaemon = func(ctx context.Context, cfg *config.Config, serve func(context.Context, *config.Config, *slog.Logger, *app.Services) error) error {
 		if err := setupLogging(cfg); err != nil {
 			return err
 		}
 		return serve(ctx, cfg, slog.Default(), nil)
 	}
+	return deps
 }

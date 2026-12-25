@@ -224,9 +224,30 @@ func TestServer_GracefulShutdown_InFlightRequestsComplete(t *testing.T) {
 	}
 
 	// Verify that new requests are rejected after shutdown
-	_, err = http.Get(baseURL + "/healthz")
+	resp, err := http.Get(baseURL + "/healthz")
 	if err == nil {
+		_ = resp.Body.Close()
 		t.Errorf("expected error connecting to shut down server, got nil")
+	}
+}
+
+func TestServer_CanceledListen(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	cfg := &config.Config{
+		Host: "127.0.0.1",
+		Port: 0,
+	}
+	srv, err := NewServerContext(ctx, ServerOptions{
+		Config: cfg,
+	})
+	if err == nil {
+		_ = srv.Close()
+		t.Fatal("expected NewServerContext with canceled context to fail, got nil error")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("NewServerContext err = %v, want context.Canceled", err)
 	}
 }
 

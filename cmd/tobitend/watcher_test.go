@@ -31,17 +31,6 @@ import (
 func TestRunDaemon_WatchersStartAfterRecoveryAndStopBeforeStorageCleanup(t *testing.T) {
 	dt := newDaemonTest(t, 20*time.Second)
 
-	originalRegistryBuilder := buildDaemonRegistry
-	originalNewWatcher := newDaemonWatcher
-	originalStartWatchers := startDaemonWatchers
-	originalStopWatchers := stopDaemonWatchers
-	t.Cleanup(func() {
-		buildDaemonRegistry = originalRegistryBuilder
-		newDaemonWatcher = originalNewWatcher
-		startDaemonWatchers = originalStartWatchers
-		stopDaemonWatchers = originalStopWatchers
-	})
-
 	rootDir1 := filepath.Join(t.TempDir(), "slow-nas-1")
 	rootDir2 := filepath.Join(t.TempDir(), "slow-nas-2")
 	writeTestFile(t, filepath.Join(rootDir1, "Vol01.cbz"), buildTestCBZ(t, "Slow", "One", "1"))
@@ -76,7 +65,7 @@ func TestRunDaemon_WatchersStartAfterRecoveryAndStopBeforeStorageCleanup(t *test
 
 	var dbPool *pgxpool.Pool
 
-	buildDaemonRegistry = func(cfg *config.Config, services *app.Services, _ RegistryDeps) module.Registry {
+	dt.deps.buildDaemonRegistry = func(cfg *config.Config, services *app.Services, _ RegistryDeps) module.Registry {
 		reg := BuildRegistryWithServices(cfg, services)
 		_ = reg.Register(&module.SimpleModule{
 			ModuleName: "test-lifecycle-probe",
@@ -107,7 +96,7 @@ func TestRunDaemon_WatchersStartAfterRecoveryAndStopBeforeStorageCleanup(t *test
 	var probeCalls atomic.Int32
 	var watcherRunCtx atomic.Pointer[context.Context]
 
-	newDaemonWatcher = func(pool *pgxpool.Pool, cfg *config.Config, ds *daemonServices) (*scanner.Watcher, error) {
+	dt.deps.newDaemonWatcher = func(pool *pgxpool.Pool, cfg *config.Config, ds *daemonServices) (*scanner.Watcher, error) {
 		repo := postgres.NewLibraryRepository(pool)
 		return scanner.NewWatcher(scanner.WatcherOptions{
 			Roots: contextCapturingRootLister{
@@ -132,7 +121,7 @@ func TestRunDaemon_WatchersStartAfterRecoveryAndStopBeforeStorageCleanup(t *test
 		})
 	}
 
-	startDaemonWatchers = func(wCtx context.Context, pool *pgxpool.Pool, cfg *config.Config, ds *daemonServices) (*daemonWatchers, error) {
+	dt.deps.startDaemonWatchers = func(wCtx context.Context, pool *pgxpool.Pool, cfg *config.Config, ds *daemonServices) (*daemonWatchers, error) {
 		mu.Lock()
 		recovered := slices.Contains(order, "recover")
 		mu.Unlock()
@@ -140,7 +129,7 @@ func TestRunDaemon_WatchersStartAfterRecoveryAndStopBeforeStorageCleanup(t *test
 			return nil, errors.New("startDaemonWatchers ran before job recovery completed")
 		}
 		dbPool = pool
-		w, err := originalStartWatchers(wCtx, pool, cfg, ds)
+		w, err := dt.deps.runDaemonWatchers(wCtx, pool, cfg, ds)
 		if err != nil {
 			return nil, err
 		}
@@ -148,7 +137,7 @@ func TestRunDaemon_WatchersStartAfterRecoveryAndStopBeforeStorageCleanup(t *test
 		return w, nil
 	}
 
-	stopDaemonWatchers = func(w *daemonWatchers) {
+	dt.deps.stopDaemonWatchers = func(w *daemonWatchers) {
 		if dbPool == nil {
 			t.Error("expected live pool before watcher stop")
 		} else if err := dbPool.Ping(context.Background()); err != nil {
@@ -162,7 +151,7 @@ func TestRunDaemon_WatchersStartAfterRecoveryAndStopBeforeStorageCleanup(t *test
 		// then release the first probe so any second root is skipped.
 		stopDone := make(chan struct{})
 		go func() {
-			originalStopWatchers(w)
+			w.stopAndWait()
 			close(stopDone)
 		}()
 		if runCtxPtr := watcherRunCtx.Load(); runCtxPtr == nil {
@@ -250,16 +239,11 @@ func (c contextCapturingRootLister) ListAllLibraryRoots(ctx context.Context) ([]
 func TestRunDaemon_PollingWatcherTriggersDurableAutomaticScan(t *testing.T) {
 	dt := newDaemonTest(t, 20*time.Second)
 
-	originalNewWatcher := newDaemonWatcher
-	t.Cleanup(func() {
-		newDaemonWatcher = originalNewWatcher
-	})
-
 	rootDir := filepath.Join(t.TempDir(), "nas-manga")
 	writeTestFile(t, filepath.Join(rootDir, "Horizon/Vol01.cbz"), buildTestCBZ(t, "Horizon", "One", "1"))
 	lib, _ := seedTestLibrary(dt.ctx, t, dt.db.Pool, "NAS Polling Library", rootDir)
 
-	newDaemonWatcher = func(pool *pgxpool.Pool, _ *config.Config, ds *daemonServices) (*scanner.Watcher, error) {
+	dt.deps.newDaemonWatcher = func(pool *pgxpool.Pool, _ *config.Config, ds *daemonServices) (*scanner.Watcher, error) {
 		return scanner.NewWatcher(scanner.WatcherOptions{
 			Roots:   postgres.NewLibraryRepository(pool),
 			Trigger: ds.jobs,
@@ -328,13 +312,6 @@ func TestRunDaemon_PollingWatcherTriggersDurableAutomaticScan(t *testing.T) {
 func TestRunDaemon_PollingWatcherRetriesAfterRelocationAndRunningScan(t *testing.T) {
 	dt := newDaemonTest(t, 20*time.Second)
 
-	originalNewWatcher := newDaemonWatcher
-	originalNewRelocator := newDaemonRelocator
-	t.Cleanup(func() {
-		newDaemonWatcher = originalNewWatcher
-		newDaemonRelocator = originalNewRelocator
-	})
-
 	rootDir := filepath.Join(t.TempDir(), "nas-retry")
 	relocTarget := filepath.Join(t.TempDir(), "nas-retry-reloc")
 	writeTestFile(t, filepath.Join(rootDir, "Horizon/Vol01.cbz"), buildTestCBZ(t, "Horizon", "One", "1"))
@@ -350,7 +327,7 @@ func TestRunDaemon_PollingWatcherRetriesAfterRelocationAndRunningScan(t *testing
 	t.Cleanup(releaseRelocFn)
 
 	var relocOnce sync.Once
-	newDaemonRelocator = func(pool *pgxpool.Pool, _ *config.Config) (*roots.Relocator, error) {
+	dt.deps.newDaemonRelocator = func(pool *pgxpool.Pool, _ *config.Config) (*roots.Relocator, error) {
 		return roots.NewRelocator(postgres.NewTransactor(pool), roots.RelocatorOptions{
 			OnBeforeVerify: func(hookCtx context.Context, _ domain.Job) error {
 				relocOnce.Do(func() {
@@ -376,7 +353,7 @@ func TestRunDaemon_PollingWatcherRetriesAfterRelocationAndRunningScan(t *testing
 
 	var holdScanOnce sync.Once
 	var holdFirstRead atomic.Bool
-	stubDaemonScanner(t, func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
+	dt.stubScanner(func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
 		return scanner.NewScanner(postgres.NewTransactor(pool), scanner.Options{
 			ReadDir: func(rawDir []byte) ([]os.DirEntry, error) {
 				if holdFirstRead.Load() {
@@ -403,7 +380,7 @@ func TestRunDaemon_PollingWatcherRetriesAfterRelocationAndRunningScan(t *testing
 		return triggerTrials
 	}
 
-	newDaemonWatcher = func(pool *pgxpool.Pool, _ *config.Config, ds *daemonServices) (*scanner.Watcher, error) {
+	dt.deps.newDaemonWatcher = func(pool *pgxpool.Pool, _ *config.Config, ds *daemonServices) (*scanner.Watcher, error) {
 		return scanner.NewWatcher(scanner.WatcherOptions{
 			Roots:          postgres.NewLibraryRepository(pool),
 			Trigger:        ds.jobs,
@@ -565,14 +542,9 @@ func TestRunDaemon_ConfiguredPollIntervalReachesProductionWatcher(t *testing.T) 
 				dt := newDaemonTest(t, 0)
 				putSetting(t, dt.db, scanner.PollIntervalSettingKey, tc.raw)
 
-				originalStartWatchers := startDaemonWatchers
-				t.Cleanup(func() {
-					startDaemonWatchers = originalStartWatchers
-				})
-
 				var observedInterval time.Duration
-				startDaemonWatchers = func(ctx context.Context, pool *pgxpool.Pool, cfg *config.Config, ds *daemonServices) (*daemonWatchers, error) {
-					w, err := originalStartWatchers(ctx, pool, cfg, ds)
+				dt.deps.startDaemonWatchers = func(ctx context.Context, pool *pgxpool.Pool, cfg *config.Config, ds *daemonServices) (*daemonWatchers, error) {
+					w, err := dt.deps.runDaemonWatchers(ctx, pool, cfg, ds)
 					if err == nil && w != nil && w.mount != nil {
 						observedInterval = w.mount.PollInterval()
 					}
@@ -609,11 +581,6 @@ func TestRunDaemon_ConfiguredPollIntervalReachesProductionWatcher(t *testing.T) 
 func TestRunDaemon_LocalFSNotifyWatcherTriggersScanReleasesWatchesAndStopsCleanly(t *testing.T) {
 	dt := newDaemonTest(t, 20*time.Second)
 
-	originalNewWatcher := newDaemonWatcher
-	t.Cleanup(func() {
-		newDaemonWatcher = originalNewWatcher
-	})
-
 	rootDirA := filepath.Join(t.TempDir(), "local-manga-a")
 	rootDirB := filepath.Join(t.TempDir(), "local-manga-b")
 	subB := filepath.Join(rootDirB, "EmptySub")
@@ -641,7 +608,7 @@ func TestRunDaemon_LocalFSNotifyWatcherTriggersScanReleasesWatchesAndStopsCleanl
 	var pollTicks atomic.Int32
 	var activeWatcher atomic.Pointer[scanner.Watcher]
 
-	newDaemonWatcher = func(pool *pgxpool.Pool, _ *config.Config, ds *daemonServices) (*scanner.Watcher, error) {
+	dt.deps.newDaemonWatcher = func(pool *pgxpool.Pool, _ *config.Config, ds *daemonServices) (*scanner.Watcher, error) {
 		w, err := scanner.NewWatcher(scanner.WatcherOptions{
 			Roots:          postgres.NewLibraryRepository(pool),
 			Trigger:        ds.jobs,

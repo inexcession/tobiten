@@ -55,11 +55,6 @@ func seedAdminUserForRelocateTest(ctx context.Context, t *testing.T, pool *pgxpo
 }
 
 func TestRunDaemonRelocateRoot_ProductionWiringExclusionAndPostRelocateScan(t *testing.T) {
-	originalNewRelocator := newDaemonRelocator
-	t.Cleanup(func() {
-		newDaemonRelocator = originalNewRelocator
-	})
-
 	dt := newDaemonTest(t, 25*time.Second)
 
 	base := t.TempDir()
@@ -83,7 +78,7 @@ func TestRunDaemonRelocateRoot_ProductionWiringExclusionAndPostRelocateScan(t *t
 	// Hold RELOCATE_ROOT mid-verification briefly to test live RUNNING exclusion via production services.
 	enteredVerify := make(chan struct{}, 1)
 	releaseVerify := make(chan struct{})
-	newDaemonRelocator = func(pool *pgxpool.Pool, _ *config.Config) (*roots.Relocator, error) {
+	dt.deps.newDaemonRelocator = func(pool *pgxpool.Pool, _ *config.Config) (*roots.Relocator, error) {
 		return roots.NewRelocator(postgres.NewTransactor(pool), roots.RelocatorOptions{
 			OnBeforeVerify: func(vCtx context.Context, _ domain.Job) error {
 				select {
@@ -199,18 +194,14 @@ func TestRelocateKillRecoveryHelperProcess(t *testing.T) {
 		t.Fatal("missing TOBITEN_RELOC_KILL_* environment variables")
 	}
 
-	originalNewRelocator := newDaemonRelocator
-	t.Cleanup(func() {
-		newDaemonRelocator = originalNewRelocator
-	})
-
 	readyToKill := make(chan struct{})
 	var once sync.Once
 	signalReady := func() {
 		once.Do(func() { close(readyToKill) })
 	}
 
-	newDaemonRelocator = func(pool *pgxpool.Pool, _ *config.Config) (*roots.Relocator, error) {
+	deps := defaultDaemonDependencies()
+	deps.newDaemonRelocator = func(pool *pgxpool.Pool, _ *config.Config) (*roots.Relocator, error) {
 		opts := roots.RelocatorOptions{}
 		switch mode {
 		case "crash-before-activate":
@@ -235,7 +226,7 @@ func TestRelocateKillRecoveryHelperProcess(t *testing.T) {
 	defer cancel()
 
 	cfg := hostedConfig(t, dbURL)
-	if err := runDaemon(ctx, cfg, func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, appSvcs *app.Services) error {
+	if err := deps.runDaemon(ctx, cfg, func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, appSvcs *app.Services) error {
 		jobRepo := postgres.NewJobRepository(nil)
 		_ = jobRepo
 		admin := &domain.Principal{
@@ -396,11 +387,6 @@ func TestRunDaemonRelocateRoot_SIGKILLBothSidesRecovery(t *testing.T) {
 }
 
 func TestRunDaemonRelocateRoot_HTTPAuthVisibilityAndConflict(t *testing.T) {
-	originalNewRelocator := newDaemonRelocator
-	t.Cleanup(func() {
-		newDaemonRelocator = originalNewRelocator
-	})
-
 	dt := newDaemonTest(t, 30*time.Second)
 
 	base := t.TempDir()
@@ -427,7 +413,7 @@ func TestRunDaemonRelocateRoot_HTTPAuthVisibilityAndConflict(t *testing.T) {
 	var pauseRelocate atomic.Bool
 	relocEntered := make(chan struct{}, 4)
 	releaseReloc := make(chan struct{})
-	newDaemonRelocator = func(pool *pgxpool.Pool, _ *config.Config) (*roots.Relocator, error) {
+	dt.deps.newDaemonRelocator = func(pool *pgxpool.Pool, _ *config.Config) (*roots.Relocator, error) {
 		return roots.NewRelocator(postgres.NewTransactor(pool), roots.RelocatorOptions{
 			OnBeforeVerify: func(vCtx context.Context, _ domain.Job) error {
 				if !pauseRelocate.Load() {
@@ -451,7 +437,7 @@ func TestRunDaemonRelocateRoot_HTTPAuthVisibilityAndConflict(t *testing.T) {
 	var pauseScan atomic.Bool
 	scanEntered := make(chan struct{}, 4)
 	releaseScan := make(chan struct{})
-	stubDaemonScanner(t, func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
+	dt.stubScanner(func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
 		return scanner.NewScanner(postgres.NewTransactor(pool), scanner.Options{
 			Open: func(openCtx context.Context, rawPath []byte) (scanner.ReadAtCloser, error) {
 				p := string(rawPath)

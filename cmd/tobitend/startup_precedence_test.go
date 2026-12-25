@@ -28,13 +28,13 @@ func TestDaemonCredentialPrecedenceAndConflictsPostgres(t *testing.T) {
 	t.Setenv("TOBITEN_ADMIN_PASS", "initial-secret-123")
 	t.Setenv("TOBITEN_LOG_FORMAT", "json")
 
-	originalServer, originalLogger := startServer, slog.Default()
+	originalLogger := slog.Default()
 	t.Cleanup(func() {
-		startServer = originalServer
 		slog.SetDefault(originalLogger)
 	})
+	deps := defaultDaemonDependencies()
 
-	startServer = func(ctx context.Context, cfg *config.Config, logger *slog.Logger, services *app.Services) error {
+	deps.startServer = func(ctx context.Context, cfg *config.Config, logger *slog.Logger, services *app.Services) error {
 		reg := BuildRegistryWithServices(cfg, services)
 		probeMod := module.NewSimpleModule("probe")
 		probeMod.Mounts = []module.RouteMount{
@@ -205,7 +205,7 @@ func TestDaemonCredentialPrecedenceAndConflictsPostgres(t *testing.T) {
 		return nil
 	}
 
-	if code := runContext(t.Context(), nil); code != 0 {
+	if code := runContextWithDependencies(t.Context(), nil, deps); code != 0 {
 		t.Fatalf("runContext exit code = %d, want 0", code)
 	}
 }

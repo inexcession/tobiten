@@ -39,12 +39,11 @@ func waitEventSubscriberPosition(ctx context.Context, t *testing.T, repo storage
 func TestRunDaemonEventDeliveryPipelineAndLifecycleSuppression(t *testing.T) {
 	db := testdb.NewMigrated(t)
 
-	originalRegistryBuilder := buildDaemonRegistry
 	originalLogger := slog.Default()
 	t.Cleanup(func() {
-		buildDaemonRegistry = originalRegistryBuilder
 		slog.SetDefault(originalLogger)
 	})
+	deps := defaultDaemonDependencies()
 
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
@@ -71,7 +70,7 @@ func TestRunDaemonEventDeliveryPipelineAndLifecycleSuppression(t *testing.T) {
 	var seenSeqs []int64
 	var seenIDs []string
 
-	buildDaemonRegistry = func(cfg *config.Config, services *app.Services, _ RegistryDeps) module.Registry {
+	deps.buildDaemonRegistry = func(cfg *config.Config, services *app.Services, _ RegistryDeps) module.Registry {
 		reg := BuildRegistryWithServices(cfg, services)
 		_ = reg.Register(&module.SimpleModule{
 			ModuleName: "test-event-delivery",
@@ -95,7 +94,7 @@ func TestRunDaemonEventDeliveryPipelineAndLifecycleSuppression(t *testing.T) {
 		return reg
 	}
 
-	err := runDaemon(ctx, hostedConfig(t, db.URL), func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, _ *app.Services) error {
+	err := deps.runDaemon(ctx, hostedConfig(t, db.URL), func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, _ *app.Services) error {
 		// Wait for startup sequencing + startup drain of pre-1, pre-2.
 		waitEventSubscriberPosition(serveCtx, t, eventRepo, "sub:daemon-e2e", 2)
 
@@ -128,14 +127,11 @@ func TestRunDaemonEventDeliveryPipelineAndLifecycleSuppression(t *testing.T) {
 func TestRunDaemonRegularJobPositiveControlAndEventDeliverySuppression(t *testing.T) {
 	db := testdb.NewMigrated(t)
 
-	originalRegistryBuilder := buildDaemonRegistry
-	originalConfigHook := configureDaemonJobRunner
 	originalLogger := slog.Default()
 	t.Cleanup(func() {
-		buildDaemonRegistry = originalRegistryBuilder
-		configureDaemonJobRunner = originalConfigHook
 		slog.SetDefault(originalLogger)
 	})
+	deps := defaultDaemonDependencies()
 
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
@@ -146,7 +142,7 @@ func TestRunDaemonRegularJobPositiveControlAndEventDeliverySuppression(t *testin
 	var mu sync.Mutex
 	var delivered []domain.EventKind
 
-	buildDaemonRegistry = func(cfg *config.Config, services *app.Services, _ RegistryDeps) module.Registry {
+	deps.buildDaemonRegistry = func(cfg *config.Config, services *app.Services, _ RegistryDeps) module.Registry {
 		reg := BuildRegistryWithServices(cfg, services)
 		_ = reg.Register(&module.SimpleModule{
 			ModuleName: "test-regular-job-pos-control",
@@ -169,7 +165,7 @@ func TestRunDaemonRegularJobPositiveControlAndEventDeliverySuppression(t *testin
 		return reg
 	}
 
-	configureDaemonJobRunner = func(r *jobs.Runner, _ module.Registry, _ *config.Config, _ *app.Services) error {
+	deps.configureDaemonJobRunner = func(r *jobs.Runner, _ module.Registry, _ *config.Config, _ *app.Services) error {
 		return r.RegisterKind(jobs.KindConfig{
 			Kind:         domain.JobKindScan,
 			ResumePolicy: domain.JobResumeCheckpoint,
@@ -182,7 +178,7 @@ func TestRunDaemonRegularJobPositiveControlAndEventDeliverySuppression(t *testin
 	}
 
 	var scanJobID string
-	err := runDaemon(ctx, hostedConfig(t, db.URL), func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, _ *app.Services) error {
+	err := deps.runDaemon(ctx, hostedConfig(t, db.URL), func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, _ *app.Services) error {
 		scanJob := &domain.Job{Kind: domain.JobKindScan}
 		if _, err := jobRepo.Enqueue(serveCtx, scanJob); err != nil {
 			t.Fatalf("Enqueue scanJob: %v", err)

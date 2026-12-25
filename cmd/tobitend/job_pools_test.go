@@ -48,14 +48,11 @@ func TestRunDaemonBoundedWorkerPoolsNoStarvationAndJoinBeforeCleanup(t *testing.
 	putSetting(t, db, "jobs.pool.repack", "1")
 	putSetting(t, db, "jobs.pool.scan", "2")
 
-	originalRegistryBuilder := buildDaemonRegistry
-	originalConfigHook := configureDaemonJobRunner
 	originalLogger := slog.Default()
 	t.Cleanup(func() {
-		buildDaemonRegistry = originalRegistryBuilder
-		configureDaemonJobRunner = originalConfigHook
 		slog.SetDefault(originalLogger)
 	})
+	deps := defaultDaemonDependencies()
 
 	const scanCap = 2
 	const totalScan = scanCap + 1 // N+1 queued/recovered jobs of SCAN
@@ -77,7 +74,7 @@ func TestRunDaemonBoundedWorkerPoolsNoStarvationAndJoinBeforeCleanup(t *testing.
 	var seenScanPoolSize, seenRepackPoolSize int
 	var runnerHasRecoveredBeforeServe atomic.Bool
 
-	buildDaemonRegistry = func(cfg *config.Config, services *app.Services, _ RegistryDeps) module.Registry {
+	deps.buildDaemonRegistry = func(cfg *config.Config, services *app.Services, _ RegistryDeps) module.Registry {
 		reg := BuildRegistryWithServices(cfg, services)
 		_ = reg.Register(&testJobRegistrarModule{
 			SimpleModule: &module.SimpleModule{
@@ -143,7 +140,7 @@ func TestRunDaemonBoundedWorkerPoolsNoStarvationAndJoinBeforeCleanup(t *testing.
 		return reg
 	}
 
-	configureDaemonJobRunner = func(r *jobs.Runner, _ module.Registry, _ *config.Config, _ *app.Services) error {
+	deps.configureDaemonJobRunner = func(r *jobs.Runner, _ module.Registry, _ *config.Config, _ *app.Services) error {
 		seenScanPoolSize, _ = r.PoolSize(domain.JobKindScan)
 		seenRepackPoolSize, _ = r.PoolSize(domain.JobKindRepack)
 		if r.HasRecovered() {
@@ -194,7 +191,7 @@ func TestRunDaemonBoundedWorkerPoolsNoStarvationAndJoinBeforeCleanup(t *testing.
 	daemonDone := make(chan error, 1)
 
 	go func() {
-		daemonDone <- runDaemon(ctx, cfg, func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, _ *app.Services) error {
+		daemonDone <- deps.runDaemon(ctx, cfg, func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, _ *app.Services) error {
 			if runnerHasRecoveredBeforeServe.Load() {
 				return errors.New("runner reported HasRecovered before Recover ran")
 			}
@@ -390,14 +387,9 @@ func TestRunDaemonPoolConfigValidation(t *testing.T) {
 		db := testdb.NewMigrated(t)
 		putSetting(t, db, "jobs.default_pool_size", "3")
 
-		originalRegistryBuilder := buildDaemonRegistry
-		originalConfigHook := configureDaemonJobRunner
-		t.Cleanup(func() {
-			buildDaemonRegistry = originalRegistryBuilder
-			configureDaemonJobRunner = originalConfigHook
-		})
+		deps := defaultDaemonDependencies()
 
-		buildDaemonRegistry = func(cfg *config.Config, services *app.Services, _ RegistryDeps) module.Registry {
+		deps.buildDaemonRegistry = func(cfg *config.Config, services *app.Services, _ RegistryDeps) module.Registry {
 			reg := BuildRegistryWithServices(cfg, services)
 			_ = reg.Register(&module.SimpleModule{
 				ModuleName: "default-pool-check",
@@ -409,12 +401,12 @@ func TestRunDaemonPoolConfigValidation(t *testing.T) {
 		}
 
 		var gotSize int
-		configureDaemonJobRunner = func(r *jobs.Runner, _ module.Registry, _ *config.Config, _ *app.Services) error {
+		deps.configureDaemonJobRunner = func(r *jobs.Runner, _ module.Registry, _ *config.Config, _ *app.Services) error {
 			gotSize, _ = r.PoolSize(domain.JobKindScrape)
 			return nil
 		}
 
-		err := runDaemon(t.Context(), hostedConfig(t, db.URL), func(context.Context, *config.Config, *slog.Logger, *app.Services) error {
+		err := deps.runDaemon(t.Context(), hostedConfig(t, db.URL), func(context.Context, *config.Config, *slog.Logger, *app.Services) error {
 			return nil
 		})
 		if err != nil {
@@ -429,12 +421,7 @@ func TestRunDaemonPoolConfigValidation(t *testing.T) {
 		db := testdb.NewMigrated(t)
 		putSetting(t, db, "jobs.pool.custom.thumbnail", "3")
 
-		originalRegistryBuilder := buildDaemonRegistry
-		originalConfigHook := configureDaemonJobRunner
-		t.Cleanup(func() {
-			buildDaemonRegistry = originalRegistryBuilder
-			configureDaemonJobRunner = originalConfigHook
-		})
+		deps := defaultDaemonDependencies()
 
 		const customKind = domain.JobKind("custom.Thumbnail")
 		var active atomic.Int32
@@ -442,7 +429,7 @@ func TestRunDaemonPoolConfigValidation(t *testing.T) {
 		entered := make(chan struct{}, 4)
 		release := make(chan struct{})
 
-		buildDaemonRegistry = func(cfg *config.Config, services *app.Services, _ RegistryDeps) module.Registry {
+		deps.buildDaemonRegistry = func(cfg *config.Config, services *app.Services, _ RegistryDeps) module.Registry {
 			reg := BuildRegistryWithServices(cfg, services)
 			_ = reg.Register(&testJobRegistrarModule{
 				SimpleModule: &module.SimpleModule{
@@ -479,7 +466,7 @@ func TestRunDaemonPoolConfigValidation(t *testing.T) {
 		}
 
 		var gotSize int
-		configureDaemonJobRunner = func(r *jobs.Runner, _ module.Registry, _ *config.Config, _ *app.Services) error {
+		deps.configureDaemonJobRunner = func(r *jobs.Runner, _ module.Registry, _ *config.Config, _ *app.Services) error {
 			gotSize, _ = r.PoolSize(customKind)
 			return nil
 		}
@@ -495,7 +482,7 @@ func TestRunDaemonPoolConfigValidation(t *testing.T) {
 			jobIDs[i] = j.ID
 		}
 
-		err := runDaemon(t.Context(), hostedConfig(t, db.URL), func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, _ *app.Services) error {
+		err := deps.runDaemon(t.Context(), hostedConfig(t, db.URL), func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, _ *app.Services) error {
 			for range 3 {
 				select {
 				case <-entered:

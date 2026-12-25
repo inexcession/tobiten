@@ -67,13 +67,11 @@ func (s *delayedStop) Stop(ctx context.Context) error {
 	return s.Supervisor.Stop(ctx)
 }
 
-func cleanupFixture(t *testing.T, failStartup bool) (*config.Config, **delayedStop) {
+func cleanupFixture(t *testing.T, failStartup bool) (*config.Config, **delayedStop, daemonDependencies) {
 	t.Helper()
 	if _, err := embedded.FindBinDir(""); err != nil {
 		t.Skipf("host PostgreSQL binaries required: %v", err)
 	}
-	original := newLocalPostgres
-	t.Cleanup(func() { newLocalPostgres = original })
 	socketDir, err := os.MkdirTemp("/tmp", "tbt-cleanup-socket-")
 	if err != nil {
 		t.Fatal(err)
@@ -84,7 +82,8 @@ func cleanupFixture(t *testing.T, failStartup bool) (*config.Config, **delayedSt
 		}
 	})
 	var local *delayedStop
-	newLocalPostgres = func(opts embedded.Options) (localPostgres, error) {
+	deps := defaultDaemonDependencies()
+	deps.newLocalPostgres = func(opts embedded.Options) (localPostgres, error) {
 		opts.SocketDir = socketDir
 		supervisor, err := embedded.New(opts)
 		if err != nil {
@@ -97,12 +96,12 @@ func cleanupFixture(t *testing.T, failStartup bool) (*config.Config, **delayedSt
 	if err != nil {
 		t.Fatal(err)
 	}
-	return cfg, &local
+	return cfg, &local, deps
 }
 
 func TestCleanupRetainsDatabaseAndLocalOwnershipOnFailedStop(t *testing.T) {
-	cfg, local := cleanupFixture(t, false)
-	d, err := openDaemonStorage(t.Context(), cfg)
+	cfg, local, deps := cleanupFixture(t, false)
+	d, err := deps.openDaemonStorage(t.Context(), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -180,8 +179,8 @@ func TestCleanupRetainsDatabaseAndLocalOwnershipOnFailedStop(t *testing.T) {
 }
 
 func TestStartupFailureReturnsRetryableCleanupHandle(t *testing.T) {
-	cfg, local := cleanupFixture(t, true)
-	d, err := openDaemonStorage(t.Context(), cfg)
+	cfg, local, deps := cleanupFixture(t, true)
+	d, err := deps.openDaemonStorage(t.Context(), cfg)
 	if err == nil || d == nil {
 		t.Fatalf("failed startup lost its cleanup handle: d=%v err=%v", d, err)
 	}
@@ -202,12 +201,12 @@ func TestStartupFailureReturnsRetryableCleanupHandle(t *testing.T) {
 }
 
 func TestRunDaemonRetriesFailedCleanupBeforeReturning(t *testing.T) {
-	cfg, local := cleanupFixture(t, true)
+	cfg, local, deps := cleanupFixture(t, true)
 	original := slog.Default()
 	t.Cleanup(func() { slog.SetDefault(original) })
 	slog.SetDefault(bootstrapLogger())
 	called := false
-	err := runDaemon(t.Context(), cfg, func(context.Context, *config.Config, *slog.Logger, *app.Services) error { called = true; return nil })
+	err := deps.runDaemon(t.Context(), cfg, func(context.Context, *config.Config, *slog.Logger, *app.Services) error { called = true; return nil })
 	if err == nil || called {
 		t.Fatalf("startup result err=%v served=%t", err, called)
 	}
@@ -217,10 +216,10 @@ func TestRunDaemonRetriesFailedCleanupBeforeReturning(t *testing.T) {
 }
 
 func TestRunDaemonRetriesShutdownUntilExitConfirmed(t *testing.T) {
-	cfg, local := cleanupFixture(t, false)
+	cfg, local, deps := cleanupFixture(t, false)
 	original := slog.Default()
 	t.Cleanup(func() { slog.SetDefault(original) })
-	err := runDaemon(t.Context(), cfg, func(context.Context, *config.Config, *slog.Logger, *app.Services) error { return nil })
+	err := deps.runDaemon(t.Context(), cfg, func(context.Context, *config.Config, *slog.Logger, *app.Services) error { return nil })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -276,15 +275,12 @@ func TestStopWithGrace_BoundsWaitAndLogsComponent(t *testing.T) {
 func TestRunDaemon_ShutdownGraceExpiryLogsComponentAndLeavesJobRecoverable(t *testing.T) {
 	db := testdb.NewMigrated(t)
 
-	originalGrace := daemonShutdownGrace
-	originalRegistryBuilder := buildDaemonRegistry
 	originalLogger := slog.Default()
 	t.Cleanup(func() {
-		daemonShutdownGrace = originalGrace
-		buildDaemonRegistry = originalRegistryBuilder
 		slog.SetDefault(originalLogger)
 	})
-	daemonShutdownGrace = 50 * time.Millisecond
+	deps := defaultDaemonDependencies()
+	deps.shutdownGrace = 50 * time.Millisecond
 
 	var blockHandler atomic.Bool
 	blockHandler.Store(true)
@@ -308,7 +304,7 @@ func TestRunDaemon_ShutdownGraceExpiryLogsComponentAndLeavesJobRecoverable(t *te
 		}
 	})
 
-	buildDaemonRegistry = func(cfg *config.Config, services *app.Services, _ RegistryDeps) module.Registry {
+	deps.buildDaemonRegistry = func(cfg *config.Config, services *app.Services, _ RegistryDeps) module.Registry {
 		reg := BuildRegistryWithServices(cfg, services)
 		_ = reg.Register(&testJobRegistrarModule{
 			SimpleModule: &module.SimpleModule{
@@ -353,7 +349,7 @@ func TestRunDaemon_ShutdownGraceExpiryLogsComponentAndLeavesJobRecoverable(t *te
 
 	var logBuf syncBuffer
 	shutdownStart := time.Time{}
-	err = runDaemon(ctx, hostedConfig(t, db.URL), func(_ context.Context, _ *config.Config, _ *slog.Logger, _ *app.Services) error {
+	err = deps.runDaemon(ctx, hostedConfig(t, db.URL), func(_ context.Context, _ *config.Config, _ *slog.Logger, _ *app.Services) error {
 		select {
 		case <-enteredHandler:
 		case <-time.After(10 * time.Second):
@@ -398,7 +394,7 @@ func TestRunDaemon_ShutdownGraceExpiryLogsComponentAndLeavesJobRecoverable(t *te
 
 	// Daemon 2 recovers the interrupted RUNNING job and finishes it.
 	blockHandler.Store(false)
-	err = runDaemon(ctx, hostedConfig(t, db.URL), func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, _ *app.Services) error {
+	err = deps.runDaemon(ctx, hostedConfig(t, db.URL), func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, _ *app.Services) error {
 		recovered := waitDaemonJobState(serveCtx, t, jobRepo, jobID, domain.JobStateSucceeded)
 		if recovered.Attempts != 2 {
 			return errors.New("expected recovered job attempts = 2")
@@ -414,15 +410,12 @@ func TestRunDaemon_WatcherAndCoverShutdownGraceExpiryLogsComponent(t *testing.T)
 	t.Run("mount watcher", func(t *testing.T) {
 		db := testdb.NewMigrated(t)
 
-		originalGrace := daemonShutdownGrace
-		originalNewWatcher := newDaemonWatcher
 		originalLogger := slog.Default()
 		t.Cleanup(func() {
-			daemonShutdownGrace = originalGrace
-			newDaemonWatcher = originalNewWatcher
 			slog.SetDefault(originalLogger)
 		})
-		daemonShutdownGrace = 50 * time.Millisecond
+		deps := defaultDaemonDependencies()
+		deps.shutdownGrace = 50 * time.Millisecond
 
 		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 		defer cancel()
@@ -453,7 +446,7 @@ func TestRunDaemon_WatcherAndCoverShutdownGraceExpiryLogsComponent(t *testing.T)
 			}
 		})
 
-		newDaemonWatcher = func(pool *pgxpool.Pool, _ *config.Config, ds *daemonServices) (*scanner.Watcher, error) {
+		deps.newDaemonWatcher = func(pool *pgxpool.Pool, _ *config.Config, ds *daemonServices) (*scanner.Watcher, error) {
 			return scanner.NewWatcher(scanner.WatcherOptions{
 				Roots:        postgres.NewLibraryRepository(pool),
 				Trigger:      ds.jobs,
@@ -470,7 +463,7 @@ func TestRunDaemon_WatcherAndCoverShutdownGraceExpiryLogsComponent(t *testing.T)
 
 		var logBuf syncBuffer
 		shutdownStart := time.Time{}
-		err := runDaemon(ctx, hostedConfig(t, db.URL), func(_ context.Context, _ *config.Config, _ *slog.Logger, _ *app.Services) error {
+		err := deps.runDaemon(ctx, hostedConfig(t, db.URL), func(_ context.Context, _ *config.Config, _ *slog.Logger, _ *app.Services) error {
 			select {
 			case <-enteredProbe:
 			case <-time.After(5 * time.Second):
@@ -495,15 +488,12 @@ func TestRunDaemon_WatcherAndCoverShutdownGraceExpiryLogsComponent(t *testing.T)
 	t.Run("cover service", func(t *testing.T) {
 		db := testdb.NewMigrated(t)
 
-		originalGrace := daemonShutdownGrace
-		originalBuild := buildDaemonServices
 		originalLogger := slog.Default()
 		t.Cleanup(func() {
-			daemonShutdownGrace = originalGrace
-			buildDaemonServices = originalBuild
 			slog.SetDefault(originalLogger)
 		})
-		daemonShutdownGrace = 50 * time.Millisecond
+		deps := defaultDaemonDependencies()
+		deps.shutdownGrace = 50 * time.Millisecond
 
 		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 		defer cancel()
@@ -556,8 +546,8 @@ func TestRunDaemon_WatcherAndCoverShutdownGraceExpiryLogsComponent(t *testing.T)
 			}
 		})
 
-		buildDaemonServices = func(pool *pgxpool.Pool, c *config.Config, setup *bootstrap.Setup, userRepo *postgres.UserRepository) (*daemonServices, error) {
-			ds, bErr := originalBuild(pool, c, setup, userRepo)
+		deps.buildDaemonServices = func(pool *pgxpool.Pool, c *config.Config, setup *bootstrap.Setup, userRepo *postgres.UserRepository) (*daemonServices, error) {
+			ds, bErr := deps.newDaemonServices(pool, c, setup, userRepo)
 			if bErr != nil {
 				return nil, bErr
 			}
@@ -566,7 +556,7 @@ func TestRunDaemon_WatcherAndCoverShutdownGraceExpiryLogsComponent(t *testing.T)
 				return nil, cErr
 			}
 			imgReg := tobitenimage.NewRegistry()
-			for _, p := range buildDaemonRegistry(c, nil, RegistryDeps{}).ImagePipelines() {
+			for _, p := range deps.registry(c, nil, RegistryDeps{}).ImagePipelines() {
 				if rErr := imgReg.Register(p); rErr != nil {
 					return nil, rErr
 				}
@@ -622,8 +612,8 @@ func TestRunDaemon_WatcherAndCoverShutdownGraceExpiryLogsComponent(t *testing.T)
 		}
 
 		var dsRef atomic.Pointer[daemonServices]
-		origBuilder2 := buildDaemonServices
-		buildDaemonServices = func(pool *pgxpool.Pool, c *config.Config, setup *bootstrap.Setup, userRepo *postgres.UserRepository) (*daemonServices, error) {
+		origBuilder2 := deps.buildDaemonServices
+		deps.buildDaemonServices = func(pool *pgxpool.Pool, c *config.Config, setup *bootstrap.Setup, userRepo *postgres.UserRepository) (*daemonServices, error) {
 			ds, bErr := origBuilder2(pool, c, setup, userRepo)
 			if bErr == nil {
 				dsRef.Store(ds)
@@ -644,7 +634,7 @@ func TestRunDaemon_WatcherAndCoverShutdownGraceExpiryLogsComponent(t *testing.T)
 		if err != nil {
 			t.Fatalf("config.Load: %v", err)
 		}
-		err = runDaemon(ctx, coverCfg, func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, _ *app.Services) error {
+		err = deps.runDaemon(ctx, coverCfg, func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, _ *app.Services) error {
 			ds := dsRef.Load()
 			if ds == nil || ds.cover == nil {
 				return errors.New("expected daemonServices.cover")

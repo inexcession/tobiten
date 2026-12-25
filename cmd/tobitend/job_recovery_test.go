@@ -36,18 +36,17 @@ func registerTestJobKindsModule(reg module.Registry) {
 func TestRunDaemonRecoversInterruptedJobsUnderOwnershipBeforeServing(t *testing.T) {
 	db := testdb.NewMigrated(t)
 
-	originalRegistryBuilder := buildDaemonRegistry
 	originalLogger := slog.Default()
 	t.Cleanup(func() {
-		buildDaemonRegistry = originalRegistryBuilder
 		slog.SetDefault(originalLogger)
 	})
+	deps := defaultDaemonDependencies()
 
 	repo := postgres.NewJobRepository(db.Pool)
 	var scanHookCalls, repackHookCalls int
 	var serveCalled bool
 
-	buildDaemonRegistry = func(cfg *config.Config, services *app.Services, _ RegistryDeps) module.Registry {
+	deps.buildDaemonRegistry = func(cfg *config.Config, services *app.Services, _ RegistryDeps) module.Registry {
 		reg := BuildRegistryWithServices(cfg, services)
 		_ = reg.Register(&module.SimpleModule{
 			ModuleName: "test-job-recovery",
@@ -150,7 +149,7 @@ func TestRunDaemonRecoversInterruptedJobsUnderOwnershipBeforeServing(t *testing.
 		t.Fatalf("ClaimNext exhausted: %v", err)
 	}
 
-	err = runDaemon(ctx, hostedConfig(t, db.URL), func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, _ *app.Services) error {
+	err = deps.runDaemon(ctx, hostedConfig(t, db.URL), func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, _ *app.Services) error {
 		serveCalled = true
 
 		// Ownership lock must be held during recovery and serving.
@@ -215,10 +214,8 @@ func TestRunDaemonRecoversInterruptedJobsUnderOwnershipBeforeServing(t *testing.
 }
 
 func TestRunDaemonFailsStartupAndPreservesUnresolvedJobs(t *testing.T) {
-	originalRegistryBuilder := buildDaemonRegistry
 	originalLogger := slog.Default()
 	t.Cleanup(func() {
-		buildDaemonRegistry = originalRegistryBuilder
 		slog.SetDefault(originalLogger)
 	})
 
@@ -242,11 +239,12 @@ func TestRunDaemonFailsStartupAndPreservesUnresolvedJobs(t *testing.T) {
 		}
 
 		// BuildRegistryWithServices registers no job kinds when runtime ScannerDeps are unset.
-		buildDaemonRegistry = func(cfg *config.Config, services *app.Services, _ RegistryDeps) module.Registry {
+		deps := defaultDaemonDependencies()
+		deps.buildDaemonRegistry = func(cfg *config.Config, services *app.Services, _ RegistryDeps) module.Registry {
 			return BuildRegistryWithServices(cfg, services)
 		}
 		served := false
-		err = runDaemon(ctx, hostedConfig(t, db.URL), func(context.Context, *config.Config, *slog.Logger, *app.Services) error {
+		err = deps.runDaemon(ctx, hostedConfig(t, db.URL), func(context.Context, *config.Config, *slog.Logger, *app.Services) error {
 			served = true
 			return nil
 		})
@@ -289,7 +287,8 @@ func TestRunDaemonFailsStartupAndPreservesUnresolvedJobs(t *testing.T) {
 			t.Fatalf("SaveCheckpoint: %v", err)
 		}
 
-		buildDaemonRegistry = func(cfg *config.Config, services *app.Services, _ RegistryDeps) module.Registry {
+		deps := defaultDaemonDependencies()
+		deps.buildDaemonRegistry = func(cfg *config.Config, services *app.Services, _ RegistryDeps) module.Registry {
 			reg := BuildRegistryWithServices(cfg, services)
 			_ = reg.Register(&module.SimpleModule{
 				ModuleName: "intake-missing-hook",
@@ -305,7 +304,7 @@ func TestRunDaemonFailsStartupAndPreservesUnresolvedJobs(t *testing.T) {
 		}
 
 		served := false
-		err = runDaemon(ctx, hostedConfig(t, db.URL), func(context.Context, *config.Config, *slog.Logger, *app.Services) error {
+		err = deps.runDaemon(ctx, hostedConfig(t, db.URL), func(context.Context, *config.Config, *slog.Logger, *app.Services) error {
 			served = true
 			return nil
 		})

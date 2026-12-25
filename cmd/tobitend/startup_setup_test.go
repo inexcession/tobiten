@@ -64,12 +64,11 @@ func TestDaemonInteractiveSetupAndRestart(t *testing.T) {
 	t.Setenv("TOBITEN_BASE_URL", "")
 	t.Setenv("TOBITEN_LOG_FORMAT", "json")
 	t.Setenv("TOBITEN_LOG_LEVEL", "debug")
-	originalServer := startServer
-	t.Cleanup(func() { startServer = originalServer })
 	var firstID string
 	var retained app.SetupService
 	calls := 0
-	startServer = func(ctx context.Context, cfg *config.Config, logger *slog.Logger, services *app.Services) error {
+	deps := defaultDaemonDependencies()
+	deps.startServer = func(ctx context.Context, cfg *config.Config, logger *slog.Logger, services *app.Services) error {
 		calls++
 		if services == nil || services.Setup == nil || services.Admin != nil {
 			t.Fatal("incorrect service composition")
@@ -136,7 +135,7 @@ func TestDaemonInteractiveSetupAndRestart(t *testing.T) {
 		}
 		originalOut, originalLogger := os.Stdout, slog.Default()
 		os.Stdout = out
-		code := runContext(t.Context(), nil)
+		code := runContextWithDependencies(t.Context(), nil, deps)
 		os.Stdout = originalOut
 		slog.SetDefault(originalLogger)
 		if _, err := out.Seek(0, io.SeekStart); err != nil {

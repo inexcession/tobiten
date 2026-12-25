@@ -210,19 +210,16 @@ func TestDaemonEventsSSE_RealStreamOrderVisibilityAndLogging(t *testing.T) {
 		t.Fatalf("config.Load: %v", err)
 	}
 
-	originalRegistry := buildDaemonRegistry
-	originalServer := startServer
 	originalLogger := slog.Default()
 	t.Cleanup(func() {
-		buildDaemonRegistry = originalRegistry
-		startServer = originalServer
 		slog.SetDefault(originalLogger)
 	})
+	deps := defaultDaemonDependencies()
 
 	var mu sync.Mutex
 	var sharedRunner *jobs.Runner
 
-	buildDaemonRegistry = func(cfg *config.Config, services *app.Services, _ RegistryDeps) module.Registry {
+	deps.buildDaemonRegistry = func(cfg *config.Config, services *app.Services, _ RegistryDeps) module.Registry {
 		reg := BuildRegistryWithServices(cfg, services)
 		jobRepo := postgres.NewJobRepository(db.Pool)
 
@@ -304,12 +301,12 @@ func TestDaemonEventsSSE_RealStreamOrderVisibilityAndLogging(t *testing.T) {
 
 	var logBuf threadSafeLogBuffer
 
-	startServer = func(ctx context.Context, cfg *config.Config, _ *slog.Logger, services *app.Services) error {
+	deps.startServer = func(ctx context.Context, cfg *config.Config, _ *slog.Logger, services *app.Services) error {
 		if services == nil || services.Events == nil {
 			t.Fatal("expected daemon to wire services.Events")
 		}
 		testLogger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
-		reg := buildDaemonRegistry(cfg, services, RegistryDeps{})
+		reg := deps.registry(cfg, services, RegistryDeps{})
 		srv, err := api.NewServer(api.ServerOptions{
 			Config:   cfg,
 			Logger:   testLogger,
@@ -579,7 +576,7 @@ func TestDaemonEventsSSE_RealStreamOrderVisibilityAndLogging(t *testing.T) {
 		return nil
 	}
 
-	if err := runDaemon(context.Background(), cfg, startServer); err != nil && !errors.Is(err, context.Canceled) {
+	if err := deps.runDaemon(context.Background(), cfg, deps.serverFunc()); err != nil && !errors.Is(err, context.Canceled) {
 		t.Fatalf("runDaemon failed: %v", err)
 	}
 }
@@ -614,21 +611,18 @@ func TestDaemonEventsSSE_OpenStreamRoleDowngradeRevocationAndGracefulShutdown(t 
 		t.Fatalf("config.Load: %v", err)
 	}
 
-	originalRegistry := buildDaemonRegistry
-	originalServer := startServer
 	originalLogger := slog.Default()
 	t.Cleanup(func() {
-		buildDaemonRegistry = originalRegistry
-		startServer = originalServer
 		slog.SetDefault(originalLogger)
 	})
+	deps := defaultDaemonDependencies()
 
 	var mu sync.Mutex
 	var sharedRunner *jobs.Runner
 	slowStarted := make(chan struct{})
 	allowSlowFinish := make(chan struct{})
 
-	buildDaemonRegistry = func(cfg *config.Config, services *app.Services, _ RegistryDeps) module.Registry {
+	deps.buildDaemonRegistry = func(cfg *config.Config, services *app.Services, _ RegistryDeps) module.Registry {
 		reg := BuildRegistryWithServices(cfg, services)
 		jobRepo := postgres.NewJobRepository(db.Pool)
 
@@ -716,8 +710,8 @@ func TestDaemonEventsSSE_OpenStreamRoleDowngradeRevocationAndGracefulShutdown(t 
 		err    error
 	}, 1)
 
-	startServer = func(ctx context.Context, cfg *config.Config, logger *slog.Logger, services *app.Services) error {
-		reg := buildDaemonRegistry(cfg, services, RegistryDeps{})
+	deps.startServer = func(ctx context.Context, cfg *config.Config, logger *slog.Logger, services *app.Services) error {
+		reg := deps.registry(cfg, services, RegistryDeps{})
 		srv, err := api.NewServer(api.ServerOptions{
 			Config:   cfg,
 			Logger:   logger,
@@ -1028,7 +1022,7 @@ func TestDaemonEventsSSE_OpenStreamRoleDowngradeRevocationAndGracefulShutdown(t 
 		return <-srvDone
 	}
 
-	if err := runDaemon(daemonCtx, cfg, startServer); err != nil && !errors.Is(err, context.Canceled) {
+	if err := deps.runDaemon(daemonCtx, cfg, deps.serverFunc()); err != nil && !errors.Is(err, context.Canceled) {
 		t.Fatalf("runDaemon graceful shutdown failed: %v", err)
 	}
 }

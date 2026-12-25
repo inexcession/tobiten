@@ -30,7 +30,6 @@ import (
 	"github.com/inexcession/tobiten/internal/library/roots"
 	"github.com/inexcession/tobiten/internal/library/scanner"
 	"github.com/inexcession/tobiten/internal/logging"
-	"github.com/inexcession/tobiten/internal/module"
 	"github.com/inexcession/tobiten/internal/storage"
 	"github.com/inexcession/tobiten/internal/storage/embedded"
 	"github.com/inexcession/tobiten/internal/storage/postgres"
@@ -47,10 +46,6 @@ type localPostgres interface {
 	Stop(context.Context) error
 	Running() bool
 	DatabaseURL() string
-}
-
-var newLocalPostgres = func(opts embedded.Options) (localPostgres, error) {
-	return embedded.New(opts)
 }
 
 type daemonStorage struct {
@@ -101,20 +96,24 @@ func (d *daemonStorage) finishCleanup(logger *slog.Logger) {
 // openDaemonStorage returns a non-nil cleanup handle on failure if a child still
 // needs cleanup. Callers must retain it and retry close before relinquishing ownership.
 func openDaemonStorage(ctx context.Context, cfg *config.Config) (*daemonStorage, error) {
-	d := &daemonStorage{}
-	if err := d.open(ctx, cfg); err != nil {
-		if cleanupErr := d.close(); cleanupErr != nil {
-			return d, errors.Join(err, cleanupErr)
+	return defaultDaemonDependencies().openDaemonStorage(ctx, cfg)
+}
+
+func (d daemonDependencies) openDaemonStorage(ctx context.Context, cfg *config.Config) (*daemonStorage, error) {
+	s := &daemonStorage{}
+	if err := s.openWithDependencies(ctx, cfg, d); err != nil {
+		if cleanupErr := s.close(); cleanupErr != nil {
+			return s, errors.Join(err, cleanupErr)
 		}
 		return nil, err
 	}
-	return d, nil
+	return s, nil
 }
 
-func (d *daemonStorage) open(ctx context.Context, cfg *config.Config) (err error) {
+func (d *daemonStorage) openWithDependencies(ctx context.Context, cfg *config.Config, deps daemonDependencies) (err error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	frozen, err := identifyStorage(cfg)
+	frozen, err := identifyStorageContext(ctx, cfg)
 	if err != nil {
 		return err
 	}
@@ -122,7 +121,7 @@ func (d *daemonStorage) open(ctx context.Context, cfg *config.Config) (err error
 	connectionString := cfg.DatabaseURL
 	if cfg.StorageMode == "local" {
 		// The supervisor emits bootstrap diagnostics before persisted logging is available.
-		d.local, err = newLocalPostgres(embedded.Options{DataDir: cfg.PostgresDir, BinDir: cfg.PgBin,
+		d.local, err = deps.localPostgres(embedded.Options{DataDir: cfg.PostgresDir, BinDir: cfg.PgBin,
 			Logger: bootstrapLogger()})
 		if err != nil {
 			return err
@@ -161,21 +160,8 @@ func (d *daemonStorage) open(ctx context.Context, cfg *config.Config) (err error
 	if err != nil {
 		return err
 	}
-	return applyStartupSettings(cfg, settings, frozen)
+	return applyStartupSettingsContext(ctx, cfg, settings, frozen)
 }
-
-var buildDaemonRegistry = BuildRegistryWithDeps
-
-var configureDaemonJobRunner = func(*jobs.Runner, module.Registry, *config.Config, *app.Services) error {
-	return nil
-}
-
-var newDaemonScanner = func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
-	return scanner.NewScanner(postgres.NewTransactor(pool), scanner.Options{})
-}
-
-// newDaemonRelocator overrides root relocator construction in tests when non-nil.
-var newDaemonRelocator func(pool *pgxpool.Pool, cfg *config.Config) (*roots.Relocator, error)
 
 func defaultDaemonRelocator(pool *pgxpool.Pool, cfg *config.Config, reservedPaths [][]byte, hasReserved bool) (*roots.Relocator, error) {
 	if !hasReserved {
@@ -190,7 +176,7 @@ func defaultDaemonRelocator(pool *pgxpool.Pool, cfg *config.Config, reservedPath
 	})
 }
 
-var newDaemonWatcher = func(pool *pgxpool.Pool, cfg *config.Config, ds *daemonServices) (*scanner.Watcher, error) {
+func defaultDaemonWatcher(pool *pgxpool.Pool, cfg *config.Config, ds *daemonServices) (*scanner.Watcher, error) {
 	if ds == nil || ds.jobs == nil {
 		return nil, errors.New("daemon job service is required for mount watcher")
 	}
@@ -275,30 +261,37 @@ func parsePositiveDurationOrSeconds(raw string) (time.Duration, error) {
 	return d, nil
 }
 
-var startDaemonJobs = runDaemonJobs
-
-var startDaemonWatchers = runDaemonWatchers
-
-var stopDaemonWatchers = func(w *daemonWatchers) {
-	w.stopAndWait()
+type daemonServices struct {
+	app              *app.Services
+	jobs             *jobs.Service
+	events           *events.StreamService
+	pages            *library.PageService
+	reading          *library.ReadingService
+	cover            *curation.CoverService
+	coverCache       *tobitenimage.CoverCache
+	sessions         storage.SessionRepository
+	reservedPaths    [][]byte
+	triggerScan      func(ctx context.Context, libraryID string, opts scanner.TriggerScanOptions) (string, error)
+	rootsChanged     atomic.Pointer[func()]
+	reaperStop       context.CancelFunc
+	reaperDone       chan struct{}
+	shutdownGrace    time.Duration
+	shutdownGraceSet bool
 }
 
-var buildDaemonServices = newDaemonServices
+func (ds *daemonServices) setShutdownGrace(grace time.Duration) {
+	if ds == nil {
+		return
+	}
+	ds.shutdownGrace = grace
+	ds.shutdownGraceSet = true
+}
 
-type daemonServices struct {
-	app           *app.Services
-	jobs          *jobs.Service
-	events        *events.StreamService
-	pages         *library.PageService
-	reading       *library.ReadingService
-	cover         *curation.CoverService
-	coverCache    *tobitenimage.CoverCache
-	sessions      storage.SessionRepository
-	reservedPaths [][]byte
-	triggerScan   func(ctx context.Context, libraryID string, opts scanner.TriggerScanOptions) (string, error)
-	rootsChanged  atomic.Pointer[func()]
-	reaperStop    context.CancelFunc
-	reaperDone    chan struct{}
+func (ds *daemonServices) grace() time.Duration {
+	if ds == nil {
+		return defaultDaemonShutdownGrace
+	}
+	return effectiveShutdownGrace(ds.shutdownGrace, ds.shutdownGraceSet)
 }
 
 func (ds *daemonServices) startBackground(ctx context.Context) error {
@@ -373,8 +366,6 @@ func runSessionReaper(ctx context.Context, done chan struct{}, repo storage.Sess
 
 const defaultDaemonShutdownGrace = 10 * time.Second
 
-var daemonShutdownGrace = defaultDaemonShutdownGrace
-
 func stopWithGrace(component string, grace time.Duration, stop func()) {
 	if stop == nil {
 		return
@@ -404,17 +395,18 @@ func (ds *daemonServices) stopBackground() {
 	if ds == nil {
 		return
 	}
+	grace := ds.grace()
 	if ds.reaperStop != nil {
 		ds.reaperStop()
 		if ds.reaperDone != nil {
-			stopWithGrace("session reaper", daemonShutdownGrace, func() { <-ds.reaperDone })
+			stopWithGrace("session reaper", grace, func() { <-ds.reaperDone })
 		}
 	}
 	if ds.cover != nil {
-		stopWithGrace("cover service", daemonShutdownGrace, ds.cover.Stop)
+		stopWithGrace("cover service", grace, ds.cover.Stop)
 	}
 	if ds.pages != nil {
-		stopWithGrace("page conversion service", daemonShutdownGrace, ds.pages.Stop)
+		stopWithGrace("page conversion service", grace, ds.pages.Stop)
 	}
 }
 
@@ -571,57 +563,98 @@ func resolvePoolSizesForKinds(parsed parsedPoolConfig, registeredKinds []domain.
 }
 
 type daemonWorkers struct {
-	runner      *jobs.Runner
-	delivery    *events.DeliveryCoordinator
-	dispatcher  *events.Dispatcher
-	progressHub *events.ProgressHub
-	relocator   *roots.Relocator
+	runner           *jobs.Runner
+	delivery         *events.DeliveryCoordinator
+	dispatcher       *events.Dispatcher
+	progressHub      *events.ProgressHub
+	relocator        *roots.Relocator
+	shutdownGrace    time.Duration
+	shutdownGraceSet bool
+}
+
+func (w *daemonWorkers) setShutdownGrace(grace time.Duration) {
+	if w == nil {
+		return
+	}
+	w.shutdownGrace = grace
+	w.shutdownGraceSet = true
+}
+
+func (w *daemonWorkers) grace() time.Duration {
+	if w == nil {
+		return defaultDaemonShutdownGrace
+	}
+	return effectiveShutdownGrace(w.shutdownGrace, w.shutdownGraceSet)
 }
 
 type daemonWatchers struct {
-	mount *scanner.Watcher
+	mount            *scanner.Watcher
+	shutdownGrace    time.Duration
+	shutdownGraceSet bool
+}
+
+func (w *daemonWatchers) setShutdownGrace(grace time.Duration) {
+	if w == nil {
+		return
+	}
+	w.shutdownGrace = grace
+	w.shutdownGraceSet = true
+}
+
+func (w *daemonWatchers) grace() time.Duration {
+	if w == nil {
+		return defaultDaemonShutdownGrace
+	}
+	return effectiveShutdownGrace(w.shutdownGrace, w.shutdownGraceSet)
 }
 
 func (w *daemonWatchers) stopAndWait() {
 	if w != nil && w.mount != nil {
-		stopWithGrace("mount watcher", daemonShutdownGrace, w.mount.Stop)
+		stopWithGrace("mount watcher", w.grace(), w.mount.Stop)
 	}
 }
 
-func runDaemonWatchers(
+func (d daemonDependencies) runDaemonWatchers(
 	ctx context.Context,
 	pool *pgxpool.Pool,
 	cfg *config.Config,
 	ds *daemonServices,
 ) (*daemonWatchers, error) {
 	if cfg != nil && !cfg.IsModuleEnabled(scanner.ModuleName) {
-		return &daemonWatchers{}, nil
+		w := &daemonWatchers{}
+		w.setShutdownGrace(d.grace())
+		return w, nil
 	}
-	watcher, err := newDaemonWatcher(pool, cfg, ds)
+	watcher, err := d.watcher(pool, cfg, ds)
 	if err != nil {
 		return nil, fmt.Errorf("initializing mount watcher: %w", err)
 	}
 	if watcher == nil {
-		return &daemonWatchers{}, nil
+		w := &daemonWatchers{}
+		w.setShutdownGrace(d.grace())
+		return w, nil
 	}
 	if err := watcher.Start(ctx); err != nil {
 		return nil, fmt.Errorf("starting mount watcher: %w", err)
 	}
-	return &daemonWatchers{mount: watcher}, nil
+	w := &daemonWatchers{mount: watcher}
+	w.setShutdownGrace(d.grace())
+	return w, nil
 }
 
 func (w *daemonWorkers) stopAndWait() {
 	if w == nil {
 		return
 	}
+	grace := w.grace()
 	if w.dispatcher != nil {
-		stopWithGrace("event dispatcher", daemonShutdownGrace, w.dispatcher.Stop)
+		stopWithGrace("event dispatcher", grace, w.dispatcher.Stop)
 	}
 	if w.delivery != nil {
-		stopWithGrace("event delivery", daemonShutdownGrace, w.delivery.Stop)
+		stopWithGrace("event delivery", grace, w.delivery.Stop)
 	}
 	if w.runner != nil {
-		stopWithGrace("job runner", daemonShutdownGrace, w.runner.Stop)
+		stopWithGrace("job runner", grace, w.runner.Stop)
 	}
 }
 
@@ -677,7 +710,7 @@ func applyDaemonPoolSizes(parsed parsedPoolConfig, runner *jobs.Runner) error {
 	return runner.SetPoolSizes(sizes)
 }
 
-func runDaemonJobs(
+func (d daemonDependencies) runDaemonJobs(
 	ctx context.Context,
 	cancel context.CancelCauseFunc,
 	pool *pgxpool.Pool,
@@ -695,14 +728,14 @@ func runDaemonJobs(
 	if scannerWorkers < 0 {
 		return nil, scanner.ErrInvalidWorkerCount
 	}
-	sc, err := newDaemonScanner(pool, cfg)
+	sc, err := d.scanner(pool, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("initializing library scanner: %w", err)
 	}
 	var relocator *roots.Relocator
 	reservedPaths, hasReserved := daemonReservedPathsFromContext(ctx)
-	if newDaemonRelocator != nil {
-		relocator, err = newDaemonRelocator(pool, cfg)
+	if d.newDaemonRelocator != nil {
+		relocator, err = d.newDaemonRelocator(pool, cfg)
 		if err != nil {
 			return nil, fmt.Errorf("initializing root relocator: %w", err)
 		}
@@ -718,7 +751,7 @@ func runDaemonJobs(
 		}
 	}
 
-	reg := buildDaemonRegistry(cfg, services, RegistryDeps{
+	reg := d.registry(cfg, services, RegistryDeps{
 		Scanner:        sc,
 		ScannerWorkers: scannerWorkers,
 		Relocator:      relocator,
@@ -744,7 +777,7 @@ func runDaemonJobs(
 	if err := applyDaemonPoolSizes(parsed, runner); err != nil {
 		return nil, err
 	}
-	if err := configureDaemonJobRunner(runner, reg, cfg, services); err != nil {
+	if err := d.configureJobRunner(runner, reg, cfg, services); err != nil {
 		return nil, fmt.Errorf("configuring daemon job runner: %w", err)
 	}
 	if err := applyDaemonPoolSizes(parsed, runner); err != nil {
@@ -776,10 +809,20 @@ func runDaemonJobs(
 		progressHub: progressHub,
 		relocator:   relocator,
 	}
+	workers.setShutdownGrace(d.grace())
 	return workers, nil
 }
 
 func newDaemonServices(
+	pool *pgxpool.Pool,
+	cfg *config.Config,
+	setup *bootstrap.Setup,
+	userRepo *postgres.UserRepository,
+) (*daemonServices, error) {
+	return defaultDaemonDependencies().newDaemonServices(pool, cfg, setup, userRepo)
+}
+
+func (d daemonDependencies) newDaemonServices(
 	pool *pgxpool.Pool,
 	cfg *config.Config,
 	setup *bootstrap.Setup,
@@ -861,13 +904,14 @@ func newDaemonServices(
 	if err != nil {
 		return nil, err
 	}
-	coverService, coverCache, err := newDaemonCoverService(transactor, cfg, reserved.covers)
+	coverService, coverCache, err := d.newDaemonCoverService(transactor, cfg, reserved.covers)
 	if err != nil {
 		return nil, err
 	}
 	ds.cover = coverService
 	ds.coverCache = coverCache
 	ds.reservedPaths = reserved.asSlice()
+	ds.setShutdownGrace(d.grace())
 	libraryConfigService, err := roots.NewConfigService(transactor, roots.ConfigServiceOptions{
 		DefaultMode:    defaultLibraryMode,
 		Notifier:       jobService,
@@ -995,7 +1039,7 @@ func newDaemonPageService(tx storage.ReadTransactor) (*library.PageService, erro
 	})
 }
 
-func newDaemonCoverService(tx storage.ReadTransactor, cfg *config.Config, coversDir string) (*curation.CoverService, *tobitenimage.CoverCache, error) {
+func (d daemonDependencies) newDaemonCoverService(tx storage.ReadTransactor, cfg *config.Config, coversDir string) (*curation.CoverService, *tobitenimage.CoverCache, error) {
 	waitTimeout := config.DefaultThumbnailWaitTimeout
 	if cfg != nil && cfg.ThumbnailWaitTimeout > 0 {
 		waitTimeout = cfg.ThumbnailWaitTimeout
@@ -1007,7 +1051,7 @@ func newDaemonCoverService(tx storage.ReadTransactor, cfg *config.Config, covers
 	}
 
 	imgReg := tobitenimage.NewRegistry()
-	for _, p := range buildDaemonRegistry(cfg, nil, RegistryDeps{}).ImagePipelines() {
+	for _, p := range d.registry(cfg, nil, RegistryDeps{}).ImagePipelines() {
 		if err := imgReg.Register(p); err != nil {
 			return nil, nil, fmt.Errorf("registering image pipeline %q: %w", p.Name(), err)
 		}
@@ -1033,12 +1077,17 @@ func newDaemonCoverService(tx storage.ReadTransactor, cfg *config.Config, covers
 
 // runDaemon owns storage until HTTP serving has stopped. The dedicated lock
 // connection is monitored independently; loss cancels application operations.
-func runDaemon(ctx context.Context, cfg *config.Config, serve func(context.Context, *config.Config, *slog.Logger, *app.Services) error) (err error) {
+func runDaemon(ctx context.Context, cfg *config.Config, serve func(context.Context, *config.Config, *slog.Logger, *app.Services) error) error {
+	return defaultDaemonDependencies().runDaemon(ctx, cfg, serve)
+}
+
+func (d daemonDependencies) runDaemon(ctx context.Context, cfg *config.Config, serve daemonServeFunc) (err error) {
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
-	d, err := openDaemonStorage(ctx, cfg)
-	if d != nil {
-		defer func() { d.finishCleanup(slog.Default()) }()
+	grace := d.grace()
+	store, err := d.openDaemonStorage(ctx, cfg)
+	if store != nil {
+		defer func() { store.finishCleanup(slog.Default()) }()
 	}
 	if err != nil {
 		return err
@@ -1047,12 +1096,12 @@ func runDaemon(ctx context.Context, cfg *config.Config, serve func(context.Conte
 	defer func() { cancel(nil); <-stopped }()
 	go func() {
 		defer close(stopped)
-		monitorOwnership(ctx, d.owner, cancel)
+		monitorOwnership(ctx, store.owner, cancel)
 	}()
 	if err := setupLogging(cfg); err != nil {
 		return err
 	}
-	userRepo := postgres.NewUserRepository(d.pool)
+	userRepo := postgres.NewUserRepository(store.pool)
 	if err := bootstrap.ProvisionAdmin(ctx, userRepo, cfg.AdminUser, cfg.AdminPass); err != nil {
 		return err
 	}
@@ -1066,18 +1115,20 @@ func runDaemon(ctx context.Context, cfg *config.Config, serve func(context.Conte
 		return err
 	}
 	defer setup.Close()
-	ds, err := buildDaemonServices(d.pool, cfg, setup, userRepo)
+	ds, err := d.buildServices(store.pool, cfg, setup, userRepo)
 	if err != nil {
 		return err
 	}
+	ds.setShutdownGrace(grace)
 	if err := ds.startBackground(ctx); err != nil {
 		return err
 	}
 	defer ds.stopBackground()
-	workers, err := startDaemonJobs(withDaemonReservedPaths(ctx, ds.reservedPaths), cancel, d.pool, cfg, ds.app)
+	workers, err := d.startJobs(withDaemonReservedPaths(ctx, ds.reservedPaths), cancel, store.pool, cfg, ds.app)
 	if err != nil {
 		return err
 	}
+	workers.setShutdownGrace(grace)
 	ds.events.SetProgressHub(workers.progressHub)
 	ds.events.SetWakeSource(workers.dispatcher)
 	ds.jobs.SetNotifier(workers.runner)
@@ -1097,10 +1148,11 @@ func runDaemon(ctx context.Context, cfg *config.Config, serve func(context.Conte
 		cancel(nil)
 		workers.stopAndWait()
 	}()
-	watchers, err := startDaemonWatchers(ctx, d.pool, cfg, ds)
+	watchers, err := d.startWatchers(ctx, store.pool, cfg, ds)
 	if err != nil {
 		return err
 	}
+	watchers.setShutdownGrace(grace)
 	if watchers != nil && watchers.mount != nil {
 		ds.setOnRootsChanged(watchers.mount.NotifySync)
 		if workers != nil && workers.relocator != nil {
@@ -1108,7 +1160,7 @@ func runDaemon(ctx context.Context, cfg *config.Config, serve func(context.Conte
 		}
 	}
 	defer func() {
-		stopDaemonWatchers(watchers)
+		d.stopWatchers(watchers)
 	}()
 	slog.Info("starting server daemon", slog.String("version", Version))
 	err = serve(ctx, cfg, slog.Default(), ds.app)

@@ -92,23 +92,18 @@ func TestDaemonJobsTriggerDetailAndCancelAPI(t *testing.T) {
 		t.Fatalf("config.Load: %v", err)
 	}
 
-	originalRegistry := buildDaemonRegistry
-	originalConfigHook := configureDaemonJobRunner
-	originalServer := startServer
 	originalLogger := slog.Default()
 	t.Cleanup(func() {
-		buildDaemonRegistry = originalRegistry
-		configureDaemonJobRunner = originalConfigHook
-		startServer = originalServer
 		slog.SetDefault(originalLogger)
 	})
+	deps := defaultDaemonDependencies()
 
 	var mu sync.Mutex
 	var sharedRunner *jobs.Runner
 	runningEntered := make(chan string, 4)
 	releaseRunning := make(chan struct{})
 
-	buildDaemonRegistry = func(cfg *config.Config, services *app.Services, _ RegistryDeps) module.Registry {
+	deps.buildDaemonRegistry = func(cfg *config.Config, services *app.Services, _ RegistryDeps) module.Registry {
 		reg := BuildRegistryWithServices(cfg, services)
 		jobRepo := postgres.NewJobRepository(db.Pool)
 
@@ -227,11 +222,11 @@ func TestDaemonJobsTriggerDetailAndCancelAPI(t *testing.T) {
 		return reg
 	}
 
-	startServer = func(ctx context.Context, cfg *config.Config, logger *slog.Logger, services *app.Services) error {
+	deps.startServer = func(ctx context.Context, cfg *config.Config, logger *slog.Logger, services *app.Services) error {
 		if services == nil || services.Jobs == nil {
 			t.Fatal("expected daemon to wire services.Jobs")
 		}
-		reg := buildDaemonRegistry(cfg, services, RegistryDeps{})
+		reg := deps.registry(cfg, services, RegistryDeps{})
 		srv, err := api.NewServer(api.ServerOptions{
 			Config:   cfg,
 			Logger:   logger,
@@ -702,7 +697,7 @@ func TestDaemonJobsTriggerDetailAndCancelAPI(t *testing.T) {
 		return nil
 	}
 
-	if err := runDaemon(context.Background(), cfg, startServer); err != nil && !errors.Is(err, context.Canceled) {
+	if err := deps.runDaemon(context.Background(), cfg, deps.serverFunc()); err != nil && !errors.Is(err, context.Canceled) {
 		t.Fatalf("runDaemon failed: %v", err)
 	}
 }

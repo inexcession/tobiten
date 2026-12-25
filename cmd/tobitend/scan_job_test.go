@@ -105,31 +105,42 @@ func waitDaemonJobState(ctx context.Context, t *testing.T, repo storage.JobRepos
 	return nil
 }
 
-func captureDaemonAssembly(t *testing.T) (**daemonServices, **daemonWorkers) {
-	t.Helper()
+func captureDaemonAssembly(deps *daemonDependencies) (**daemonServices, **daemonWorkers) {
 	var services *daemonServices
 	var workers *daemonWorkers
 
-	originalBuild := buildDaemonServices
-	originalStart := startDaemonJobs
-	buildDaemonServices = func(pool *pgxpool.Pool, cfg *config.Config, setup *bootstrap.Setup, userRepo *postgres.UserRepository) (*daemonServices, error) {
-		ds, err := originalBuild(pool, cfg, setup, userRepo)
+	originalBuild := deps.buildDaemonServices
+	originalStart := deps.startDaemonJobs
+	deps.buildDaemonServices = func(pool *pgxpool.Pool, cfg *config.Config, setup *bootstrap.Setup, userRepo *postgres.UserRepository) (*daemonServices, error) {
+		var (
+			ds  *daemonServices
+			err error
+		)
+		if originalBuild != nil {
+			ds, err = originalBuild(pool, cfg, setup, userRepo)
+		} else {
+			ds, err = deps.newDaemonServices(pool, cfg, setup, userRepo)
+		}
 		if err == nil {
 			services = ds
 		}
 		return ds, err
 	}
-	startDaemonJobs = func(ctx context.Context, cancel context.CancelCauseFunc, pool *pgxpool.Pool, cfg *config.Config, appServices *app.Services) (*daemonWorkers, error) {
-		w, err := originalStart(ctx, cancel, pool, cfg, appServices)
+	deps.startDaemonJobs = func(ctx context.Context, cancel context.CancelCauseFunc, pool *pgxpool.Pool, cfg *config.Config, appServices *app.Services) (*daemonWorkers, error) {
+		var (
+			w   *daemonWorkers
+			err error
+		)
+		if originalStart != nil {
+			w, err = originalStart(ctx, cancel, pool, cfg, appServices)
+		} else {
+			w, err = deps.runDaemonJobs(ctx, cancel, pool, cfg, appServices)
+		}
 		if err == nil {
 			workers = w
 		}
 		return w, err
 	}
-	t.Cleanup(func() {
-		buildDaemonServices = originalBuild
-		startDaemonJobs = originalStart
-	})
 	return &services, &workers
 }
 
@@ -242,7 +253,7 @@ func TestRunDaemonScanJob_DedupeAndPoolIsolationM1BD2(t *testing.T) {
 		libAEntered := make(chan struct{}, 4)
 		releaseLibA := make(chan struct{})
 
-		stubDaemonScanner(t, func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
+		dt.stubScanner(func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
 			return scanner.NewScanner(postgres.NewTransactor(pool), scanner.Options{
 				Open: func(openCtx context.Context, rawPath []byte) (scanner.ReadAtCloser, error) {
 					if strings.HasPrefix(string(rawPath), rootA) {
@@ -346,7 +357,7 @@ func TestRunDaemonScanJob_DedupeAndPoolIsolationM1BD2(t *testing.T) {
 		enteredRoots := make(chan string, 10)
 		releaseRoots := make(chan struct{})
 
-		stubDaemonScanner(t, func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
+		dt.stubScanner(func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
 			return scanner.NewScanner(postgres.NewTransactor(pool), scanner.Options{
 				Open: func(openCtx context.Context, rawPath []byte) (scanner.ReadAtCloser, error) {
 					p := string(rawPath)
@@ -498,7 +509,7 @@ func TestRunDaemonScanJob_RetryBackoffMaxAttemptsAndUnknownLibrary(t *testing.T)
 		lib, root := seedTestLibrary(dt.ctx, t, dt.db.Pool, "Retry Lib", rootDir)
 
 		var failingTx *failNTimesTransactor
-		stubDaemonScanner(t, func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
+		dt.stubScanner(func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
 			failingTx = &failNTimesTransactor{
 				inner: postgres.NewTransactor(pool),
 				err:   errors.New("transient database blip"),
@@ -556,7 +567,7 @@ func TestRunDaemonScanJob_RetryBackoffMaxAttemptsAndUnknownLibrary(t *testing.T)
 		writeTestFile(t, filepath.Join(rootDir, "Exhaust/v01.cbz"), buildTestCBZ(t, "Exhaust", "One", "1"))
 		lib, _ := seedTestLibrary(dt.ctx, t, dt.db.Pool, "Exhaust Lib", rootDir)
 
-		stubDaemonScanner(t, func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
+		dt.stubScanner(func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
 			failingTx := &failNTimesTransactor{
 				inner: postgres.NewTransactor(pool),
 				err:   errors.New("persistent scan failure"),
@@ -605,7 +616,7 @@ func TestRunDaemonScanJob_RetryBackoffMaxAttemptsAndUnknownLibrary(t *testing.T)
 		var blockRoot atomic.Bool
 		blockRoot.Store(true)
 		var rootReads atomic.Int32
-		stubDaemonScanner(t, func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
+		dt.stubScanner(func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
 			return scanner.NewScanner(postgres.NewTransactor(pool), scanner.Options{
 				ReadDir: func(rawDir []byte) ([]os.DirEntry, error) {
 					if blockRoot.Load() && string(rawDir) == rootDir && rootReads.Add(1) >= 2 {
@@ -765,7 +776,7 @@ func TestRunDaemonScanJob_CancelAtFileBoundary(t *testing.T) {
 		var openMu sync.Mutex
 		openedOnCancel := make(map[string]int)
 
-		stubDaemonScanner(t, func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
+		dt.stubScanner(func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
 			return scanner.NewScanner(postgres.NewTransactor(pool), scanner.Options{
 				Open: func(openCtx context.Context, rawPath []byte) (scanner.ReadAtCloser, error) {
 					p := string(rawPath)
@@ -918,7 +929,7 @@ func TestRunDaemonScanJob_CancelAtFileBoundary(t *testing.T) {
 			Permissions: []domain.Permission{domain.PermissionJobsReadAll, domain.PermissionJobsCancelAll},
 		}
 
-		stubDaemonScanner(t, func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
+		dt.stubScanner(func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
 			hookTx := &daemonAssetCommitHookTransactor{
 				inner: postgres.NewTransactor(pool),
 				onAfterCommit: func(txCtx context.Context, createCount int32) {
@@ -995,7 +1006,7 @@ func TestRunDaemonScanJob_CancelAtFileBoundary(t *testing.T) {
 			Permissions: []domain.Permission{domain.PermissionJobsReadAll, domain.PermissionJobsCancelAll},
 		}
 
-		stubDaemonScanner(t, func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
+		dt.stubScanner(func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
 			hookTx := &daemonAssetCommitHookTransactor{
 				inner: postgres.NewTransactor(pool),
 				onAfterCommit: func(txCtx context.Context, createCount int32) {
@@ -1088,7 +1099,7 @@ func TestRunDaemonScanJob_StopMidScanAndRestartRecovery(t *testing.T) {
 		}
 	})
 
-	stubDaemonScanner(t, func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
+	dt.stubScanner(func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
 		var hookTx *daemonAssetCommitHookTransactor
 		hookTx = &daemonAssetCommitHookTransactor{
 			inner:            postgres.NewTransactor(pool),
@@ -1147,7 +1158,7 @@ func TestRunDaemonScanJob_StopMidScanAndRestartRecovery(t *testing.T) {
 	// Daemon 2: startup recovery requeues the RUNNING job and completes without re-opening committed unchanged files.
 	var openMu sync.Mutex
 	openedOnRestart := make(map[string]int)
-	stubDaemonScanner(t, func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
+	dt.stubScanner(func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
 		return scanner.NewScanner(postgres.NewTransactor(pool), scanner.Options{
 			Open: func(_ context.Context, rawPath []byte) (scanner.ReadAtCloser, error) {
 				p := string(rawPath)
@@ -1201,7 +1212,7 @@ func TestRunDaemonScanJob_StopOnFinalWriteRemainsRecoverable(t *testing.T) {
 	jobRepo := postgres.NewJobRepository(dt.db.Pool)
 
 	finalCommitted := make(chan struct{}, 1)
-	stubDaemonScanner(t, func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
+	dt.stubScanner(func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
 		hookTx := &daemonAssetCommitHookTransactor{
 			inner: postgres.NewTransactor(pool),
 			onAfterCommit: func(txCtx context.Context, createCount int32) {
@@ -1243,7 +1254,7 @@ func TestRunDaemonScanJob_StopOnFinalWriteRemainsRecoverable(t *testing.T) {
 
 	var openMu sync.Mutex
 	openedOnRecover := make(map[string]int)
-	stubDaemonScanner(t, func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
+	dt.stubScanner(func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
 		return scanner.NewScanner(postgres.NewTransactor(pool), scanner.Options{
 			Open: func(_ context.Context, rawPath []byte) (scanner.ReadAtCloser, error) {
 				p := string(rawPath)
@@ -1288,9 +1299,10 @@ func TestScanKillRecoveryHelperProcess(t *testing.T) {
 		t.Fatal("missing TOBITEN_SCAN_KILL_DB_URL or TOBITEN_SCAN_KILL_LIB_ID")
 	}
 
+	deps := defaultDaemonDependencies()
 	readyOnce := sync.Once{}
 	unblock := make(chan struct{})
-	stubDaemonScanner(t, func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
+	deps.newDaemonScanner = func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
 		var hookTx *daemonAssetCommitHookTransactor
 		hookTx = &daemonAssetCommitHookTransactor{
 			inner:            postgres.NewTransactor(pool),
@@ -1307,11 +1319,11 @@ func TestScanKillRecoveryHelperProcess(t *testing.T) {
 			},
 		}
 		return scanner.NewScanner(hookTx, scanner.Options{})
-	})
+	}
 
-	dsPtr, _ := captureDaemonAssembly(t)
+	dsPtr, _ := captureDaemonAssembly(&deps)
 	ctx := context.Background()
-	err := runDaemon(ctx, hostedConfig(t, dbURL), func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, _ *app.Services) error {
+	err := deps.runDaemon(ctx, hostedConfig(t, dbURL), func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, _ *app.Services) error {
 		ds := *dsPtr
 		if _, err := ds.triggerScan(serveCtx, libID, scanner.TriggerScanOptions{}); err != nil {
 			return err
@@ -1435,7 +1447,7 @@ func TestRunDaemonScanJob_ProcessKilledMidScanRecovers(t *testing.T) {
 	// Recovery daemon: tracks opened files and verifies committed files are not re-opened.
 	var openMu sync.Mutex
 	openedOnRecover := make(map[string]int)
-	stubDaemonScanner(t, func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
+	dt.stubScanner(func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
 		return scanner.NewScanner(postgres.NewTransactor(pool), scanner.Options{
 			Open: func(_ context.Context, rawPath []byte) (scanner.ReadAtCloser, error) {
 				p := string(rawPath)
@@ -1522,7 +1534,7 @@ func TestRunDaemonScanJob_InterruptionsExhaustMaxAttemptsAndFreshTriggerComplete
 		interrupted := make(chan struct{}, 1)
 		unblock := make(chan struct{})
 		if attempt == 1 {
-			stubDaemonScanner(t, func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
+			dt.stubScanner(func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
 				var hookTx *daemonAssetCommitHookTransactor
 				hookTx = &daemonAssetCommitHookTransactor{
 					inner:            postgres.NewTransactor(pool),
@@ -1542,7 +1554,7 @@ func TestRunDaemonScanJob_InterruptionsExhaustMaxAttemptsAndFreshTriggerComplete
 				return scanner.NewScanner(hookTx, scanner.Options{})
 			})
 		} else {
-			stubDaemonScanner(t, func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
+			dt.stubScanner(func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
 				return scanner.NewScanner(postgres.NewTransactor(pool), scanner.Options{
 					Open: func(openCtx context.Context, rawPath []byte) (scanner.ReadAtCloser, error) {
 						if string(rawPath) == newBPath {
@@ -1590,7 +1602,7 @@ func TestRunDaemonScanJob_InterruptionsExhaustMaxAttemptsAndFreshTriggerComplete
 	// releases dedupe key, and a fresh trigger completes the scan without re-opening committed files.
 	var openMu sync.Mutex
 	openedOnFresh := make(map[string]int)
-	stubDaemonScanner(t, func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
+	dt.stubScanner(func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
 		return scanner.NewScanner(postgres.NewTransactor(pool), scanner.Options{
 			Open: func(_ context.Context, rawPath []byte) (scanner.ReadAtCloser, error) {
 				p := string(rawPath)
@@ -1702,7 +1714,7 @@ func TestDaemonScanTriggerJobsAndSSEEndToEnd(t *testing.T) {
 	releaseLib2 := make(chan struct{})
 	var lib2File3Opened atomic.Bool
 
-	stubDaemonScanner(t, func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
+	dt.stubScanner(func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {
 		return scanner.NewScanner(postgres.NewTransactor(pool), scanner.Options{
 			Open: func(openCtx context.Context, rawPath []byte) (scanner.ReadAtCloser, error) {
 				p := string(rawPath)

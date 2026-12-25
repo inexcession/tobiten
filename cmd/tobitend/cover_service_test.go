@@ -101,10 +101,9 @@ func TestRunDaemon_OwnsCoverPoolWithConfiguredWaitTimeout(t *testing.T) {
 	}
 
 	var capturedCover *curation.CoverService
-	origBuild := buildDaemonServices
-	t.Cleanup(func() { buildDaemonServices = origBuild })
-	buildDaemonServices = func(pool *pgxpool.Pool, c *config.Config, setup *bootstrap.Setup, userRepo *postgres.UserRepository) (*daemonServices, error) {
-		ds, bErr := origBuild(pool, c, setup, userRepo)
+	deps := defaultDaemonDependencies()
+	deps.buildDaemonServices = func(pool *pgxpool.Pool, c *config.Config, setup *bootstrap.Setup, userRepo *postgres.UserRepository) (*daemonServices, error) {
+		ds, bErr := deps.newDaemonServices(pool, c, setup, userRepo)
 		if bErr != nil {
 			return nil, bErr
 		}
@@ -112,7 +111,7 @@ func TestRunDaemon_OwnsCoverPoolWithConfiguredWaitTimeout(t *testing.T) {
 		return ds, nil
 	}
 
-	err = runDaemon(t.Context(), cfg, func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, _ *app.Services) error {
+	err = deps.runDaemon(t.Context(), cfg, func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, _ *app.Services) error {
 		if _, statErr := os.Stat(interruptedCoverTemp); !errors.Is(statErr, os.ErrNotExist) {
 			t.Fatalf("interrupted cover temp %s still exists after daemon startup: %v", interruptedCoverTemp, statErr)
 		}

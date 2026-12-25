@@ -48,6 +48,7 @@ type daemonTest struct {
 	t       *testing.T
 	db      *testdb.TestDB
 	ctx     context.Context
+	deps    daemonDependencies
 	ds      **daemonServices
 	workers **daemonWorkers
 }
@@ -58,7 +59,12 @@ func newDaemonTest(t *testing.T, timeout time.Duration) *daemonTest {
 	t.Cleanup(func() { slog.SetDefault(originalLogger) })
 
 	db := testdb.NewMigrated(t)
-	ds, workers := captureDaemonAssembly(t)
+	dt := &daemonTest{
+		t:    t,
+		db:   db,
+		deps: defaultDaemonDependencies(),
+	}
+	dt.ds, dt.workers = captureDaemonAssembly(&dt.deps)
 
 	ctx := t.Context()
 	if timeout > 0 {
@@ -66,14 +72,9 @@ func newDaemonTest(t *testing.T, timeout time.Duration) *daemonTest {
 		ctx, cancel = context.WithTimeout(ctx, timeout)
 		t.Cleanup(cancel)
 	}
+	dt.ctx = ctx
 
-	return &daemonTest{
-		t:       t,
-		db:      db,
-		ctx:     ctx,
-		ds:      ds,
-		workers: workers,
-	}
+	return dt
 }
 
 func (d *daemonTest) serve(fn func(context.Context, *config.Config, *slog.Logger, *app.Services) error, extraEnv ...string) {
@@ -85,14 +86,12 @@ func (d *daemonTest) serve(fn func(context.Context, *config.Config, *slog.Logger
 
 func (d *daemonTest) serveErr(fn func(context.Context, *config.Config, *slog.Logger, *app.Services) error, extraEnv ...string) error {
 	d.t.Helper()
-	return runDaemon(d.ctx, hostedConfig(d.t, d.db.URL, extraEnv...), fn)
+	return d.deps.runDaemon(d.ctx, hostedConfig(d.t, d.db.URL, extraEnv...), fn)
 }
 
-func stubDaemonScanner(t *testing.T, fn func(*pgxpool.Pool, *config.Config) (*scanner.Scanner, error)) {
-	t.Helper()
-	original := newDaemonScanner
-	t.Cleanup(func() { newDaemonScanner = original })
-	newDaemonScanner = fn
+func (d *daemonTest) stubScanner(fn func(*pgxpool.Pool, *config.Config) (*scanner.Scanner, error)) {
+	d.t.Helper()
+	d.deps.newDaemonScanner = fn
 }
 
 func putSetting(t *testing.T, db *testdb.TestDB, key, value string) {
@@ -135,15 +134,16 @@ func seedDaemonRelocateJob(ctx context.Context, jobSvc *jobs.Service, libID, roo
 
 func TestDaemonEnvironmentAdminProvisioning(t *testing.T) {
 	db := testdb.New(t)
-	originalServer, originalLogger := startServer, slog.Default()
-	t.Cleanup(func() { startServer = originalServer; slog.SetDefault(originalLogger) })
+	originalLogger := slog.Default()
+	t.Cleanup(func() { slog.SetDefault(originalLogger) })
 	t.Setenv("TOBITEN_STORAGE_MODE", "postgres")
 	t.Setenv("TOBITEN_DATABASE_URL", db.URL)
 	t.Setenv("TOBITEN_ADMIN_USER", "alice")
 	t.Setenv("TOBITEN_ADMIN_PASS", "initial-password")
 	var firstID, firstHash string
 	calls := 0
-	startServer = func(ctx context.Context, cfg *config.Config, _ *slog.Logger, _ *app.Services) error {
+	deps := defaultDaemonDependencies()
+	deps.startServer = func(ctx context.Context, cfg *config.Config, _ *slog.Logger, _ *app.Services) error {
 		calls++
 		if cfg.AdminPass != "" {
 			t.Error("bootstrap password retained in serving config")
@@ -179,12 +179,12 @@ func TestDaemonEnvironmentAdminProvisioning(t *testing.T) {
 		}
 		return nil
 	}
-	if code := runContext(t.Context(), nil); code != 0 {
+	if code := runContextWithDependencies(t.Context(), nil, deps); code != 0 {
 		t.Fatalf("first start=%d", code)
 	}
 	t.Setenv("TOBITEN_ADMIN_USER", "replacement")
 	t.Setenv("TOBITEN_ADMIN_PASS", "replacement-password")
-	if code := runContext(t.Context(), nil); code != 0 {
+	if code := runContextWithDependencies(t.Context(), nil, deps); code != 0 {
 		t.Fatalf("second start=%d", code)
 	}
 	if calls != 2 {
@@ -484,9 +484,8 @@ func TestDaemonReservedCoversPathAndRelocatorWiring(t *testing.T) {
 	// Redirect the storage alias between service assembly (buildDaemonServices) and job
 	// assembly (startDaemonJobs) to verify CoverCache, ConfigService, and Relocator all
 	// stay bound to the single resolved startup identity (disk1Covers).
-	origStartJobs := startDaemonJobs
-	t.Cleanup(func() { startDaemonJobs = origStartJobs })
-	startDaemonJobs = func(jobsCtx context.Context, cancelCause context.CancelCauseFunc, pool *pgxpool.Pool, c *config.Config, appServices *app.Services) (*daemonWorkers, error) {
+	origStartJobs := dt.deps.startDaemonJobs
+	dt.deps.startDaemonJobs = func(jobsCtx context.Context, cancelCause context.CancelCauseFunc, pool *pgxpool.Pool, c *config.Config, appServices *app.Services) (*daemonWorkers, error) {
 		if err := os.Remove(coversAlias); err != nil {
 			return nil, err
 		}
@@ -640,9 +639,8 @@ func TestDaemonStartupRelocatorSurvivesAliasResolutionFailure(t *testing.T) {
 	// Replace coversAlias with a symlink loop after service assembly (buildDaemonServices)
 	// and before job assembly (startDaemonJobs) so any second lookup of the configured
 	// alias during worker construction would fail with ELOOP.
-	origStartJobs := startDaemonJobs
-	t.Cleanup(func() { startDaemonJobs = origStartJobs })
-	startDaemonJobs = func(jobsCtx context.Context, cancelCause context.CancelCauseFunc, pool *pgxpool.Pool, c *config.Config, appServices *app.Services) (*daemonWorkers, error) {
+	origStartJobs := dt.deps.startDaemonJobs
+	dt.deps.startDaemonJobs = func(jobsCtx context.Context, cancelCause context.CancelCauseFunc, pool *pgxpool.Pool, c *config.Config, appServices *app.Services) (*daemonWorkers, error) {
 		if err := os.Remove(coversAlias); err != nil {
 			return nil, err
 		}

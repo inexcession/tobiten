@@ -47,6 +47,16 @@ type Server struct {
 
 // NewServer initializes a new Server with configured routes and middleware.
 func NewServer(opts ServerOptions) (*Server, error) {
+	return NewServerContext(context.Background(), opts)
+}
+
+// NewServerContext initializes a new Server with configured routes and middleware,
+// honoring ctx when constructing the production TCP listener.
+// Injected listeners in opts.Listener are used as provided.
+func NewServerContext(ctx context.Context, opts ServerOptions) (*Server, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if opts.Config == nil {
 		return nil, errors.New("server config is required")
 	}
@@ -79,7 +89,11 @@ func NewServer(opts ServerOptions) (*Server, error) {
 	listener := opts.Listener
 	if listener == nil {
 		addr := net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.Port))
-		ln, err := net.Listen("tcp", addr)
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("failed to listen on %s: %w", addr, err)
+		}
+		var lc net.ListenConfig
+		ln, err := lc.Listen(ctx, "tcp", addr)
 		if err != nil {
 			return nil, fmt.Errorf("failed to listen on %s: %w", addr, err)
 		}
