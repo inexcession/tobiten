@@ -357,6 +357,10 @@ func TestIntegration_ReducedBudgetRestartAndFailedRemoval(t *testing.T) {
 	if _, err := svc2.Reconcile(t.Context()); !errors.Is(err, rmErr) {
 		t.Fatalf("Reconcile err = %v, want injected overflow removal error", err)
 	}
+	// Repeating Reconcile while overflow removal still fails must not double-account orphan bytes.
+	if _, err := svc2.Reconcile(t.Context()); !errors.Is(err, rmErr) {
+		t.Fatalf("second Reconcile err = %v, want injected overflow removal error", err)
+	}
 	if u := svc2.Budget().Usage(); u.CommittedBytes != infoNew.DiskBytes || u.ReservedBytes != infoOld.DiskBytes {
 		t.Fatalf("expected newest committed and failed-removal oldest retained as orphan: %+v (old=%d new=%d)",
 			u, infoOld.DiskBytes, infoNew.DiskBytes)

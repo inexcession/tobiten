@@ -611,7 +611,31 @@ func (s *Store) Reconcile(ctx context.Context) (ReconcileResult, error) {
 		}
 		return res.Valid[i].Key < res.Valid[j].Key
 	})
+	if err := ctx.Err(); err != nil {
+		return res, err
+	}
 	return res, errors.Join(errs...)
+}
+
+// hasEntries reports whether the cache root contains at least one entry.
+// Used by Service startup to fail closed on a non-empty un-reconciled cache.
+func (s *Store) hasEntries() (bool, error) {
+	d, err := s.ops.openRead(s.root, ".")
+	if err != nil {
+		if errors.Is(err, syscall.ELOOP) {
+			return false, fmt.Errorf("%w: cache root is a symlink", ErrInvalidRoot)
+		}
+		return false, fmt.Errorf("extractcache: open cache root: %w", err)
+	}
+	names, readErr := d.Readdirnames(1)
+	closeErr := d.Close()
+	if readErr != nil && !errors.Is(readErr, io.EOF) {
+		return false, fmt.Errorf("extractcache: read cache root: %w", readErr)
+	}
+	if closeErr != nil {
+		return false, fmt.Errorf("extractcache: close cache root: %w", closeErr)
+	}
+	return len(names) > 0, nil
 }
 
 func (s *Store) reconcileShard1(ctx context.Context, s1 string, res *ReconcileResult) error {

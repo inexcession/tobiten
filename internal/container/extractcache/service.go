@@ -74,9 +74,10 @@ type Service struct {
 	visitors map[string]container.SequentialVisitor
 	now      func() time.Time
 
-	stateMu           sync.Mutex
-	pendingParentSync map[Key]bool
-	orphans           []orphanEntry
+	stateMu             sync.Mutex
+	inventoryIncomplete bool
+	pendingParentSync   map[Key]bool
+	orphans             []orphanEntry
 }
 
 // DefaultVisitors returns a copy of the built-in sequential archive visitors
@@ -117,12 +118,14 @@ func NewService(opts Options) (*Service, error) {
 		nowFn = time.Now
 	}
 
+	nonEmpty, err := store.hasEntries()
 	svc := &Service{
-		store:             store,
-		pool:              pool,
-		visitors:          visitors,
-		now:               nowFn,
-		pendingParentSync: make(map[Key]bool),
+		store:               store,
+		pool:                pool,
+		visitors:            visitors,
+		now:                 nowFn,
+		inventoryIncomplete: err != nil || nonEmpty,
+		pendingParentSync:   make(map[Key]bool),
 	}
 	budget, err := NewBudget(opts.MaxBytes, svc.removeAndClearSync)
 	if err != nil {
@@ -193,6 +196,54 @@ func (s *Service) flushParentSync(key Key) error {
 	return nil
 }
 
+func (s *Service) isInventoryIncomplete() bool {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	return s.inventoryIncomplete
+}
+
+func (s *Service) setInventoryIncomplete(incomplete bool) {
+	s.stateMu.Lock()
+	s.inventoryIncomplete = incomplete
+	s.stateMu.Unlock()
+}
+
+func (s *Service) checkColdAdmission() error {
+	if s.isInventoryIncomplete() {
+		return fmt.Errorf("%w: extraction cache inventory is incomplete; reconciliation required", ErrCapacity)
+	}
+	return nil
+}
+
+func (s *Service) hasOrphanForKey(key Key) bool {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	for _, o := range s.orphans {
+		if o.stage == nil && o.key == key {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Service) releaseOrphanForKey(key Key) {
+	s.stateMu.Lock()
+	var kept []orphanEntry
+	var released []*Reservation
+	for _, o := range s.orphans {
+		if o.stage == nil && o.key == key {
+			released = append(released, o.res)
+			continue
+		}
+		kept = append(kept, o)
+	}
+	s.orphans = kept
+	s.stateMu.Unlock()
+	for _, r := range released {
+		r.Release()
+	}
+}
+
 func (s *Service) addOrphan(entry orphanEntry) {
 	s.stateMu.Lock()
 	s.orphans = append(s.orphans, entry)
@@ -243,11 +294,18 @@ func (s *Service) abortAndAccount(stage *StagedGeneration, res *Reservation, ori
 
 // Reconcile cleans owned incomplete stages on startup, validates existing
 // generations, and seeds LRU accounting retaining the most-recently-used entries.
-// Overflowing generations whose removal fails remain conservatively accounted
-// as reserved orphan bytes. Unsafe entries (symlinks) are reported as an error
-// without following them.
+// If store reconciliation fails (incomplete stage cleanup, invalid generation
+// cleanup, unsafe entry, or interrupted scan), inventoryIncomplete remains true
+// so cold extraction cannot run against unknown occupied bytes. Valid overflow
+// generations whose removal fails remain conservatively accounted as reserved
+// orphan bytes without blocking admission for the rest of the accounted cache.
+// Retrying Reconcile is safe and avoids duplicate accounting.
 func (s *Service) Reconcile(ctx context.Context) (ReconcileResult, error) {
-	res, err := s.store.Reconcile(ctx)
+	res, storeErr := s.store.Reconcile(ctx)
+	if storeErr != nil {
+		s.setInventoryIncomplete(true)
+		return res, storeErr
+	}
 	sizeByKey := make(map[Key]int64, len(res.Valid))
 	for _, g := range res.Valid {
 		sizeByKey[g.Key] = g.DiskBytes
@@ -256,14 +314,19 @@ func (s *Service) Reconcile(ctx context.Context) (ReconcileResult, error) {
 	var removeErrs []error
 	for _, key := range overflow {
 		if rerr := s.removeAndClearSync(key); rerr != nil {
-			if sz := sizeByKey[key]; sz > 0 {
-				orphanRes := s.budget.recordOrphan(key, sz)
-				s.addOrphan(orphanEntry{key: key, res: orphanRes})
+			if !s.hasOrphanForKey(key) {
+				if sz := sizeByKey[key]; sz > 0 {
+					orphanRes := s.budget.recordOrphan(key, sz)
+					s.addOrphan(orphanEntry{key: key, res: orphanRes})
+				}
 			}
 			removeErrs = append(removeErrs, rerr)
+			continue
 		}
+		s.releaseOrphanForKey(key)
 	}
-	return res, errors.Join(err, errors.Join(removeErrs...))
+	s.setInventoryIncomplete(false)
+	return res, errors.Join(removeErrs...)
 }
 
 // Start launches the bounded worker pool bound to ctx. Call Reconcile before
@@ -313,6 +376,9 @@ func (s *Service) Acquire(ctx context.Context, req AcquireRequest) (*Lease, erro
 		return nil, err
 	} else if ok {
 		return lease, nil
+	}
+	if err := s.checkColdAdmission(); err != nil {
+		return nil, err
 	}
 
 	if req.OpenSource == nil {
@@ -425,6 +491,9 @@ func (s *Service) runColdJob(
 	}
 	if res, handled, err := s.checkOrRepairExisting(jobCtx, key, rev); handled || err != nil {
 		return res, err
+	}
+	if err := s.checkColdAdmission(); err != nil {
+		return PoolResult{}, err
 	}
 	if s.budget.isEvicting(key) {
 		return PoolResult{}, fmt.Errorf("%w: generation %s is currently being evicted", ErrCapacity, key)

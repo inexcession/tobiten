@@ -467,3 +467,270 @@ func TestReviewStoppedServiceRejectsWarmAcquire(t *testing.T) {
 		t.Fatalf("existing stream after Stop read=(%q, %v) close=%v", got, err, closeErr)
 	}
 }
+
+func TestReviewUnaccountedStageAfterFailedStartupCleanup(t *testing.T) {
+	rootDir := filepath.Join(t.TempDir(), "extract")
+
+	// Leave an abandoned 700-byte private stage on disk before restart.
+	seedStore, err := OpenStore(rootDir)
+	if err != nil {
+		t.Fatalf("OpenStore seed: %v", err)
+	}
+	stageSrc := bytes.Repeat([]byte("s"), 64)
+	stageRev, err := ComputeRevision(t.Context(), "cbr", bytes.NewReader(stageSrc), int64(len(stageSrc)))
+	if err != nil {
+		t.Fatalf("ComputeRevision stage: %v", err)
+	}
+	stage, err := seedStore.BeginStage(t.Context(), stageRev)
+	if err != nil {
+		t.Fatalf("BeginStage: %v", err)
+	}
+	if _, err := stage.WriteMember(
+		t.Context(),
+		container.Entry{Index: 0, NameBytes: []byte("page.png"), Size: 700},
+		bytes.NewReader(bytes.Repeat([]byte("p"), 700)),
+		nil,
+	); err != nil {
+		t.Fatalf("WriteMember stage: %v", err)
+	}
+	if err := seedStore.Close(); err != nil {
+		t.Fatalf("Close seed store: %v", err)
+	}
+
+	const maxBytes = 1024
+	svc, err := NewService(Options{
+		RootDir:  rootDir,
+		MaxBytes: maxBytes,
+		Workers:  1,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	defer func() { _ = svc.Close() }()
+
+	if err := svc.Start(t.Context()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	newSrc := bytes.Repeat([]byte("n"), 64)
+	newRev, _ := ComputeRevision(t.Context(), "cbr", bytes.NewReader(newSrc), int64(len(newSrc)))
+	newKey, _ := newRev.Key()
+	newVisit := func(_ context.Context, _ io.ReaderAt, _, _ int64, v container.MemberVisitor) error {
+		return v(
+			container.Entry{Index: 0, NameBytes: []byte("1.png"), Size: 500},
+			bytes.NewReader(bytes.Repeat([]byte("q"), 500)),
+		)
+	}
+
+	// Non-empty un-reconciled cache must block cold extraction before Reconcile runs.
+	if _, err := svc.Acquire(t.Context(), AcquireRequest{
+		Revision:   newRev,
+		OpenSource: newMemOpener(newSrc),
+		Visit:      newVisit,
+	}); !errors.Is(err, ErrCapacity) {
+		t.Fatalf("Acquire before Reconcile on non-empty root err = %v, want ErrCapacity", err)
+	}
+
+	// Inject RemoveAll failure only for the abandoned stage directory.
+	rmErr := errors.New("injected stage cleanup failure")
+	origRemoveAll := svc.Store().ops.removeAll
+	svc.Store().ops.removeAll = func(root *os.Root, name string) error {
+		if name == stage.stageRel {
+			return rmErr
+		}
+		return origRemoveAll(root, name)
+	}
+
+	if _, err := svc.Reconcile(t.Context()); !errors.Is(err, rmErr) {
+		t.Fatalf("Reconcile with failing stage cleanup err = %v, want injected error", err)
+	}
+	// Cold extraction MUST remain blocked while abandoned stage bytes are unaccounted.
+	if _, err := svc.Acquire(t.Context(), AcquireRequest{
+		Revision:   newRev,
+		OpenSource: newMemOpener(newSrc),
+		Visit:      newVisit,
+	}); !errors.Is(err, ErrCapacity) {
+		t.Fatalf("Acquire after failed stage cleanup err = %v, want ErrCapacity", err)
+	}
+	if _, err := svc.Store().Open(t.Context(), newKey); !errors.Is(err, ErrCacheMiss) {
+		t.Fatalf("new generation should not have been published, Open err = %v", err)
+	}
+
+	// Restore RemoveAll and retry Reconcile: stage is cleaned and extraction proceeds within budget.
+	svc.Store().ops.removeAll = origRemoveAll
+	rec, err := svc.Reconcile(t.Context())
+	if err != nil {
+		t.Fatalf("retry Reconcile: %v", err)
+	}
+	if rec.RemovedStages != 1 {
+		t.Fatalf("RemovedStages = %d, want 1", rec.RemovedStages)
+	}
+	lease, err := svc.Acquire(t.Context(), AcquireRequest{
+		Revision:   newRev,
+		OpenSource: newMemOpener(newSrc),
+		Visit:      newVisit,
+	})
+	if err != nil {
+		t.Fatalf("Acquire after successful Reconcile: %v", err)
+	}
+	_ = lease.Close()
+
+	genInfo, err := svc.Store().Open(t.Context(), newKey)
+	if err != nil {
+		t.Fatalf("Store.Open new gen: %v", err)
+	}
+	if genInfo.DiskBytes > maxBytes {
+		t.Fatalf("published generation %d exceeds cap %d", genInfo.DiskBytes, maxBytes)
+	}
+	if u := svc.Budget().Usage(); u.CommittedBytes != genInfo.DiskBytes || u.ReservedBytes != 0 || u.EntryCount != 1 {
+		t.Fatalf("unexpected usage after recovery: %+v (disk=%d)", u, genInfo.DiskBytes)
+	}
+}
+
+func TestReviewStartupReconcileCancelledBlocksAdmission(t *testing.T) {
+	rootDir := filepath.Join(t.TempDir(), "extract")
+	src1 := []byte("cancel-reconcile-seed")
+	rev1, _ := ComputeRevision(t.Context(), "cbr", bytes.NewReader(src1), int64(len(src1)))
+	key1, _ := rev1.Key()
+	visit1 := func(_ context.Context, _ io.ReaderAt, _, _ int64, v container.MemberVisitor) error {
+		return v(container.Entry{Index: 0, NameBytes: []byte("1.png"), Size: 5}, bytes.NewReader([]byte("hello")))
+	}
+
+	svc1, err := NewService(Options{RootDir: rootDir, MaxBytes: 1 << 20, Workers: 1})
+	if err != nil {
+		t.Fatalf("NewService 1: %v", err)
+	}
+	if err := svc1.Start(t.Context()); err != nil {
+		t.Fatalf("Start 1: %v", err)
+	}
+	l1, err := svc1.Acquire(t.Context(), AcquireRequest{Revision: rev1, OpenSource: newMemOpener(src1), Visit: visit1})
+	if err != nil {
+		t.Fatalf("seed Acquire: %v", err)
+	}
+	_ = l1.Close()
+	info1, _ := svc1.Store().Open(t.Context(), key1)
+	if err := svc1.Close(); err != nil {
+		t.Fatalf("Close 1: %v", err)
+	}
+
+	svc2, err := NewService(Options{RootDir: rootDir, MaxBytes: 1 << 20, Workers: 1})
+	if err != nil {
+		t.Fatalf("NewService 2: %v", err)
+	}
+	defer func() { _ = svc2.Close() }()
+
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := svc2.Reconcile(canceledCtx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled Reconcile err = %v, want context.Canceled", err)
+	}
+	if u := svc2.Budget().Usage(); u.CommittedBytes != 0 || u.EntryCount != 0 {
+		t.Fatalf("cancelled Reconcile should not partially seed budget: %+v", u)
+	}
+	if err := svc2.Start(t.Context()); err != nil {
+		t.Fatalf("Start 2: %v", err)
+	}
+
+	src2 := []byte("cancel-reconcile-new")
+	rev2, _ := ComputeRevision(t.Context(), "cbr", bytes.NewReader(src2), int64(len(src2)))
+	if _, err := svc2.Acquire(t.Context(), AcquireRequest{
+		Revision:   rev2,
+		OpenSource: newMemOpener(src2),
+		Visit:      visit1,
+	}); !errors.Is(err, ErrCapacity) {
+		t.Fatalf("cold Acquire after cancelled Reconcile err = %v, want ErrCapacity", err)
+	}
+
+	// Retry Reconcile twice and verify no duplicate accounting.
+	for range 2 {
+		if _, err := svc2.Reconcile(t.Context()); err != nil {
+			t.Fatalf("retry Reconcile: %v", err)
+		}
+	}
+	if u := svc2.Budget().Usage(); u.CommittedBytes != info1.DiskBytes || u.EntryCount != 1 {
+		t.Fatalf("unexpected usage after repeated Reconcile: %+v (want %d)", u, info1.DiskBytes)
+	}
+	l2, err := svc2.Acquire(t.Context(), AcquireRequest{Revision: rev2, OpenSource: newMemOpener(src2), Visit: visit1})
+	if err != nil {
+		t.Fatalf("cold Acquire after complete Reconcile: %v", err)
+	}
+	_ = l2.Close()
+}
+
+func TestReviewStartupInvalidGenerationCleanupFailureBlocksAdmission(t *testing.T) {
+	rootDir := filepath.Join(t.TempDir(), "extract")
+	src1 := []byte("invalid-gen-seed")
+	rev1, _ := ComputeRevision(t.Context(), "cbr", bytes.NewReader(src1), int64(len(src1)))
+	key1, _ := rev1.Key()
+	visit1 := func(_ context.Context, _ io.ReaderAt, _, _ int64, v container.MemberVisitor) error {
+		return v(container.Entry{Index: 0, NameBytes: []byte("1.png"), Size: 5}, bytes.NewReader([]byte("hello")))
+	}
+
+	svc1, err := NewService(Options{RootDir: rootDir, MaxBytes: 1 << 20, Workers: 1})
+	if err != nil {
+		t.Fatalf("NewService 1: %v", err)
+	}
+	if err := svc1.Start(t.Context()); err != nil {
+		t.Fatalf("Start 1: %v", err)
+	}
+	l1, err := svc1.Acquire(t.Context(), AcquireRequest{Revision: rev1, OpenSource: newMemOpener(src1), Visit: visit1})
+	if err != nil {
+		t.Fatalf("seed Acquire: %v", err)
+	}
+	_ = l1.Close()
+	if err := svc1.Close(); err != nil {
+		t.Fatalf("Close 1: %v", err)
+	}
+
+	// Corrupt the stored member so restart Reconcile must remove the invalid generation.
+	s1, s2 := key1.Shards()
+	memberPath := filepath.Join(rootDir, s1, s2, string(key1), membersDirName, "0")
+	if err := os.WriteFile(memberPath, []byte("xxxxx"), 0o600); err != nil {
+		t.Fatalf("corrupt member: %v", err)
+	}
+
+	svc2, err := NewService(Options{RootDir: rootDir, MaxBytes: 1 << 20, Workers: 1})
+	if err != nil {
+		t.Fatalf("NewService 2: %v", err)
+	}
+	defer func() { _ = svc2.Close() }()
+
+	rmErr := errors.New("injected invalid generation removal failure")
+	origRemoveAll := svc2.Store().ops.removeAll
+	svc2.Store().ops.removeAll = func(*os.Root, string) error { return rmErr }
+
+	if _, err := svc2.Reconcile(t.Context()); !errors.Is(err, rmErr) {
+		t.Fatalf("Reconcile err = %v, want injected removal error", err)
+	}
+	if err := svc2.Start(t.Context()); err != nil {
+		t.Fatalf("Start 2: %v", err)
+	}
+
+	src2 := []byte("invalid-gen-new")
+	rev2, _ := ComputeRevision(t.Context(), "cbr", bytes.NewReader(src2), int64(len(src2)))
+	if _, err := svc2.Acquire(t.Context(), AcquireRequest{
+		Revision:   rev2,
+		OpenSource: newMemOpener(src2),
+		Visit:      visit1,
+	}); !errors.Is(err, ErrCapacity) {
+		t.Fatalf("cold Acquire after failed invalid-gen cleanup err = %v, want ErrCapacity", err)
+	}
+
+	// Restore RemoveAll and retry Reconcile: invalid generation is removed and cold work resumes.
+	svc2.Store().ops.removeAll = origRemoveAll
+	rec, err := svc2.Reconcile(t.Context())
+	if err != nil {
+		t.Fatalf("retry Reconcile: %v", err)
+	}
+	if rec.RemovedInvalid != 1 {
+		t.Fatalf("RemovedInvalid = %d, want 1", rec.RemovedInvalid)
+	}
+	if u := svc2.Budget().Usage(); u.CommittedBytes != 0 || u.ReservedBytes != 0 {
+		t.Fatalf("expected empty budget after invalid-gen cleanup, got %+v", u)
+	}
+	l2, err := svc2.Acquire(t.Context(), AcquireRequest{Revision: rev2, OpenSource: newMemOpener(src2), Visit: visit1})
+	if err != nil {
+		t.Fatalf("cold Acquire after invalid-gen cleanup retry: %v", err)
+	}
+	_ = l2.Close()
+}
