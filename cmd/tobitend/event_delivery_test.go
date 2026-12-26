@@ -224,6 +224,7 @@ func TestRunDaemonEventDeliveryInvertedCommitContentionRetryAndRestart(t *testin
 	defer cancel()
 
 	eventRepo := postgres.NewEventRepository(db.Pool)
+	jobRepo := postgres.NewJobRepository(db.Pool)
 	outbox := events.NewOutbox()
 
 	// Invert producer commit order across separate PostgreSQL connections, with a rolled-back middle ID.
@@ -361,6 +362,51 @@ func TestRunDaemonEventDeliveryInvertedCommitContentionRetryAndRestart(t *testin
 	// Run #1: holds seq=1 on sub:blocked while two EVENT_DELIVERY workers contend,
 	// commits inverted low raw ID (seq=2) and skip event (seq=3), lets sub:fast finish,
 	// then fails seq=1 so retry is persisted and shuts down before retry runs.
+	blockedDedupeKey, err := domain.EventDeliveryDedupeKey("sub:blocked")
+	if err != nil {
+		t.Fatalf("EventDeliveryDedupeKey: %v", err)
+	}
+	assertPendingHeldJob := func(checkCtx context.Context, stage, wantJobID string, wantState domain.JobState, wantAttempts int) string {
+		t.Helper()
+		deliveryKind := domain.JobKindEventDelivery
+		jobsList, err := jobRepo.ListJobs(checkCtx, storage.JobFilter{Kind: &deliveryKind})
+		if err != nil {
+			t.Fatalf("%s: ListJobs: %v", stage, err)
+		}
+		var matched *domain.Job
+		var activeCount int
+		for i := range jobsList {
+			j := &jobsList[i]
+			if j.DedupeKey != nil && *j.DedupeKey == blockedDedupeKey &&
+				(j.State == domain.JobStateQueued || j.State == domain.JobStateRunning) {
+				activeCount++
+				matched = j
+			}
+		}
+		if activeCount != 1 || matched == nil {
+			t.Fatalf("%s: active jobs for sub:blocked = %d, want 1", stage, activeCount)
+		}
+		if wantJobID != "" && matched.ID != wantJobID {
+			t.Fatalf("%s: active job ID = %s, want %s", stage, matched.ID, wantJobID)
+		}
+		if wantState != "" && matched.State != wantState {
+			t.Fatalf("%s: job %s state = %s, want %s (attempts=%d)", stage, matched.ID, matched.State, wantState, matched.Attempts)
+		}
+		if wantAttempts > 0 && matched.Attempts != wantAttempts {
+			t.Fatalf("%s: job %s attempts = %d, want %d (state=%s)", stage, matched.ID, matched.Attempts, wantAttempts, matched.State)
+		}
+		payload, err := domain.DecodeEventDeliveryPayload(matched.Payload)
+		if err != nil {
+			t.Fatalf("%s: DecodeEventDeliveryPayload(%s): %v", stage, matched.ID, err)
+		}
+		if payload.SubscriberID != "sub:blocked" || payload.PublishedSequence != 1 || payload.EventID != evHigh.ID {
+			t.Fatalf("%s: job %s payload = %+v, want subscriber=sub:blocked seq=1 eventID=%d",
+				stage, matched.ID, payload, evHigh.ID)
+		}
+		return matched.ID
+	}
+
+	var heldJobID string
 	err = deps.runDaemon(ctx, hostedConfig(t, db.URL), func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, _ *app.Services) error {
 		select {
 		case <-seq1Entered:
@@ -384,30 +430,37 @@ func TestRunDaemonEventDeliveryInvertedCommitContentionRetryAndRestart(t *testin
 		}
 		waitEventSubscriberPosition(serveCtx, t, eventRepo, "sub:fast", 3)
 
-		// While lower delivery seq=1 is held, sub:blocked stays at 0 with 1 active delivery job.
+		// While lower delivery seq=1 is held, sub:blocked stays at 0 with 1 active RUNNING job.
 		blockedSub, err := eventRepo.GetEventSubscriber(serveCtx, "sub:blocked")
 		if err != nil || blockedSub.Position != 0 {
 			t.Fatalf("sub:blocked while held = (%+v, %v), want position 0", blockedSub, err)
 		}
-		if active := testdb.QueryVal[int](serveCtx, t, db,
-			`SELECT COUNT(*) FROM jobs WHERE kind = 'EVENT_DELIVERY' AND dedupe_key = 'EVENT_DELIVERY:sub:blocked' AND state IN ('QUEUED', 'RUNNING')`,
-		); active != 1 {
-			t.Fatalf("active jobs for sub:blocked while held = %d, want 1", active)
-		}
+		heldJobID = assertPendingHeldJob(serveCtx, "while held", "", domain.JobStateRunning, 1)
 		if subRows := testdb.QueryVal[int](serveCtx, t, db, `SELECT COUNT(*) FROM event_subscribers`); subRows != 2 {
 			t.Fatalf("event_subscribers row count = %d, want 2", subRows)
 		}
 
-		// Release seq=1 to fail transiently; wait until the QUEUED retry row (attempts=1) commits.
+		// Release seq=1 to fail transiently; require the same job to commit as QUEUED (attempts=1).
 		close(releaseSeq1)
-		deadline := time.Now().Add(5 * time.Second)
+		deadline := time.Now().Add(10 * time.Second)
+		var retryQueued bool
+		var lastJob *domain.Job
+		var lastJobErr error
 		for time.Now().Before(deadline) {
-			if queued := testdb.QueryVal[int](serveCtx, t, db,
-				`SELECT COUNT(*) FROM jobs WHERE kind = 'EVENT_DELIVERY' AND dedupe_key = 'EVENT_DELIVERY:sub:blocked' AND state = 'QUEUED' AND attempts = 1`,
-			); queued == 1 {
+			if serveCtx.Err() != nil {
+				t.Fatalf("context cancelled waiting for job %s retry QUEUED (attempts=1): last=(%+v, %v), ctxErr=%v",
+					heldJobID, lastJob, lastJobErr, serveCtx.Err())
+			}
+			lastJob, lastJobErr = jobRepo.GetJobByID(serveCtx, heldJobID)
+			if lastJobErr == nil && lastJob.State == domain.JobStateQueued && lastJob.Attempts == 1 {
+				retryQueued = true
 				break
 			}
 			time.Sleep(15 * time.Millisecond)
+		}
+		if !retryQueued {
+			t.Fatalf("timed out waiting for job %s retry QUEUED (attempts=1): last=(%+v, %v)",
+				heldJobID, lastJob, lastJobErr)
 		}
 		blockedAfterFail, err := eventRepo.GetEventSubscriber(serveCtx, "sub:blocked")
 		if err != nil || blockedAfterFail.Position != 0 {
@@ -419,6 +472,27 @@ func TestRunDaemonEventDeliveryInvertedCommitContentionRetryAndRestart(t *testin
 		t.Fatalf("runDaemon #1 err = %v", err)
 	}
 
+	// Verify stopped durable state before starting daemon #2.
+	assertPendingHeldJob(ctx, "after daemon #1 stop", heldJobID, domain.JobStateQueued, 1)
+	blockedStopped, err := eventRepo.GetEventSubscriber(ctx, "sub:blocked")
+	if err != nil || blockedStopped.Position != 0 {
+		t.Fatalf("sub:blocked after daemon #1 stop = (%+v, %v), want position 0", blockedStopped, err)
+	}
+	fastStopped, err := eventRepo.GetEventSubscriber(ctx, "sub:fast")
+	if err != nil || fastStopped.Position != 3 {
+		t.Fatalf("sub:fast after daemon #1 stop = (%+v, %v), want position 3", fastStopped, err)
+	}
+	mu.Lock()
+	run1BlockedSeqs := slices.Clone(blockedSeqs)
+	run1FastSeqs := slices.Clone(fastSeqs)
+	mu.Unlock()
+	if !slices.Equal(run1BlockedSeqs, []int64{1}) {
+		t.Fatalf("sub:blocked delivered in run #1 = %v, want [1]", run1BlockedSeqs)
+	}
+	if !slices.Equal(run1FastSeqs, []int64{1, 2, 3}) {
+		t.Fatalf("sub:fast delivered in run #1 = %v, want [1 2 3]", run1FastSeqs)
+	}
+
 	// Run #2 (restart): resumes from durable positions (sub:blocked=0 with pending retry, sub:fast=3).
 	err = deps.runDaemon(ctx, hostedConfig(t, db.URL), func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, _ *app.Services) error {
 		waitEventSubscriberPosition(serveCtx, t, eventRepo, "sub:blocked", 3)
@@ -426,6 +500,12 @@ func TestRunDaemonEventDeliveryInvertedCommitContentionRetryAndRestart(t *testin
 	})
 	if err != nil {
 		t.Fatalf("runDaemon #2 err = %v", err)
+	}
+
+	retriedJob, err := jobRepo.GetJobByID(ctx, heldJobID)
+	if err != nil || retriedJob.State != domain.JobStateSucceeded || retriedJob.Attempts != 2 {
+		t.Fatalf("held job %s after daemon #2 = (%+v, %v), want SUCCEEDED with attempts=2",
+			heldJobID, retriedJob, err)
 	}
 
 	if blockedMaxInFlight.Load() != 1 {

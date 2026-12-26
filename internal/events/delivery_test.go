@@ -1893,26 +1893,60 @@ func TestDelivery_HeldLowerDeliveryTwoWorkersContentionAndIndependentSubscriber(
 	if err != nil || blockedSub.Position != 0 {
 		t.Fatalf("blocked subscriber while seq=1 held = (%+v, %v), want position 0", blockedSub, err)
 	}
-	if count := testdb.QueryVal[int](ctx, t, db,
-		`SELECT COUNT(*) FROM jobs WHERE kind = 'EVENT_DELIVERY' AND dedupe_key = 'EVENT_DELIVERY:sub:blocked' AND state IN ('QUEUED', 'RUNNING')`,
-	); count != 1 {
-		t.Fatalf("active jobs for sub:blocked while held = %d, want 1", count)
+	blockedDedupeKey, err := domain.EventDeliveryDedupeKey("sub:blocked")
+	if err != nil {
+		t.Fatalf("EventDeliveryDedupeKey: %v", err)
+	}
+	deliveryKind := domain.JobKindEventDelivery
+	allJobs, err := jobRepo.ListJobs(ctx, storage.JobFilter{Kind: &deliveryKind})
+	if err != nil {
+		t.Fatalf("ListJobs while seq=1 held: %v", err)
+	}
+	var heldJobID string
+	var activeBlockedJobs int
+	for _, j := range allJobs {
+		if j.DedupeKey != nil && *j.DedupeKey == blockedDedupeKey &&
+			(j.State == domain.JobStateQueued || j.State == domain.JobStateRunning) {
+			activeBlockedJobs++
+			heldJobID = j.ID
+			payload, err := domain.DecodeEventDeliveryPayload(j.Payload)
+			if err != nil {
+				t.Fatalf("DecodeEventDeliveryPayload(%s): %v", j.ID, err)
+			}
+			if payload.SubscriberID != "sub:blocked" || payload.PublishedSequence != 1 {
+				t.Fatalf("held job %s payload = %+v, want subscriber=sub:blocked seq=1", j.ID, payload)
+			}
+		}
+	}
+	if activeBlockedJobs != 1 || heldJobID == "" {
+		t.Fatalf("active jobs for sub:blocked while held = %d (heldJobID=%q), want 1", activeBlockedJobs, heldJobID)
 	}
 	if subRows := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM event_subscribers`); subRows != 2 {
 		t.Fatalf("event_subscribers row count = %d, want 2", subRows)
 	}
 
-	// Release seq=1 to fail once; persisted position must remain 0 until retry succeeds.
+	// Release seq=1 to fail once; require the same job to persist as QUEUED with attempts=1
+	// before advancing the fake clock.
 	close(releaseSeq1)
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(10 * time.Second)
+	var retryQueued bool
+	var lastJob *domain.Job
+	var lastJobErr error
 	for time.Now().Before(deadline) {
-		queued := testdb.QueryVal[int](ctx, t, db,
-			`SELECT COUNT(*) FROM jobs WHERE kind = 'EVENT_DELIVERY' AND dedupe_key = 'EVENT_DELIVERY:sub:blocked' AND state = 'QUEUED' AND attempts = 1`,
-		)
-		if queued == 1 {
+		if ctx.Err() != nil {
+			t.Fatalf("context cancelled waiting for job %s retry QUEUED (attempts=1): last=(%+v, %v), ctxErr=%v",
+				heldJobID, lastJob, lastJobErr, ctx.Err())
+		}
+		lastJob, lastJobErr = jobRepo.GetJobByID(ctx, heldJobID)
+		if lastJobErr == nil && lastJob.State == domain.JobStateQueued && lastJob.Attempts == 1 {
+			retryQueued = true
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+	if !retryQueued {
+		t.Fatalf("timed out waiting for job %s retry QUEUED (attempts=1): last=(%+v, %v)",
+			heldJobID, lastJob, lastJobErr)
 	}
 	blockedAfterFail, err := eventRepo.GetEventSubscriber(ctx, "sub:blocked")
 	if err != nil || blockedAfterFail.Position != 0 {
@@ -1922,6 +1956,12 @@ func TestDelivery_HeldLowerDeliveryTwoWorkersContentionAndIndependentSubscriber(
 	// Advance fake clock past backoff so attempt 2 runs and completes seq=1, then 2 and 3.
 	advanceTime(6 * time.Second)
 	waitSubscriberPosition(ctx, t, eventRepo, "sub:blocked", 3)
+
+	retriedJob, err := jobRepo.GetJobByID(ctx, heldJobID)
+	if err != nil || retriedJob.State != domain.JobStateSucceeded || retriedJob.Attempts != 2 {
+		t.Fatalf("held job %s after retry completion = (%+v, %v), want SUCCEEDED with attempts=2",
+			heldJobID, retriedJob, err)
+	}
 
 	if blockedMaxInFlight.Load() != 1 {
 		t.Fatalf("max concurrent callbacks for sub:blocked = %d, want 1", blockedMaxInFlight.Load())
