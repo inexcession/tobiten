@@ -297,6 +297,9 @@ func (s *MetadataService) updateVolumeInTx(
 		}
 	}
 	if membershipsChanged {
+		if rec.HasHiddenMemberships {
+			return nil, false, app.ErrNotFound
+		}
 		if err := tx.SeriesMemberships().SetVolumeMemberships(ctx, updated.ID, targetMemberships); err != nil {
 			return nil, false, mapServiceError(err)
 		}
@@ -863,13 +866,21 @@ func applyVolumeMetadataPatch(
 		locks[app.LockKeyMemberships] = true
 	}
 
-	applyExplicitLocks(req.LockedFields, locks, targetCredits)
+	membershipLockValue, membershipLockRequested := false, false
 	if req.LockedFields.Set {
-		if locked, ok := req.LockedFields.Value[app.LockKeyMemberships]; ok && !locked {
-			delete(locks, app.LockKeyMemberships)
-			for i := range targetMemberships {
-				targetMemberships[i].LockedFields = domain.FieldLocks{}
-			}
+		membershipLockValue, membershipLockRequested = req.LockedFields.Value[app.LockKeyMemberships]
+	}
+	if membershipLockRequested && !req.Memberships.Set {
+		if _, err := verifyFullMembershipVisibility(ctx, tx, scope, rec, nil); err != nil {
+			return domain.Volume{}, nil, nil, false, false, false, err
+		}
+	}
+
+	applyExplicitLocks(req.LockedFields, locks, targetCredits)
+	if membershipLockRequested && !membershipLockValue {
+		delete(locks, app.LockKeyMemberships)
+		for i := range targetMemberships {
+			targetMemberships[i].LockedFields = domain.FieldLocks{}
 		}
 	}
 
@@ -982,22 +993,25 @@ func valueOrEmpty(p *string) string {
 	return *p
 }
 
-func applyMembershipsPatch(
+func verifyFullMembershipVisibility(
 	ctx context.Context,
 	tx storage.Tx,
 	scope storage.CatalogueReadScope,
 	rec storage.VolumeMetadataRecord,
-	desired []app.VolumeMembershipInput,
-) ([]domain.SeriesMembership, error) {
+	extraSeriesIDs []string,
+) (map[string]storage.VisibleSeriesInfo, error) {
 	if rec.HasHiddenMemberships {
 		return nil, app.ErrNotFound
 	}
-	affected := make([]string, 0, len(rec.Memberships)+len(desired))
+	affected := make([]string, 0, len(rec.Memberships)+len(extraSeriesIDs))
 	for _, m := range rec.Memberships {
 		affected = append(affected, m.SeriesID)
 	}
-	for _, d := range desired {
-		affected = append(affected, strings.TrimSpace(d.SeriesID))
+	for _, sid := range extraSeriesIDs {
+		affected = append(affected, strings.TrimSpace(sid))
+	}
+	if len(affected) == 0 {
+		return map[string]storage.VisibleSeriesInfo{}, nil
 	}
 	visible, err := tx.Metadata().VerifyVisibleSeries(ctx, scope, affected)
 	if err != nil {
@@ -1007,6 +1021,24 @@ func applyMembershipsPatch(
 		if _, ok := visible[m.SeriesID]; !ok {
 			return nil, app.ErrNotFound
 		}
+	}
+	return visible, nil
+}
+
+func applyMembershipsPatch(
+	ctx context.Context,
+	tx storage.Tx,
+	scope storage.CatalogueReadScope,
+	rec storage.VolumeMetadataRecord,
+	desired []app.VolumeMembershipInput,
+) ([]domain.SeriesMembership, error) {
+	extraSeriesIDs := make([]string, 0, len(desired))
+	for _, d := range desired {
+		extraSeriesIDs = append(extraSeriesIDs, d.SeriesID)
+	}
+	visible, err := verifyFullMembershipVisibility(ctx, tx, scope, rec, extraSeriesIDs)
+	if err != nil {
+		return nil, err
 	}
 	desiredSet := make(map[string]struct{}, len(desired))
 	for _, d := range desired {

@@ -553,3 +553,299 @@ func TestMetadataService_RollbackLeavesNoPartialChangesOrEvents(t *testing.T) {
 		t.Fatal("rollback leaked volume outbox event")
 	}
 }
+
+type hiddenMembershipLockFixture struct {
+	tx                *postgres.Transactor
+	svc               *library.MetadataService
+	volID             string
+	primarySeriesID   string
+	secondarySeriesID string
+	thirdSeriesID     string
+	restrictedCurator *domain.Principal
+	admin             *domain.Principal
+}
+
+func seedHiddenMembershipLockFixture(ctx context.Context, t *testing.T, db *testdb.TestDB) hiddenMembershipLockFixture {
+	t.Helper()
+	tx := postgres.NewTransactor(db.Pool)
+	clockTime := time.Date(2026, 12, 27, 9, 0, 0, 0, time.UTC)
+	svc, err := library.NewMetadataService(tx, tx, library.MetadataServiceOptions{
+		Now: func() time.Time {
+			clockTime = clockTime.Add(time.Second)
+			return clockTime
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewMetadataService: %v", err)
+	}
+
+	var (
+		lib    domain.Library
+		sPrim  domain.Series
+		sSec   domain.Series
+		sThird domain.Series
+		vol    domain.Volume
+		allow  domain.Label
+		curID  = "u-rcur-lock"
+		roleID = "role-rcur-lock"
+	)
+	pos1, pos2 := 1.0, 2.0
+	if err := tx.WithTx(ctx, func(st storage.Tx) error {
+		lib = domain.Library{
+			Name:               "LockVis",
+			Mode:               domain.LibraryModeVirtual,
+			ResolverChain:      domain.DefaultResolverChain(),
+			MetadataPrecedence: domain.MetadataPrecedenceEmbeddedOverOnline,
+			DefaultCoverPolicy: domain.CoverPolicyFirst,
+		}
+		if err := st.Libraries().CreateLibrary(ctx, &lib); err != nil {
+			return err
+		}
+		sPrim = domain.Series{LibraryID: lib.ID, Title: "Visible Primary", TitleSort: "visible primary", Status: domain.SeriesStatusOngoing}
+		sSec = domain.Series{LibraryID: lib.ID, Title: "Hidden Secondary", TitleSort: "hidden secondary", Status: domain.SeriesStatusOngoing}
+		sThird = domain.Series{LibraryID: lib.ID, Title: "Resolver Target", TitleSort: "resolver target", Status: domain.SeriesStatusOngoing}
+		for _, s := range []*domain.Series{&sPrim, &sSec, &sThird} {
+			if err := st.CatalogueWrites().CreateSeries(ctx, s); err != nil {
+				return err
+			}
+		}
+		title := "Original Vol Title"
+		vol = domain.Volume{
+			LibraryID:    lib.ID,
+			Kind:         domain.VolumeKindVolume,
+			Title:        &title,
+			LockedFields: domain.FieldLocks{app.LockKeyMemberships: true},
+		}
+		if err := st.CatalogueWrites().CreateVolume(ctx, &vol); err != nil {
+			return err
+		}
+		if err := st.SeriesMemberships().SetVolumeMemberships(ctx, vol.ID, []domain.SeriesMembership{
+			{
+				VolumeID:     vol.ID,
+				SeriesID:     sPrim.ID,
+				IsPrimary:    true,
+				Kind:         domain.MembershipKindSeries,
+				Position:     &pos1,
+				Source:       domain.MembershipSourceManual,
+				LockedFields: domain.FieldLocks{"membership": true},
+			},
+			{
+				VolumeID:     vol.ID,
+				SeriesID:     sSec.ID,
+				IsPrimary:    false,
+				Kind:         domain.MembershipKindSubSeries,
+				Position:     &pos2,
+				Source:       domain.MembershipSourceMetadata,
+				LockedFields: domain.FieldLocks{"membership": true},
+			},
+		}); err != nil {
+			return err
+		}
+		allow = domain.Label{ID: domain.MustNewID(), Scope: domain.LabelScopeServer, Name: "allow-prim"}
+		if err := st.Labels().CreateLabel(ctx, &allow); err != nil {
+			return err
+		}
+		return st.Labels().AssignItemLabel(ctx, &domain.ItemLabel{
+			LabelID:  allow.ID,
+			ItemType: domain.ItemTypeSeries,
+			ItemID:   sPrim.ID,
+		})
+	}); err != nil {
+		t.Fatalf("seed fixture: %v", err)
+	}
+	if _, err := db.Exec(ctx, `INSERT INTO users (id, username) VALUES ($1, 'rcur-lock')`, curID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(ctx, `INSERT INTO roles (id, name, built_in, requires_allow_labels) VALUES ($1, 'Restricted Curator Lock', false, true)`, roleID); err != nil {
+		t.Fatal(err)
+	}
+	for _, perm := range []domain.Permission{domain.PermissionLibraryRead, domain.PermissionMetadataEdit} {
+		if _, err := db.Exec(ctx, `INSERT INTO role_permissions (role_id, permission) VALUES ($1, $2)`, roleID, string(perm)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.Exec(ctx, `INSERT INTO user_roles (user_id, role_id) VALUES ($1, $2)`, curID, roleID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(ctx, `INSERT INTO user_label_policies (user_id, label_id, effect) VALUES ($1, $2, 'ALLOW')`, curID, allow.ID); err != nil {
+		t.Fatal(err)
+	}
+	restrictedRole := domain.Role{
+		ID:                  roleID,
+		Name:                "Restricted Curator Lock",
+		RequiresAllowLabels: true,
+		Permissions:         []domain.Permission{domain.PermissionLibraryRead, domain.PermissionMetadataEdit},
+	}
+	return hiddenMembershipLockFixture{
+		tx:                tx,
+		svc:               svc,
+		volID:             vol.ID,
+		primarySeriesID:   sPrim.ID,
+		secondarySeriesID: sSec.ID,
+		thirdSeriesID:     sThird.ID,
+		restrictedCurator: domain.NewPrincipal(domain.User{ID: curID, Username: "rcur-lock"}, []domain.Role{restrictedRole}, domain.CredentialKindPassword, "c-rcur", nil),
+		admin:             domain.NewPrincipal(domain.User{ID: "u-admin-lock", Username: "admin-lock"}, []domain.Role{domain.BuiltInRoles()[0]}, domain.CredentialKindPassword, "c-adm", nil),
+	}
+}
+
+func assertUnrestrictedMemberships(
+	ctx context.Context,
+	t *testing.T,
+	tx *postgres.Transactor,
+	volID, primID, secID string,
+	wantLocked bool,
+) {
+	t.Helper()
+	var rows []domain.SeriesMembership
+	if err := tx.WithReadCommittedTx(ctx, func(st storage.Tx) error {
+		var err error
+		rows, err = st.SeriesMemberships().ListMembershipsByVolume(ctx, volID)
+		return err
+	}); err != nil {
+		t.Fatalf("ListMembershipsByVolume: %v", err)
+	}
+	if len(rows) != 2 {
+		t.Fatalf("unrestricted memberships len = %d, want 2: %+v", len(rows), rows)
+	}
+	check := func(got domain.SeriesMembership, wantSeries string, wantPrim bool, wantKind domain.MembershipKind, wantPos float64, wantSrc domain.MembershipSource) {
+		t.Helper()
+		if got.SeriesID != wantSeries || got.IsPrimary != wantPrim || got.Kind != wantKind || got.Source != wantSrc {
+			t.Fatalf("membership mismatch: got %+v", got)
+		}
+		if got.Position == nil || *got.Position != wantPos {
+			t.Fatalf("membership %s position = %v, want %v", wantSeries, got.Position, wantPos)
+		}
+		if got.LockedFields.IsLocked("membership") != wantLocked || (wantLocked && len(got.LockedFields) != 1) || (!wantLocked && len(got.LockedFields) != 0) {
+			t.Fatalf("membership %s locked_fields = %+v, want locked=%t", wantSeries, got.LockedFields, wantLocked)
+		}
+	}
+	check(rows[0], primID, true, domain.MembershipKindSeries, 1.0, domain.MembershipSourceManual)
+	check(rows[1], secID, false, domain.MembershipKindSubSeries, 2.0, domain.MembershipSourceMetadata)
+}
+
+func TestMetadataService_HiddenMembershipLockDeniedAndVisibleLockControl(t *testing.T) {
+	t.Parallel()
+	db := testdb.NewMigrated(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	fx := seedHiddenMembershipLockFixture(ctx, t, db)
+
+	var beforeTitle string
+	var beforeLocks []byte
+	var beforeUpdated time.Time
+	if err := db.QueryRow(ctx, `SELECT title, locked_fields, updated_at FROM volumes WHERE id = $1`, fx.volID).Scan(&beforeTitle, &beforeLocks, &beforeUpdated); err != nil {
+		t.Fatal(err)
+	}
+
+	rcurSnap, err := fx.svc.GetVolumeMetadata(ctx, fx.restrictedCurator, fx.volID)
+	if err != nil {
+		t.Fatalf("restricted GET: %v", err)
+	}
+	if len(rcurSnap.Memberships) != 1 || rcurSnap.Memberships[0].SeriesID != fx.primarySeriesID {
+		t.Fatalf("restricted snapshot leaked hidden membership: %+v", rcurSnap.Memberships)
+	}
+
+	for _, tc := range []struct {
+		name string
+		req  app.UpdateVolumeMetadataRequest
+	}{
+		{name: "unlock only", req: app.UpdateVolumeMetadataRequest{Revision: rcurSnap.Revision, LockedFields: app.OptionalValue(map[string]bool{app.LockKeyMemberships: false})}},
+		{name: "lock only", req: app.UpdateVolumeMetadataRequest{Revision: rcurSnap.Revision, LockedFields: app.OptionalValue(map[string]bool{app.LockKeyMemberships: true})}},
+		{name: "scalar plus unlock", req: app.UpdateVolumeMetadataRequest{Revision: rcurSnap.Revision, Title: app.OptionalValue("Should Not Persist"), LockedFields: app.OptionalValue(map[string]bool{app.LockKeyMemberships: false})}},
+		{name: "scalar plus lock", req: app.UpdateVolumeMetadataRequest{Revision: rcurSnap.Revision, Title: app.OptionalValue("Should Not Persist"), LockedFields: app.OptionalValue(map[string]bool{app.LockKeyMemberships: true})}},
+	} {
+		t.Run("denied/"+tc.name, func(t *testing.T) {
+			if _, err := fx.svc.UpdateVolumeMetadata(ctx, fx.restrictedCurator, fx.volID, tc.req); !errors.Is(err, app.ErrNotFound) {
+				t.Fatalf("UpdateVolumeMetadata(%s) err = %v, want ErrNotFound", tc.name, err)
+			}
+		})
+	}
+
+	assertUnrestrictedMemberships(ctx, t, fx.tx, fx.volID, fx.primarySeriesID, fx.secondarySeriesID, true)
+	var afterTitle string
+	var afterLocks []byte
+	var afterUpdated time.Time
+	if err := db.QueryRow(ctx, `SELECT title, locked_fields, updated_at FROM volumes WHERE id = $1`, fx.volID).Scan(&afterTitle, &afterLocks, &afterUpdated); err != nil {
+		t.Fatal(err)
+	}
+	if afterTitle != beforeTitle || !bytes.Equal(afterLocks, beforeLocks) || !afterUpdated.Equal(beforeUpdated) {
+		t.Fatalf("denied lock edits mutated volume: title=%q locks=%s updated=%s", afterTitle, afterLocks, afterUpdated)
+	}
+	rcurAfter, err := fx.svc.GetVolumeMetadata(ctx, fx.restrictedCurator, fx.volID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rcurAfter.Revision != rcurSnap.Revision {
+		t.Fatalf("restricted revision changed after denied edits: got %s want %s", rcurAfter.Revision, rcurSnap.Revision)
+	}
+	if n := countMetadataEvents(ctx, t, db, domain.EventVolumeMetadataChanged, fx.volID); n != 0 {
+		t.Fatalf("denied lock edits emitted %d events, want 0", n)
+	}
+
+	// Visible control: admin unlocks memberships; MANUAL source protection remains distinct from row/parent lock.
+	admSnap, err := fx.svc.GetVolumeMetadata(ctx, fx.admin, fx.volID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlockedSnap, err := fx.svc.UpdateVolumeMetadata(ctx, fx.admin, fx.volID, app.UpdateVolumeMetadataRequest{
+		Revision:     admSnap.Revision,
+		LockedFields: app.OptionalValue(map[string]bool{app.LockKeyMemberships: false}),
+	})
+	if err != nil {
+		t.Fatalf("admin unlock memberships: %v", err)
+	}
+	assertUnrestrictedMemberships(ctx, t, fx.tx, fx.volID, fx.primarySeriesID, fx.secondarySeriesID, false)
+	if unlockedSnap.LockedFields[app.LockKeyMemberships] {
+		t.Fatalf("expected parent memberships lock cleared: %+v", unlockedSnap.LockedFields)
+	}
+	if len(unlockedSnap.Memberships) != 2 || !unlockedSnap.Memberships[0].Locked || unlockedSnap.Memberships[1].Locked {
+		t.Fatalf("expected MANUAL primary locked=true and METADATA secondary locked=false, got %+v", unlockedSnap.Memberships)
+	}
+
+	// Re-lock control before testing auto-sync on unlocked state.
+	relockedSnap, err := fx.svc.UpdateVolumeMetadata(ctx, fx.admin, fx.volID, app.UpdateVolumeMetadataRequest{
+		Revision:     unlockedSnap.Revision,
+		LockedFields: app.OptionalValue(map[string]bool{app.LockKeyMemberships: true}),
+	})
+	if err != nil {
+		t.Fatalf("admin relock memberships: %v", err)
+	}
+	if !relockedSnap.LockedFields[app.LockKeyMemberships] || !relockedSnap.Memberships[1].Locked {
+		t.Fatalf("expected parent relock to report locked=true on memberships: %+v", relockedSnap)
+	}
+	if n := countMetadataEvents(ctx, t, db, domain.EventVolumeMetadataChanged, fx.volID); n != 2 {
+		t.Fatalf("expected 2 volume.metadata_changed events after unlock+relock, got %d", n)
+	}
+
+	// Unlock again and confirm SyncResolverMemberships preserves MANUAL primary while reconciling unlocked METADATA secondary.
+	unlockedAgain, err := fx.svc.UpdateVolumeMetadata(ctx, fx.admin, fx.volID, app.UpdateVolumeMetadataRequest{
+		Revision:     relockedSnap.Revision,
+		LockedFields: app.OptionalValue(map[string]bool{app.LockKeyMemberships: false}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if unlockedAgain.LockedFields[app.LockKeyMemberships] {
+		t.Fatal("expected memberships unlocked before SyncResolverMemberships")
+	}
+	pos3 := 3.0
+	if err := fx.tx.WithTx(ctx, func(st storage.Tx) error {
+		return st.SeriesMemberships().SyncResolverMemberships(ctx, fx.volID, []domain.SeriesMembership{
+			{VolumeID: fx.volID, SeriesID: fx.thirdSeriesID, IsPrimary: true, Kind: domain.MembershipKindSeries, Position: &pos3, Source: domain.MembershipSourceResolver},
+		})
+	}); err != nil {
+		t.Fatalf("SyncResolverMemberships: %v", err)
+	}
+	var synced []domain.SeriesMembership
+	if err := fx.tx.WithReadCommittedTx(ctx, func(st storage.Tx) error {
+		var sErr error
+		synced, sErr = st.SeriesMemberships().ListMembershipsByVolume(ctx, fx.volID)
+		return sErr
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(synced) != 1 || synced[0].SeriesID != fx.primarySeriesID || !synced[0].IsPrimary || synced[0].Source != domain.MembershipSourceManual {
+		t.Fatalf("expected MANUAL primary preserved and unlocked METADATA secondary reconciled, got %+v", synced)
+	}
+}

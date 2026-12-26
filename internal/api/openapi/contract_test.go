@@ -663,11 +663,17 @@ func TestMetadataSchemas_MatchMountedHandlers(t *testing.T) {
 
 	seriesCases := []patchCase{
 		{name: "minimal revision only", body: `{"revision":"v1:abc"}`, wantValid: true},
-		{name: "full valid patch with nullable clear", body: `{"revision":"v1:abc","title":"New","imprint":null,"status":"ENDED","genres":["Sci-Fi"],"tags":[],"total_volumes":12,"release_year":2024,"external_ids":{"anilist":123,"isbn":"978"},"credits":[{"role":"WRITER","items":[{"name":"Alice"}]}],"locked_fields":{"title":true,"credits.writer":true}}`, wantValid: true},
+		{name: "full valid patch with nullable clear", body: `{"revision":"v1:abc","title":"New","imprint":null,"status":"ENDED","genres":["Sci-Fi"],"tags":[],"total_volumes":12,"release_year":2024,"external_ids":{"anilist":123,"AniList":"456","isbn":"978"},"credits":[{"role":"WRITER","items":[{"name":"Alice"}]}],"locked_fields":{"title":true,"credits.writer":true}}`, wantValid: true},
 		{name: "missing revision", body: `{"title":"NoRev"}`, wantValid: false},
 		{name: "unknown field", body: `{"revision":"v1:abc","cover_policy":"MANUAL"}`, wantValid: false},
 		{name: "chapter range field rejected", body: `{"revision":"v1:abc","chapter_start":1}`, wantValid: false},
 		{name: "unknown lock key rejected", body: `{"revision":"v1:abc","locked_fields":{"*":true}}`, wantValid: false},
+		{name: "case alias Title rejected", body: `{"revision":"v1:abc","Title":"x"}`, wantValid: false},
+		{name: "case alias collision title+Title", body: `{"revision":"v1:abc","title":"a","Title":"b"}`, wantValid: false},
+		{name: "case alias collision Title+title", body: `{"revision":"v1:abc","Title":"b","title":"a"}`, wantValid: false},
+		{name: "escaped alias Title rejected", body: `{"revision":"v1:abc","\u0054itle":"x"}`, wantValid: false},
+		{name: "lock key case alias rejected", body: `{"revision":"v1:abc","locked_fields":{"Title":true}}`, wantValid: false},
+		{name: "credit item case alias rejected", body: `{"revision":"v1:abc","credits":[{"role":"WRITER","items":[{"Name":"Alice"}]}]}`, wantValid: false},
 		{name: "ambiguous credit input", body: `{"revision":"v1:abc","credits":[{"role":"WRITER","items":[{"person_id":"p1","name":"Alice"}]}]}`, wantValid: false},
 		{name: "invalid status", body: `{"revision":"v1:abc","status":"UNKNOWN"}`, wantValid: false},
 		{name: "negative total_volumes", body: `{"revision":"v1:abc","total_volumes":-1}`, wantValid: false},
@@ -678,12 +684,48 @@ func TestMetadataSchemas_MatchMountedHandlers(t *testing.T) {
 		{name: "minimal revision only", body: `{"revision":"v1:abc"}`, wantValid: true},
 		{name: "clear summary and detach standalone", body: `{"revision":"v1:abc","summary":null,"number":2.5,"release_date":"2025-01-02","memberships":[]}`, wantValid: true},
 		{name: "primary membership", body: `{"revision":"v1:abc","memberships":[{"series_id":"s-1","is_primary":true,"kind":"SERIES","position":1}]}`, wantValid: true},
+		{name: "case-sensitive external_ids allowed", body: `{"revision":"v1:abc","external_ids":{"anilist":"1","AniList":"2"}}`, wantValid: true},
+		{name: "case alias Revision rejected", body: `{"Revision":"v1:abc"}`, wantValid: false},
+		{name: "case alias collision revision+Revision", body: `{"revision":"v1:abc","Revision":"v1:bad"}`, wantValid: false},
+		{name: "case alias collision title+Title", body: `{"revision":"v1:abc","title":"a","Title":"b"}`, wantValid: false},
+		{name: "escaped alias Series_ID rejected", body: `{"revision":"v1:abc","memberships":[{"\u0053eries_ID":"s-1","is_primary":true,"kind":"SERIES"}]}`, wantValid: false},
+		{name: "membership Series_ID collision rejected", body: `{"revision":"v1:abc","memberships":[{"series_id":"s-1","Series_ID":"s-2","is_primary":true,"kind":"SERIES"}]}`, wantValid: false},
 		{name: "D9 chapter_start rejected", body: `{"revision":"v1:abc","chapter_start":1}`, wantValid: false},
 		{name: "D9 chapter_end rejected", body: `{"revision":"v1:abc","chapter_end":5}`, wantValid: false},
 		{name: "D9 chapter_range_source rejected", body: `{"revision":"v1:abc","chapter_range_source":"MANUAL"}`, wantValid: false},
 		{name: "D9 chapter lock key rejected", body: `{"revision":"v1:abc","locked_fields":{"chapter_start":true}}`, wantValid: false},
 		{name: "membership missing kind rejected", body: `{"revision":"v1:abc","memberships":[{"series_id":"s-1","is_primary":true}]}`, wantValid: false},
 		{name: "external_ids boolean value rejected", body: `{"revision":"v1:abc","external_ids":{"bad":true}}`, wantValid: false},
+	}
+
+	// Verify strict JSON validator key specs match generated OpenAPI component schemas 1-for-1.
+	components := rootDoc["components"].(map[string]any)["schemas"].(map[string]any)
+	for _, pair := range []struct {
+		schemaName string
+		spec       *jsonObjectSpec
+	}{
+		{"UpdateSeriesMetadataRequest", seriesMetadataPatchJSONSpec},
+		{"UpdateVolumeMetadataRequest", volumeMetadataPatchJSONSpec},
+		{"CreditRolePatch", creditRolePatchJSONSpec},
+		{"CreditInput", creditItemJSONSpec},
+		{"VolumeMembershipInput", volumeMembershipJSONSpec},
+		{"SeriesMetadataLocksPatch", seriesLocksJSONSpec},
+		{"VolumeMetadataLocksPatch", volumeLocksJSONSpec},
+	} {
+		props := components[pair.schemaName].(map[string]any)["properties"].(map[string]any)
+		if len(props) != len(pair.spec.allowedKeys) {
+			t.Errorf("schema %s property count %d != spec key count %d", pair.schemaName, len(props), len(pair.spec.allowedKeys))
+		}
+		for k := range props {
+			if _, ok := pair.spec.allowedKeys[k]; !ok {
+				t.Errorf("schema %s property %q missing from strict JSON spec", pair.schemaName, k)
+			}
+		}
+		for k := range pair.spec.allowedKeys {
+			if _, ok := props[k]; !ok {
+				t.Errorf("strict JSON spec key %q missing from schema %s", k, pair.schemaName)
+			}
+		}
 	}
 
 	endpoints := []struct {

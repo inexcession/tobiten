@@ -442,3 +442,264 @@ func TestDaemonMetadataAPI_AuthzCSRFVisibilityAndRescan(t *testing.T) {
 		t.Fatalf("outbox events = (series:%d, volume:%d), want (1, 1)", serEvents, volEvents)
 	}
 }
+
+func startMetadataTestDaemon(ctx context.Context, t *testing.T, db *testdb.TestDB) (*httptest.Server, *postgres.UserRepository) {
+	t.Helper()
+	cfg, err := config.Load(nil, config.WithoutEnvFile(), config.WithEnviron([]string{
+		"TOBITEN_STORAGE_MODE=postgres",
+		"TOBITEN_DATABASE_URL=" + db.URL,
+		"TOBITEN_BASE_URL=http://localhost:8080/comics",
+		"TOBITEN_LOG_FORMAT=json",
+	}))
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	userRepo := postgres.NewUserRepository(db.Pool)
+	discardLogger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	setup, err := bootstrap.NewSetup(ctx, userRepo, discardLogger, "http://localhost:8080/comics/api/v1/auth/setup")
+	if err != nil {
+		t.Fatalf("bootstrap.NewSetup: %v", err)
+	}
+	t.Cleanup(setup.Close)
+	daemonSvcs, err := newDaemonServices(db.Pool, cfg, setup, userRepo)
+	if err != nil {
+		t.Fatalf("newDaemonServices: %v", err)
+	}
+	reg := BuildRegistryWithServices(cfg, daemonSvcs.app)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	srv, err := api.NewServer(api.ServerOptions{Config: cfg, Logger: discardLogger, Listener: ln, Registry: reg})
+	if err != nil {
+		_ = ln.Close()
+		t.Fatalf("api.NewServer: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+	return ts, userRepo
+}
+
+func doMetaJSONReq(t *testing.T, ts *httptest.Server, method, path, body, user, pass string) (int, []byte) {
+	t.Helper()
+	var rd io.Reader
+	if body != "" {
+		rd = bytes.NewBufferString(body)
+	}
+	req, err := http.NewRequest(method, ts.URL+path, rd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if body != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if user != "" {
+		req.SetBasicAuth(user, pass)
+	}
+	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	return resp.StatusCode, b
+}
+
+func verifyDaemonMemberships(ctx context.Context, t *testing.T, tx *postgres.Transactor, volID, primID, secID string, wantLocked bool) {
+	t.Helper()
+	var rows []domain.SeriesMembership
+	if err := tx.WithReadCommittedTx(ctx, func(st storage.Tx) error {
+		var err error
+		rows, err = st.SeriesMemberships().ListMembershipsByVolume(ctx, volID)
+		return err
+	}); err != nil {
+		t.Fatalf("ListMembershipsByVolume: %v", err)
+	}
+	if len(rows) != 2 || rows[0].SeriesID != primID || !rows[0].IsPrimary || rows[0].Source != domain.MembershipSourceManual ||
+		rows[1].SeriesID != secID || rows[1].IsPrimary || rows[1].Source != domain.MembershipSourceMetadata {
+		t.Fatalf("unexpected unrestricted memberships: %+v", rows)
+	}
+	if rows[0].Position == nil || *rows[0].Position != 1.0 || rows[1].Position == nil || *rows[1].Position != 2.0 {
+		t.Fatalf("unexpected membership positions: %+v", rows)
+	}
+	for _, r := range rows {
+		if r.LockedFields.IsLocked("membership") != wantLocked || (wantLocked && len(r.LockedFields) != 1) || (!wantLocked && len(r.LockedFields) != 0) {
+			t.Fatalf("membership %s locks=%+v, want locked=%t", r.SeriesID, r.LockedFields, wantLocked)
+		}
+	}
+}
+
+func TestDaemonMetadataAPI_HiddenMembershipLocksAndAmbiguousKeys(t *testing.T) {
+	db := testdb.NewMigrated(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	ts, userRepo := startMetadataTestDaemon(ctx, t, db)
+	createTestUserWithPassword(ctx, t, userRepo, "lk-admin", "admin-pass-123", domain.RoleAdminID)
+	rcur := createTestUserWithPassword(ctx, t, userRepo, "lk-rcur", "rcur-pass-123", "")
+	if _, err := db.Exec(ctx, `INSERT INTO roles (id, name, built_in, requires_allow_labels) VALUES ('role-lk-rcur', 'Lock Restricted', false, true)`); err != nil {
+		t.Fatal(err)
+	}
+	for _, perm := range []domain.Permission{domain.PermissionLibraryRead, domain.PermissionMetadataEdit} {
+		if _, err := db.Exec(ctx, `INSERT INTO role_permissions (role_id, permission) VALUES ('role-lk-rcur', $1)`, string(perm)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := userRepo.AssignUserRole(ctx, rcur.ID, "role-lk-rcur"); err != nil {
+		t.Fatal(err)
+	}
+
+	tx := postgres.NewTransactor(db.Pool)
+	var lib domain.Library
+	var prim, sec domain.Series
+	var vol domain.Volume
+	pos1, pos2 := 1.0, 2.0
+	if err := tx.WithTx(ctx, func(st storage.Tx) error {
+		lib = domain.Library{Name: "LockAPI", Mode: domain.LibraryModeVirtual, ResolverChain: domain.DefaultResolverChain(), MetadataPrecedence: domain.MetadataPrecedenceEmbeddedOverOnline, DefaultCoverPolicy: domain.CoverPolicyFirst}
+		if err := st.Libraries().CreateLibrary(ctx, &lib); err != nil {
+			return err
+		}
+		prim = domain.Series{LibraryID: lib.ID, Title: "Visible Primary", TitleSort: "visible primary", Status: domain.SeriesStatusOngoing}
+		sec = domain.Series{LibraryID: lib.ID, Title: "Hidden Secondary", TitleSort: "hidden secondary", Status: domain.SeriesStatusOngoing}
+		if err := st.CatalogueWrites().CreateSeries(ctx, &prim); err != nil {
+			return err
+		}
+		if err := st.CatalogueWrites().CreateSeries(ctx, &sec); err != nil {
+			return err
+		}
+		title := "Pinned Title"
+		vol = domain.Volume{LibraryID: lib.ID, Kind: domain.VolumeKindVolume, Title: &title, LockedFields: domain.FieldLocks{app.LockKeyMemberships: true}}
+		if err := st.CatalogueWrites().CreateVolume(ctx, &vol); err != nil {
+			return err
+		}
+		if err := st.SeriesMemberships().SetVolumeMemberships(ctx, vol.ID, []domain.SeriesMembership{
+			{VolumeID: vol.ID, SeriesID: prim.ID, IsPrimary: true, Kind: domain.MembershipKindSeries, Position: &pos1, Source: domain.MembershipSourceManual, LockedFields: domain.FieldLocks{"membership": true}},
+			{VolumeID: vol.ID, SeriesID: sec.ID, IsPrimary: false, Kind: domain.MembershipKindSubSeries, Position: &pos2, Source: domain.MembershipSourceMetadata, LockedFields: domain.FieldLocks{"membership": true}},
+		}); err != nil {
+			return err
+		}
+		lbl := domain.Label{ID: domain.MustNewID(), Scope: domain.LabelScopeServer, Name: "allow-lk"}
+		if err := st.Labels().CreateLabel(ctx, &lbl); err != nil {
+			return err
+		}
+		if err := st.Labels().AssignItemLabel(ctx, &domain.ItemLabel{LabelID: lbl.ID, ItemType: domain.ItemTypeSeries, ItemID: prim.ID}); err != nil {
+			return err
+		}
+		return st.Labels().SetUserLabelPolicy(ctx, &domain.UserLabelPolicy{UserID: rcur.ID, LabelID: lbl.ID, Effect: domain.PolicyEffectAllow})
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	serPath := "/comics/api/v1/series/" + prim.ID + "/metadata"
+	volPath := "/comics/api/v1/volumes/" + vol.ID + "/metadata"
+
+	// Finding 1: restricted curator lock/unlock edits denied with 404 and zero side effects.
+	code, body := doMetaJSONReq(t, ts, http.MethodGet, volPath, "", "lk-rcur", "rcur-pass-123")
+	if code != http.StatusOK {
+		t.Fatalf("rcur GET vol = %d (%s)", code, string(body))
+	}
+	var rcurSnap app.VolumeMetadataSnapshot
+	if err := json.Unmarshal(body, &rcurSnap); err != nil {
+		t.Fatal(err)
+	}
+	if len(rcurSnap.Memberships) != 1 || rcurSnap.Memberships[0].SeriesID != prim.ID {
+		t.Fatalf("rcur leaked hidden membership: %+v", rcurSnap.Memberships)
+	}
+	for _, payload := range []string{
+		`{"revision":"` + rcurSnap.Revision + `","locked_fields":{"memberships":false}}`,
+		`{"revision":"` + rcurSnap.Revision + `","locked_fields":{"memberships":true}}`,
+		`{"revision":"` + rcurSnap.Revision + `","title":"Blocked","locked_fields":{"memberships":false}}`,
+		`{"revision":"` + rcurSnap.Revision + `","title":"Blocked","locked_fields":{"memberships":true}}`,
+	} {
+		if c, b := doMetaJSONReq(t, ts, http.MethodPatch, volPath, payload, "lk-rcur", "rcur-pass-123"); c != http.StatusNotFound {
+			t.Fatalf("rcur PATCH %s = %d (%s), want 404", payload, c, string(b))
+		}
+	}
+	verifyDaemonMemberships(ctx, t, tx, vol.ID, prim.ID, sec.ID, true)
+	var volTitle string
+	var volEv int
+	if err := db.QueryRow(ctx, `SELECT title FROM volumes WHERE id = $1`, vol.ID).Scan(&volTitle); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRow(ctx, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1`, vol.ID).Scan(&volEv); err != nil {
+		t.Fatal(err)
+	}
+	if volTitle != "Pinned Title" || volEv != 0 {
+		t.Fatalf("denied lock edits mutated volume: title=%q events=%d", volTitle, volEv)
+	}
+
+	// Finding 2: ambiguous case-alias / escaped-alias PATCH requests return 400 with zero writes or events.
+	code, admSerBody := doMetaJSONReq(t, ts, http.MethodGet, serPath, "", "lk-admin", "admin-pass-123")
+	if code != http.StatusOK {
+		t.Fatalf("admin GET ser = %d", code)
+	}
+	var admSerSnap app.SeriesMetadataSnapshot
+	if err := json.Unmarshal(admSerBody, &admSerSnap); err != nil {
+		t.Fatal(err)
+	}
+	code, admVolBody := doMetaJSONReq(t, ts, http.MethodGet, volPath, "", "lk-admin", "admin-pass-123")
+	if code != http.StatusOK {
+		t.Fatalf("admin GET vol = %d", code)
+	}
+	var admVolSnap app.VolumeMetadataSnapshot
+	if err := json.Unmarshal(admVolBody, &admVolSnap); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ path, payload string }{
+		{serPath, `{"revision":"` + admSerSnap.Revision + `","title":"a","Title":"b"}`},
+		{serPath, `{"revision":"` + admSerSnap.Revision + `","Title":"b","title":"a"}`},
+		{serPath, `{"revision":"` + admSerSnap.Revision + `","Revision":"v1:bad"}`},
+		{serPath, `{"revision":"` + admSerSnap.Revision + `","\u0054itle":"x"}`},
+		{volPath, `{"revision":"` + admVolSnap.Revision + `","credits":[{"role":"WRITER","items":[{"name":"A","Name":"B"}]}]}`},
+		{volPath, `{"revision":"` + admVolSnap.Revision + `","memberships":[{"series_id":"` + prim.ID + `","Series_ID":"` + sec.ID + `","is_primary":true,"kind":"SERIES"}]}`},
+		{volPath, `{"revision":"` + admVolSnap.Revision + `","title":"a","Title":"b"}`},
+	} {
+		if c, b := doMetaJSONReq(t, ts, http.MethodPatch, tc.path, tc.payload, "lk-admin", "admin-pass-123"); c != http.StatusBadRequest {
+			t.Fatalf("ambiguous PATCH %s %s = %d (%s), want 400", tc.path, tc.payload, c, string(b))
+		}
+	}
+	var totalEv int
+	if err := db.QueryRow(ctx, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id IN ($1, $2)`, prim.ID, vol.ID).Scan(&totalEv); err != nil {
+		t.Fatal(err)
+	}
+	if totalEv != 0 {
+		t.Fatalf("ambiguous requests emitted %d events, want 0", totalEv)
+	}
+
+	// Success controls: admin unlocks+relocks memberships cleanly, and case-sensitive external_ids persist verbatim.
+	c, unlockBody := doMetaJSONReq(t, ts, http.MethodPatch, volPath, `{"revision":"`+admVolSnap.Revision+`","locked_fields":{"memberships":false}}`, "lk-admin", "admin-pass-123")
+	if c != http.StatusOK {
+		t.Fatalf("admin unlock = %d (%s)", c, string(unlockBody))
+	}
+	var unlocked app.VolumeMetadataSnapshot
+	if err := json.Unmarshal(unlockBody, &unlocked); err != nil {
+		t.Fatal(err)
+	}
+	verifyDaemonMemberships(ctx, t, tx, vol.ID, prim.ID, sec.ID, false)
+	if !unlocked.Memberships[0].Locked || unlocked.Memberships[1].Locked {
+		t.Fatalf("expected MANUAL primary locked=true and METADATA secondary locked=false, got %+v", unlocked.Memberships)
+	}
+	c, relockBody := doMetaJSONReq(t, ts, http.MethodPatch, volPath, `{"revision":"`+unlocked.Revision+`","locked_fields":{"memberships":true}}`, "lk-admin", "admin-pass-123")
+	if c != http.StatusOK {
+		t.Fatalf("admin relock = %d (%s)", c, string(relockBody))
+	}
+	var relocked app.VolumeMetadataSnapshot
+	if err := json.Unmarshal(relockBody, &relocked); err != nil {
+		t.Fatal(err)
+	}
+	if !relocked.LockedFields[app.LockKeyMemberships] {
+		t.Fatalf("expected memberships lock restored: %+v", relocked.LockedFields)
+	}
+	c, extBody := doMetaJSONReq(t, ts, http.MethodPatch, serPath, `{"revision":"`+admSerSnap.Revision+`","external_ids":{"anilist":"1","AniList":"2"}}`, "lk-admin", "admin-pass-123")
+	if c != http.StatusOK {
+		t.Fatalf("case-sensitive external_ids PATCH = %d (%s)", c, string(extBody))
+	}
+	var extSnap app.SeriesMetadataSnapshot
+	if err := json.Unmarshal(extBody, &extSnap); err != nil {
+		t.Fatal(err)
+	}
+	if len(extSnap.ExternalIDs) != 2 || extSnap.ExternalIDs["anilist"] != "1" || extSnap.ExternalIDs["AniList"] != "2" {
+		t.Fatalf("external_ids lost case distinction: %#v", extSnap.ExternalIDs)
+	}
+}

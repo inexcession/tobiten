@@ -81,6 +81,7 @@ func handleMetadataUpdate[BodyT any, ReqT any, RespT any](
 	m *Module,
 	w http.ResponseWriter,
 	r *http.Request,
+	spec *jsonObjectSpec,
 	toReq func(BodyT) (ReqT, error),
 	exec func(app.MetadataService, *http.Request, *domain.Principal, string, ReqT) (RespT, error),
 ) {
@@ -94,7 +95,7 @@ func handleMetadataUpdate[BodyT any, ReqT any, RespT any](
 		return
 	}
 	var body BodyT
-	if err := decodeStrictMetadataJSON(w, r, &body); err != nil {
+	if err := decodeStrictMetadataJSON(w, r, &body, spec); err != nil {
 		writeLibraryDecodeError(w, r, err)
 		return
 	}
@@ -112,7 +113,7 @@ func handleMetadataUpdate[BodyT any, ReqT any, RespT any](
 }
 
 func (m *Module) handleUpdateSeriesMetadata(w http.ResponseWriter, r *http.Request) {
-	handleMetadataUpdate(m, w, r,
+	handleMetadataUpdate(m, w, r, seriesMetadataPatchJSONSpec,
 		func(b updateSeriesMetadataHTTPRequest) (app.UpdateSeriesMetadataRequest, error) {
 			return b.toAppRequest()
 		},
@@ -141,7 +142,7 @@ func (m *Module) handleGetVolumeMetadata(w http.ResponseWriter, r *http.Request)
 }
 
 func (m *Module) handleUpdateVolumeMetadata(w http.ResponseWriter, r *http.Request) {
-	handleMetadataUpdate(m, w, r,
+	handleMetadataUpdate(m, w, r, volumeMetadataPatchJSONSpec,
 		func(b updateVolumeMetadataHTTPRequest) (app.UpdateVolumeMetadataRequest, error) {
 			return b.toAppRequest()
 		},
@@ -520,7 +521,80 @@ func (m *strictOptionalMemberships) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-func decodeStrictMetadataJSON(w http.ResponseWriter, r *http.Request, dst any) error {
+type jsonValueKind uint8
+
+const (
+	jsonValueAny jsonValueKind = iota
+	jsonValueObject
+	jsonValueArrayOfObjects
+)
+
+type jsonChildSpec struct {
+	kind jsonValueKind
+	obj  *jsonObjectSpec
+}
+
+type jsonObjectSpec struct {
+	allowedKeys map[string]struct{}
+	children    map[string]jsonChildSpec
+}
+
+func stringSet(keys ...string) map[string]struct{} {
+	out := make(map[string]struct{}, len(keys))
+	for _, k := range keys {
+		out[k] = struct{}{}
+	}
+	return out
+}
+
+var (
+	externalIDsJSONSpec = &jsonObjectSpec{allowedKeys: nil}
+	creditItemJSONSpec  = &jsonObjectSpec{
+		allowedKeys: stringSet("person_id", "name"),
+	}
+	creditRolePatchJSONSpec = &jsonObjectSpec{
+		allowedKeys: stringSet("role", "items"),
+		children: map[string]jsonChildSpec{
+			"items": {kind: jsonValueArrayOfObjects, obj: creditItemJSONSpec},
+		},
+	}
+	volumeMembershipJSONSpec = &jsonObjectSpec{
+		allowedKeys: stringSet("series_id", "is_primary", "kind", "position"),
+	}
+	seriesLocksJSONSpec = &jsonObjectSpec{
+		allowedKeys: stringSet(seriesLockKeyEnums()...),
+	}
+	volumeLocksJSONSpec = &jsonObjectSpec{
+		allowedKeys: stringSet(volumeLockKeyEnums()...),
+	}
+	seriesMetadataPatchJSONSpec = &jsonObjectSpec{
+		allowedKeys: stringSet(
+			"revision", "title", "title_sort", "language", "original_title", "romaji_title",
+			"franchise", "edition_name", "publisher", "imprint", "status", "summary",
+			"age_rating", "genres", "tags", "total_volumes", "release_year",
+			"external_ids", "credits", "locked_fields",
+		),
+		children: map[string]jsonChildSpec{
+			"external_ids":  {kind: jsonValueObject, obj: externalIDsJSONSpec},
+			"credits":       {kind: jsonValueArrayOfObjects, obj: creditRolePatchJSONSpec},
+			"locked_fields": {kind: jsonValueObject, obj: seriesLocksJSONSpec},
+		},
+	}
+	volumeMetadataPatchJSONSpec = &jsonObjectSpec{
+		allowedKeys: stringSet(
+			"revision", "title", "number", "summary", "release_date",
+			"external_ids", "credits", "memberships", "locked_fields",
+		),
+		children: map[string]jsonChildSpec{
+			"external_ids":  {kind: jsonValueObject, obj: externalIDsJSONSpec},
+			"credits":       {kind: jsonValueArrayOfObjects, obj: creditRolePatchJSONSpec},
+			"memberships":   {kind: jsonValueArrayOfObjects, obj: volumeMembershipJSONSpec},
+			"locked_fields": {kind: jsonValueObject, obj: volumeLocksJSONSpec},
+		},
+	}
+)
+
+func decodeStrictMetadataJSON(w http.ResponseWriter, r *http.Request, dst any, spec *jsonObjectSpec) error {
 	body := r.Body
 	if body == nil {
 		body = http.NoBody
@@ -536,7 +610,7 @@ func decodeStrictMetadataJSON(w http.ResponseWriter, r *http.Request, dst any) e
 	if !utf8.Valid(raw) {
 		return fmt.Errorf("%w: request body must be valid UTF-8", app.ErrInvalidInput)
 	}
-	if err := validateNoDuplicateJSONKeys(raw, maxMetadataJSONDepth); err != nil {
+	if err := validateStrictMetadataJSON(raw, maxMetadataJSONDepth, spec); err != nil {
 		return err
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
@@ -553,28 +627,41 @@ func decodeStrictMetadataJSON(w http.ResponseWriter, r *http.Request, dst any) e
 }
 
 type jsonFrame struct {
-	isObject  bool
-	expectKey bool
-	keys      map[string]struct{}
+	isObject    bool
+	expectKey   bool
+	keys        map[string]struct{}
+	objSpec     *jsonObjectSpec
+	elemObjSpec *jsonObjectSpec
+	nextChild   jsonChildSpec
 }
 
 func pushJSONContainer(stack []jsonFrame, delim json.Delim, maxDepth int) ([]jsonFrame, error) {
 	if len(stack) >= maxDepth {
 		return nil, fmt.Errorf("%w: json nesting too deep", app.ErrInvalidInput)
 	}
+	var objSpec, elemObjSpec *jsonObjectSpec
 	if len(stack) > 0 {
 		top := &stack[len(stack)-1]
 		if top.isObject {
 			if top.expectKey {
 				return nil, fmt.Errorf("%w: expected object key", app.ErrInvalidInput)
 			}
+			child := top.nextChild
 			top.expectKey = true
+			top.nextChild = jsonChildSpec{}
+			if delim == '{' && child.kind == jsonValueObject {
+				objSpec = child.obj
+			} else if delim == '[' && child.kind == jsonValueArrayOfObjects {
+				elemObjSpec = child.obj
+			}
+		} else if delim == '{' {
+			objSpec = top.elemObjSpec
 		}
 	}
 	if delim == '{' {
-		return append(stack, jsonFrame{isObject: true, expectKey: true, keys: make(map[string]struct{})}), nil
+		return append(stack, jsonFrame{isObject: true, expectKey: true, keys: make(map[string]struct{}), objSpec: objSpec}), nil
 	}
-	return append(stack, jsonFrame{isObject: false}), nil
+	return append(stack, jsonFrame{isObject: false, elemObjSpec: elemObjSpec}), nil
 }
 
 func stepJSONScalar(top *jsonFrame, tok json.Token) error {
@@ -583,6 +670,7 @@ func stepJSONScalar(top *jsonFrame, tok json.Token) error {
 	}
 	if !top.expectKey {
 		top.expectKey = true
+		top.nextChild = jsonChildSpec{}
 		return nil
 	}
 	key, ok := tok.(string)
@@ -592,14 +680,25 @@ func stepJSONScalar(top *jsonFrame, tok json.Token) error {
 	if _, dup := top.keys[key]; dup {
 		return fmt.Errorf("%w: duplicate json key %q", app.ErrInvalidInput, key)
 	}
+	if top.objSpec != nil && top.objSpec.allowedKeys != nil {
+		if _, allowed := top.objSpec.allowedKeys[key]; !allowed {
+			return fmt.Errorf("%w: unknown json field %q", app.ErrInvalidInput, key)
+		}
+	}
 	top.keys[key] = struct{}{}
 	top.expectKey = false
+	if top.objSpec != nil {
+		top.nextChild = top.objSpec.children[key]
+	} else {
+		top.nextChild = jsonChildSpec{}
+	}
 	return nil
 }
 
-// validateNoDuplicateJSONKeys iteratively walks JSON tokens with a bounded explicit
-// stack to verify the root is a single object with no duplicate keys at any nesting level.
-func validateNoDuplicateJSONKeys(raw []byte, maxDepth int) error {
+// validateStrictMetadataJSON iteratively walks JSON tokens with a bounded explicit
+// stack to verify the root is a single object with no duplicate keys at any nesting
+// level and only canonical exact-case keys at every typed object boundary.
+func validateStrictMetadataJSON(raw []byte, maxDepth int, rootSpec *jsonObjectSpec) error {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 	var stack []jsonFrame
@@ -619,7 +718,7 @@ func validateNoDuplicateJSONKeys(raw []byte, maxDepth int) error {
 				return fmt.Errorf("%w: expected single json object", app.ErrInvalidInput)
 			}
 			sawRoot = true
-			stack = append(stack, jsonFrame{isObject: true, expectKey: true, keys: make(map[string]struct{})})
+			stack = append(stack, jsonFrame{isObject: true, expectKey: true, keys: make(map[string]struct{}), objSpec: rootSpec})
 			continue
 		}
 		if delim, ok := tok.(json.Delim); ok {
