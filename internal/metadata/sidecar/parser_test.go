@@ -204,3 +204,52 @@ func TestParseMylarStringScalarsAndStatusFallback(t *testing.T) {
 		t.Fatalf("unexpected numeric fields: %+v", meta.Series)
 	}
 }
+
+func TestParseMylarCaseAliasesAndExtensions(t *testing.T) {
+	rejects := []struct {
+		name string
+		doc  string
+	}{
+		{
+			name: "root_alias_collision",
+			doc:  `{"metadata":{"name":"First","comicid":123},"Metadata":{"name":"Other"}}`,
+		},
+		{
+			name: "nested_metadata_alias_collision",
+			doc:  `{"metadata":{"name":"First","Name":"Second"}}`,
+		},
+		{
+			name: "root_only_alias",
+			doc:  `{"Metadata":{"name":"Only"}}`,
+		},
+		{
+			name: "metadata_only_alias",
+			doc:  `{"metadata":{"name":"Ok","ComicID":123}}`,
+		},
+		{
+			name: "version_alias",
+			doc:  `{"Version":"1.0.2","metadata":{"name":"Ok"}}`,
+		},
+	}
+	for _, tc := range rejects {
+		t.Run(tc.name, func(t *testing.T) {
+			meta, err := ParseMylar(strings.NewReader(tc.doc))
+			if !errors.Is(err, ErrMalformedJSON) {
+				t.Fatalf("got err=%v want ErrMalformedJSON", err)
+			}
+			if meta.Source != "" || meta.Series.Title != "" || len(meta.Series.ExternalIDs) != 0 {
+				t.Fatalf("expected zero metadata on error, got %+v", meta)
+			}
+		})
+	}
+
+	// Ordinary canonical keys and unrelated extension keys (including differing cases) remain accepted.
+	doc := `{"version":"1.0.2","ext":"a","Ext":"b","metadata":{"name":"Ordinary","comicid":456,"customExt":"1","CustomExt":"2","extra":{"name":"x","Name":"y"}}}`
+	meta, err := ParseMylar(strings.NewReader(doc))
+	if err != nil {
+		t.Fatalf("expected valid mylar with distinct extensions, got: %v", err)
+	}
+	if meta.Series.Title != "Ordinary" || meta.Series.ExternalIDs["comicvine"] != "456" {
+		t.Fatalf("unexpected series metadata: %+v", meta.Series)
+	}
+}

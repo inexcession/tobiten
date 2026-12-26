@@ -400,6 +400,11 @@ func TestRejectMalformedAndUnsafeDocuments(t *testing.T) {
 			want: ErrInvalidPackage,
 		},
 		{
+			name: "duplicate_metadata",
+			data: []byte(`<package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:creator id="x">Ada</dc:creator><meta refines="#x" property="role">aut</meta><meta name="calibre:series" content="A"/></metadata><metadata/></package>`),
+			want: ErrInvalidPackage,
+		},
+		{
 			name: "unclosed_tag",
 			data: []byte(`<package xmlns="http://www.idpf.org/2007/opf">`),
 			want: ErrMalformedXML,
@@ -408,9 +413,123 @@ func TestRejectMalformedAndUnsafeDocuments(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := Parse(bytes.NewReader(tc.data))
+			pkg, err := Parse(bytes.NewReader(tc.data))
 			if !errors.Is(err, tc.want) {
 				t.Fatalf("Parse got err=%v, want %v", err, tc.want)
+			}
+			if pkg.Version != "" || len(pkg.Metadata.Credits) != 0 || len(pkg.Metadata.Collections) != 0 || len(pkg.Manifest) != 0 || len(pkg.Spine.Items) != 0 {
+				t.Fatalf("expected zero package on error, got %+v", pkg)
+			}
+		})
+	}
+}
+
+func TestMixedCollectionSourceOrder(t *testing.T) {
+	tests := []struct {
+		name string
+		doc  string
+		want []struct {
+			name   string
+			source string
+			pos    float64
+		}
+	}{
+		{
+			name: "calibre_then_opf",
+			doc: `<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+  <metadata>
+    <meta name="calibre:series" content="First"/>
+    <meta name="calibre:series_index" content="2"/>
+    <meta id="c1" property="belongs-to-collection">Second</meta>
+    <meta refines="#c1" property="collection-type">series</meta>
+    <meta refines="#c1" property="group-position">3</meta>
+  </metadata>
+</package>`,
+			want: []struct {
+				name   string
+				source string
+				pos    float64
+			}{
+				{name: "First", source: "calibre", pos: 2},
+				{name: "Second", source: "opf", pos: 3},
+			},
+		},
+		{
+			name: "calibre_index_after_opf",
+			doc: `<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+  <metadata>
+    <meta name="calibre:series" content="First"/>
+    <meta id="c1" property="belongs-to-collection">Second</meta>
+    <meta refines="#c1" property="collection-type">series</meta>
+    <meta refines="#c1" property="group-position">3</meta>
+    <meta name="calibre:series_index" content="2"/>
+  </metadata>
+</package>`,
+			want: []struct {
+				name   string
+				source string
+				pos    float64
+			}{
+				{name: "First", source: "calibre", pos: 2},
+				{name: "Second", source: "opf", pos: 3},
+			},
+		},
+		{
+			name: "opf_then_calibre",
+			doc: `<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+  <metadata>
+    <meta id="c1" property="belongs-to-collection">First</meta>
+    <meta refines="#c1" property="collection-type">series</meta>
+    <meta refines="#c1" property="group-position">1</meta>
+    <meta name="calibre:series" content="Second"/>
+    <meta name="calibre:series_index" content="2"/>
+  </metadata>
+</package>`,
+			want: []struct {
+				name   string
+				source string
+				pos    float64
+			}{
+				{name: "First", source: "opf", pos: 1},
+				{name: "Second", source: "calibre", pos: 2},
+			},
+		},
+		{
+			name: "calibre_index_before_opf_and_series",
+			doc: `<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+  <metadata>
+    <meta name="calibre:series_index" content="2"/>
+    <meta id="c1" property="belongs-to-collection">First</meta>
+    <meta refines="#c1" property="collection-type">series</meta>
+    <meta refines="#c1" property="group-position">1</meta>
+    <meta name="calibre:series" content="Second"/>
+  </metadata>
+</package>`,
+			want: []struct {
+				name   string
+				source string
+				pos    float64
+			}{
+				{name: "First", source: "opf", pos: 1},
+				{name: "Second", source: "calibre", pos: 2},
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			pkg, err := Parse(strings.NewReader(tc.doc))
+			if err != nil {
+				t.Fatalf("Parse failed: %v", err)
+			}
+			if len(pkg.Metadata.Collections) != len(tc.want) {
+				t.Fatalf("got %d collections, want %d: %+v", len(pkg.Metadata.Collections), len(tc.want), pkg.Metadata.Collections)
+			}
+			for i, w := range tc.want {
+				got := pkg.Metadata.Collections[i]
+				if got.Name != w.name || got.Source != w.source || got.Type != "series" || got.Position == nil || *got.Position != w.pos {
+					t.Fatalf("collection[%d] = %+v, want name=%q source=%q pos=%v", i, got, w.name, w.source, w.pos)
+				}
 			}
 		})
 	}

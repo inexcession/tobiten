@@ -2,6 +2,7 @@ package sidecar
 
 import (
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/inexcession/tobiten/internal/domain"
@@ -72,8 +73,11 @@ func TestCommonMetadataProjectionWithOPFAndCalibre(t *testing.T) {
 		t.Fatalf("opf.Parse(calibre.opf) failed: %v", err)
 	}
 	calMeta := FromOPF(calPkg)
-	if calMeta.Series.Title != "Überwald" || calMeta.Series.TitleSort != "Überwald Chronicles: Book Two" || calMeta.Series.Summary != "" {
+	if calMeta.Series.Title != "Überwald" || calMeta.Series.TitleSort != "" || calMeta.Series.Summary != "" {
 		t.Fatalf("unexpected Calibre series projection: %+v", calMeta.Series)
+	}
+	if calMeta.Volume.TitleSort != "Überwald Chronicles: Book Two" {
+		t.Fatalf("expected Calibre title_sort on volume, got %+v", calMeta.Volume)
 	}
 	if calMeta.Volume.ExternalIDs["isbn"] != "9781234567897" || calMeta.Volume.ExternalIDs["calibre"] != "42" || calMeta.Volume.ExternalIDs["uuid"] != "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee" {
 		t.Fatalf("unexpected Calibre volume IDs: %+v", calMeta.Volume.ExternalIDs)
@@ -115,5 +119,92 @@ func TestCommonMetadataProjectionWithOPFAndCalibre(t *testing.T) {
 	}
 	if mylarMeta.Series.Summary == "" || len(mylarMeta.Series.ExternalIDs) == 0 || mylarMeta.Volume.Summary != "" || len(mylarMeta.Volume.ExternalIDs) != 0 {
 		t.Fatalf("mylar projection blurred series and volume fields: %+v", mylarMeta)
+	}
+}
+
+func TestStandaloneCalibreTitleSortStaysOnVolume(t *testing.T) {
+	doc := `<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>The Watchman's Notes</dc:title>
+    <meta name="calibre:title_sort" content="Watchman's Notes, The"/>
+  </metadata>
+</package>`
+	pkg, err := opf.Parse(strings.NewReader(doc))
+	if err != nil {
+		t.Fatalf("opf.Parse failed: %v", err)
+	}
+	got := FromOPF(pkg)
+	if got.Series.Title != "" || got.Series.TitleSort != "" || len(got.Memberships) != 0 {
+		t.Fatalf("standalone book must not populate series fields or memberships: %+v", got)
+	}
+	if got.Volume.Title != "The Watchman's Notes" || got.Volume.TitleSort != "Watchman's Notes, The" {
+		t.Fatalf("unexpected volume title/sort: %+v", got.Volume)
+	}
+}
+
+func TestMixedOPFAndCalibreMembershipOrderProjection(t *testing.T) {
+	tests := []struct {
+		name      string
+		doc       string
+		first     string
+		firstPos  float64
+		second    string
+		secondPos float64
+	}{
+		{
+			name: "calibre_then_opf",
+			doc: `<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+  <metadata>
+    <meta name="calibre:series" content="First"/>
+    <meta name="calibre:series_index" content="2"/>
+    <meta id="c1" property="belongs-to-collection">Second</meta>
+    <meta refines="#c1" property="collection-type">series</meta>
+    <meta refines="#c1" property="group-position">3</meta>
+  </metadata>
+</package>`,
+			first:     "First",
+			firstPos:  2,
+			second:    "Second",
+			secondPos: 3,
+		},
+		{
+			name: "opf_then_calibre",
+			doc: `<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+  <metadata>
+    <meta id="c1" property="belongs-to-collection">First</meta>
+    <meta refines="#c1" property="collection-type">series</meta>
+    <meta refines="#c1" property="group-position">1</meta>
+    <meta name="calibre:series" content="Second"/>
+    <meta name="calibre:series_index" content="2"/>
+  </metadata>
+</package>`,
+			first:     "First",
+			firstPos:  1,
+			second:    "Second",
+			secondPos: 2,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			meta, err := ParseOPF(strings.NewReader(tc.doc))
+			if err != nil {
+				t.Fatalf("ParseOPF failed: %v", err)
+			}
+			if meta.Series.Title != tc.first {
+				t.Fatalf("Series.Title = %q, want %q", meta.Series.Title, tc.first)
+			}
+			if len(meta.Memberships) != 2 {
+				t.Fatalf("got %d memberships, want 2: %+v", len(meta.Memberships), meta.Memberships)
+			}
+			m0, m1 := meta.Memberships[0], meta.Memberships[1]
+			if !m0.IsPrimary || m0.SeriesTitle != tc.first || m0.Position == nil || *m0.Position != tc.firstPos {
+				t.Fatalf("unexpected primary membership: %+v", m0)
+			}
+			if m1.IsPrimary || m1.SeriesTitle != tc.second || m1.Position == nil || *m1.Position != tc.secondPos {
+				t.Fatalf("unexpected secondary membership: %+v", m1)
+			}
+		})
 	}
 }

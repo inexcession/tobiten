@@ -479,6 +479,7 @@ func buildPackage(root *node) (Package, error) {
 		Dir:              strings.TrimSpace(root.attr("", "dir")),
 		Lang:             strings.TrimSpace(root.attr(xmlNamespace, "lang")),
 	}
+	seenMetadata := false
 	seenManifest := false
 	seenSpine := false
 	for _, child := range root.children {
@@ -487,6 +488,10 @@ func buildPackage(root *node) (Package, error) {
 		}
 		switch child.name.Local {
 		case "metadata":
+			if seenMetadata {
+				return Package{}, fmt.Errorf("%w: duplicate metadata element", ErrInvalidPackage)
+			}
+			seenMetadata = true
 			parseMetadata(child, &pkg)
 		case "manifest":
 			if seenManifest {
@@ -515,17 +520,18 @@ func buildPackage(root *node) (Package, error) {
 
 func parseMetadata(metaNode *node, pkg *Package) {
 	md := &pkg.Metadata
+	calibreIdx := -1
 	for _, child := range metaNode.children {
 		switch child.name.Space {
 		case DCNamespace:
 			parseDCElement(child, pkg)
 		case OPFNamespace:
 			if child.name.Local == "meta" {
-				parseMetaElement(child, md)
+				parseMetaElement(child, md, &calibreIdx)
 			}
 		}
 	}
-	applyRefinements(md)
+	applyRefinements(md, calibreIdx)
 }
 
 func parseDCElement(child *node, pkg *Package) {
@@ -575,7 +581,7 @@ func parseDCElement(child *node, pkg *Package) {
 	}
 }
 
-func parseMetaElement(child *node, md *Metadata) {
+func parseMetaElement(child *node, md *Metadata, calibreIdx *int) {
 	item := MetaItem{
 		ID:       strings.TrimSpace(child.attr("", "id")),
 		Name:     strings.TrimSpace(child.attr("", "name")),
@@ -597,6 +603,18 @@ func parseMetaElement(child *node, md *Metadata) {
 	}
 	if strings.HasPrefix(item.Name, "calibre:") {
 		applyCalibreMeta(item.Name, item.Content, &md.Calibre)
+		if item.Name == "calibre:series" && item.Content != "" {
+			if *calibreIdx < 0 {
+				*calibreIdx = len(md.Collections)
+				md.Collections = append(md.Collections, Collection{
+					Name:   item.Content,
+					Type:   "series",
+					Source: "calibre",
+				})
+			} else {
+				md.Collections[*calibreIdx].Name = item.Content
+			}
+		}
 	}
 }
 
@@ -633,7 +651,7 @@ type refIndices struct {
 	colls   map[string]int
 }
 
-func applyRefinements(md *Metadata) {
+func applyRefinements(md *Metadata, calibreIdx int) {
 	idx := refIndices{
 		titles:  indexFirst(len(md.Titles), func(i int) string { return md.Titles[i].ID }),
 		idents:  indexFirst(len(md.Identifiers), func(i int) string { return md.Identifiers[i].ID }),
@@ -647,14 +665,9 @@ func applyRefinements(md *Metadata) {
 		}
 		applyOneRefinement(md, idx, target, m)
 	}
-	if md.Calibre.Series != "" {
-		md.Collections = append(md.Collections, Collection{
-			Name:        md.Calibre.Series,
-			Type:        "series",
-			Position:    copyFloat(md.Calibre.SeriesIndex),
-			RawPosition: md.Calibre.RawSeriesIndex,
-			Source:      "calibre",
-		})
+	if calibreIdx >= 0 {
+		md.Collections[calibreIdx].Position = copyFloat(md.Calibre.SeriesIndex)
+		md.Collections[calibreIdx].RawPosition = md.Calibre.RawSeriesIndex
 	}
 }
 

@@ -101,6 +101,7 @@ type SeriesMetadata struct {
 // VolumeMetadata holds volume-scoped metadata fields.
 type VolumeMetadata struct {
 	Title       string
+	TitleSort   string
 	Number      string
 	Volume      *int32
 	Summary     string
@@ -329,10 +330,57 @@ func (f *flexScalar) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+type mylarKeyScope int
+
+const (
+	scopeNone mylarKeyScope = iota
+	scopeRoot
+	scopeMetadata
+)
+
+var mylarRootKeys = []string{"version", "metadata"}
+
+var mylarMetadataKeys = []string{
+	"type",
+	"publisher",
+	"imprint",
+	"name",
+	"comicid",
+	"year",
+	"description_text",
+	"description_formatted",
+	"age_rating",
+	"total_issues",
+	"status",
+}
+
 type jsonFrame struct {
-	isObject  bool
-	expectKey bool
-	keys      map[string]struct{}
+	isObject   bool
+	expectKey  bool
+	scope      mylarKeyScope
+	currentKey string
+	keys       map[string]struct{}
+}
+
+func checkMylarKey(key string, scope mylarKeyScope) error {
+	var canonicals []string
+	switch scope {
+	case scopeRoot:
+		canonicals = mylarRootKeys
+	case scopeMetadata:
+		canonicals = mylarMetadataKeys
+	default:
+		return nil
+	}
+	for _, canonical := range canonicals {
+		if key == canonical {
+			return nil
+		}
+		if strings.EqualFold(key, canonical) {
+			return fmt.Errorf("%w: non-canonical alias %q for field %q", ErrMalformedJSON, key, canonical)
+		}
+	}
+	return nil
 }
 
 func validateJSON(raw []byte) error {
@@ -374,7 +422,7 @@ func stepJSONToken(stack []jsonFrame, seenRoot bool, tok json.Token) ([]jsonFram
 		if !ok || delim != '{' {
 			return nil, false, fmt.Errorf("%w: root value must be an object", ErrMalformedJSON)
 		}
-		return []jsonFrame{{isObject: true, expectKey: true, keys: make(map[string]struct{})}}, true, nil
+		return []jsonFrame{{isObject: true, expectKey: true, scope: scopeRoot, keys: make(map[string]struct{})}}, true, nil
 	}
 
 	top := &stack[len(stack)-1]
@@ -386,14 +434,19 @@ func stepJSONToken(stack []jsonFrame, seenRoot bool, tok json.Token) ([]jsonFram
 		if !ok {
 			return nil, seenRoot, fmt.Errorf("%w: expected object key", ErrMalformedJSON)
 		}
+		if err := checkMylarKey(key, top.scope); err != nil {
+			return nil, seenRoot, err
+		}
 		if _, dup := top.keys[key]; dup {
 			return nil, seenRoot, fmt.Errorf("%w: duplicate object key %q", ErrMalformedJSON, key)
 		}
 		top.keys[key] = struct{}{}
+		top.currentKey = key
 		top.expectKey = false
 		return stack, seenRoot, nil
 	}
 	if top.isObject {
+		top.currentKey = ""
 		top.expectKey = true
 	}
 	return stack, seenRoot, nil
@@ -402,15 +455,21 @@ func stepJSONToken(stack []jsonFrame, seenRoot bool, tok json.Token) ([]jsonFram
 func stepJSONDelim(stack []jsonFrame, top *jsonFrame, delim json.Delim, seenRoot bool) ([]jsonFrame, bool, error) {
 	switch delim {
 	case '{':
+		childScope := scopeNone
 		if top.isObject {
+			if top.scope == scopeRoot && top.currentKey == "metadata" {
+				childScope = scopeMetadata
+			}
+			top.currentKey = ""
 			top.expectKey = true
 		}
 		if len(stack) >= MaxJSONDepth {
 			return nil, seenRoot, fmt.Errorf("%w: max %d", ErrMaxDepth, MaxJSONDepth)
 		}
-		return append(stack, jsonFrame{isObject: true, expectKey: true, keys: make(map[string]struct{})}), seenRoot, nil
+		return append(stack, jsonFrame{isObject: true, expectKey: true, scope: childScope, keys: make(map[string]struct{})}), seenRoot, nil
 	case '[':
 		if top.isObject {
+			top.currentKey = ""
 			top.expectKey = true
 		}
 		if len(stack) >= MaxJSONDepth {
@@ -493,11 +552,9 @@ func ParseOPF(r io.Reader) (Metadata, error) {
 func FromOPF(pkg opf.Package) Metadata {
 	out := Metadata{
 		Source: SourceOPF,
-		Series: SeriesMetadata{
-			TitleSort: pkg.Metadata.Calibre.TitleSort,
-		},
 		Volume: VolumeMetadata{
 			Title:       selectOPFTitle(pkg.Metadata.Titles),
+			TitleSort:   pkg.Metadata.Calibre.TitleSort,
 			Summary:     strings.Join(pkg.Metadata.Descriptions, "\n\n"),
 			Publisher:   firstNonEmpty(pkg.Metadata.Publishers),
 			Language:    firstNonEmpty(pkg.Metadata.Languages),
