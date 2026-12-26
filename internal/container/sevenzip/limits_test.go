@@ -488,8 +488,8 @@ func TestStackedDecoderBudgetsAndErrorDistinction(t *testing.T) {
 				{id: []byte{0x03, 0x01, 0x01}, props: lzma8k},
 				{id: []byte{0x04, 0xf7, 0x11, 0x01}},
 			},
-			// LZMA (24576) + one byte below minimum zstd total budget (1024 + 3*(1024+32) + 65536 = 69728).
-			limit: 24576 + 69727,
+			// LZMA (24576) + one byte below minimum zstd total budget (1024 + 5*(1024+32) + 1 + 128KiB = 137377).
+			limit: 24576 + 137376,
 			want:  container.ErrExtractionLimit,
 		},
 	}
@@ -526,14 +526,17 @@ func TestStackedDecoderBudgetsAndErrorDistinction(t *testing.T) {
 	}
 }
 
+const (
+	// Mirrors third_party/sevenzip/internal/zstd TotalBudgetForWindow for >= 1 MiB windows.
+	zstd2MiBTotalBudget uint64 = (2 << 20) + 5*((128<<10)+32) + 1 + (128 << 10) + (0x7F00+0xFFFF)*24
+)
+
 func TestZstdWindowBoundaryAndResourceSizing(t *testing.T) {
 	// solid-zstd.cb7 declares a 2 MiB window descriptor (0x58).
-	// Total budget = 2MiB + 3*(128KiB + 32) + 64KiB = 2,556,000 bytes.
-	const wantZstd2MiB = uint64(2<<20) + 3*((128<<10)+32) + (64 << 10)
 	data := readFixture(t, "solid-zstd.cb7")
 
 	lim := sevenzip.DefaultLimits()
-	lim.MaxFolderDecoderBytes = wantZstd2MiB - 1
+	lim.MaxFolderDecoderBytes = zstd2MiBTotalBudget - 1
 	err := sevenzip.VisitSolidWithLimits(context.Background(), bytes.NewReader(data), int64(len(data)), 1<<20, lim, func(_ container.Entry, r io.Reader) error {
 		_, rerr := io.ReadAll(r)
 		return rerr
@@ -546,7 +549,7 @@ func TestZstdWindowBoundaryAndResourceSizing(t *testing.T) {
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
 
-	lim.MaxFolderDecoderBytes = wantZstd2MiB
+	lim.MaxFolderDecoderBytes = zstd2MiBTotalBudget
 	got, err := collectAll(context.Background(), data, 1<<20)
 	if err != nil {
 		t.Fatalf("zstd default visit failed: %v", err)
@@ -564,8 +567,8 @@ func TestZstdWindowBoundaryAndResourceSizing(t *testing.T) {
 
 	runtime.GC()
 	runtime.ReadMemStats(&after)
-	t.Logf("solid-zstd.cb7: HeapAlloc before=%d after=%d TotalAllocDelta=%d",
-		before.HeapAlloc, after.HeapAlloc, after.TotalAlloc-before.TotalAlloc)
+	t.Logf("solid-zstd.cb7: reservedBudget=%d HeapAlloc before=%d after=%d TotalAllocDelta=%d",
+		zstd2MiBTotalBudget, before.HeapAlloc, after.HeapAlloc, after.TotalAlloc-before.TotalAlloc)
 }
 
 func TestEncodedZstdWindowLimitErrorIdentity(t *testing.T) {
@@ -577,11 +580,105 @@ func TestEncodedZstdWindowLimitErrorIdentity(t *testing.T) {
 	encHdr := buildEncodedHeader(zstdStream, []byte{0x04, 0xf7, 0x11, 0x01}, []byte{0x01, 0x04, 0x03, 0x00, 0x00}, 200)
 	archive := buildSyntheticCB7(zstdStream, encHdr)
 
-	const wantZstd2MiB = uint64(2<<20) + 3*((128<<10)+32) + (64 << 10)
 	lim := sevenzip.DefaultLimits()
-	lim.MaxFolderDecoderBytes = wantZstd2MiB - 1
+	lim.MaxFolderDecoderBytes = zstd2MiBTotalBudget - 1
 	if _, err := sevenzip.NewReaderWithLimits(bytes.NewReader(archive), int64(len(archive)), lim); !errors.Is(err, container.ErrExtractionLimit) {
 		t.Fatalf("encoded zstd window exceeded err = %v, want ErrExtractionLimit", err)
+	}
+}
+
+func TestPackInfoMismatchVsLimit(t *testing.T) {
+	build := func(packStreams uint64, folders int) []byte {
+		var hdr bytes.Buffer
+		hdr.WriteByte(szIDHeader)
+		hdr.WriteByte(szIDMainStreamsInfo)
+		hdr.WriteByte(szIDPackInfo)
+		hdr.Write(szEncodeUint64(0))
+		hdr.Write(szEncodeUint64(packStreams))
+		hdr.WriteByte(szIDSize)
+		for range packStreams {
+			hdr.Write(szEncodeUint64(1))
+		}
+		hdr.WriteByte(szIDEnd)
+		hdr.WriteByte(szIDUnpackInfo)
+		hdr.WriteByte(szIDFolder)
+		hdr.Write(szEncodeUint64(uint64(folders)))
+		hdr.WriteByte(0)
+		for range folders {
+			hdr.Write(szEncodeUint64(1))
+			hdr.WriteByte(1)
+			hdr.WriteByte(0x00) // Copy
+		}
+		hdr.WriteByte(szIDCodersUnpackSz)
+		for range folders {
+			hdr.Write(szEncodeUint64(1))
+		}
+		hdr.WriteByte(szIDEnd)
+		hdr.WriteByte(szIDEnd)
+		hdr.WriteByte(szIDEnd)
+		packed := make([]byte, max(packStreams, uint64(folders)))
+		return buildSyntheticCB7(packed, hdr.Bytes())
+	}
+
+	// Both directions of PackInfo disagreement within policy map to ErrCorrupt.
+	for _, tc := range []struct {
+		name        string
+		packStreams uint64
+		folders     int
+	}{
+		{"fewer-pack-than-folders", 1, 2},
+		{"more-pack-than-folders", 2, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := build(tc.packStreams, tc.folders)
+			if _, err := sevenzip.NewReader(bytes.NewReader(data), int64(len(data))); !errors.Is(err, container.ErrCorrupt) || errors.Is(err, container.ErrExtractionLimit) {
+				t.Fatalf("got %v, want ErrCorrupt (not ErrExtractionLimit)", err)
+			}
+		})
+	}
+
+	// Actual policy boundary (limit 2): 2 accepted (with matching count), 3 rejected as ErrExtractionLimit even when PackInfo claims 1.
+	lim := sevenzip.DefaultLimits()
+	lim.MaxPackedStreams = 2
+	okData := build(2, 2)
+	if r, err := sevenzip.NewReaderWithLimits(bytes.NewReader(okData), int64(len(okData)), lim); err != nil {
+		t.Fatalf("matching 2 at limit 2 failed: %v", err)
+	} else {
+		_ = r.Close()
+	}
+	var lowHdr bytes.Buffer
+	lowHdr.WriteByte(szIDHeader)
+	lowHdr.WriteByte(szIDMainStreamsInfo)
+	lowHdr.WriteByte(szIDPackInfo)
+	lowHdr.Write(szEncodeUint64(0))
+	lowHdr.Write(szEncodeUint64(1))
+	lowHdr.WriteByte(szIDSize)
+	lowHdr.Write(szEncodeUint64(1))
+	lowHdr.WriteByte(szIDEnd)
+	lowHdr.WriteByte(szIDUnpackInfo)
+	lowHdr.WriteByte(szIDFolder)
+	lowHdr.Write(szEncodeUint64(1))
+	lowHdr.WriteByte(0)
+	lowHdr.Write(szEncodeUint64(1))
+	lowHdr.WriteByte(0x11) // 1-byte Copy ID + attributes (in/out)
+	lowHdr.WriteByte(0x00)
+	lowHdr.Write(szEncodeUint64(3))
+	lowHdr.Write(szEncodeUint64(1))
+	lowHdr.Write(szEncodeUint64(0))
+	lowHdr.Write(szEncodeUint64(1))
+	lowHdr.Write(szEncodeUint64(2))
+	lowHdr.WriteByte(szIDCodersUnpackSz)
+	lowHdr.Write(szEncodeUint64(1))
+	lowHdr.WriteByte(szIDEnd)
+	lowHdr.WriteByte(szIDEnd)
+	lowHdr.WriteByte(szIDEnd)
+	overData := buildSyntheticCB7([]byte{1, 2, 3}, lowHdr.Bytes())
+	if _, err := sevenzip.NewReaderWithLimits(bytes.NewReader(overData), int64(len(overData)), lim); !errors.Is(err, container.ErrExtractionLimit) {
+		t.Fatalf("1 pack vs 3-input folder at limit 2 got %v, want ErrExtractionLimit", err)
+	}
+	overMatch := build(3, 3)
+	if _, err := sevenzip.NewReaderWithLimits(bytes.NewReader(overMatch), int64(len(overMatch)), lim); !errors.Is(err, container.ErrExtractionLimit) {
+		t.Fatalf("3 pack vs 3 folders at limit 2 got %v, want ErrExtractionLimit", err)
 	}
 }
 

@@ -591,9 +591,10 @@ func readUnpackInfo(r util.Reader, limits Limits, budget *metaBudget, hasPackInf
 
 	u.folder = make([]*folder, 0, folders)
 
-	maxPacked := limits.MaxPackedStreams - budget.packedStreamsUsed
+	policyRemaining := limits.MaxPackedStreams - budget.packedStreamsUsed
 	if hasPackInfo {
-		maxPacked = packInfoStreams
+		// packInfoStreams was already deducted from budget.packedStreamsUsed.
+		policyRemaining += packInfoStreams
 	}
 
 	var totalPacked uint64
@@ -605,8 +606,12 @@ func readUnpackInfo(r util.Reader, limits Limits, budget *metaBudget, hasPackInf
 		}
 
 		nextPacked, ok := checkedAddUint64(totalPacked, f.packedStreams)
-		if !ok || nextPacked > maxPacked {
-			return nil, fmt.Errorf("%w: cumulative folder packed streams %d exceeds limit %d", ErrLimit, nextPacked, maxPacked)
+		if !ok || nextPacked > policyRemaining {
+			return nil, fmt.Errorf("%w: cumulative folder packed streams %d exceeds limit %d", ErrLimit, nextPacked, policyRemaining)
+		}
+
+		if hasPackInfo && nextPacked > packInfoStreams {
+			return nil, errPackStreamMismatch
 		}
 
 		totalPacked = nextPacked

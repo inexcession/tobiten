@@ -13,6 +13,7 @@ import (
 	"github.com/bodgit/sevenzip/internal/lzma2"
 	"github.com/bodgit/sevenzip/internal/ppmd"
 	"github.com/bodgit/sevenzip/internal/zstd"
+	kpzstd "github.com/klauspost/compress/zstd"
 )
 
 func encodeUint64(v uint64) []byte {
@@ -245,16 +246,171 @@ func TestCodecPropertyBoundsAndOverflow(t *testing.T) {
 		t.Fatal("expected error for ppmd order < 2")
 	}
 
-	// Zstd: budget below MinWindowSize + ring/block/table overhead rejects before creating decoder.
+	// Zstd: budget below MinWindowSize + concurrent buffers + tables rejects before creating decoder.
 	minZstdBudget := zstd.TotalBudgetForWindow(zstd.MinWindowSize)
 	if _, err := zstd.NewReaderWithLimit(nil, 0, []io.ReadCloser{io.NopCloser(bytes.NewReader(nil))}, minZstdBudget-1); !errors.Is(err, zstd.ErrWindowLimit) {
 		t.Fatalf("zstd min window err = %v, want ErrWindowLimit", err)
 	}
-	if win, err := zstd.MaxWindowForBudget(zstd.TotalBudgetForWindow(2 << 20)); err != nil || win != 2<<20 {
-		t.Fatalf("MaxWindowForBudget(2MiB) = (%d, %v), want (%d, nil)", win, err, 2<<20)
+	for _, w := range []uint64{zstd.MinWindowSize, (128 << 10) - 1, 128 << 10, 256 << 10, (1 << 20) - 1, 1 << 20, 2 << 20} {
+		budget := zstd.TotalBudgetForWindow(w)
+		gotWin, err := zstd.MaxWindowForBudget(budget)
+		if err != nil || gotWin != w {
+			t.Fatalf("MaxWindowForBudget(TotalBudgetForWindow(%d)=%d) = (%d, %v), want %d", w, budget, gotWin, err, w)
+		}
+		if gotLess, err := zstd.MaxWindowForBudget(budget - 1); err == nil && gotLess >= w {
+			t.Fatalf("MaxWindowForBudget(%d-1) = %d >= %d", budget, gotLess, w)
+		}
 	}
-	if win, err := zstd.MaxWindowForBudget(zstd.TotalBudgetForWindow(2<<20) - 1); err != nil || win != (2<<20)-1 {
-		t.Fatalf("MaxWindowForBudget(2MiB-1) = (%d, %v), want (%d, nil)", win, err, (2<<20)-1)
+	// Step-jump gap at 1 MiB must cap at (1 MiB - 1) so arm64 two-pass cannot trigger.
+	twoPassGap := zstd.TotalBudgetForWindow((1<<20)-1) + 1
+	if win, err := zstd.MaxWindowForBudget(twoPassGap); err != nil || win != (1<<20)-1 {
+		t.Fatalf("two-pass gap budget %d => (%d, %v), want (%d, nil)", twoPassGap, win, err, (1<<20)-1)
+	}
+	if zstd.TotalBudgetForWindow(1<<20)-zstd.TotalBudgetForWindow((1<<20)-1) < (0x7F00+0xFFFF)*24 {
+		t.Fatal("1 MiB zstd budget missing two-pass sequence storage")
+	}
+}
+
+func TestZstdCompressedLiteralsBudgetCoversLiveBuffers(t *testing.T) {
+	// Reproduce Steering's realistic compressed-literals case: 256 KiB masked to 0..31.
+	const size = 256 << 10
+	src := make([]byte, size)
+	var seed uint64 = 1
+	for i := range src {
+		// Deterministic LCG avoids extra math/rand import while producing rich compressed literals.
+		seed = seed*6364136223846793005 + 1442695040888963407
+		src[i] = byte(seed>>32) & 31
+	}
+
+	enc, err := kpzstd.NewWriter(nil,
+		kpzstd.WithEncoderLevel(kpzstd.SpeedBetterCompression),
+		kpzstd.WithWindowSize(size),
+		kpzstd.WithEncoderConcurrency(1),
+		kpzstd.WithSingleSegment(false),
+	)
+	if err != nil {
+		t.Fatalf("kpzstd.NewWriter: %v", err)
+	}
+	compressed := enc.EncodeAll(src, nil)
+	_ = enc.Close()
+
+	budget256k := zstd.TotalBudgetForWindow(size)
+	// Independent lower bound reported by Steering for ring + dataStorage + literalBuf + dst (before tables).
+	const measuredLowerBound = 868546
+	if budget256k <= measuredLowerBound {
+		t.Fatalf("TotalBudgetForWindow(256KiB) = %d <= measured lower bound %d", budget256k, measuredLowerBound)
+	}
+	t.Logf("zstd budgets: 1KiB=%d 256KiB=%d 1MiB=%d 2MiB=%d (compressed=%d)",
+		zstd.TotalBudgetForWindow(zstd.MinWindowSize),
+		budget256k,
+		zstd.TotalBudgetForWindow(1<<20),
+		zstd.TotalBudgetForWindow(2<<20),
+		len(compressed),
+	)
+
+	// Exact budget decodes byte-for-byte.
+	rc, err := zstd.NewReaderWithLimit(nil, uint64(len(src)), []io.ReadCloser{io.NopCloser(bytes.NewReader(compressed))}, budget256k)
+	if err != nil {
+		t.Fatalf("NewReaderWithLimit(exact): %v", err)
+	}
+	got, rerr := io.ReadAll(rc)
+	cerr := rc.Close()
+	if rerr != nil || cerr != nil || !bytes.Equal(got, src) {
+		t.Fatalf("exact decode failed: read=%v close=%v equal=%v len=%d", rerr, cerr, bytes.Equal(got, src), len(got))
+	}
+
+	// One byte below rejects with ErrWindowLimit.
+	rcShort, err := zstd.NewReaderWithLimit(nil, uint64(len(src)), []io.ReadCloser{io.NopCloser(bytes.NewReader(compressed))}, budget256k-1)
+	if err != nil {
+		t.Fatalf("NewReaderWithLimit(short): %v", err)
+	}
+	_, rerr = io.ReadAll(rcShort)
+	_ = rcShort.Close()
+	if !errors.Is(rerr, zstd.ErrWindowLimit) {
+		t.Fatalf("short decode err = %v, want ErrWindowLimit", rerr)
+	}
+}
+
+func TestPackInfoMismatchVsLimit(t *testing.T) {
+	build := func(packStreams uint64, folders int) []byte {
+		var hdr bytes.Buffer
+		hdr.WriteByte(idHeader)
+		hdr.WriteByte(idMainStreamsInfo)
+		hdr.WriteByte(idPackInfo)
+		hdr.Write(encodeUint64(0))
+		hdr.Write(encodeUint64(packStreams))
+		hdr.WriteByte(idSize)
+		for range packStreams {
+			hdr.Write(encodeUint64(1))
+		}
+		hdr.WriteByte(idEnd)
+		hdr.WriteByte(idUnpackInfo)
+		hdr.WriteByte(idFolder)
+		hdr.Write(encodeUint64(uint64(folders)))
+		hdr.WriteByte(0)
+		for range folders {
+			hdr.Write(encodeUint64(1))
+			hdr.WriteByte(byte(len(methodCopy)))
+			hdr.Write(methodCopy)
+		}
+		hdr.WriteByte(idCodersUnpackSize)
+		for range folders {
+			hdr.Write(encodeUint64(1))
+		}
+		hdr.WriteByte(idEnd)
+		hdr.WriteByte(idEnd)
+		hdr.WriteByte(idEnd)
+		packed := make([]byte, max(packStreams, uint64(folders)))
+		return buildTestArchive(packed, hdr.Bytes())
+	}
+
+	// Within policy, folder packed streams > PackInfo.streams -> errPackStreamMismatch (NOT ErrLimit).
+	d1 := build(1, 2)
+	if _, err := NewReader(bytes.NewReader(d1), int64(len(d1))); !errors.Is(err, errPackStreamMismatch) || errors.Is(err, ErrLimit) {
+		t.Fatalf("1 pack vs 2 folders err = %v, want errPackStreamMismatch", err)
+	}
+	// Within policy, folder packed streams < PackInfo.streams -> errPackStreamMismatch.
+	d2 := build(2, 1)
+	if _, err := NewReader(bytes.NewReader(d2), int64(len(d2))); !errors.Is(err, errPackStreamMismatch) || errors.Is(err, ErrLimit) {
+		t.Fatalf("2 pack vs 1 folder err = %v, want errPackStreamMismatch", err)
+	}
+	// Exceeds policy even though PackInfo lied low (1 pack, 1 folder declaring 3 packed streams, limit=2) -> ErrLimit.
+	var lowHdr bytes.Buffer
+	lowHdr.WriteByte(idHeader)
+	lowHdr.WriteByte(idMainStreamsInfo)
+	lowHdr.WriteByte(idPackInfo)
+	lowHdr.Write(encodeUint64(0))
+	lowHdr.Write(encodeUint64(1))
+	lowHdr.WriteByte(idSize)
+	lowHdr.Write(encodeUint64(1))
+	lowHdr.WriteByte(idEnd)
+	lowHdr.WriteByte(idUnpackInfo)
+	lowHdr.WriteByte(idFolder)
+	lowHdr.Write(encodeUint64(1))
+	lowHdr.WriteByte(0)
+	lowHdr.Write(encodeUint64(1))
+	lowHdr.WriteByte(0x10 | byte(len(methodCopy)))
+	lowHdr.Write(methodCopy)
+	lowHdr.Write(encodeUint64(3))
+	lowHdr.Write(encodeUint64(1))
+	lowHdr.Write(encodeUint64(0))
+	lowHdr.Write(encodeUint64(1))
+	lowHdr.Write(encodeUint64(2))
+	lowHdr.WriteByte(idCodersUnpackSize)
+	lowHdr.Write(encodeUint64(1))
+	lowHdr.WriteByte(idEnd)
+	lowHdr.WriteByte(idEnd)
+	lowHdr.WriteByte(idEnd)
+	d3 := buildTestArchive([]byte{1, 2, 3}, lowHdr.Bytes())
+	lim := DefaultLimits()
+	lim.MaxPackedStreams = 2
+	if _, err := NewReaderWithLimits(bytes.NewReader(d3), int64(len(d3)), lim); !errors.Is(err, ErrLimit) {
+		t.Fatalf("1 pack vs 3-input folder (limit 2) err = %v, want ErrLimit", err)
+	}
+	// Matching count above policy (3 pack vs 3 folders, limit=2) -> ErrLimit.
+	d4 := build(3, 3)
+	if _, err := NewReaderWithLimits(bytes.NewReader(d4), int64(len(d4)), lim); !errors.Is(err, ErrLimit) {
+		t.Fatalf("3 pack vs 3 folders (limit 2) err = %v, want ErrLimit", err)
 	}
 }
 

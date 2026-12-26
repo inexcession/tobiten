@@ -15,13 +15,19 @@ const (
 	// DefaultMaxWindowSize is the default upper bound for a Zstandard window (256 MiB).
 	DefaultMaxWindowSize = 256 << 20
 
-	// klauspost/compress@v1.21.0 zstd/history.go:97-98 and blockdec.go:40-45:
-	//   ringBlockSpace = min(windowSize, 128<<10) + 32
-	//   history.ring   = windowSize + 2*ringBlockSpace
-	//   block.data     = ringBlockSpace
+	// klauspost/compress@v1.21.0 single-threaded streaming low-mem allocations:
+	//   ringBlock = min(windowSize, 128<<10) + 32   (blockdec.go:40-45, 165-167)
+	//   history.ring = windowSize + 2*ringBlock     (history.go:97-98)
+	//   blockDec.dataStorage = ringBlock            (blockdec.go:198)
+	//   blockDec.literalBuf = ringBlock             (blockdec.go:370, 462-475)
+	//   blockDec.dst = ringBlock + 1                (blockdec.go:212)
+	//   two-pass sequence slice on arm64 when window >= 1 MiB:
+	//     max nSeqs = 0x7F00 + 0xFFFF, sizeof(seqVals) = 24 (blockdec.go:558,677; seqdec.go:24; seqdec_arm64.go:18)
 	maxCompressedBlockSize uint64 = 128 << 10
 	compressedBlockSlack   uint64 = 32
-	fixedDecoderOverhead   uint64 = 64 << 10
+	fixedDecoderOverhead   uint64 = 128 << 10
+	twoPassMinWindow       uint64 = 1 << 20
+	maxTwoPassSeqBytes     uint64 = (0x7F00 + 0xFFFF) * 24
 )
 
 type readCloser struct {
@@ -41,24 +47,34 @@ var (
 // for a single-threaded streaming low-mem Zstandard decoder with the given window.
 func TotalBudgetForWindow(window uint64) uint64 {
 	ringBlock := min(window, maxCompressedBlockSize) + compressedBlockSlack
-	return window + 3*ringBlock + fixedDecoderOverhead
+	total := window + 5*ringBlock + 1 + fixedDecoderOverhead
+	if window >= twoPassMinWindow {
+		total += maxTwoPassSeqBytes
+	}
+	return total
 }
 
 // MaxWindowForBudget solves TotalBudgetForWindow(window) <= budget for the
 // largest allowable window size, failing with ErrWindowLimit when budget cannot
-// accommodate MinWindowSize plus ring, block, and table overhead.
+// accommodate MinWindowSize plus concurrent buffers, tables, and scratch.
 func MaxWindowForBudget(budget uint64) (uint64, error) {
 	minTotal := TotalBudgetForWindow(MinWindowSize)
 	if budget < minTotal {
 		return 0, fmt.Errorf("%w: budget %d below minimum %d", ErrWindowLimit, budget, minTotal)
 	}
-	fullBlockThreshold := TotalBudgetForWindow(maxCompressedBlockSize)
-	if budget >= fullBlockThreshold {
-		fixedFull := 3*(maxCompressedBlockSize+compressedBlockSlack) + fixedDecoderOverhead
-		return budget - fixedFull, nil
+
+	fixedSmall := 5*compressedBlockSlack + 1 + fixedDecoderOverhead
+	fixedMid := 5*(maxCompressedBlockSize+compressedBlockSlack) + 1 + fixedDecoderOverhead
+	fixedLarge := fixedMid + maxTwoPassSeqBytes
+
+	// Check from highest piecewise band down to handle the two-pass step jump at 1 MiB.
+	if budget >= twoPassMinWindow+fixedLarge {
+		return budget - fixedLarge, nil
 	}
-	fixedSmall := 3*compressedBlockSlack + fixedDecoderOverhead
-	return (budget - fixedSmall) / 4, nil
+	if budget >= maxCompressedBlockSize+fixedMid {
+		return min(budget-fixedMid, twoPassMinWindow-1), nil
+	}
+	return (budget - fixedSmall) / 6, nil
 }
 
 func (rc *readCloser) Close() error {
@@ -103,8 +119,8 @@ func NewReader(p []byte, s uint64, readers []io.ReadCloser) (io.ReadCloser, erro
 }
 
 // NewReaderWithLimit derives the maximum Zstandard window that fits within
-// totalBudget (including ring, block, and table overhead) and constructs a
-// single-threaded streaming decoder enforcing it.
+// totalBudget (including ring, input, literal, dst, sequence, and table overhead)
+// and constructs a single-threaded streaming decoder enforcing it.
 func NewReaderWithLimit(p []byte, s uint64, readers []io.ReadCloser, totalBudget uint64) (io.ReadCloser, error) {
 	win, err := MaxWindowForBudget(totalBudget)
 	if err != nil {
