@@ -14,6 +14,9 @@ import (
 const (
 	// DefaultMaxMemory is the default upper bound for a PPMD model heap (256 MiB).
 	DefaultMaxMemory = 256 << 20
+	// FixedStateBytes conservatively covers ModelPpm fixed struct tables
+	// (binSumm [128][64]uint32 = 32 KiB, charMask/Ns2*/Hb2Flag, ps, See2Cont).
+	FixedStateBytes uint64 = 48 << 10
 
 	minOrder  = 2
 	maxOrder  = 64
@@ -104,9 +107,9 @@ func NewReader(p []byte, uncompressedSize uint64, readers []io.ReadCloser) (io.R
 	return NewReaderWithLimit(p, uncompressedSize, readers, DefaultMaxMemory)
 }
 
-// NewReaderWithLimit returns a new PPMD io.ReadCloser enforcing maxMemoryBytes
-// before allocating the model heap.
-func NewReaderWithLimit(p []byte, uncompressedSize uint64, readers []io.ReadCloser, maxMemoryBytes uint64) (io.ReadCloser, error) {
+// NewReaderWithLimit returns a new PPMD io.ReadCloser enforcing maxTotalBytes
+// across the model heap and FixedStateBytes before allocating.
+func NewReaderWithLimit(p []byte, uncompressedSize uint64, readers []io.ReadCloser, maxTotalBytes uint64) (io.ReadCloser, error) {
 	if len(readers) != 1 {
 		return nil, errNeedOneReader
 	}
@@ -116,8 +119,8 @@ func NewReaderWithLimit(p []byte, uncompressedSize uint64, readers []io.ReadClos
 		return nil, err
 	}
 
-	if memory > maxMemoryBytes || memory > uint64(math.MaxInt) {
-		return nil, fmt.Errorf("%w: %d > %d", ErrMemoryLimit, memory, maxMemoryBytes)
+	if FixedStateBytes > maxTotalBytes || memory > maxTotalBytes-FixedStateBytes || memory > uint64(math.MaxInt) {
+		return nil, fmt.Errorf("%w: %d + %d > %d", ErrMemoryLimit, memory, FixedStateBytes, maxTotalBytes)
 	}
 
 	if uncompressedSize > uint64(math.MaxInt) {

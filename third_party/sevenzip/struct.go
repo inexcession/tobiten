@@ -125,7 +125,7 @@ func (f *folder) coderReader(
 		case bytes.Equal(c.id, methodPPMD):
 			cr, err = ppmd.NewReaderWithLimit(c.properties, f.size[coderIdx], readers, coderBudget)
 		case bytes.Equal(c.id, methodZstd):
-			cr, err = zstd.NewReaderWithLimit(c.properties, f.size[coderIdx], readers, coderBudget)
+			cr, err = zstd.NewReaderWithWindowLimit(c.properties, f.size[coderIdx], readers, coderBudget)
 		default:
 			dcomp := decompressor(c.id)
 			if dcomp == nil {

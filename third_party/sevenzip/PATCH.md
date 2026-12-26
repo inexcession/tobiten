@@ -21,29 +21,31 @@ Only runtime sources, license, module metadata, this note, and focused patch tes
 
 ## Summary of Local Patches
 
-1. **`limits.go` (new)**: Adds `ErrLimit`, `Limits`, `DefaultLimits()`, `Stats`, overflow helpers, `metaBudget`, `limitedHeaderReader`, and `preflightFolderDecoders`.
-   - Default limits: 16 MiB raw next header, 16 MiB decoded header, 32,768 files / folders / packed streams / substreams, 16 coders per folder, 64 KiB coder properties, 64 MiB aggregate metadata across both header stages, 256 MiB combined declared decoder state per active folder.
+1. **`limits.go` (new)**: Adds `ErrLimit`, `Limits`, `DefaultLimits()`, `Stats`, overflow helpers, `metaBudget` (shared metadata bytes AND archive-wide structural count allowances across both header stages), `limitedHeaderReader` (returns `(0, err)` and latches on charge failure so `io.ReadFull` cannot swallow it), and `preflightFolderDecoders`.
+   - Default limits: 16 MiB raw next header, 16 MiB decoded header, 32,768 files / folders / packed streams / substreams (shared across header stages, including implicit substreams), 16 coders per folder, 64 KiB coder properties, 64 MiB aggregate metadata across both header stages (including reader-owned `File` table, `File` structs, directory slash copies, stream map, and pool table), 256 MiB combined declared decoder state (dictionary, model, and fixed state) per active folder.
+   - Verified fixed/model allowances against pinned sources: LZMA (`dictCap + (0x300<<(lc+lp))*2 + 4 KiB`), LZMA2 (`dictCap + (0x300<<12)*2 + 4 KiB`), PPMD (`mem + 48 KiB`), Zstandard (`window + 3*(min(window, 128 KiB)+32) + 64 KiB`), Deflate (`96 KiB`), Bzip2 (`900,000*4 + 64 KiB`), Brotli (`16 MiB + 256 KiB`), LZ4 (`17 MiB` covering legacy 8 MiB frames), BCJ2 (`68 KiB`), Delta (`256 B`), BRA/AES/custom (`4 KiB`).
 2. **`reader.go`**:
    - Adds `NewReaderWithLimits`, `NewReaderWithPasswordAndLimits`, `(*Reader).Stats()`, and `(*Reader).Close()` (closes pooled stream readers without closing caller's `io.ReaderAt`).
-   - Enforces checked arithmetic on physical offsets and header sizes before seeking or reading, enforces `MaxNextHeaderBytes` and `MaxDecodedHeaderBytes` (including encoded-header folder preflight and actual decoded output cap), checks `packInfo` ranges against the packed region, and closes partial pools on init errors.
+   - Enforces checked arithmetic on physical offsets and header sizes before seeking or reading, enforces `MaxNextHeaderBytes` and `MaxDecodedHeaderBytes` on **every** coder output in encoded headers (including intermediate outputs) plus actual decoded output cap, applies `mapCodecLimitErr` on encoded-header read, tail, and member `Read`/`Seek` errors, checks `packInfo` ranges against the packed region, charges reader-owned `File` table/structs, directory slash copies, stream map, and pool table before allocation, finalizes `Stats.MetadataBytes` after those allocations, and closes partial pools on init errors.
    - Fixes `fileReader.Close()` to close `rc` on seek errors.
    - Eliminates quadratic folder scans when assigning file folders/offsets.
 3. **`types.go`**:
-   - Enforces file, folder, packed stream, substream, coder, coder I/O, and property length limits and charges metadata slices/buffers/names/property overhead against the shared per-reader `metaBudget` before allocation.
+   - Enforces shared file, folder, packed stream (counted once per stage), substream (including implicit 1-per-folder substreams), coder, coder I/O, and property length limits across both header stages and charges metadata slices/buffers/names/property overhead against the shared per-reader `metaBudget` before allocation.
+   - Decodes UTF-16LE names iteratively with `unicode/utf16` + `unicode/utf8`: zero-allocation pass 1 verifies count and exact UTF-8 byte length, then charges `raw + totalUTF8 + slice/offsets` before allocating a single `strings.Builder` backing buffer (zero growing decode buffer and zero per-name copies).
    - Rejects duplicate `idFilesInfo` properties, `idName` length underflow / odd byte counts, duplicate/forward/cyclic bind pairs, and duplicate or bound packed stream indices.
    - Checks `unpackInfo` coder output sizes against `int64` and validates `subStreamsInfo` totals without overflow.
    - Replaces `FileFolderAndSize` scanning with a single linear pass in `readHeader`.
 4. **`struct.go`**:
    - Adds `checkPackBounds` precomputing per-folder `packStreamStart` and `packByteStart` (O(1) folder offsets).
    - Calls `preflightFolderDecoders` before constructing any decoder in a folder.
-   - Dispatches LZMA, LZMA2, PPMD, and Zstandard through bounded constructors with per-coder limits derived from the folder budget.
-   - Tracks and closes unowned intermediate readers on partial chain construction failures and closes cryptor readers on password failures.
+   - Dispatches LZMA, LZMA2, PPMD, and Zstandard through bounded constructors with per-coder limits derived from the folder budget (`NewReaderWithWindowLimit` for Zstandard using the solved window cap).
+   - Tracks and closes unowned intermediate readers on partial chain construction failures (each closed exactly once) and closes cryptor readers on password failures.
    - Tracks live and peak decoder counts via `folderReadCloser.Close()` (`sync.Once`).
 5. **Codec readers (`internal/{lzma,lzma2,ppmd,zstd,brotli,deflate,lz4}/reader.go`)**:
-   - `internal/lzma`: validates 5-byte properties without mutating caller slice, enforces `DictCap` limit before construction, maps `ErrDictSize` to `ErrDictLimit`.
-   - `internal/lzma2`: validates 1-byte properties without integer overflow (`p[0] == 40` -> `math.MaxUint32`), enforces `DictCap` limit before construction.
-   - `internal/ppmd`: validates 5-byte properties (`order` in `[2,64]`, `memory` in `[2048, MaxUint32-36]`), enforces memory and `int` size limits before allocation.
-   - `internal/zstd`: removes global `sync.Pool` and finalizers; constructs a single-threaded streaming decoder (`WithDecoderConcurrency(1)`, `WithDecoderLowmem(true)`, `WithDecoderMaxWindow`, `WithDecoderMaxMemory`, `WithDecodeBuffersBelow(0)`), closes deterministically, and maps `ErrWindowSizeExceeded` / `ErrDecoderSizeExceeded` to `ErrWindowLimit`.
+   - `internal/lzma`: validates 5-byte properties without mutating caller slice, returns `(dictCap, modelBytes)` including `(0x300<<(lc+lp))*2 + 4 KiB`, enforces combined budget before construction, maps `ErrDictSize` to `ErrDictLimit`.
+   - `internal/lzma2`: validates 1-byte properties without integer overflow (`p[0] == 40` -> `math.MaxUint32`), enforces `dictCap + MaxModelBytes` before construction.
+   - `internal/ppmd`: validates 5-byte properties (`order` in `[2,64]`, `memory` in `[2048, MaxUint32-36]`), enforces `memory + FixedStateBytes` (`48 KiB`) and `int` size limits before allocation.
+   - `internal/zstd`: removes global `sync.Pool` and finalizers; adds `TotalBudgetForWindow` / `MaxWindowForBudget` accounting for `history.ring`, `block.data`, and fixed tables; constructs a single-threaded streaming decoder (`WithDecoderConcurrency(1)`, `WithDecoderLowmem(true)`, `WithDecoderMaxWindow`, `WithDecoderMaxMemory`, `WithDecodeBuffersBelow(0)`), closes deterministically, and maps `ErrWindowSizeExceeded` / `ErrDecoderSizeExceeded` to `ErrWindowLimit`.
    - `internal/{brotli,deflate,lz4}`: removes global `sync.Pool` so decoder state is released deterministically on `Close()`.
 
 ## Updating Against Upstream

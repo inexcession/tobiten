@@ -39,19 +39,27 @@ const (
 	maxCoderInputsCap uint64 = 16
 	propertyOverhead  uint64 = 32
 	fileHeaderCost    uint64 = 128
+	fileStructCost    uint64 = 192
 	folderStructCost  uint64 = 128
 	coderStructCost   uint64 = 64
 	bindPairCost      uint64 = 16
 	timeStructCost    uint64 = 24
 	stringHeaderCost  uint64 = 16
+	mapEntryCost      uint64 = 16
+	poolEntryCost     uint64 = 16
 
-	deltaStateBytes  uint64 = 256
-	bcj2BufferBytes  uint64 = 64 << 10
-	braFilterBytes   uint64 = 4 << 10
-	deflateStateByte uint64 = 32 << 10
-	bzip2StateBytes  uint64 = 900 << 10
-	brotliStateBytes uint64 = 16 << 20
-	lz4StateBytes    uint64 = 4 << 20
+	deltaStateBytes uint64 = 256
+	// bcj2/reader.go allocates a 64 KiB buffer plus sd [258]uint (~2 KiB) and struct fields.
+	bcj2BufferBytes uint64 = 68 << 10
+	braFilterBytes  uint64 = 4 << 10
+	// klauspost/compress/flate/dict_decoder.go:12 allocates 2*32 KiB (64 KiB) plus huffman/struct state.
+	deflateStateBytes uint64 = 96 << 10
+	// stdlib compress/bzip2/bzip2.go:78-80 allocates tt = make([]uint32, 900_000) (3,600,000 bytes) plus block tables.
+	bzip2StateBytes uint64 = 900_000*4 + 64<<10
+	// andybalholm/brotli (large_window=false) allocates up to 1<<24 ringbuffer + 42 slack + huffman/block tables.
+	brotliStateBytes uint64 = 16<<20 + 256<<10
+	// pierrec/lz4/v4 legacy frames can hold Block8Mb + legacyBlockBound + 2*64 KiB slideWindow (~16.16 MiB).
+	lz4StateBytes    uint64 = 17 << 20
 	aesStateBytes    uint64 = 4 << 10
 	customCoderBytes uint64 = 4 << 10
 )
@@ -157,9 +165,15 @@ type Stats struct {
 	MaxFolderDecoderBytes uint64
 }
 
+// metaBudget tracks aggregate metadata bytes and shared archive-wide structural
+// counts across both the outer/encoded and inner/decoded header stages.
 type metaBudget struct {
-	used  uint64
-	limit uint64
+	used              uint64
+	limit             uint64
+	filesUsed         uint64
+	foldersUsed       uint64
+	packedStreamsUsed uint64
+	subStreamsUsed    uint64
 }
 
 func newMetaBudget(limit int64) *metaBudget {
@@ -183,6 +197,50 @@ func (b *metaBudget) chargeSlice(count, elemSize uint64) error {
 		return fmt.Errorf("%w: metadata size overflow (%d * %d)", ErrLimit, count, elemSize)
 	}
 	return b.charge(total)
+}
+
+func (b *metaBudget) takeFiles(n, max uint64) error {
+	if b == nil {
+		return nil
+	}
+	if n > max-b.filesUsed {
+		return fmt.Errorf("%w: files count %d exceeds remaining allowance %d (limit %d)", ErrLimit, n, max-b.filesUsed, max)
+	}
+	b.filesUsed += n
+	return nil
+}
+
+func (b *metaBudget) takeFolders(n, max uint64) error {
+	if b == nil {
+		return nil
+	}
+	if n > max-b.foldersUsed {
+		return fmt.Errorf("%w: folders count %d exceeds remaining allowance %d (limit %d)", ErrLimit, n, max-b.foldersUsed, max)
+	}
+	b.foldersUsed += n
+	return nil
+}
+
+func (b *metaBudget) takePackedStreams(n, max uint64) error {
+	if b == nil {
+		return nil
+	}
+	if n > max-b.packedStreamsUsed {
+		return fmt.Errorf("%w: packed streams count %d exceeds remaining allowance %d (limit %d)", ErrLimit, n, max-b.packedStreamsUsed, max)
+	}
+	b.packedStreamsUsed += n
+	return nil
+}
+
+func (b *metaBudget) takeSubStreams(n, max uint64) error {
+	if b == nil {
+		return nil
+	}
+	if n > max-b.subStreamsUsed {
+		return fmt.Errorf("%w: substreams count %d exceeds remaining allowance %d (limit %d)", ErrLimit, n, max-b.subStreamsUsed, max)
+	}
+	b.subStreamsUsed += n
+	return nil
 }
 
 func checkedAddUint64(a, b uint64) (uint64, bool) {
@@ -210,13 +268,15 @@ func uint64ToInt64(v uint64) (int64, bool) {
 }
 
 // limitedHeaderReader enforces both MaxDecodedHeaderBytes and MaxMetadataBytes
-// on every decoded header read before bytes are buffered or parsed.
+// on every decoded header read before bytes are buffered or parsed. Charge
+// failures return (0, err) and latch so io.ReadFull cannot swallow them.
 type limitedHeaderReader struct {
 	r         io.Reader
 	br        io.ByteReader
 	maxBytes  uint64
 	readBytes uint64
 	budget    *metaBudget
+	err       error
 }
 
 func newLimitedHeaderReader(r io.Reader, maxBytes int64, budget *metaBudget) *limitedHeaderReader {
@@ -230,6 +290,9 @@ func newLimitedHeaderReader(r io.Reader, maxBytes int64, budget *metaBudget) *li
 }
 
 func (l *limitedHeaderReader) Read(p []byte) (int, error) {
+	if l.err != nil {
+		return 0, l.err
+	}
 	if len(p) == 0 {
 		return 0, nil
 	}
@@ -238,7 +301,8 @@ func (l *limitedHeaderReader) Read(p []byte) (int, error) {
 		var probe [1]byte
 		n, err := l.r.Read(probe[:])
 		if n > 0 {
-			return 0, fmt.Errorf("%w: decoded header exceeds %d-byte limit", ErrLimit, l.maxBytes)
+			l.err = fmt.Errorf("%w: decoded header exceeds %d-byte limit", ErrLimit, l.maxBytes)
+			return 0, l.err
 		}
 		if err != nil {
 			return 0, err
@@ -252,18 +316,24 @@ func (l *limitedHeaderReader) Read(p []byte) (int, error) {
 	if n > 0 {
 		l.readBytes += uint64(n)
 		if berr := l.budget.charge(uint64(n)); berr != nil {
-			return n, berr
+			l.err = berr
+			// Return 0 bytes so io.ReadFull cannot treat n == len(p) as success.
+			return 0, berr
 		}
 	}
 	return n, err
 }
 
 func (l *limitedHeaderReader) ReadByte() (byte, error) {
+	if l.err != nil {
+		return 0, l.err
+	}
 	if l.readBytes >= l.maxBytes {
 		var probe [1]byte
 		n, err := l.r.Read(probe[:])
 		if n > 0 {
-			return 0, fmt.Errorf("%w: decoded header exceeds %d-byte limit", ErrLimit, l.maxBytes)
+			l.err = fmt.Errorf("%w: decoded header exceeds %d-byte limit", ErrLimit, l.maxBytes)
+			return 0, l.err
 		}
 		if err != nil {
 			return 0, err
@@ -289,6 +359,7 @@ func (l *limitedHeaderReader) ReadByte() (byte, error) {
 	}
 	l.readBytes++
 	if berr := l.budget.charge(1); berr != nil {
+		l.err = berr
 		return 0, berr
 	}
 	return b, nil
@@ -350,17 +421,21 @@ func preflightFolderDecoders(f *folder, maxBytes uint64) (folderPlan, error) {
 			}
 			plan.coderBudgets[i] = deltaStateBytes
 		case bytes.Equal(c.id, methodLZMA):
-			dictCap, err := lzma.ParseProperties(c.properties)
+			dictCap, modelBytes, err := lzma.ParsePropertiesWithModel(c.properties)
 			if err != nil {
 				return folderPlan{}, err
 			}
 			if dictCap > uint64(math.MaxInt) {
 				return folderPlan{}, fmt.Errorf("%w: lzma dictionary %d exceeds int", ErrLimit, dictCap)
 			}
-			if err := add(dictCap); err != nil {
+			cost, ok := checkedAddUint64(dictCap, modelBytes)
+			if !ok {
+				return folderPlan{}, fmt.Errorf("%w: lzma memory overflow", ErrLimit)
+			}
+			if err := add(cost); err != nil {
 				return folderPlan{}, err
 			}
-			plan.coderBudgets[i] = dictCap
+			plan.coderBudgets[i] = cost
 		case bytes.Equal(c.id, methodLZMA2):
 			dictCap, err := lzma2.ParseProperties(c.properties)
 			if err != nil {
@@ -369,10 +444,14 @@ func preflightFolderDecoders(f *folder, maxBytes uint64) (folderPlan, error) {
 			if dictCap > uint64(math.MaxInt) {
 				return folderPlan{}, fmt.Errorf("%w: lzma2 dictionary %d exceeds int", ErrLimit, dictCap)
 			}
-			if err := add(dictCap); err != nil {
+			cost, ok := checkedAddUint64(dictCap, lzma2.MaxModelBytes)
+			if !ok {
+				return folderPlan{}, fmt.Errorf("%w: lzma2 memory overflow", ErrLimit)
+			}
+			if err := add(cost); err != nil {
 				return folderPlan{}, err
 			}
-			plan.coderBudgets[i] = dictCap
+			plan.coderBudgets[i] = cost
 		case bytes.Equal(c.id, methodPPMD):
 			_, mem, err := ppmd.ParseProperties(c.properties)
 			if err != nil {
@@ -381,10 +460,14 @@ func preflightFolderDecoders(f *folder, maxBytes uint64) (folderPlan, error) {
 			if mem > uint64(math.MaxInt) || f.size[i] > uint64(math.MaxInt) {
 				return folderPlan{}, fmt.Errorf("%w: ppmd allocation exceeds int", ErrLimit)
 			}
-			if err := add(mem); err != nil {
+			cost, ok := checkedAddUint64(mem, ppmd.FixedStateBytes)
+			if !ok {
+				return folderPlan{}, fmt.Errorf("%w: ppmd memory overflow", ErrLimit)
+			}
+			if err := add(cost); err != nil {
 				return folderPlan{}, err
 			}
-			plan.coderBudgets[i] = mem
+			plan.coderBudgets[i] = cost
 		case bytes.Equal(c.id, methodZstd):
 			zstdIndices = append(zstdIndices, i)
 		case bytes.Equal(c.id, methodBCJ2):
@@ -402,10 +485,10 @@ func preflightFolderDecoders(f *folder, maxBytes uint64) (folderPlan, error) {
 			}
 			plan.coderBudgets[i] = braFilterBytes
 		case bytes.Equal(c.id, methodDeflate):
-			if err := add(deflateStateByte); err != nil {
+			if err := add(deflateStateBytes); err != nil {
 				return folderPlan{}, err
 			}
-			plan.coderBudgets[i] = deflateStateByte
+			plan.coderBudgets[i] = deflateStateBytes
 		case bytes.Equal(c.id, methodBzip2):
 			if err := add(bzip2StateBytes); err != nil {
 				return folderPlan{}, err
@@ -437,11 +520,12 @@ func preflightFolderDecoders(f *folder, maxBytes uint64) (folderPlan, error) {
 	if len(zstdIndices) > 0 {
 		remaining := maxBytes - total
 		perZstd := remaining / uint64(len(zstdIndices))
-		if perZstd < zstd.MinWindowSize {
-			return folderPlan{}, fmt.Errorf("%w: remaining folder budget %d below zstd minimum window %d (across %d decoder(s))", ErrLimit, perZstd, zstd.MinWindowSize, len(zstdIndices))
+		winLimit, err := zstd.MaxWindowForBudget(perZstd)
+		if err != nil {
+			return folderPlan{}, fmt.Errorf("%w: %w (across %d decoder(s))", ErrLimit, err, len(zstdIndices))
 		}
 		for _, idx := range zstdIndices {
-			plan.coderBudgets[idx] = perZstd
+			plan.coderBudgets[idx] = winLimit
 			total += perZstd
 		}
 	}

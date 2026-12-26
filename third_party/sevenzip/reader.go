@@ -628,7 +628,14 @@ func (z *Reader) init(r io.ReaderAt, size int64) (err error) {
 			return err
 		}
 
-		if unpackLen := streamsInfo.unpackInfo.folder[0].unpackSize(); unpackLen > uint64(z.limits.MaxDecodedHeaderBytes) {
+		hdrFolder := streamsInfo.unpackInfo.folder[0]
+		for i, sz := range hdrFolder.size {
+			if sz > uint64(z.limits.MaxDecodedHeaderBytes) {
+				return fmt.Errorf("%w: encoded header coder %d unpack size %d exceeds limit %d", ErrLimit, i, sz, z.limits.MaxDecodedHeaderBytes)
+			}
+		}
+
+		if unpackLen := hdrFolder.unpackSize(); unpackLen > uint64(z.limits.MaxDecodedHeaderBytes) {
 			return fmt.Errorf("%w: encoded header declared unpack size %d exceeds limit %d", ErrLimit, unpackLen, z.limits.MaxDecodedHeaderBytes)
 		}
 
@@ -655,7 +662,7 @@ func (z *Reader) init(r io.ReaderAt, size int64) (err error) {
 		if header, err = readEncodedHeader(lr, z.limits, budget); err != nil {
 			return &ReadError{
 				Encrypted: fr.hasEncryption,
-				Err:       err,
+				Err:       mapCodecLimitErr(err),
 			}
 		}
 
@@ -668,7 +675,7 @@ func (z *Reader) init(r io.ReaderAt, size int64) (err error) {
 		if terr != nil && !errors.Is(terr, io.EOF) {
 			return &ReadError{
 				Encrypted: fr.hasEncryption,
-				Err:       terr,
+				Err:       mapCodecLimitErr(terr),
 			}
 		}
 
@@ -682,11 +689,20 @@ func (z *Reader) init(r io.ReaderAt, size int64) (err error) {
 	}
 
 	z.si = header.streamsInfo
-	z.metaBytes = int64(budget.used) //nolint:gosec
+
+	folderCount := uint64(z.si.Folders())
+	if err = budget.chargeSlice(folderCount, mapEntryCost+poolEntryCost); err != nil {
+		return err
+	}
 
 	filesPerStream := make(map[int]int, z.si.Folders())
 
 	if header.filesInfo != nil {
+		fileCount := uint64(len(header.filesInfo.file))
+		if err = budget.chargeSlice(fileCount, 8+fileStructCost); err != nil {
+			return err
+		}
+
 		folderIdx, inFolder, fileStreamIdx := 0, uint64(0), 0
 		prevFolder, offset := -1, int64(0)
 		z.File = make([]*File, 0, len(header.filesInfo.file))
@@ -697,6 +713,10 @@ func (z *Reader) init(r io.ReaderAt, size int64) (err error) {
 			f.FileHeader = fh
 
 			if f.FileHeader.FileInfo().IsDir() && !strings.HasSuffix(f.Name, "/") {
+				if err = budget.charge(uint64(len(f.Name) + 1)); err != nil {
+					return err
+				}
+
 				f.Name += "/"
 			}
 
@@ -757,6 +777,8 @@ func (z *Reader) init(r io.ReaderAt, size int64) (err error) {
 			return err
 		}
 	}
+
+	z.metaBytes = int64(budget.used) //nolint:gosec
 
 	return nil
 }

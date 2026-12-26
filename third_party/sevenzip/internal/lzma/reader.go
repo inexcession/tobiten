@@ -17,6 +17,9 @@ const (
 	DefaultMaxDictCap = 256 << 20
 	// MinDictCap is the minimum dictionary allocated by the underlying decoder.
 	MinDictCap = lzma.MinDictCap
+	// FixedStateBytes conservatively covers fixed probability tables and struct
+	// state in github.com/ulikunitz/xz/lzma (state, lenCodec, repLenCodec, distCodec).
+	FixedStateBytes uint64 = 4 << 10
 )
 
 type readCloser struct {
@@ -25,7 +28,7 @@ type readCloser struct {
 }
 
 var (
-	// ErrDictLimit indicates a declared LZMA dictionary exceeds the configured limit.
+	// ErrDictLimit indicates a declared LZMA dictionary/model exceeds the configured limit.
 	ErrDictLimit = errors.New("lzma: dictionary size exceeds limit")
 
 	errAlreadyClosed          = errors.New("lzma: already closed")
@@ -65,20 +68,34 @@ func (rc *readCloser) Read(p []byte) (int, error) {
 // ParseProperties validates 5-byte 7z LZMA properties and returns the declared
 // dictionary size (at least MinDictCap if the underlying decoder clamps upward).
 func ParseProperties(p []byte) (uint64, error) {
+	dictSize, _, err := ParsePropertiesWithModel(p)
+	return dictSize, err
+}
+
+// ParsePropertiesWithModel validates 5-byte 7z LZMA properties and returns both
+// the dictionary capacity and the model/fixed-state allocation (literalCodec
+// probs = (0x300 << (lc+lp)) * 2 bytes plus FixedStateBytes).
+func ParsePropertiesWithModel(p []byte) (dictSize, modelBytes uint64, err error) {
 	if len(p) != 5 {
-		return 0, errInsufficientProperties
+		return 0, 0, errInsufficientProperties
 	}
 
-	if _, err := lzma.PropertiesForCode(p[0]); err != nil {
-		return 0, fmt.Errorf("%w: %w", errInvalidProperties, err)
+	props, err := lzma.PropertiesForCode(p[0])
+	if err != nil {
+		return 0, 0, fmt.Errorf("%w: %w", errInvalidProperties, err)
 	}
 
-	dictSize := uint64(binary.LittleEndian.Uint32(p[1:5]))
+	dictSize = uint64(binary.LittleEndian.Uint32(p[1:5]))
 	if dictSize < MinDictCap {
 		dictSize = MinDictCap
 	}
 
-	return dictSize, nil
+	// ulikunitz/xz/lzma/literalcodec.go:31 allocates make([]prob, 0x300<<uint(lc+lp))
+	// where prob is uint16 (2 bytes).
+	litProbs := (uint64(0x300) << uint(props.LC+props.LP)) * 2
+	modelBytes = litProbs + FixedStateBytes
+
+	return dictSize, modelBytes, nil
 }
 
 // NewReader returns a new LZMA io.ReadCloser bounded by DefaultMaxDictCap.
@@ -86,20 +103,21 @@ func NewReader(p []byte, s uint64, readers []io.ReadCloser) (io.ReadCloser, erro
 	return NewReaderWithLimit(p, s, readers, DefaultMaxDictCap)
 }
 
-// NewReaderWithLimit returns a new LZMA io.ReadCloser enforcing maxDictCap
-// before constructing the underlying decoder.
-func NewReaderWithLimit(p []byte, s uint64, readers []io.ReadCloser, maxDictCap uint64) (io.ReadCloser, error) {
+// NewReaderWithLimit returns a new LZMA io.ReadCloser enforcing maxTotalBytes
+// across dictionary, literal probability model, and fixed state before
+// constructing the underlying decoder.
+func NewReaderWithLimit(p []byte, s uint64, readers []io.ReadCloser, maxTotalBytes uint64) (io.ReadCloser, error) {
 	if len(readers) != 1 {
 		return nil, errNeedOneReader
 	}
 
-	dictSize, err := ParseProperties(p)
+	dictSize, modelBytes, err := ParsePropertiesWithModel(p)
 	if err != nil {
 		return nil, err
 	}
 
-	if dictSize > maxDictCap || dictSize > uint64(math.MaxInt) {
-		return nil, fmt.Errorf("%w: %d > %d", ErrDictLimit, dictSize, maxDictCap)
+	if modelBytes > maxTotalBytes || dictSize > maxTotalBytes-modelBytes || dictSize > uint64(math.MaxInt) {
+		return nil, fmt.Errorf("%w: %d + %d > %d", ErrDictLimit, dictSize, modelBytes, maxTotalBytes)
 	}
 
 	var hdr [13]byte

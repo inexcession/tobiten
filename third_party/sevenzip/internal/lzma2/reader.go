@@ -10,8 +10,14 @@ import (
 	"github.com/ulikunitz/xz/lzma"
 )
 
-// DefaultMaxDictCap is the default upper bound for an LZMA2 dictionary (256 MiB).
-const DefaultMaxDictCap = 256 << 20
+const (
+	// DefaultMaxDictCap is the default upper bound for an LZMA2 dictionary (256 MiB).
+	DefaultMaxDictCap = 256 << 20
+	// MaxModelBytes conservatively covers the worst-case LZMA literal probability
+	// table (LC=8, LP=4 -> (0x300<<12)*2 = 6 MiB) plus fixed state, because LZMA2
+	// chunk headers supply LC/LP/PB inside the stream rather than 7z properties.
+	MaxModelBytes uint64 = (0x300<<12)*2 + 4<<10
+)
 
 type readCloser struct {
 	c io.Closer
@@ -19,7 +25,7 @@ type readCloser struct {
 }
 
 var (
-	// ErrDictLimit indicates a declared LZMA2 dictionary exceeds the configured limit.
+	// ErrDictLimit indicates a declared LZMA2 dictionary/model exceeds the configured limit.
 	ErrDictLimit = errors.New("lzma2: dictionary size exceeds limit")
 
 	errAlreadyClosed          = errors.New("lzma2: already closed")
@@ -79,9 +85,10 @@ func NewReader(p []byte, s uint64, readers []io.ReadCloser) (io.ReadCloser, erro
 	return NewReaderWithLimit(p, s, readers, DefaultMaxDictCap)
 }
 
-// NewReaderWithLimit returns a new LZMA2 io.ReadCloser enforcing maxDictCap
-// before constructing the underlying decoder.
-func NewReaderWithLimit(p []byte, _ uint64, readers []io.ReadCloser, maxDictCap uint64) (io.ReadCloser, error) {
+// NewReaderWithLimit returns a new LZMA2 io.ReadCloser enforcing maxTotalBytes
+// across dictionary, worst-case literal model, and fixed state before
+// constructing the underlying decoder.
+func NewReaderWithLimit(p []byte, _ uint64, readers []io.ReadCloser, maxTotalBytes uint64) (io.ReadCloser, error) {
 	if len(readers) != 1 {
 		return nil, errNeedOneReader
 	}
@@ -91,8 +98,8 @@ func NewReaderWithLimit(p []byte, _ uint64, readers []io.ReadCloser, maxDictCap 
 		return nil, err
 	}
 
-	if dictCap > maxDictCap || dictCap > uint64(math.MaxInt) {
-		return nil, fmt.Errorf("%w: %d > %d", ErrDictLimit, dictCap, maxDictCap)
+	if MaxModelBytes > maxTotalBytes || dictCap > maxTotalBytes-MaxModelBytes || dictCap > uint64(math.MaxInt) {
+		return nil, fmt.Errorf("%w: %d + %d > %d", ErrDictLimit, dictCap, MaxModelBytes, maxTotalBytes)
 	}
 
 	config := lzma.Reader2Config{

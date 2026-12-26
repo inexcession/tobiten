@@ -1,7 +1,6 @@
 package sevenzip
 
 import (
-	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -9,11 +8,13 @@ import (
 	"math"
 	"math/bits"
 	"slices"
+	"strings"
 	"time"
+	"unicode/utf16"
+	"unicode/utf8"
 
 	"github.com/bodgit/sevenzip/internal/util"
 	"github.com/bodgit/windows"
-	"golang.org/x/text/encoding/unicode"
 )
 
 const (
@@ -254,6 +255,10 @@ func readPackInfo(r util.Reader, limits Limits, budget *metaBudget) (*packInfo, 
 	}
 
 	if err := checkCountLimit(p.streams, limits.MaxPackedStreams, true, "packed streams"); err != nil {
+		return nil, err
+	}
+
+	if err := budget.takePackedStreams(p.streams, limits.MaxPackedStreams); err != nil {
 		return nil, err
 	}
 
@@ -547,7 +552,7 @@ func readFolder(r util.Reader, limits Limits, budget *metaBudget) (*folder, erro
 }
 
 //nolint:cyclop,funlen,gocognit
-func readUnpackInfo(r util.Reader, limits Limits, budget *metaBudget) (*unpackInfo, error) {
+func readUnpackInfo(r util.Reader, limits Limits, budget *metaBudget, hasPackInfo bool, packInfoStreams uint64) (*unpackInfo, error) {
 	u := new(unpackInfo)
 
 	if id, err := r.ReadByte(); err != nil || id != idFolder {
@@ -567,6 +572,10 @@ func readUnpackInfo(r util.Reader, limits Limits, budget *metaBudget) (*unpackIn
 		return nil, err
 	}
 
+	if err := budget.takeFolders(folders, limits.MaxFolders); err != nil {
+		return nil, err
+	}
+
 	external, err := r.ReadByte()
 	if err != nil {
 		return nil, fmt.Errorf("readUnpackInfo: ReadByte error: %w", err)
@@ -582,6 +591,11 @@ func readUnpackInfo(r util.Reader, limits Limits, budget *metaBudget) (*unpackIn
 
 	u.folder = make([]*folder, 0, folders)
 
+	maxPacked := limits.MaxPackedStreams - budget.packedStreamsUsed
+	if hasPackInfo {
+		maxPacked = packInfoStreams
+	}
+
 	var totalPacked uint64
 
 	for range folders {
@@ -591,12 +605,18 @@ func readUnpackInfo(r util.Reader, limits Limits, budget *metaBudget) (*unpackIn
 		}
 
 		nextPacked, ok := checkedAddUint64(totalPacked, f.packedStreams)
-		if !ok || nextPacked > limits.MaxPackedStreams {
-			return nil, fmt.Errorf("%w: cumulative folder packed streams %d exceeds limit %d", ErrLimit, nextPacked, limits.MaxPackedStreams)
+		if !ok || nextPacked > maxPacked {
+			return nil, fmt.Errorf("%w: cumulative folder packed streams %d exceeds limit %d", ErrLimit, nextPacked, maxPacked)
 		}
 
 		totalPacked = nextPacked
 		u.folder = append(u.folder, f)
+	}
+
+	if !hasPackInfo {
+		if err := budget.takePackedStreams(totalPacked, limits.MaxPackedStreams); err != nil {
+			return nil, err
+		}
 	}
 
 	if id, err := r.ReadByte(); err != nil || id != idCodersUnpackSize {
@@ -746,6 +766,10 @@ func readSubStreamsInfo(r util.Reader, folders []*folder, limits Limits, budget 
 		return nil, err
 	}
 
+	if err := budget.takeSubStreams(files, limits.MaxSubStreams); err != nil {
+		return nil, err
+	}
+
 	// Sizes are required if any folder has more than one stream
 	if id != idSize && slices.ContainsFunc(s.streams, func(v uint64) bool { return v > 1 }) {
 		return nil, errMissingSubStreamSizes
@@ -809,7 +833,13 @@ func readStreamsInfo(r util.Reader, limits Limits, budget *metaBudget) (*streams
 	}
 
 	if id == idUnpackInfo {
-		if s.unpackInfo, err = readUnpackInfo(r, limits, budget); err != nil {
+		hasPack := s.packInfo != nil
+		packStreams := uint64(0)
+		if hasPack {
+			packStreams = s.packInfo.streams
+		}
+
+		if s.unpackInfo, err = readUnpackInfo(r, limits, budget, hasPack, packStreams); err != nil {
 			return nil, err
 		}
 
@@ -831,6 +861,11 @@ func readStreamsInfo(r util.Reader, limits Limits, budget *metaBudget) (*streams
 		id, err = r.ReadByte()
 		if err != nil {
 			return nil, fmt.Errorf("readStreamsInfo: ReadByte error: %w", err)
+		}
+	} else if s.unpackInfo != nil {
+		// Without explicit SubStreamsInfo, each folder is one implicit substream.
+		if err := budget.takeSubStreams(uint64(len(s.unpackInfo.folder)), limits.MaxSubStreams); err != nil {
+			return nil, err
 		}
 	}
 
@@ -944,42 +979,106 @@ func readNames(r util.Reader, count, length uint64, budget *metaBudget) ([]strin
 		return nil, fmt.Errorf("readNames: ReadFull error: %w", err)
 	}
 
-	utf16le := unicode.UTF16(unicode.LittleEndian, unicode.IgnoreBOM)
-	decoded, err := utf16le.NewDecoder().Bytes(raw)
-	if err != nil {
-		return nil, fmt.Errorf("readNames: decode error: %w", err)
-	}
+	// Pass 1 (zero allocations): compute exact decoded UTF-8 byte count and
+	// verify the filename count before allocating any strings or slices.
+	var nameCount, totalUTF8 uint64
+	inName := false
 
-	if err := budget.charge(uint64(len(decoded))); err != nil {
-		return nil, err
-	}
-
-	if err := budget.chargeSlice(count, stringHeaderCost); err != nil {
-		return nil, err
-	}
-
-	names := make([]string, 0, count)
-	rest := decoded
-
-	for len(rest) > 0 {
-		var token []byte
-		if idx := bytes.IndexByte(rest, 0); idx >= 0 {
-			token = rest[:idx]
-			rest = rest[idx+1:]
-		} else {
-			token = rest
-			rest = nil
+	for i := 0; i < len(raw); i += 2 {
+		u := uint16(raw[i]) | uint16(raw[i+1])<<8
+		if u == 0 {
+			nameCount++
+			inName = false
+			continue
 		}
 
-		if uint64(len(names)) >= count {
-			return nil, errWrongNumberOfFilenames
+		inName = true
+		rn := rune(u)
+		if utf16.IsSurrogate(rn) {
+			if i+3 < len(raw) {
+				u2 := uint16(raw[i+2]) | uint16(raw[i+3])<<8
+				rn2 := rune(u2)
+				if dec := utf16.DecodeRune(rn, rn2); dec != utf8.RuneError {
+					rn = dec
+					i += 2
+				} else {
+					rn = utf8.RuneError
+				}
+			} else {
+				rn = utf8.RuneError
+			}
 		}
 
-		names = append(names, string(token))
+		totalUTF8 += uint64(utf8.RuneLen(rn))
 	}
 
-	if uint64(len(names)) != count {
+	if inName {
+		nameCount++
+	}
+
+	if nameCount != count {
 		return nil, errWrongNumberOfFilenames
+	}
+
+	// Reserve exact backing string bytes, string header slice, and end offsets before allocating.
+	if err := budget.charge(totalUTF8); err != nil {
+		return nil, err
+	}
+
+	if err := budget.chargeSlice(count, stringHeaderCost+8); err != nil {
+		return nil, err
+	}
+
+	totalUTF8Int, ok := uint64ToInt64(totalUTF8)
+	if !ok {
+		return nil, fmt.Errorf("%w: decoded names size %d overflows int", ErrLimit, totalUTF8)
+	}
+
+	var sb strings.Builder
+	sb.Grow(int(totalUTF8Int)) //nolint:gosec
+
+	ends := make([]int, 0, count)
+	inName = false
+
+	for i := 0; i < len(raw); i += 2 {
+		u := uint16(raw[i]) | uint16(raw[i+1])<<8
+		if u == 0 {
+			ends = append(ends, sb.Len())
+			inName = false
+			continue
+		}
+
+		inName = true
+		rn := rune(u)
+		if utf16.IsSurrogate(rn) {
+			if i+3 < len(raw) {
+				u2 := uint16(raw[i+2]) | uint16(raw[i+3])<<8
+				rn2 := rune(u2)
+				if dec := utf16.DecodeRune(rn, rn2); dec != utf8.RuneError {
+					rn = dec
+					i += 2
+				} else {
+					rn = utf8.RuneError
+				}
+			} else {
+				rn = utf8.RuneError
+			}
+		}
+
+		sb.WriteRune(rn)
+	}
+
+	if inName {
+		ends = append(ends, sb.Len())
+	}
+
+	all := sb.String()
+	names := make([]string, count)
+	start := 0
+
+	for i, end := range ends {
+		names[i] = all[start:end]
+		start = end
 	}
 
 	return names, nil
@@ -1031,6 +1130,10 @@ func readFilesInfo(r util.Reader, limits Limits, budget *metaBudget) (*filesInfo
 	}
 
 	if err := checkCountLimit(files, limits.MaxFiles, true, "files"); err != nil {
+		return nil, err
+	}
+
+	if err := budget.takeFiles(files, limits.MaxFiles); err != nil {
 		return nil, err
 	}
 

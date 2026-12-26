@@ -330,6 +330,7 @@ func TestHeaderSizeAndCountLimitsAndHealthyFollowUp(t *testing.T) {
 	}
 
 	// 4. Count limits (files, folders, packed streams, substreams, coders, properties).
+	// Shared across header stages (encoded header = 1 folder, 1 packed stream, 1 implicit substream).
 	directLZMA := readFixture(t, "direct-lzma-encoded.cb7")
 	lim = sevenzip.DefaultLimits()
 	lim.MaxFiles = 19
@@ -342,26 +343,44 @@ func TestHeaderSizeAndCountLimitsAndHealthyFollowUp(t *testing.T) {
 	}
 
 	lim = sevenzip.DefaultLimits()
-	lim.MaxFolders = 19
+	lim.MaxFolders = 20
 	if _, err := sevenzip.ListSolidWithLimits(context.Background(), bytes.NewReader(directLZMA), int64(len(directLZMA)), lim); !errors.Is(err, container.ErrExtractionLimit) {
-		t.Fatalf("MaxFolders=19 err = %v, want ErrExtractionLimit", err)
+		t.Fatalf("MaxFolders=20 err = %v, want ErrExtractionLimit", err)
+	}
+	lim.MaxFolders = 21
+	if entries, err := sevenzip.ListSolidWithLimits(context.Background(), bytes.NewReader(directLZMA), int64(len(directLZMA)), lim); err != nil || len(entries) != 20 {
+		t.Fatalf("MaxFolders=21 = (%d, %v), want (20, nil)", len(entries), err)
 	}
 
 	lim = sevenzip.DefaultLimits()
-	lim.MaxPackedStreams = 19
+	lim.MaxPackedStreams = 20
 	if _, err := sevenzip.ListSolidWithLimits(context.Background(), bytes.NewReader(directLZMA), int64(len(directLZMA)), lim); !errors.Is(err, container.ErrExtractionLimit) {
-		t.Fatalf("MaxPackedStreams=19 err = %v, want ErrExtractionLimit", err)
+		t.Fatalf("MaxPackedStreams=20 err = %v, want ErrExtractionLimit", err)
+	}
+	lim.MaxPackedStreams = 21
+	if entries, err := sevenzip.ListSolidWithLimits(context.Background(), bytes.NewReader(directLZMA), int64(len(directLZMA)), lim); err != nil || len(entries) != 20 {
+		t.Fatalf("MaxPackedStreams=21 = (%d, %v), want (20, nil)", len(entries), err)
+	}
+
+	lim = sevenzip.DefaultLimits()
+	lim.MaxSubStreams = 20
+	if _, err := sevenzip.ListSolidWithLimits(context.Background(), bytes.NewReader(directLZMA), int64(len(directLZMA)), lim); !errors.Is(err, container.ErrExtractionLimit) {
+		t.Fatalf("direct MaxSubStreams=20 err = %v, want ErrExtractionLimit", err)
+	}
+	lim.MaxSubStreams = 21
+	if entries, err := sevenzip.ListSolidWithLimits(context.Background(), bytes.NewReader(directLZMA), int64(len(directLZMA)), lim); err != nil || len(entries) != 20 {
+		t.Fatalf("direct MaxSubStreams=21 = (%d, %v), want (20, nil)", len(entries), err)
 	}
 
 	solidLZMA := readFixture(t, "solid-lzma-encoded.cb7")
 	lim = sevenzip.DefaultLimits()
-	lim.MaxSubStreams = 19
-	if _, err := sevenzip.ListSolidWithLimits(context.Background(), bytes.NewReader(solidLZMA), int64(len(solidLZMA)), lim); !errors.Is(err, container.ErrExtractionLimit) {
-		t.Fatalf("MaxSubStreams=19 err = %v, want ErrExtractionLimit", err)
-	}
 	lim.MaxSubStreams = 20
+	if _, err := sevenzip.ListSolidWithLimits(context.Background(), bytes.NewReader(solidLZMA), int64(len(solidLZMA)), lim); !errors.Is(err, container.ErrExtractionLimit) {
+		t.Fatalf("solid MaxSubStreams=20 err = %v, want ErrExtractionLimit", err)
+	}
+	lim.MaxSubStreams = 21
 	if entries, err := sevenzip.ListSolidWithLimits(context.Background(), bytes.NewReader(solidLZMA), int64(len(solidLZMA)), lim); err != nil || len(entries) != 20 {
-		t.Fatalf("MaxSubStreams=20 = (%d, %v), want (20, nil)", len(entries), err)
+		t.Fatalf("solid MaxSubStreams=21 = (%d, %v), want (20, nil)", len(entries), err)
 	}
 
 	lim = sevenzip.DefaultLimits()
@@ -410,7 +429,8 @@ func TestStackedDecoderBudgetsAndErrorDistinction(t *testing.T) {
 				{id: []byte{0x03, 0x01, 0x01}, props: lzma8k},
 				{id: []byte{0x03, 0x01, 0x01}, props: lzma8k},
 			},
-			limit: 16383,
+			// Each LZMA (dict=8192, LC=3, LP=0) = 8192 + 12288 + 4096 = 24576 -> x2 = 49152.
+			limit: 49151,
 			want:  container.ErrExtractionLimit,
 		},
 		{
@@ -437,7 +457,8 @@ func TestStackedDecoderBudgetsAndErrorDistinction(t *testing.T) {
 				id    []byte
 				props []byte
 			}{{id: []byte{0x03, 0x04, 0x01}, props: ppmd1m}},
-			limit: (1 << 20) - 1,
+			// 1 MiB heap + 48 KiB fixed ModelPpm tables.
+			limit: (1 << 20) + (48 << 10) - 1,
 			want:  container.ErrExtractionLimit,
 		},
 		{
@@ -467,7 +488,8 @@ func TestStackedDecoderBudgetsAndErrorDistinction(t *testing.T) {
 				{id: []byte{0x03, 0x01, 0x01}, props: lzma8k},
 				{id: []byte{0x04, 0xf7, 0x11, 0x01}},
 			},
-			limit: 8192 + 512,
+			// LZMA (24576) + one byte below minimum zstd total budget (1024 + 3*(1024+32) + 65536 = 69728).
+			limit: 24576 + 69727,
 			want:  container.ErrExtractionLimit,
 		},
 	}
@@ -506,23 +528,25 @@ func TestStackedDecoderBudgetsAndErrorDistinction(t *testing.T) {
 
 func TestZstdWindowBoundaryAndResourceSizing(t *testing.T) {
 	// solid-zstd.cb7 declares a 2 MiB window descriptor (0x58).
+	// Total budget = 2MiB + 3*(128KiB + 32) + 64KiB = 2,556,000 bytes.
+	const wantZstd2MiB = uint64(2<<20) + 3*((128<<10)+32) + (64 << 10)
 	data := readFixture(t, "solid-zstd.cb7")
 
 	lim := sevenzip.DefaultLimits()
-	lim.MaxFolderDecoderBytes = (2 << 20) - 1
+	lim.MaxFolderDecoderBytes = wantZstd2MiB - 1
 	err := sevenzip.VisitSolidWithLimits(context.Background(), bytes.NewReader(data), int64(len(data)), 1<<20, lim, func(_ container.Entry, r io.Reader) error {
 		_, rerr := io.ReadAll(r)
 		return rerr
 	})
 	if !errors.Is(err, container.ErrExtractionLimit) {
-		t.Fatalf("zstd 2MiB-1 err = %v, want ErrExtractionLimit", err)
+		t.Fatalf("zstd budget-1 err = %v, want ErrExtractionLimit", err)
 	}
 
 	runtime.GC()
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
 
-	lim.MaxFolderDecoderBytes = 2 << 20
+	lim.MaxFolderDecoderBytes = wantZstd2MiB
 	got, err := collectAll(context.Background(), data, 1<<20)
 	if err != nil {
 		t.Fatalf("zstd default visit failed: %v", err)
@@ -535,13 +559,185 @@ func TestZstdWindowBoundaryAndResourceSizing(t *testing.T) {
 		return rerr
 	})
 	if err != nil {
-		t.Fatalf("zstd exact 2MiB failed: %v", err)
+		t.Fatalf("zstd exact budget failed: %v", err)
 	}
 
 	runtime.GC()
 	runtime.ReadMemStats(&after)
 	t.Logf("solid-zstd.cb7: HeapAlloc before=%d after=%d TotalAllocDelta=%d",
 		before.HeapAlloc, after.HeapAlloc, after.TotalAlloc-before.TotalAlloc)
+}
+
+func TestEncodedZstdWindowLimitErrorIdentity(t *testing.T) {
+	// Extract the zstd compressed payload from solid-zstd.cb7 (starts at offset 32,
+	// window descriptor 0x58 = 2 MiB) and wrap it as an encoded header stream.
+	solidZstd := readFixture(t, "solid-zstd.cb7")
+	nextOff := binary.LittleEndian.Uint64(solidZstd[12:20])
+	zstdStream := solidZstd[32 : 32+nextOff]
+	encHdr := buildEncodedHeader(zstdStream, []byte{0x04, 0xf7, 0x11, 0x01}, []byte{0x01, 0x04, 0x03, 0x00, 0x00}, 200)
+	archive := buildSyntheticCB7(zstdStream, encHdr)
+
+	const wantZstd2MiB = uint64(2<<20) + 3*((128<<10)+32) + (64 << 10)
+	lim := sevenzip.DefaultLimits()
+	lim.MaxFolderDecoderBytes = wantZstd2MiB - 1
+	if _, err := sevenzip.NewReaderWithLimits(bytes.NewReader(archive), int64(len(archive)), lim); !errors.Is(err, container.ErrExtractionLimit) {
+		t.Fatalf("encoded zstd window exceeded err = %v, want ErrExtractionLimit", err)
+	}
+}
+
+func TestTwoStageEncodedHeaderIntermediateLimit(t *testing.T) {
+	// Two-stage Copy encoded header with intermediate size 200 and final size 2.
+	var hdr bytes.Buffer
+	hdr.WriteByte(szIDEncodedHeader)
+	hdr.WriteByte(szIDPackInfo)
+	hdr.Write(szEncodeUint64(0))
+	hdr.Write(szEncodeUint64(1))
+	hdr.WriteByte(szIDSize)
+	hdr.Write(szEncodeUint64(2))
+	hdr.WriteByte(szIDEnd)
+	hdr.WriteByte(szIDUnpackInfo)
+	hdr.WriteByte(szIDFolder)
+	hdr.Write(szEncodeUint64(1))
+	hdr.WriteByte(0)
+	hdr.Write(szEncodeUint64(2))
+	hdr.WriteByte(1)
+	hdr.WriteByte(0x00)
+	hdr.WriteByte(1)
+	hdr.WriteByte(0x00)
+	hdr.Write(szEncodeUint64(1))
+	hdr.Write(szEncodeUint64(0))
+	hdr.WriteByte(szIDCodersUnpackSz)
+	hdr.Write(szEncodeUint64(200))
+	hdr.Write(szEncodeUint64(2))
+	hdr.WriteByte(szIDEnd)
+	hdr.WriteByte(szIDEnd)
+	archive := buildSyntheticCB7([]byte{szIDHeader, szIDEnd}, hdr.Bytes())
+
+	src := &recordingReaderAt{Reader: bytes.NewReader(archive)}
+	lim := sevenzip.DefaultLimits()
+	lim.MaxDecodedHeaderBytes = 199
+	if _, err := sevenzip.NewReaderWithLimits(src, int64(len(archive)), lim); !errors.Is(err, container.ErrExtractionLimit) {
+		t.Fatalf("intermediate 200 > 199 err = %v, want ErrExtractionLimit", err)
+	}
+	if got := src.readsStartingAt(32, 34); got != 0 {
+		t.Fatalf("read packed stream %d times on intermediate rejection", got)
+	}
+
+	lim.MaxDecodedHeaderBytes = 200
+	r, err := sevenzip.NewReaderWithLimits(bytes.NewReader(archive), int64(len(archive)), lim)
+	if err != nil {
+		t.Fatalf("intermediate 200 == 200 err = %v, want nil", err)
+	}
+	_ = r.Close()
+}
+
+func TestMetadataPreAllocationExpandingNamesAndManyEntries(t *testing.T) {
+	// 1. Expanding UTF-16LE BMP name: 10,000 x U+4E2D (20,000 raw bytes -> 30,000 UTF-8 bytes).
+	const runeCount = 10000
+	rawName := make([]byte, (runeCount+1)*2)
+	for i := range runeCount {
+		binary.LittleEndian.PutUint16(rawName[i*2:], 0x4e2d)
+	}
+	// Null terminator left as 0, 0.
+	var expHdr bytes.Buffer
+	expHdr.WriteByte(szIDHeader)
+	expHdr.WriteByte(szIDFilesInfo)
+	expHdr.Write(szEncodeUint64(1))
+	expHdr.WriteByte(0x0e) // idEmptyStream
+	expHdr.Write(szEncodeUint64(1))
+	expHdr.WriteByte(0x80)
+	expHdr.WriteByte(szIDName)
+	expHdr.Write(szEncodeUint64(uint64(1 + len(rawName))))
+	expHdr.WriteByte(0)
+	expHdr.Write(rawName)
+	expHdr.WriteByte(szIDEnd)
+	expHdr.WriteByte(szIDEnd)
+	expCB7 := buildSyntheticCB7(nil, expHdr.Bytes())
+
+	rOK, err := sevenzip.NewReader(bytes.NewReader(expCB7), int64(len(expCB7)))
+	if err != nil {
+		t.Fatalf("healthy expanding name open: %v", err)
+	}
+	exactMeta := rOK.Stats().MetadataBytes
+	_ = rOK.Close()
+
+	// Exact budget succeeds.
+	lim := sevenzip.DefaultLimits()
+	lim.MaxMetadataBytes = exactMeta
+	rExact, err := sevenzip.NewReaderWithLimits(bytes.NewReader(expCB7), int64(len(expCB7)), lim)
+	if err != nil {
+		t.Fatalf("exact expanding name budget %d failed: %v", exactMeta, err)
+	}
+	_ = rExact.Close()
+
+	// One byte short rejects before allocating the decoded 30 KiB buffer or File table.
+	lim.MaxMetadataBytes = exactMeta - 1
+	var b1, a1 runtime.MemStats
+	runtime.ReadMemStats(&b1)
+	if _, err := sevenzip.NewReaderWithLimits(bytes.NewReader(expCB7), int64(len(expCB7)), lim); !errors.Is(err, container.ErrExtractionLimit) {
+		t.Fatalf("expanding name exact-1 err = %v, want ErrExtractionLimit", err)
+	}
+	runtime.ReadMemStats(&a1)
+	// Also test a budget strictly below raw + decoded UTF-8 (20k + 30k = 50k).
+	lim.MaxMetadataBytes = int64(len(rawName)) + 1000
+	var b2, a2 runtime.MemStats
+	runtime.ReadMemStats(&b2)
+	if _, err := sevenzip.NewReaderWithLimits(bytes.NewReader(expCB7), int64(len(expCB7)), lim); !errors.Is(err, container.ErrExtractionLimit) {
+		t.Fatalf("expanding name decoded-short err = %v, want ErrExtractionLimit", err)
+	}
+	runtime.ReadMemStats(&a2)
+	// TotalAlloc delta when rejecting before decoding must stay smaller than the 30 KiB UTF-8 buffer
+	// (plus a tiny allowance for raw 20 KiB + error string).
+	if delta := int64(a2.TotalAlloc - b2.TotalAlloc); delta > int64(len(rawName))+16*1024 {
+		t.Fatalf("expanding name rejection allocated %d bytes (expected <= %d)", delta, len(rawName)+16*1024)
+	}
+	t.Logf("expanding name: exactMeta=%d exact-1 delta=%d decoded-short delta=%d", exactMeta, a1.TotalAlloc-b1.TotalAlloc, a2.TotalAlloc-b2.TotalAlloc)
+
+	// 2. Many empty entries (500 files): exact Stats.MetadataBytes passes, -1 rejects BEFORE allocating File table.
+	const entryCount = 500
+	var manyHdr bytes.Buffer
+	manyHdr.WriteByte(szIDHeader)
+	manyHdr.WriteByte(szIDFilesInfo)
+	manyHdr.Write(szEncodeUint64(entryCount))
+	manyHdr.WriteByte(0x0e) // idEmptyStream
+	emptyBytes := make([]byte, (entryCount+7)/8)
+	for i := range emptyBytes {
+		emptyBytes[i] = 0xff
+	}
+	manyHdr.Write(szEncodeUint64(uint64(len(emptyBytes))))
+	manyHdr.Write(emptyBytes)
+	manyHdr.WriteByte(szIDName)
+	var manyNames bytes.Buffer
+	for range entryCount {
+		manyNames.Write([]byte{'a', 0, 0, 0})
+	}
+	manyHdr.Write(szEncodeUint64(uint64(1 + manyNames.Len())))
+	manyHdr.WriteByte(0)
+	manyHdr.Write(manyNames.Bytes())
+	manyHdr.WriteByte(szIDEnd)
+	manyHdr.WriteByte(szIDEnd)
+	manyCB7 := buildSyntheticCB7(nil, manyHdr.Bytes())
+
+	rMany, err := sevenzip.NewReader(bytes.NewReader(manyCB7), int64(len(manyCB7)))
+	if err != nil {
+		t.Fatalf("healthy many entries open: %v", err)
+	}
+	manyMeta := rMany.Stats().MetadataBytes
+	_ = rMany.Close()
+
+	lim = sevenzip.DefaultLimits()
+	lim.MaxMetadataBytes = manyMeta
+	rManyExact, err := sevenzip.NewReaderWithLimits(bytes.NewReader(manyCB7), int64(len(manyCB7)), lim)
+	if err != nil {
+		t.Fatalf("exact many entries budget %d failed: %v", manyMeta, err)
+	}
+	_ = rManyExact.Close()
+
+	lim.MaxMetadataBytes = manyMeta - 1
+	if _, err := sevenzip.NewReaderWithLimits(bytes.NewReader(manyCB7), int64(len(manyCB7)), lim); !errors.Is(err, container.ErrExtractionLimit) {
+		t.Fatalf("many entries exact-1 err = %v, want ErrExtractionLimit", err)
+	}
+	t.Logf("many entries (%d): exactMeta=%d", entryCount, manyMeta)
 }
 
 func TestOverflowAndDuplicatePropertyRejections(t *testing.T) {
