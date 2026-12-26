@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"strings"
 
 	sz "github.com/bodgit/sevenzip"
@@ -62,43 +61,12 @@ type Reader struct {
 	diagnostics container.Diagnostics
 }
 
-// NewReader does not own ra; all reads are bounded by size.
+// NewReader does not own ra; all reads are bounded by size and DefaultLimits.
 func NewReader(ra io.ReaderAt, size int64) (*Reader, error) {
-	if size < 0 {
-		return nil, fmt.Errorf("%w: negative size", container.ErrCorrupt)
-	}
-	zr, err := sz.NewReader(io.NewSectionReader(sourceReader{ra}, 0, size), size)
-	if err != nil {
-		return nil, classify(err)
-	}
-	r := &Reader{archive: zr, comicInfo: -1, entries: make([]container.Entry, len(zr.File))}
-	streams := make(map[int]bool)
-	for i, f := range zr.File {
-		if f.UncompressedSize > math.MaxInt64 {
-			return nil, fmt.Errorf("%w: entry size exceeds int64", container.ErrUnsupported)
-		}
-		// The decoder reports Stream=0 for streamless members as well as the
-		// first stream. Only positive-size members count as payloads; count all
-		// of them, including directories, hidden files, and non-page members.
-		if f.UncompressedSize > 0 {
-			if streams[f.Stream] {
-				return nil, container.ErrExtractionRequired
-			}
-			streams[f.Stream] = true
-		}
-		entry, invalid := buildEntry(i, f)
-		if invalid {
-			r.diagnostics.InvalidUTF8Path = true
-		}
-		r.entries[i] = entry
-		if r.comicInfo < 0 && !entry.IsDir && !container.IsHiddenPath(entry.NameBytes) && bytes.EqualFold(entry.NameBytes, []byte("ComicInfo.xml")) {
-			r.comicInfo = i
-		}
-	}
-	r.pages = container.SelectPages(r.entries)
-	r.diagnostics.ImageCodecs = container.DiagnoseCodecs(r.pages)
-	return r, nil
+	return NewReaderWithLimits(ra, size, DefaultLimits())
 }
+
+func equalFoldASCII(a, b []byte) bool { return bytes.EqualFold(a, b) }
 
 func buildEntry(index int, f *sz.File) (container.Entry, bool) {
 	name := []byte(f.Name)
@@ -116,6 +84,9 @@ func classify(err error) error {
 	var src *sourceError
 	if errors.As(err, &src) {
 		return src.err
+	}
+	if errors.Is(err, sz.ErrLimit) {
+		return fmt.Errorf("%w: %v", container.ErrExtractionLimit, err)
 	}
 	var readErr *sz.ReadError
 	if errors.As(err, &readErr) && readErr.Encrypted {
@@ -186,4 +157,12 @@ func (r *entryReader) Close() error {
 	}
 	return nil
 }
-func (r *Reader) Close() error { return nil }
+func (r *Reader) Close() error {
+	if r == nil || r.archive == nil {
+		return nil
+	}
+	if err := r.archive.Close(); err != nil {
+		return classify(err)
+	}
+	return nil
+}

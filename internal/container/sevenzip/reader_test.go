@@ -2,8 +2,11 @@ package sevenzip
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -29,6 +32,7 @@ func TestClassifyErrors(t *testing.T) {
 		input, want error
 	}{
 		{"source", &sourceError{source}, source},
+		{"limit", sz.ErrLimit, container.ErrExtractionLimit},
 		{"encrypted", &sz.ReadError{Encrypted: true, Err: errors.New("failed")}, container.ErrEncrypted},
 		{"unsupported", errors.New("sevenzip: unsupported compression algorithm"), container.ErrUnsupported},
 		{"corrupt", io.ErrUnexpectedEOF, container.ErrCorrupt},
@@ -80,5 +84,46 @@ func TestOpenEmptyWithoutDecoder(t *testing.T) {
 	}
 	if err := second.Close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestVisitSolidStatsCleanupAndSizing(t *testing.T) {
+	for _, file := range []string{"solid-deflate.cb7", "solid-zstd.cb7", "solid-lzma-encoded.cb7", "solid-lzma2-encoded.cb7"} {
+		t.Run(file, func(t *testing.T) {
+			data, err := os.ReadFile(filepath.Join("testdata", file))
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Normal full traversal.
+			st, err := visitSolidWithStats(context.Background(), bytes.NewReader(data), int64(len(data)), 1<<20, DefaultLimits(), func(_ container.Entry, r io.Reader) error {
+				_, rerr := io.ReadAll(r)
+				return rerr
+			})
+			if err != nil {
+				t.Fatalf("full visit: %v", err)
+			}
+			if st.LiveDecoders != 0 || st.PeakLiveDecoders != 1 {
+				t.Fatalf("full stats = %+v, want live=0 peak=1", st)
+			}
+			t.Logf("%s full: metaBytes=%d peakLiveDecoders=%d maxFolderDecoderBytes=%d",
+				file, st.MetadataBytes, st.PeakLiveDecoders, st.MaxFolderDecoderBytes)
+
+			// Early stop after partial read of first positive member.
+			stopErr := errors.New("stop")
+			st, err = visitSolidWithStats(context.Background(), bytes.NewReader(data), int64(len(data)), 1<<20, DefaultLimits(), func(e container.Entry, r io.Reader) error {
+				if !e.IsDir && e.Size > 0 {
+					var b [1]byte
+					_, _ = r.Read(b[:])
+					return stopErr
+				}
+				return nil
+			})
+			if !errors.Is(err, stopErr) {
+				t.Fatalf("early stop err = %v, want %v", err, stopErr)
+			}
+			if st.LiveDecoders != 0 {
+				t.Fatalf("early stop stats = %+v, want live=0", st)
+			}
+		})
 	}
 }

@@ -29,35 +29,7 @@ func classifySolid(err error) error {
 // inspection without decoding ordinary packed member payloads (apart from a 7z
 // encoded header itself) or opening member paths on disk.
 func ListSolid(ctx context.Context, ra io.ReaderAt, size int64) ([]container.Entry, error) {
-	if ctx == nil {
-		return nil, errors.New("container: nil context")
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if ra == nil {
-		return nil, fmt.Errorf("%w: nil source", container.ErrCorrupt)
-	}
-	if size < 0 {
-		return nil, fmt.Errorf("%w: negative archive size", container.ErrCorrupt)
-	}
-	cra := container.ContextReaderAt(ctx, ra, size, wrapSourceErr)
-	zr, err := sz.NewReader(cra, size)
-	if err != nil {
-		return nil, classify(err)
-	}
-	entries := make([]container.Entry, len(zr.File))
-	for i, f := range zr.File {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		if f.UncompressedSize > math.MaxInt64 {
-			return nil, fmt.Errorf("%w: entry %d size exceeds int64", container.ErrUnsupported, i)
-		}
-		entry, _ := buildEntry(i, f)
-		entries[i] = entry
-	}
-	return entries, nil
+	return ListSolidWithLimits(ctx, ra, size, DefaultLimits())
 }
 
 // VisitSolid traverses all members of a CB7 archive in listing order over a
@@ -66,31 +38,7 @@ func ListSolid(ctx context.Context, ra io.ReaderAt, size int64) ([]container.Ent
 // declared budgets before decoding, verifies exposed nonzero member CRC32
 // checksums, and never creates, opens, or resolves paths on disk.
 func VisitSolid(ctx context.Context, ra io.ReaderAt, size, maxBytes int64, visit container.MemberVisitor) error {
-	if err := container.CheckVisitArgs(ctx, ra, size, maxBytes, visit); err != nil {
-		return err
-	}
-	cra := container.ContextReaderAt(ctx, ra, size, wrapSourceErr)
-	zr, err := sz.NewReader(cra, size)
-	if err != nil {
-		return classify(err)
-	}
-	entries, err := preflightSolidEntries(ctx, zr.File, maxBytes)
-	if err != nil {
-		return err
-	}
-	drainBuf := make([]byte, container.DrainBufferSize)
-	remaining := maxBytes
-	for i, entry := range entries {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		consumed, err := visitSolidEntry(ctx, zr.File[i], entry, remaining, drainBuf, visit)
-		if err != nil {
-			return err
-		}
-		remaining -= consumed
-	}
-	return nil
+	return VisitSolidWithLimits(ctx, ra, size, maxBytes, DefaultLimits(), visit)
 }
 
 func preflightSolidEntries(ctx context.Context, files []*sz.File, maxBytes int64) ([]container.Entry, error) {

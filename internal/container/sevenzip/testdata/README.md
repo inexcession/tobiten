@@ -67,3 +67,25 @@ Run `python3 generate-solid.py` in this directory (requires 7-Zip 26.06 at
   streams (`ComicInfo.xml`, `notes.txt`).
 - `empty-only.cb7` (94 bytes): directory (`empty-dir/`) and zero-byte file (`empty`)
   with zero total payload bytes, for zero-budget acceptance testing.
+
+## Encoded-header LZMA/LZMA2 control fixtures (M2-T1.10)
+
+Created with 7-Zip 26.06 (`/opt/local/bin/7z`) on macOS from 20 synthetic text
+files (`p01.txt`..`p20.txt`), each containing `page-XX-payload-data\n`. All
+four archives use encoded headers (`idEncodedHeader` = `0x17`):
+
+```sh
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+mkdir -p "$TMP/src"
+for i in $(seq -w 1 20); do printf 'page-%s-payload-data\n' "$i" > "$TMP/src/p${i}.txt"; done
+(cd "$TMP/src" && 7z a -t7z -m0=LZMA:d=64k -ms=off -mhc=on -mtc=off -mta=off -mtm=off "$OUT/direct-lzma-encoded.cb7" .)
+(cd "$TMP/src" && 7z a -t7z -m0=LZMA:d=64k -ms=on  -mhc=on -mtc=off -mta=off -mtm=off "$OUT/solid-lzma-encoded.cb7" .)
+(cd "$TMP/src" && 7z a -t7z -m0=LZMA2:d=64k -ms=off -mhc=on -mtc=off -mta=off -mtm=off "$OUT/direct-lzma2-encoded.cb7" .)
+(cd "$TMP/src" && 7z a -t7z -m0=LZMA2:d=64k -ms=on  -mhc=on -mtc=off -mta=off -mtm=off "$OUT/solid-lzma2-encoded.cb7" .)
+```
+
+- `direct-lzma-encoded.cb7` (788 bytes): 20 blocks, `Solid = -`, `Method = LZMA:12`.
+- `solid-lzma-encoded.cb7` (340 bytes): 1 block, `Solid = +`, `Method = LZMA:12`.
+- `direct-lzma2-encoded.cb7` (762 bytes): 20 blocks, `Solid = -`, `Method = LZMA2:12`.
+- `solid-lzma2-encoded.cb7` (343 bytes): 1 block, `Solid = +`, `Method = LZMA2:12`.
