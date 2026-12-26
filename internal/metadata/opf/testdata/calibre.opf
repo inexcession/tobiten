@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" unique-identifier="uuid_id" version="2.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf">
+    <dc:identifier opf:scheme="calibre" id="calibre_id">42</dc:identifier>
+    <dc:identifier opf:scheme="uuid" id="uuid_id">aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee</dc:identifier>
+    <dc:identifier opf:scheme="ISBN">9781234567897</dc:identifier>
+    <dc:title>Überwald Chronicles: Book Two</dc:title>
+    <dc:creator opf:file-as="Pratt, Elena" opf:role="aut">Elena Pratt</dc:creator>
+    <dc:contributor opf:file-as="Kowalski, Jan" opf:role="edt">Jan Kowalski</dc:contributor>
+    <dc:description>A standalone Calibre sidecar summary.</dc:description>
+    <dc:publisher>Lantern Books</dc:publisher>
+    <dc:date opf:event="publication">2025-11-03</dc:date>
+    <dc:language>en</dc:language>
+    <dc:subject>Fantasy</dc:subject>
+    <dc:subject>Mystery</dc:subject>
+    <meta name="calibre:series" content="Überwald"/>
+    <meta name="calibre:series_index" content="2"/>
+    <meta name="calibre:title_sort" content="Überwald Chronicles: Book Two"/>
+    <meta name="calibre:rating" content="8.5"/>
+    <meta name="calibre:publication_type" content="book"/>
+    <meta name="calibre:timestamp" content="2025-11-04T09:15:00+00:00"/>
+    <meta name="calibre:user_metadata:#shelf" content="favourites"/>
+  </metadata>
+  <guide>
+    <reference type="cover" title="Cover" href="cover.jpg"/>
+  </guide>
+</package>

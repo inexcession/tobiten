@@ -1,0 +1,206 @@
+package sidecar
+
+import (
+	"bytes"
+	"errors"
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/inexcession/tobiten/internal/domain"
+	"github.com/inexcession/tobiten/internal/metadata/comicinfo"
+)
+
+func TestParseComicInfoFixture(t *testing.T) {
+	f, err := os.Open("testdata/comicinfo.xml")
+	if err != nil {
+		t.Fatalf("open fixture: %v", err)
+	}
+	defer func() { _ = f.Close() }()
+
+	meta, err := ParseComicInfo(f, comicinfo.Strict)
+	if err != nil {
+		t.Fatalf("ParseComicInfo failed: %v", err)
+	}
+	if meta.Source != SourceComicInfo {
+		t.Fatalf("got source %q want %q", meta.Source, SourceComicInfo)
+	}
+	if meta.Series.Title != "夜の図書室" || meta.Series.Summary != "" || len(meta.Series.ExternalIDs) != 0 {
+		t.Fatalf("series fields must stay separate from volume summary/GTIN: %+v", meta.Series)
+	}
+	if meta.Series.TotalVolumes == nil || *meta.Series.TotalVolumes != 12 {
+		t.Fatalf("unexpected series total volumes: %+v", meta.Series.TotalVolumes)
+	}
+	if meta.Volume.Title != "第1話：静かなページ" || meta.Volume.Summary != "Per-volume café summary distinct from series." {
+		t.Fatalf("unexpected volume title/summary: %+v", meta.Volume)
+	}
+	if meta.Volume.ExternalIDs["gtin"] != "9784000000026" {
+		t.Fatalf("unexpected volume external IDs: %+v", meta.Volume.ExternalIDs)
+	}
+	if len(meta.Volume.Credits) != 4 {
+		t.Fatalf("got %d credits, want 4: %+v", len(meta.Volume.Credits), meta.Volume.Credits)
+	}
+	wantCredits := []Credit{
+		{Name: "高橋 葵", Role: domain.CreditRoleWriter},
+		{Name: "鈴木 健太", Role: domain.CreditRoleWriter},
+		{Name: "山田 太郎", Role: domain.CreditRolePenciller},
+		{Name: "José García", Role: domain.CreditRoleTranslator},
+	}
+	for i, want := range wantCredits {
+		if meta.Volume.Credits[i] != want {
+			t.Fatalf("credit[%d] = %+v, want %+v", i, meta.Volume.Credits[i], want)
+		}
+	}
+	if len(meta.Volume.Entities) != 4 || meta.Volume.Entities[0].Kind != domain.EntityKindCharacter || meta.Volume.Entities[2].Kind != domain.EntityKindTeam || meta.Volume.Entities[3].Kind != domain.EntityKindLocation {
+		t.Fatalf("unexpected entities: %+v", meta.Volume.Entities)
+	}
+	if len(meta.Memberships) != 1 || !meta.Memberships[0].IsPrimary || meta.Memberships[0].SeriesTitle != "夜の図書室" || meta.Memberships[0].Position == nil || *meta.Memberships[0].Position != 1.5 || meta.Memberships[0].Source != domain.MembershipSourceMetadata {
+		t.Fatalf("unexpected memberships: %+v", meta.Memberships)
+	}
+}
+
+func TestParseComicInfoLimitsAndSafety(t *testing.T) {
+	base := `<ComicInfo><Series>X</Series></ComicInfo>`
+	exact := append([]byte(base), bytes.Repeat([]byte(" "), MaxComicInfoBytes-len(base))...)
+	if _, err := ParseComicInfo(bytes.NewReader(exact), comicinfo.Strict); err != nil {
+		t.Fatalf("exact MaxComicInfoBytes rejected: %v", err)
+	}
+	over := append(append([]byte(nil), exact...), ' ')
+	if _, err := ParseComicInfo(bytes.NewReader(over), comicinfo.Strict); !errors.Is(err, ErrTooLarge) {
+		t.Fatalf("MaxComicInfoBytes+1 got err=%v want ErrTooLarge", err)
+	}
+	if _, err := ParseComicInfo(nil, comicinfo.Strict); !errors.Is(err, ErrNilReader) {
+		t.Fatalf("nil reader got err=%v want ErrNilReader", err)
+	}
+	dtd := `<!DOCTYPE ComicInfo [<!ENTITY ext SYSTEM "http://127.0.0.1:1/never">]><ComicInfo/>`
+	if _, err := ParseComicInfo(strings.NewReader(dtd), comicinfo.Lenient); err == nil {
+		t.Fatal("expected DTD rejection from ComicInfo")
+	}
+}
+
+func TestParseMylarFixture(t *testing.T) {
+	f, err := os.Open("testdata/series.json")
+	if err != nil {
+		t.Fatalf("open fixture: %v", err)
+	}
+	defer func() { _ = f.Close() }()
+
+	meta, err := ParseMylar(f)
+	if err != nil {
+		t.Fatalf("ParseMylar failed: %v", err)
+	}
+	if meta.Source != SourceMylar {
+		t.Fatalf("got source %q want %q", meta.Source, SourceMylar)
+	}
+	s := meta.Series
+	if s.Title != "夜の図書室" || s.Publisher != "北風出版" || s.Imprint != "夜行文庫" || s.Status != domain.SeriesStatusOngoing {
+		t.Fatalf("unexpected series fields: %+v", s)
+	}
+	if s.Summary != "Series-level description with naïve & café notes." {
+		t.Fatalf("unexpected series summary: %q", s.Summary)
+	}
+	if s.ExternalIDs["comicvine"] != "98765" {
+		t.Fatalf("unexpected series external IDs: %+v", s.ExternalIDs)
+	}
+	if s.ReleaseYear == nil || *s.ReleaseYear != 2025 || s.TotalVolumes == nil || *s.TotalVolumes != 12 {
+		t.Fatalf("unexpected year/total: %+v %+v", s.ReleaseYear, s.TotalVolumes)
+	}
+	if meta.Volume.Summary != "" || len(meta.Volume.ExternalIDs) != 0 || len(meta.Volume.Credits) != 0 {
+		t.Fatalf("mylar series.json must not synthesize volume fields: %+v", meta.Volume)
+	}
+}
+
+func TestParseMylarLimitsExactAndOneOver(t *testing.T) {
+	t.Run("bytes", func(t *testing.T) {
+		base := `{"metadata":{"name":"ok"}}`
+		exact := append([]byte(base), bytes.Repeat([]byte(" "), MaxMylarBytes-len(base))...)
+		if _, err := ParseMylar(bytes.NewReader(exact)); err != nil {
+			t.Fatalf("exact MaxMylarBytes rejected: %v", err)
+		}
+		over := append(append([]byte(nil), exact...), ' ')
+		if _, err := ParseMylar(bytes.NewReader(over)); !errors.Is(err, ErrTooLarge) {
+			t.Fatalf("MaxMylarBytes+1 got err=%v want ErrTooLarge", err)
+		}
+	})
+
+	t.Run("depth", func(t *testing.T) {
+		makeDepth := func(depth int) string {
+			// root { (1), metadata { (2), extra [ (3..depth)
+			nested := depth - 2
+			return `{"metadata":{"name":"ok","extra":` + strings.Repeat("[", nested) + strings.Repeat("]", nested) + `}}`
+		}
+		if _, err := ParseMylar(strings.NewReader(makeDepth(MaxJSONDepth))); err != nil {
+			t.Fatalf("exact MaxJSONDepth rejected: %v", err)
+		}
+		if _, err := ParseMylar(strings.NewReader(makeDepth(MaxJSONDepth + 1))); !errors.Is(err, ErrMaxDepth) {
+			t.Fatalf("MaxJSONDepth+1 got err=%v want ErrMaxDepth", err)
+		}
+	})
+
+	t.Run("tokens", func(t *testing.T) {
+		makeTokens := func(total int) string {
+			// {"metadata":{"x":[...]}} -> 8 outer tokens + elems
+			elems := total - 8
+			var b strings.Builder
+			b.WriteString(`{"metadata":{"x":[`)
+			for i := range elems {
+				if i > 0 {
+					b.WriteByte(',')
+				}
+				b.WriteByte('0')
+			}
+			b.WriteString(`]}}`)
+			return b.String()
+		}
+		if _, err := ParseMylar(strings.NewReader(makeTokens(MaxJSONTokens))); err != nil {
+			t.Fatalf("exact MaxJSONTokens rejected: %v", err)
+		}
+		if _, err := ParseMylar(strings.NewReader(makeTokens(MaxJSONTokens + 1))); !errors.Is(err, ErrMaxWork) {
+			t.Fatalf("MaxJSONTokens+1 got err=%v want ErrMaxWork", err)
+		}
+	})
+}
+
+func TestParseMylarRejectsMalformed(t *testing.T) {
+	tests := []struct {
+		name string
+		data []byte
+		want error
+	}{
+		{name: "trailing_object", data: []byte(`{"metadata":{"name":"a"}}{"metadata":{"name":"b"}}`), want: ErrMalformedJSON},
+		{name: "trailing_scalar", data: []byte(`{"metadata":{"name":"a"}} 42`), want: ErrMalformedJSON},
+		{name: "root_array", data: []byte(`[{"metadata":{"name":"a"}}]`), want: ErrMalformedJSON},
+		{name: "duplicate_key", data: []byte(`{"metadata":{"name":"a","name":"b"}}`), want: ErrMalformedJSON},
+		{name: "invalid_utf8", data: []byte{'{', '"', 'a', '"', ':', '"', 0xff, '"', '}'}, want: ErrMalformedJSON},
+		{name: "missing_metadata", data: []byte(`{"version":"1.0.2"}`), want: ErrInvalidMylar},
+		{name: "unsupported_type", data: []byte(`{"metadata":{"type":"movie","name":"a"}}`), want: ErrInvalidMylar},
+		{name: "nil_reader", data: nil, want: ErrNilReader},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var err error
+			if tc.name == "nil_reader" {
+				_, err = ParseMylar(nil)
+			} else {
+				_, err = ParseMylar(bytes.NewReader(tc.data))
+			}
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("got err=%v want %v", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestParseMylarStringScalarsAndStatusFallback(t *testing.T) {
+	doc := `{"version":"1.0.2","metadata":{"comicid":"123","year":"2024","total_issues":"6","description_formatted":"Formatted","status":"Ended","name":"Test"}}`
+	meta, err := ParseMylar(strings.NewReader(doc))
+	if err != nil {
+		t.Fatalf("ParseMylar failed: %v", err)
+	}
+	if meta.Series.ExternalIDs["comicvine"] != "123" || meta.Series.Status != domain.SeriesStatusEnded || meta.Series.Summary != "Formatted" {
+		t.Fatalf("unexpected metadata: %+v", meta.Series)
+	}
+	if meta.Series.ReleaseYear == nil || *meta.Series.ReleaseYear != 2024 || meta.Series.TotalVolumes == nil || *meta.Series.TotalVolumes != 6 {
+		t.Fatalf("unexpected numeric fields: %+v", meta.Series)
+	}
+}

@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ComicInfo>
+  <Series>夜の図書室</Series>
+  <Title>第1話：静かなページ</Title>
+  <Number>1.5</Number>
+  <Volume>1</Volume>
+  <Count>12</Count>
+  <Summary>Per-volume café summary distinct from series.</Summary>
+  <Publisher>北風出版</Publisher>
+  <Imprint>夜行文庫</Imprint>
+  <LanguageISO>ja</LanguageISO>
+  <AgeRating>Teen</AgeRating>
+  <Manga>YesAndRightToLeft</Manga>
+  <Year>2026</Year>
+  <Month>4</Month>
+  <Day>15</Day>
+  <GTIN>9784000000026</GTIN>
+  <Writer>高橋 葵, 鈴木 健太</Writer>
+  <Penciller>山田 太郎</Penciller>
+  <Translator>José García</Translator>
+  <Characters>美咲, 蓮</Characters>
+  <Teams>図書委員</Teams>
+  <Locations>旧校舎</Locations>
+  <Genre>Mystery, Slice of Life</Genre>
+  <Tags>library, nocturnal</Tags>
+</ComicInfo>

@@ -1,0 +1,20 @@
+{
+  "version": "1.0.2",
+  "metadata": {
+    "type": "comicSeries",
+    "publisher": "北風出版",
+    "imprint": "夜行文庫",
+    "name": "夜の図書室",
+    "comicid": 98765,
+    "year": 2025,
+    "description_text": "Series-level description with naïve & café notes.",
+    "description_formatted": "<p>Fallback</p>",
+    "volume": 1,
+    "booktype": "Print",
+    "age_rating": "Teen",
+    "collects": null,
+    "total_issues": 12,
+    "publication_run": "Jan 2025 - Present",
+    "status": "Continuing"
+  }
+}

@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="pub-id" xml:lang="ja" dir="rtl">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:identifier id="pub-id">978-4-0000-0001-9</dc:identifier>
+    <meta refines="#pub-id" property="identifier-type" scheme="onix:codelist5">15</meta>
+    <dc:identifier id="alt-id">urn:uuid:11111111-2222-3333-4444-555555555555</dc:identifier>
+    <dc:title id="t1">星屑の記録</dc:title>
+    <meta refines="#t1" property="title-type">main</meta>
+    <dc:title id="t2">第1巻</dc:title>
+    <meta refines="#t2" property="title-type">subtitle</meta>
+    <dc:language>ja</dc:language>
+    <dc:description>Volume one summary with café &amp; naïve details.</dc:description>
+    <dc:publisher>北風出版</dc:publisher>
+    <dc:date>2026-04-15</dc:date>
+    <dc:subject>SF</dc:subject>
+    <dc:subject>ミステリー</dc:subject>
+    <dc:creator id="c1">佐藤 花子</dc:creator>
+    <meta refines="#c1" property="role" scheme="marc:relators">aut</meta>
+    <meta refines="#c1" property="role" scheme="marc:relators">ill</meta>
+    <meta refines="#c1" property="file-as">Sato, Hanako</meta>
+    <dc:contributor id="c2">José García</dc:contributor>
+    <meta refines="#c2" property="role" scheme="marc:relators">trl</meta>
+    <meta property="belongs-to-collection" id="col1">星屑サーガ</meta>
+    <meta refines="#col1" property="collection-type">series</meta>
+    <meta refines="#col1" property="group-position">1.5</meta>
+    <meta property="belongs-to-collection" id="col2">銀河選集</meta>
+    <meta refines="#col2" property="collection-type">set</meta>
+    <meta refines="#col2" property="group-position">4</meta>
+    <meta property="dcterms:modified">2026-04-20T12:00:00Z</meta>
+  </metadata>
+  <manifest>
+    <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+    <item id="ch1" href="text/ch1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="ch2" href="text/ch2.xhtml" media-type="application/xhtml+xml" fallback="ch1" media-overlay="mo2"/>
+    <item id="cover" href="images/cover.jpg" media-type="image/jpeg" properties="cover-image"/>
+  </manifest>
+  <spine page-progression-direction="rtl" toc="nav">
+    <itemref id="s1" idref="ch1"/>
+    <itemref id="s2" idref="ch2" linear="no" properties="page-spread-left"/>
+  </spine>
+</package>
