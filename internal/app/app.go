@@ -21,18 +21,19 @@ var (
 // Services groups all core application service interfaces.
 // Protocol adapters (Komga, OPDS, native REST, MCP) call these services exclusively (ADR-0018 §1).
 type Services struct {
-	Setup         SetupService
-	BasicAuth     BasicAuthenticator
-	PATAuth       PATAuthenticator
-	Session       SessionService
-	SessionAuth   SessionAuthenticator
-	KomgaSession  KomgaSessionService
-	Jobs          JobService
-	Events        EventService
-	Library       LibraryService
-	LibraryConfig LibraryConfigService
-	Pages         PageService
-	Reading       ReadingService
-	Curation      CurationService
-	Admin         AdminService
+	Setup             SetupService
+	BasicAuth         BasicAuthenticator
+	PATAuth           PATAuthenticator
+	Session           SessionService
+	SessionAuth       SessionAuthenticator
+	KomgaSession      KomgaSessionService
+	Jobs              JobService
+	Events            EventService
+	Library           LibraryService
+	LibraryConfig     LibraryConfigService
+	Pages             PageService
+	Reading           ReadingService
+	Curation          CurationService
+	Admin             AdminService
+	SystemDiagnostics SystemDiagnosticsService
 }

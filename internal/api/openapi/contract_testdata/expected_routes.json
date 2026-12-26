@@ -1,0 +1,217 @@
+{
+  "explicit_count": 20,
+  "derived_head_count": 12,
+  "routes": [
+    {
+      "method": "POST",
+      "path": "/api/v1/auth/login",
+      "operation_id": "authLogin",
+      "public": true,
+      "all_current_permissions": false,
+      "required_permissions": [],
+      "statuses": ["200", "400", "401", "429", "500", "503"],
+      "success_media_types": ["application/json"]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/auth/setup",
+      "operation_id": "authSetup",
+      "public": true,
+      "all_current_permissions": false,
+      "required_permissions": [],
+      "statuses": ["201", "400", "401", "403", "500", "503"],
+      "success_media_types": ["application/json"]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/jobs/{job_id}",
+      "operation_id": "getJob",
+      "public": false,
+      "all_current_permissions": false,
+      "required_permissions": [],
+      "statuses": ["200", "401", "404", "503"],
+      "success_media_types": ["application/json"]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/jobs/{job_id}/cancel",
+      "operation_id": "cancelJob",
+      "public": false,
+      "all_current_permissions": false,
+      "required_permissions": [],
+      "statuses": ["200", "401", "403", "404", "409", "503"],
+      "success_media_types": ["application/json"]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/events",
+      "operation_id": "streamEvents",
+      "public": false,
+      "all_current_permissions": false,
+      "required_permissions": [],
+      "statuses": ["200", "401", "403", "404", "503"],
+      "success_media_types": ["text/event-stream"]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/libraries",
+      "operation_id": "listLibraries",
+      "public": false,
+      "all_current_permissions": false,
+      "required_permissions": ["library:read"],
+      "statuses": ["200", "400", "401", "403", "404", "503"],
+      "success_media_types": ["application/json"]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/libraries/{id}",
+      "operation_id": "getLibrary",
+      "public": false,
+      "all_current_permissions": false,
+      "required_permissions": ["library:read"],
+      "statuses": ["200", "400", "401", "403", "404", "503"],
+      "success_media_types": ["application/json"]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/libraries/{id}/folders",
+      "operation_id": "browseLibraryFolder",
+      "public": false,
+      "all_current_permissions": false,
+      "required_permissions": ["library:read"],
+      "statuses": ["200", "400", "401", "403", "404", "503"],
+      "success_media_types": ["application/json"]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/series",
+      "operation_id": "listSeries",
+      "public": false,
+      "all_current_permissions": false,
+      "required_permissions": ["library:read"],
+      "statuses": ["200", "400", "401", "403", "404", "503"],
+      "success_media_types": ["application/json"]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/series/{id}",
+      "operation_id": "getSeries",
+      "public": false,
+      "all_current_permissions": false,
+      "required_permissions": ["library:read"],
+      "statuses": ["200", "400", "401", "403", "404", "503"],
+      "success_media_types": ["application/json"]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/series/{id}/thumbnail",
+      "operation_id": "getSeriesThumbnail",
+      "public": false,
+      "all_current_permissions": false,
+      "required_permissions": ["library:read"],
+      "statuses": ["200", "304", "400", "401", "403", "404", "500", "503"],
+      "success_media_types": ["image/jpeg", "image/png", "image/webp"]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/volumes",
+      "operation_id": "listVolumes",
+      "public": false,
+      "all_current_permissions": false,
+      "required_permissions": ["library:read"],
+      "statuses": ["200", "400", "401", "403", "404", "503"],
+      "success_media_types": ["application/json"]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/volumes/{id}",
+      "operation_id": "getVolume",
+      "public": false,
+      "all_current_permissions": false,
+      "required_permissions": ["library:read"],
+      "statuses": ["200", "400", "401", "403", "404", "503"],
+      "success_media_types": ["application/json"]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/volumes/{id}/thumbnail",
+      "operation_id": "getVolumeThumbnail",
+      "public": false,
+      "all_current_permissions": false,
+      "required_permissions": ["library:read"],
+      "statuses": ["200", "304", "400", "401", "403", "404", "500", "503"],
+      "success_media_types": ["image/jpeg", "image/png", "image/webp"]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/libraries",
+      "operation_id": "createLibrary",
+      "public": false,
+      "all_current_permissions": false,
+      "required_permissions": ["library:admin"],
+      "statuses": ["201", "400", "401", "403", "409", "413", "503"],
+      "success_media_types": ["application/json"]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/libraries/{id}/roots",
+      "operation_id": "addLibraryRoot",
+      "public": false,
+      "all_current_permissions": false,
+      "required_permissions": ["library:admin"],
+      "statuses": ["201", "400", "401", "403", "404", "409", "413", "503"],
+      "success_media_types": ["application/json"]
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/libraries/{id}/roots/{root_id}",
+      "operation_id": "removeLibraryRoot",
+      "public": false,
+      "all_current_permissions": false,
+      "required_permissions": ["library:admin"],
+      "statuses": ["204", "400", "401", "403", "404", "409", "503"],
+      "success_media_types": []
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/libraries/{id}/scan",
+      "operation_id": "scanLibrary",
+      "public": false,
+      "all_current_permissions": false,
+      "required_permissions": ["library:admin"],
+      "statuses": ["202", "400", "401", "403", "404", "409", "503"],
+      "success_media_types": ["application/json"]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/admin/roots/{id}/relocate",
+      "operation_id": "relocateRoot",
+      "public": false,
+      "all_current_permissions": false,
+      "required_permissions": ["library:admin"],
+      "statuses": ["202", "400", "401", "403", "404", "409", "413", "503"],
+      "success_media_types": ["application/json"]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/admin/system/diagnostics",
+      "operation_id": "getSystemDiagnostics",
+      "public": false,
+      "all_current_permissions": true,
+      "required_permissions": [
+        "collections:manage",
+        "jobs:cancel_all",
+        "jobs:cancel_own",
+        "jobs:read_all",
+        "library:admin",
+        "library:read",
+        "metadata:edit",
+        "progress:write",
+        "trash:purge",
+        "users:admin"
+      ],
+      "statuses": ["200", "401", "403", "500", "503"],
+      "success_media_types": ["application/json"]
+    }
+  ]
+}

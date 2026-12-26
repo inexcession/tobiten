@@ -48,6 +48,78 @@ type localPostgres interface {
 	DatabaseURL() string
 }
 
+type localFilesystemDiagnosticsProvider interface {
+	FilesystemType() string
+	IsNetworkFS() bool
+}
+
+const maxDiagnosticFSTypeLen = 64
+
+func sanitizeFilesystemType(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || len(s) > maxDiagnosticFSTypeLen {
+		return ""
+	}
+	for i := range len(s) {
+		c := s[i]
+		isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		isDigit := c >= '0' && c <= '9'
+		isAllowedPunct := c == '.' || c == '_' || c == '-' || c == '+'
+		if !isAlpha && !isDigit && !isAllowedPunct {
+			return ""
+		}
+	}
+	return s
+}
+
+func buildSystemDiagnosticsSnapshot(storageMode string, local localPostgres) app.SystemDiagnostics {
+	mode := strings.ToLower(strings.TrimSpace(storageMode))
+	diag := app.SystemDiagnostics{
+		StorageMode: mode,
+	}
+	if mode != "local" {
+		return diag
+	}
+	diag.EmbeddedFilesystem.Applicable = true
+	provider, ok := local.(localFilesystemDiagnosticsProvider)
+	if !ok || provider == nil {
+		return diag
+	}
+	fsType := sanitizeFilesystemType(provider.FilesystemType())
+	isNetwork := provider.IsNetworkFS()
+	if fsType == "" && !isNetwork {
+		return diag
+	}
+	diag.EmbeddedFilesystem.Observed = true
+	if fsType != "" {
+		diag.EmbeddedFilesystem.FilesystemType = &fsType
+	}
+	diag.EmbeddedFilesystem.NetworkFilesystemWarning = &isNetwork
+	return diag
+}
+
+func defaultSystemDiagnosticsService(cfg *config.Config) app.SystemDiagnosticsService {
+	var storageMode string
+	if cfg != nil {
+		storageMode = cfg.StorageMode
+	}
+	return app.NewSystemDiagnosticsService(buildSystemDiagnosticsSnapshot(storageMode, nil))
+}
+
+func attachSystemDiagnostics(ds *daemonServices, cfg *config.Config, local localPostgres) {
+	if ds == nil || ds.app == nil {
+		return
+	}
+	var storageMode string
+	if cfg != nil {
+		storageMode = cfg.StorageMode
+	}
+	snapshot := buildSystemDiagnosticsSnapshot(storageMode, local)
+	ds.app.SystemDiagnostics = app.NewAuthorizingSystemDiagnosticsService(
+		app.NewSystemDiagnosticsService(snapshot),
+	)
+}
+
 type daemonStorage struct {
 	owner *pgx.Conn
 	pool  *pgxpool.Pool
@@ -922,19 +994,20 @@ func (d daemonDependencies) newDaemonServices(
 		return nil, err
 	}
 	services := app.NewAuthorizingServices(&app.Services{
-		Setup:         setup,
-		BasicAuth:     basicAuth,
-		PATAuth:       patAuth,
-		Session:       sessionService,
-		SessionAuth:   sessionAuth,
-		KomgaSession:  komgaSessionSvc,
-		Jobs:          jobService,
-		Events:        eventService,
-		Library:       libraryService,
-		LibraryConfig: libraryConfigService,
-		Pages:         pageService,
-		Reading:       readingService,
-		Curation:      coverService,
+		Setup:             setup,
+		BasicAuth:         basicAuth,
+		PATAuth:           patAuth,
+		Session:           sessionService,
+		SessionAuth:       sessionAuth,
+		KomgaSession:      komgaSessionSvc,
+		Jobs:              jobService,
+		Events:            eventService,
+		Library:           libraryService,
+		LibraryConfig:     libraryConfigService,
+		Pages:             pageService,
+		Reading:           readingService,
+		Curation:          coverService,
+		SystemDiagnostics: defaultSystemDiagnosticsService(cfg),
 	})
 	ds.app = services
 	return ds, nil
@@ -1119,6 +1192,7 @@ func (d daemonDependencies) runDaemon(ctx context.Context, cfg *config.Config, s
 	if err != nil {
 		return err
 	}
+	attachSystemDiagnostics(ds, cfg, store.local)
 	ds.setShutdownGrace(grace)
 	if err := ds.startBackground(ctx); err != nil {
 		return err

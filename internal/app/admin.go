@@ -125,6 +125,70 @@ type SessionAuthenticator interface {
 	AuthenticateSession(ctx context.Context, token string) (*domain.Principal, string, error)
 }
 
+// SystemDiagnostics exposes a redacted administrator-only view of runtime storage
+// and embedded PostgreSQL filesystem diagnostics (ADR-0001 §3, ADR-0006 §4).
+// Paths, DSNs, credentials, environment values, raw settings, and internal errors are excluded.
+type SystemDiagnostics struct {
+	StorageMode        string                        `json:"storage_mode"`
+	EmbeddedFilesystem EmbeddedFilesystemDiagnostics `json:"embedded_filesystem"`
+}
+
+// EmbeddedFilesystemDiagnostics reports the applicability and observed state of the
+// embedded PostgreSQL data directory filesystem check.
+// When Applicable is false (hosted postgres mode) or Observed is false (local mode without
+// a diagnostic observation), FilesystemType and NetworkFilesystemWarning are explicitly null.
+type EmbeddedFilesystemDiagnostics struct {
+	Applicable               bool    `json:"applicable"`
+	Observed                 bool    `json:"observed"`
+	FilesystemType           *string `json:"filesystem_type"`
+	NetworkFilesystemWarning *bool   `json:"network_filesystem_warning"`
+}
+
+// SystemDiagnosticsService exposes redacted runtime diagnostics to fully authorized administrators.
+type SystemDiagnosticsService interface {
+	GetDiagnostics(ctx context.Context, principal *domain.Principal) (*SystemDiagnostics, error)
+}
+
+type staticSystemDiagnosticsService struct {
+	snapshot SystemDiagnostics
+}
+
+// NewSystemDiagnosticsService returns a SystemDiagnosticsService serving defensive copies
+// of a pre-sanitized runtime diagnostics snapshot.
+// Wrap it via NewAuthorizingServices or NewAuthorizingSystemDiagnosticsService to enforce access control.
+func NewSystemDiagnosticsService(snapshot SystemDiagnostics) SystemDiagnosticsService {
+	return &staticSystemDiagnosticsService{
+		snapshot: cloneSystemDiagnosticsValue(snapshot),
+	}
+}
+
+func (s *staticSystemDiagnosticsService) GetDiagnostics(_ context.Context, _ *domain.Principal) (*SystemDiagnostics, error) {
+	cp := cloneSystemDiagnosticsValue(s.snapshot)
+	return &cp, nil
+}
+
+func cloneSystemDiagnosticsValue(src SystemDiagnostics) SystemDiagnostics {
+	var fsType *string
+	if src.EmbeddedFilesystem.FilesystemType != nil {
+		v := *src.EmbeddedFilesystem.FilesystemType
+		fsType = &v
+	}
+	var netWarn *bool
+	if src.EmbeddedFilesystem.NetworkFilesystemWarning != nil {
+		v := *src.EmbeddedFilesystem.NetworkFilesystemWarning
+		netWarn = &v
+	}
+	return SystemDiagnostics{
+		StorageMode: src.StorageMode,
+		EmbeddedFilesystem: EmbeddedFilesystemDiagnostics{
+			Applicable:               src.EmbeddedFilesystem.Applicable,
+			Observed:                 src.EmbeddedFilesystem.Observed,
+			FilesystemType:           fsType,
+			NetworkFilesystemWarning: netWarn,
+		},
+	}
+}
+
 // AdminService defines use-cases for user administration, auth bootstrap, and job monitoring.
 type AdminService interface {
 	SetupService

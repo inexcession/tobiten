@@ -44,6 +44,9 @@ func NewAuthorizingServices(next *Services) *Services {
 	if next.Admin != nil {
 		out.Admin = NewAuthorizingAdminService(next.Admin)
 	}
+	if next.SystemDiagnostics != nil {
+		out.SystemDiagnostics = NewAuthorizingSystemDiagnosticsService(next.SystemDiagnostics)
+	}
 	return out
 }
 
@@ -552,4 +555,24 @@ func (s *authorizingEventService) Stream(
 		return ErrNotImplemented
 	}
 	return s.next.Stream(ctx, principal, filter, onAttached, emit)
+}
+
+type authorizingSystemDiagnosticsService struct {
+	next SystemDiagnosticsService
+}
+
+// NewAuthorizingSystemDiagnosticsService wraps next so only principals holding
+// every current permission may read system diagnostics (ADR-0006 §4).
+func NewAuthorizingSystemDiagnosticsService(next SystemDiagnosticsService) SystemDiagnosticsService {
+	return &authorizingSystemDiagnosticsService{next: next}
+}
+
+func (s *authorizingSystemDiagnosticsService) GetDiagnostics(ctx context.Context, principal *domain.Principal) (*SystemDiagnostics, error) {
+	if err := RequireAllPermissions(principal, domain.AllPermissions()...); err != nil {
+		return nil, err
+	}
+	if s.next == nil {
+		return nil, ErrNotImplemented
+	}
+	return s.next.GetDiagnostics(ctx, principal)
 }
