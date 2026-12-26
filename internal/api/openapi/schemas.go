@@ -16,10 +16,12 @@ type Schema struct {
 	Enum                 []string           `json:"enum,omitempty"`
 	MinLength            *int               `json:"minLength,omitempty"`
 	Minimum              *int               `json:"minimum,omitempty"`
+	Pattern              string             `json:"pattern,omitempty"`
 	Properties           map[string]*Schema `json:"properties,omitempty"`
 	Required             []string           `json:"required,omitempty"`
 	Items                *Schema            `json:"items,omitempty"`
 	OneOf                []*Schema          `json:"oneOf,omitempty"`
+	AllOf                []*Schema          `json:"allOf,omitempty"`
 	AdditionalProperties *bool              `json:"additionalProperties,omitempty"`
 }
 
@@ -58,6 +60,12 @@ func cloneSchema(s *Schema) *Schema {
 			cp.OneOf[i] = cloneSchema(item)
 		}
 	}
+	if len(s.AllOf) > 0 {
+		cp.AllOf = make([]*Schema, len(s.AllOf))
+		for i, item := range s.AllOf {
+			cp.AllOf[i] = cloneSchema(item)
+		}
+	}
 	if len(s.Properties) > 0 {
 		cp.Properties = make(map[string]*Schema, len(s.Properties))
 		for k, v := range s.Properties {
@@ -67,8 +75,51 @@ func cloneSchema(s *Schema) *Schema {
 	return &cp
 }
 
-func strSchema() *Schema          { return &Schema{Type: "string"} }
-func nullableStrSchema() *Schema  { return &Schema{Type: []string{"string", "null"}} }
+const hexPathPattern = "^([0-9a-fA-F]{2})+$"
+
+func nullSchema() *Schema        { return &Schema{Type: "null"} }
+func strSchema() *Schema         { return &Schema{Type: "string"} }
+func nonEmptyStrSchema() *Schema { return &Schema{Type: "string", MinLength: intPtr(1)} }
+func nullableStrSchema() *Schema { return &Schema{Type: []string{"string", "null"}} }
+func nullableNonEmptyStrSchema() *Schema {
+	return &Schema{Type: []string{"string", "null"}, MinLength: intPtr(1)}
+}
+func hexPathSchema() *Schema {
+	return &Schema{Type: "string", MinLength: intPtr(2), Pattern: hexPathPattern}
+}
+func nullableHexPathSchema() *Schema {
+	return &Schema{Type: []string{"string", "null"}, MinLength: intPtr(2), Pattern: hexPathPattern}
+}
+
+func requiredPathPairOneOf(plainField, hexField string) []*Schema {
+	return []*Schema{
+		{
+			Required: []string{plainField},
+			Properties: map[string]*Schema{
+				plainField: nonEmptyStrSchema(),
+				hexField:   nullSchema(),
+			},
+		},
+		{
+			Required: []string{hexField},
+			Properties: map[string]*Schema{
+				plainField: nullSchema(),
+				hexField:   hexPathSchema(),
+			},
+		},
+	}
+}
+
+func optionalPathPairOneOf(plainField, hexField string) []*Schema {
+	return append([]*Schema{
+		{
+			Properties: map[string]*Schema{
+				plainField: nullSchema(),
+				hexField:   nullSchema(),
+			},
+		},
+	}, requiredPathPairOneOf(plainField, hexField)...)
+}
 func boolSchema() *Schema         { return &Schema{Type: "boolean"} }
 func nullableBoolSchema() *Schema { return &Schema{Type: []string{"boolean", "null"}} }
 func intSchema() *Schema          { return &Schema{Type: "integer"} }
@@ -207,22 +258,30 @@ func addLibrarySchemas(out map[string]*Schema) {
 		"limit":       intSchema(),
 		"offset":      intSchema(),
 	}, "items", "total_count", "limit", "offset")
-	out["CreateLibraryRequest"] = objectSchema(map[string]*Schema{
-		"name":                    strSchema(),
+	createReq := objectSchema(map[string]*Schema{
+		"name":                    {Type: "string", MinLength: intPtr(1), Pattern: `\S`},
 		"mode":                    strSchema(),
-		"root_path":               nullableStrSchema(),
-		"root_path_hex":           nullableStrSchema(),
-		"intake_path":             nullableStrSchema(),
-		"intake_path_hex":         nullableStrSchema(),
+		"root_path":               nullableNonEmptyStrSchema(),
+		"root_path_hex":           nullableHexPathSchema(),
+		"intake_path":             nullableNonEmptyStrSchema(),
+		"intake_path_hex":         nullableHexPathSchema(),
 		"auto_metadata_writeback": boolSchema(),
 		"resolver_chain":          stringArraySchema(),
 		"metadata_precedence":     strSchema(),
 		"default_cover_policy":    strSchema(),
 	}, "name")
-	out["LibraryRootPathRequest"] = objectSchema(map[string]*Schema{
-		"path":     nullableStrSchema(),
-		"path_hex": nullableStrSchema(),
+	createReq.AllOf = []*Schema{
+		{OneOf: requiredPathPairOneOf("root_path", "root_path_hex")},
+		{OneOf: optionalPathPairOneOf("intake_path", "intake_path_hex")},
+	}
+	out["CreateLibraryRequest"] = createReq
+
+	rootPathReq := objectSchema(map[string]*Schema{
+		"path":     nullableNonEmptyStrSchema(),
+		"path_hex": nullableHexPathSchema(),
 	})
+	rootPathReq.OneOf = requiredPathPairOneOf("path", "path_hex")
+	out["LibraryRootPathRequest"] = rootPathReq
 	out["FolderEntry"] = objectSchema(map[string]*Schema{
 		"kind":             {Type: "string", Enum: []string{"FOLDER", "FILE"}},
 		"name_display":     strSchema(),

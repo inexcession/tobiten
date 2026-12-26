@@ -1,10 +1,21 @@
 package openapi
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"math"
 	"net/http"
+	"net/http/httptest"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
+	"unicode/utf8"
+
+	"github.com/inexcession/tobiten/internal/app"
+	"github.com/inexcession/tobiten/internal/domain"
 )
 
 func minimalValidOp(id, method, path string) Operation {
@@ -193,14 +204,12 @@ func TestBuildDocument_OpenAPI31SchemasAndMediaTypes(t *testing.T) {
 		t.Fatalf("jsonSchemaDialect = %q, want %q", doc.JSONSchemaDialect, JSONSchemaDialect)
 	}
 
-	// Verify security schemes cover all native auth alternatives.
 	for _, scheme := range []string{"basicAuth", "bearerAuth", "apiKeyHeader", "sessionCookie"} {
 		if _, ok := doc.Components.SecuritySchemes[scheme]; !ok {
 			t.Errorf("missing security scheme %q", scheme)
 		}
 	}
 
-	// Verify public vs authenticated security requirements.
 	if sec := doc.Paths["/api/v1/auth/login"]["post"].Security; len(sec) != 0 {
 		t.Errorf("login security = %#v, want empty array", sec)
 	}
@@ -211,7 +220,6 @@ func TestBuildDocument_OpenAPI31SchemasAndMediaTypes(t *testing.T) {
 		t.Errorf("diagnostics security len = %d, want 4", len(sec))
 	}
 
-	// Verify SSE event stream media type and derived HEAD without body.
 	evGet := doc.Paths["/api/v1/events"]["get"]
 	if _, ok := evGet.Responses["200"].Content["text/event-stream"]; !ok {
 		t.Errorf("events GET missing text/event-stream media type")
@@ -221,20 +229,49 @@ func TestBuildDocument_OpenAPI31SchemasAndMediaTypes(t *testing.T) {
 		t.Errorf("events HEAD should be derived and bodyless: %+v", evHead)
 	}
 
-	// Verify thumbnail binary bytes and ETag header.
 	for _, p := range []string{"/api/v1/series/{id}/thumbnail", "/api/v1/volumes/{id}/thumbnail"} {
 		op := doc.Paths[p]["get"]
 		resp := op.Responses["200"]
-		if _, ok := resp.Headers["ETag"]; !ok {
-			t.Errorf("%s missing ETag header", p)
+		for _, h := range []string{"Accept-Ranges", "Cache-Control", "Content-Length", "ETag"} {
+			if _, ok := resp.Headers[h]; !ok {
+				t.Errorf("%s 200 missing %s header", p, h)
+			}
 		}
 		jpeg, ok := resp.Content["image/jpeg"]
 		if !ok || jpeg.Schema == nil || jpeg.Schema.ContentEncoding != "binary" {
 			t.Errorf("%s missing binary image/jpeg schema: %#v", p, jpeg)
 		}
+		for _, code := range []string{"206", "304", "412", "416"} {
+			if _, ok := op.Responses[code]; !ok {
+				t.Errorf("%s missing status %s", p, code)
+			}
+		}
+		if _, ok := op.Responses["416"].Content["text/plain"]; !ok {
+			t.Errorf("%s 416 missing text/plain media type", p)
+		}
+		for _, wantParam := range []string{"If-Match", "If-None-Match", "Range", "If-Range"} {
+			found := false
+			for _, param := range op.Parameters {
+				if param.In == string(ParamInHeader) && param.Name == wantParam {
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Errorf("%s missing header parameter %q", p, wantParam)
+			}
+		}
 	}
 
-	// Verify job IDs, VolumeDiagnostics.image_codecs, and nullable fields use JSON Schema 2020-12 types.
+	createLib := doc.Components.Schemas["CreateLibraryRequest"]
+	if createLib == nil || len(createLib.AllOf) != 2 {
+		t.Fatalf("CreateLibraryRequest missing allOf root/intake path constraints: %#v", createLib)
+	}
+	rootPathReq := doc.Components.Schemas["LibraryRootPathRequest"]
+	if rootPathReq == nil || len(rootPathReq.OneOf) != 2 {
+		t.Fatalf("LibraryRootPathRequest missing oneOf path constraints: %#v", rootPathReq)
+	}
+
 	jobSchema := doc.Components.Schemas["JobInfo"]
 	if jobSchema == nil || !slices.Equal(jobSchema.Properties["created_by"].Type.([]string), []string{"string", "null"}) {
 		t.Fatalf("JobInfo.created_by should be nullable string array type: %#v", jobSchema)
@@ -259,5 +296,319 @@ func TestBuildDocument_OpenAPI31SchemasAndMediaTypes(t *testing.T) {
 	}
 	if strings.Contains(string(raw), `"nullable"`) {
 		t.Fatal("OpenAPI 3.1 document must not emit OpenAPI 3.0 nullable keyword")
+	}
+}
+
+func resolveSchemaRef(root map[string]any, ref string) (map[string]any, error) {
+	if !strings.HasPrefix(ref, "#/components/schemas/") {
+		return nil, fmt.Errorf("unsupported $ref %q", ref)
+	}
+	name := strings.TrimPrefix(ref, "#/components/schemas/")
+	components := root["components"].(map[string]any)
+	schemas := components["schemas"].(map[string]any)
+	s, ok := schemas[name].(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("schema %q not found", name)
+	}
+	return s, nil
+}
+
+func matchesJSONType(val any, t string) bool {
+	switch t {
+	case "null":
+		return val == nil
+	case "boolean":
+		_, ok := val.(bool)
+		return ok
+	case "string":
+		_, ok := val.(string)
+		return ok
+	case "integer":
+		f, ok := val.(float64)
+		return ok && math.Trunc(f) == f
+	case "number":
+		_, ok := val.(float64)
+		return ok
+	case "array":
+		_, ok := val.([]any)
+		return ok
+	case "object":
+		_, ok := val.(map[string]any)
+		return ok
+	default:
+		return false
+	}
+}
+
+func validateJSONAgainstSchema(root, schema map[string]any, instance any) error {
+	if ref, ok := schema["$ref"].(string); ok {
+		resolved, err := resolveSchemaRef(root, ref)
+		if err != nil {
+			return err
+		}
+		if err := validateJSONAgainstSchema(root, resolved, instance); err != nil {
+			return err
+		}
+	}
+
+	if rawType, ok := schema["type"]; ok {
+		matched := false
+		switch tv := rawType.(type) {
+		case string:
+			matched = matchesJSONType(instance, tv)
+		case []any:
+			for _, item := range tv {
+				if ts, ok := item.(string); ok && matchesJSONType(instance, ts) {
+					matched = true
+					break
+				}
+			}
+		}
+		if !matched {
+			return fmt.Errorf("value %#v does not match type %#v", instance, rawType)
+		}
+	}
+
+	if err := validateScalarKeywords(schema, instance); err != nil {
+		return err
+	}
+	return validateCompositeKeywords(root, schema, instance)
+}
+
+func validateScalarKeywords(schema map[string]any, instance any) error {
+	if rawEnum, ok := schema["enum"].([]any); ok {
+		found := false
+		for _, candidate := range rawEnum {
+			if candidate == instance {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return fmt.Errorf("value %#v not in enum %v", instance, rawEnum)
+		}
+	}
+	if s, ok := instance.(string); ok {
+		if minLen, ok := schema["minLength"].(float64); ok && utf8.RuneCountInString(s) < int(minLen) {
+			return fmt.Errorf("string %q shorter than minLength %d", s, int(minLen))
+		}
+		if pat, ok := schema["pattern"].(string); ok {
+			re, err := regexp.Compile(pat)
+			if err != nil {
+				return fmt.Errorf("invalid schema pattern %q: %w", pat, err)
+			}
+			if !re.MatchString(s) {
+				return fmt.Errorf("string %q does not match pattern %q", s, pat)
+			}
+		}
+	}
+	if f, ok := instance.(float64); ok {
+		if minVal, ok := schema["minimum"].(float64); ok && f < minVal {
+			return fmt.Errorf("number %v < minimum %v", f, minVal)
+		}
+	}
+	return nil
+}
+
+func validateCompositeKeywords(root, schema map[string]any, instance any) error {
+	if obj, ok := instance.(map[string]any); ok {
+		if reqRaw, ok := schema["required"].([]any); ok {
+			for _, r := range reqRaw {
+				key := r.(string)
+				if _, exists := obj[key]; !exists {
+					return fmt.Errorf("missing required property %q", key)
+				}
+			}
+		}
+		props, _ := schema["properties"].(map[string]any)
+		for k, v := range obj {
+			if propSchema, ok := props[k].(map[string]any); ok {
+				if err := validateJSONAgainstSchema(root, propSchema, v); err != nil {
+					return fmt.Errorf("property %q: %w", k, err)
+				}
+				continue
+			}
+			if allowAdd, ok := schema["additionalProperties"].(bool); ok && !allowAdd {
+				return fmt.Errorf("unexpected additional property %q", k)
+			}
+		}
+	}
+	if arr, ok := instance.([]any); ok {
+		if itemSchema, ok := schema["items"].(map[string]any); ok {
+			for i, elem := range arr {
+				if err := validateJSONAgainstSchema(root, itemSchema, elem); err != nil {
+					return fmt.Errorf("item[%d]: %w", i, err)
+				}
+			}
+		}
+	}
+	if allOf, ok := schema["allOf"].([]any); ok {
+		for i, raw := range allOf {
+			sub := raw.(map[string]any)
+			if err := validateJSONAgainstSchema(root, sub, instance); err != nil {
+				return fmt.Errorf("allOf[%d]: %w", i, err)
+			}
+		}
+	}
+	if oneOf, ok := schema["oneOf"].([]any); ok {
+		matches := 0
+		for _, raw := range oneOf {
+			sub := raw.(map[string]any)
+			if validateJSONAgainstSchema(root, sub, instance) == nil {
+				matches++
+			}
+		}
+		if matches != 1 {
+			return fmt.Errorf("value %#v matched %d oneOf branches, want exactly 1", instance, matches)
+		}
+	}
+	return nil
+}
+
+type provisioningFakeConfig struct{}
+
+func (provisioningFakeConfig) CreateLibrary(_ context.Context, _ *domain.Principal, req app.CreateLibraryRequest) (*app.CreateLibraryResult, error) {
+	if strings.TrimSpace(req.Name) == "" {
+		return nil, app.ErrInvalidInput
+	}
+	return &app.CreateLibraryResult{
+		Library: domain.Library{ID: "lib-1", Name: req.Name, Mode: domain.LibraryModeVirtual},
+	}, nil
+}
+
+func (provisioningFakeConfig) AddRoot(_ context.Context, _ *domain.Principal, req app.AddLibraryRootRequest) (*domain.LibraryRoot, error) {
+	return &domain.LibraryRoot{ID: "root-1", LibraryID: req.LibraryID, State: domain.LibraryRootStateOnline}, nil
+}
+
+func (provisioningFakeConfig) RemoveRoot(context.Context, *domain.Principal, app.RemoveLibraryRootRequest) error {
+	return app.ErrNotImplemented
+}
+
+func (provisioningFakeConfig) SetManagedIntakePath(context.Context, *domain.Principal, app.SetManagedIntakePathRequest) (*domain.Library, error) {
+	return nil, app.ErrNotImplemented
+}
+
+func (provisioningFakeConfig) RelocateRoot(context.Context, *domain.Principal, app.RelocateRootRequest) (string, error) {
+	return "job-reloc-1", nil
+}
+
+func extractRequestSchema(t *testing.T, root map[string]any, path, method string) map[string]any {
+	t.Helper()
+	paths := root["paths"].(map[string]any)
+	item := paths[path].(map[string]any)
+	op := item[strings.ToLower(method)].(map[string]any)
+	rb := op["requestBody"].(map[string]any)
+	content := rb["content"].(map[string]any)
+	jsonMedia := content["application/json"].(map[string]any)
+	return jsonMedia["schema"].(map[string]any)
+}
+
+func TestProvisioningPathSchemas_MatchMountedHandlers(t *testing.T) {
+	rawDoc, err := NewModule(nil).MarshalOpenAPI()
+	if err != nil {
+		t.Fatalf("MarshalOpenAPI: %v", err)
+	}
+	var rootDoc map[string]any
+	if err := json.Unmarshal(rawDoc, &rootDoc); err != nil {
+		t.Fatalf("unmarshal OpenAPI JSON: %v", err)
+	}
+
+	mod := NewModule(app.NewAuthorizingServices(&app.Services{LibraryConfig: provisioningFakeConfig{}}))
+	handler := mod.RouteMounts()[0].Handler
+	admin := &domain.Principal{
+		User:        domain.User{ID: "u-admin", Username: "admin"},
+		Permissions: []domain.Permission{domain.PermissionLibraryAdmin},
+	}
+
+	type pathCase struct {
+		name      string
+		body      string
+		wantValid bool
+	}
+
+	createCases := []pathCase{
+		{name: "plain root_path", body: `{"name":"Manga","root_path":"/books"}`, wantValid: true},
+		{name: "hex root_path_hex", body: `{"name":"Manga","root_path_hex":"2f626f6f6b73"}`, wantValid: true},
+		{name: "plain root_path with null hex", body: `{"name":"Manga","root_path":"/books","root_path_hex":null}`, wantValid: true},
+		{name: "hex root_path_hex with null plain", body: `{"name":"Manga","root_path":null,"root_path_hex":"2F626F6F6B73"}`, wantValid: true},
+		{name: "optional intake_path plain", body: `{"name":"Manga","root_path":"/books","intake_path":"/intake"}`, wantValid: true},
+		{name: "optional intake_path_hex", body: `{"name":"Manga","root_path":"/books","intake_path_hex":"2f696e74616b65"}`, wantValid: true},
+		{name: "both intake null", body: `{"name":"Manga","root_path":"/books","intake_path":null,"intake_path_hex":null}`, wantValid: true},
+		{name: "intake plain with null hex", body: `{"name":"Manga","root_path":"/books","intake_path":"/intake","intake_path_hex":null}`, wantValid: true},
+		{name: "name alone", body: `{"name":"Manga"}`, wantValid: false},
+		{name: "empty object", body: `{}`, wantValid: false},
+		{name: "whitespace name", body: `{"name":"   ","root_path":"/books"}`, wantValid: false},
+		{name: "both root null", body: `{"name":"Manga","root_path":null,"root_path_hex":null}`, wantValid: false},
+		{name: "empty root_path", body: `{"name":"Manga","root_path":""}`, wantValid: false},
+		{name: "empty root_path_hex", body: `{"name":"Manga","root_path_hex":""}`, wantValid: false},
+		{name: "odd-length root_path_hex", body: `{"name":"Manga","root_path_hex":"2"}`, wantValid: false},
+		{name: "non-hex root_path_hex", body: `{"name":"Manga","root_path_hex":"zz"}`, wantValid: false},
+		{name: "conflicting root paths", body: `{"name":"Manga","root_path":"/books","root_path_hex":"2f626f6f6b73"}`, wantValid: false},
+		{name: "valid root_path with empty root_path_hex", body: `{"name":"Manga","root_path":"/books","root_path_hex":""}`, wantValid: false},
+		{name: "conflicting intake paths", body: `{"name":"Manga","root_path":"/books","intake_path":"/in","intake_path_hex":"2f696e"}`, wantValid: false},
+		{name: "empty intake_path", body: `{"name":"Manga","root_path":"/books","intake_path":""}`, wantValid: false},
+		{name: "invalid intake_path_hex", body: `{"name":"Manga","root_path":"/books","intake_path_hex":"zz"}`, wantValid: false},
+	}
+
+	rootPathCases := []pathCase{
+		{name: "plain path", body: `{"path":"/books"}`, wantValid: true},
+		{name: "hex path_hex", body: `{"path_hex":"2f626f6f6b73"}`, wantValid: true},
+		{name: "plain path with null hex", body: `{"path":"/books","path_hex":null}`, wantValid: true},
+		{name: "hex path_hex with null plain", body: `{"path":null,"path_hex":"2F626F6F6B73"}`, wantValid: true},
+		{name: "empty object", body: `{}`, wantValid: false},
+		{name: "null path only", body: `{"path":null}`, wantValid: false},
+		{name: "both null", body: `{"path":null,"path_hex":null}`, wantValid: false},
+		{name: "empty path", body: `{"path":""}`, wantValid: false},
+		{name: "empty path_hex", body: `{"path_hex":""}`, wantValid: false},
+		{name: "odd-length path_hex", body: `{"path_hex":"2"}`, wantValid: false},
+		{name: "non-hex path_hex", body: `{"path_hex":"zz"}`, wantValid: false},
+		{name: "conflicting paths", body: `{"path":"/books","path_hex":"2f626f6f6b73"}`, wantValid: false},
+		{name: "valid path with empty path_hex", body: `{"path":"/books","path_hex":""}`, wantValid: false},
+		{name: "empty path with valid path_hex", body: `{"path":"","path_hex":"2f626f6f6b73"}`, wantValid: false},
+	}
+
+	endpoints := []struct {
+		name       string
+		specPath   string
+		target     string
+		wantOKCode int
+		cases      []pathCase
+	}{
+		{name: "createLibrary", specPath: "/api/v1/libraries", target: "/api/v1/libraries", wantOKCode: http.StatusCreated, cases: createCases},
+		{name: "addLibraryRoot", specPath: "/api/v1/libraries/{id}/roots", target: "/api/v1/libraries/lib-1/roots", wantOKCode: http.StatusCreated, cases: rootPathCases},
+		{name: "relocateRoot", specPath: "/api/v1/admin/roots/{id}/relocate", target: "/api/v1/admin/roots/root-1/relocate", wantOKCode: http.StatusAccepted, cases: rootPathCases},
+	}
+
+	for _, ep := range endpoints {
+		schema := extractRequestSchema(t, rootDoc, ep.specPath, http.MethodPost)
+		for _, tc := range ep.cases {
+			t.Run(ep.name+"/"+tc.name, func(t *testing.T) {
+				var instance any
+				if err := json.Unmarshal([]byte(tc.body), &instance); err != nil {
+					t.Fatalf("unmarshal test body %s: %v", tc.body, err)
+				}
+				schemaErr := validateJSONAgainstSchema(rootDoc, schema, instance)
+				if tc.wantValid && schemaErr != nil {
+					t.Errorf("schema rejected valid body %s: %v", tc.body, schemaErr)
+				}
+				if !tc.wantValid && schemaErr == nil {
+					t.Errorf("schema accepted invalid body %s", tc.body)
+				}
+
+				req := httptest.NewRequest(http.MethodPost, ep.target, bytes.NewBufferString(tc.body))
+				req.Header.Set("Content-Type", "application/json")
+				req = req.WithContext(domain.ContextWithPrincipal(req.Context(), admin))
+				rec := httptest.NewRecorder()
+				handler.ServeHTTP(rec, req)
+
+				wantStatus := http.StatusBadRequest
+				if tc.wantValid {
+					wantStatus = ep.wantOKCode
+				}
+				if rec.Code != wantStatus {
+					t.Errorf("handler status for %s = %d, want %d (body: %s)", tc.body, rec.Code, wantStatus, rec.Body.String())
+				}
+			})
+		}
 	}
 }

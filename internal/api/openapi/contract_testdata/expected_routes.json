@@ -1,6 +1,33 @@
 {
   "explicit_count": 20,
   "derived_head_count": 12,
+  "security_schemes": {
+    "basicAuth": {
+      "type": "http",
+      "scheme": "basic"
+    },
+    "bearerAuth": {
+      "type": "http",
+      "scheme": "bearer",
+      "bearer_format": "PAT"
+    },
+    "apiKeyHeader": {
+      "type": "apiKey",
+      "in": "header",
+      "name": "X-API-Key"
+    },
+    "sessionCookie": {
+      "type": "apiKey",
+      "in": "cookie",
+      "name": "tobiten_session"
+    }
+  },
+  "default_authenticated_security": [
+    { "basicAuth": [] },
+    { "bearerAuth": [] },
+    { "apiKeyHeader": [] },
+    { "sessionCookie": [] }
+  ],
   "routes": [
     {
       "method": "POST",
@@ -9,8 +36,21 @@
       "public": true,
       "all_current_permissions": false,
       "required_permissions": [],
+      "visibility_rule": "",
+      "csrf_for_cookie_mutations": false,
+      "parameters": [],
       "statuses": ["200", "400", "401", "429", "500", "503"],
-      "success_media_types": ["application/json"]
+      "response_media_types": {
+        "200": ["application/json"],
+        "400": ["application/json"],
+        "401": ["application/json"],
+        "429": ["application/json"],
+        "500": ["application/json"],
+        "503": ["application/json"]
+      },
+      "response_headers": {
+        "200": ["Cache-Control", "Set-Cookie", "X-CSRF-Token"]
+      }
     },
     {
       "method": "POST",
@@ -19,8 +59,19 @@
       "public": true,
       "all_current_permissions": false,
       "required_permissions": [],
+      "visibility_rule": "",
+      "csrf_for_cookie_mutations": false,
+      "parameters": [],
       "statuses": ["201", "400", "401", "403", "500", "503"],
-      "success_media_types": ["application/json"]
+      "response_media_types": {
+        "201": ["application/json"],
+        "400": ["application/json"],
+        "401": ["application/json"],
+        "403": ["application/json"],
+        "500": ["application/json"],
+        "503": ["application/json"]
+      },
+      "response_headers": {}
     },
     {
       "method": "GET",
@@ -29,8 +80,21 @@
       "public": false,
       "all_current_permissions": false,
       "required_permissions": [],
+      "visibility_rule": "job_creator_or_jobs_read_all",
+      "csrf_for_cookie_mutations": false,
+      "parameters": [
+        { "name": "job_id", "in": "path", "required": true }
+      ],
       "statuses": ["200", "401", "404", "503"],
-      "success_media_types": ["application/json"]
+      "response_media_types": {
+        "200": ["application/json"],
+        "401": ["application/json"],
+        "404": ["application/json"],
+        "503": ["application/json"]
+      },
+      "response_headers": {
+        "200": ["Cache-Control"]
+      }
     },
     {
       "method": "POST",
@@ -39,8 +103,23 @@
       "public": false,
       "all_current_permissions": false,
       "required_permissions": [],
+      "visibility_rule": "job_cancel_authority",
+      "csrf_for_cookie_mutations": true,
+      "parameters": [
+        { "name": "job_id", "in": "path", "required": true }
+      ],
       "statuses": ["200", "401", "403", "404", "409", "503"],
-      "success_media_types": ["application/json"]
+      "response_media_types": {
+        "200": ["application/json"],
+        "401": ["application/json"],
+        "403": ["application/json"],
+        "404": ["application/json"],
+        "409": ["application/json"],
+        "503": ["application/json"]
+      },
+      "response_headers": {
+        "200": ["Cache-Control"]
+      }
     },
     {
       "method": "GET",
@@ -49,8 +128,22 @@
       "public": false,
       "all_current_permissions": false,
       "required_permissions": [],
+      "visibility_rule": "event_visibility",
+      "csrf_for_cookie_mutations": false,
+      "parameters": [
+        { "name": "job_id", "in": "query", "required": false }
+      ],
       "statuses": ["200", "401", "403", "404", "503"],
-      "success_media_types": ["text/event-stream"]
+      "response_media_types": {
+        "200": ["text/event-stream"],
+        "401": ["application/json"],
+        "403": ["application/json"],
+        "404": ["application/json"],
+        "503": ["application/json"]
+      },
+      "response_headers": {
+        "200": ["Cache-Control", "X-Accel-Buffering"]
+      }
     },
     {
       "method": "GET",
@@ -59,8 +152,24 @@
       "public": false,
       "all_current_permissions": false,
       "required_permissions": ["library:read"],
+      "visibility_rule": "resource_visibility",
+      "csrf_for_cookie_mutations": false,
+      "parameters": [
+        { "name": "limit", "in": "query", "required": false },
+        { "name": "offset", "in": "query", "required": false }
+      ],
       "statuses": ["200", "400", "401", "403", "404", "503"],
-      "success_media_types": ["application/json"]
+      "response_media_types": {
+        "200": ["application/json"],
+        "400": ["application/json"],
+        "401": ["application/json"],
+        "403": ["application/json"],
+        "404": ["application/json"],
+        "503": ["application/json"]
+      },
+      "response_headers": {
+        "200": ["Cache-Control"]
+      }
     },
     {
       "method": "GET",
@@ -69,8 +178,23 @@
       "public": false,
       "all_current_permissions": false,
       "required_permissions": ["library:read"],
+      "visibility_rule": "resource_visibility",
+      "csrf_for_cookie_mutations": false,
+      "parameters": [
+        { "name": "id", "in": "path", "required": true }
+      ],
       "statuses": ["200", "400", "401", "403", "404", "503"],
-      "success_media_types": ["application/json"]
+      "response_media_types": {
+        "200": ["application/json"],
+        "400": ["application/json"],
+        "401": ["application/json"],
+        "403": ["application/json"],
+        "404": ["application/json"],
+        "503": ["application/json"]
+      },
+      "response_headers": {
+        "200": ["Cache-Control"]
+      }
     },
     {
       "method": "GET",
@@ -79,8 +203,27 @@
       "public": false,
       "all_current_permissions": false,
       "required_permissions": ["library:read"],
+      "visibility_rule": "resource_visibility",
+      "csrf_for_cookie_mutations": false,
+      "parameters": [
+        { "name": "id", "in": "path", "required": true },
+        { "name": "path", "in": "query", "required": false },
+        { "name": "path_hex", "in": "query", "required": false },
+        { "name": "limit", "in": "query", "required": false },
+        { "name": "offset", "in": "query", "required": false }
+      ],
       "statuses": ["200", "400", "401", "403", "404", "503"],
-      "success_media_types": ["application/json"]
+      "response_media_types": {
+        "200": ["application/json"],
+        "400": ["application/json"],
+        "401": ["application/json"],
+        "403": ["application/json"],
+        "404": ["application/json"],
+        "503": ["application/json"]
+      },
+      "response_headers": {
+        "200": ["Cache-Control"]
+      }
     },
     {
       "method": "GET",
@@ -89,8 +232,26 @@
       "public": false,
       "all_current_permissions": false,
       "required_permissions": ["library:read"],
+      "visibility_rule": "resource_visibility",
+      "csrf_for_cookie_mutations": false,
+      "parameters": [
+        { "name": "library_id", "in": "query", "required": false },
+        { "name": "search", "in": "query", "required": false },
+        { "name": "limit", "in": "query", "required": false },
+        { "name": "offset", "in": "query", "required": false }
+      ],
       "statuses": ["200", "400", "401", "403", "404", "503"],
-      "success_media_types": ["application/json"]
+      "response_media_types": {
+        "200": ["application/json"],
+        "400": ["application/json"],
+        "401": ["application/json"],
+        "403": ["application/json"],
+        "404": ["application/json"],
+        "503": ["application/json"]
+      },
+      "response_headers": {
+        "200": ["Cache-Control"]
+      }
     },
     {
       "method": "GET",
@@ -99,8 +260,23 @@
       "public": false,
       "all_current_permissions": false,
       "required_permissions": ["library:read"],
+      "visibility_rule": "resource_visibility",
+      "csrf_for_cookie_mutations": false,
+      "parameters": [
+        { "name": "id", "in": "path", "required": true }
+      ],
       "statuses": ["200", "400", "401", "403", "404", "503"],
-      "success_media_types": ["application/json"]
+      "response_media_types": {
+        "200": ["application/json"],
+        "400": ["application/json"],
+        "401": ["application/json"],
+        "403": ["application/json"],
+        "404": ["application/json"],
+        "503": ["application/json"]
+      },
+      "response_headers": {
+        "200": ["Cache-Control"]
+      }
     },
     {
       "method": "GET",
@@ -109,8 +285,35 @@
       "public": false,
       "all_current_permissions": false,
       "required_permissions": ["library:read"],
-      "statuses": ["200", "304", "400", "401", "403", "404", "500", "503"],
-      "success_media_types": ["image/jpeg", "image/png", "image/webp"]
+      "visibility_rule": "resource_visibility",
+      "csrf_for_cookie_mutations": false,
+      "parameters": [
+        { "name": "id", "in": "path", "required": true },
+        { "name": "If-Match", "in": "header", "required": false },
+        { "name": "If-None-Match", "in": "header", "required": false },
+        { "name": "Range", "in": "header", "required": false },
+        { "name": "If-Range", "in": "header", "required": false }
+      ],
+      "statuses": ["200", "206", "304", "400", "401", "403", "404", "412", "416", "500", "503"],
+      "response_media_types": {
+        "200": ["image/jpeg", "image/png", "image/webp"],
+        "206": ["image/jpeg", "image/png", "image/webp", "multipart/byteranges"],
+        "304": [],
+        "400": ["application/json"],
+        "401": ["application/json"],
+        "403": ["application/json"],
+        "404": ["application/json"],
+        "412": [],
+        "416": ["text/plain"],
+        "500": ["application/json"],
+        "503": ["application/json"]
+      },
+      "response_headers": {
+        "200": ["Accept-Ranges", "Cache-Control", "Content-Length", "ETag"],
+        "206": ["Accept-Ranges", "Cache-Control", "Content-Length", "Content-Range", "ETag"],
+        "304": ["Cache-Control", "ETag"],
+        "416": ["Content-Range"]
+      }
     },
     {
       "method": "GET",
@@ -119,8 +322,27 @@
       "public": false,
       "all_current_permissions": false,
       "required_permissions": ["library:read"],
+      "visibility_rule": "resource_visibility",
+      "csrf_for_cookie_mutations": false,
+      "parameters": [
+        { "name": "library_id", "in": "query", "required": false },
+        { "name": "series_id", "in": "query", "required": false },
+        { "name": "search", "in": "query", "required": false },
+        { "name": "limit", "in": "query", "required": false },
+        { "name": "offset", "in": "query", "required": false }
+      ],
       "statuses": ["200", "400", "401", "403", "404", "503"],
-      "success_media_types": ["application/json"]
+      "response_media_types": {
+        "200": ["application/json"],
+        "400": ["application/json"],
+        "401": ["application/json"],
+        "403": ["application/json"],
+        "404": ["application/json"],
+        "503": ["application/json"]
+      },
+      "response_headers": {
+        "200": ["Cache-Control"]
+      }
     },
     {
       "method": "GET",
@@ -129,8 +351,23 @@
       "public": false,
       "all_current_permissions": false,
       "required_permissions": ["library:read"],
+      "visibility_rule": "resource_visibility",
+      "csrf_for_cookie_mutations": false,
+      "parameters": [
+        { "name": "id", "in": "path", "required": true }
+      ],
       "statuses": ["200", "400", "401", "403", "404", "503"],
-      "success_media_types": ["application/json"]
+      "response_media_types": {
+        "200": ["application/json"],
+        "400": ["application/json"],
+        "401": ["application/json"],
+        "403": ["application/json"],
+        "404": ["application/json"],
+        "503": ["application/json"]
+      },
+      "response_headers": {
+        "200": ["Cache-Control"]
+      }
     },
     {
       "method": "GET",
@@ -139,8 +376,35 @@
       "public": false,
       "all_current_permissions": false,
       "required_permissions": ["library:read"],
-      "statuses": ["200", "304", "400", "401", "403", "404", "500", "503"],
-      "success_media_types": ["image/jpeg", "image/png", "image/webp"]
+      "visibility_rule": "resource_visibility",
+      "csrf_for_cookie_mutations": false,
+      "parameters": [
+        { "name": "id", "in": "path", "required": true },
+        { "name": "If-Match", "in": "header", "required": false },
+        { "name": "If-None-Match", "in": "header", "required": false },
+        { "name": "Range", "in": "header", "required": false },
+        { "name": "If-Range", "in": "header", "required": false }
+      ],
+      "statuses": ["200", "206", "304", "400", "401", "403", "404", "412", "416", "500", "503"],
+      "response_media_types": {
+        "200": ["image/jpeg", "image/png", "image/webp"],
+        "206": ["image/jpeg", "image/png", "image/webp", "multipart/byteranges"],
+        "304": [],
+        "400": ["application/json"],
+        "401": ["application/json"],
+        "403": ["application/json"],
+        "404": ["application/json"],
+        "412": [],
+        "416": ["text/plain"],
+        "500": ["application/json"],
+        "503": ["application/json"]
+      },
+      "response_headers": {
+        "200": ["Accept-Ranges", "Cache-Control", "Content-Length", "ETag"],
+        "206": ["Accept-Ranges", "Cache-Control", "Content-Length", "Content-Range", "ETag"],
+        "304": ["Cache-Control", "ETag"],
+        "416": ["Content-Range"]
+      }
     },
     {
       "method": "POST",
@@ -149,8 +413,22 @@
       "public": false,
       "all_current_permissions": false,
       "required_permissions": ["library:admin"],
+      "visibility_rule": "",
+      "csrf_for_cookie_mutations": true,
+      "parameters": [],
       "statuses": ["201", "400", "401", "403", "409", "413", "503"],
-      "success_media_types": ["application/json"]
+      "response_media_types": {
+        "201": ["application/json"],
+        "400": ["application/json"],
+        "401": ["application/json"],
+        "403": ["application/json"],
+        "409": ["application/json"],
+        "413": ["application/json"],
+        "503": ["application/json"]
+      },
+      "response_headers": {
+        "201": ["Cache-Control"]
+      }
     },
     {
       "method": "POST",
@@ -159,8 +437,25 @@
       "public": false,
       "all_current_permissions": false,
       "required_permissions": ["library:admin"],
+      "visibility_rule": "",
+      "csrf_for_cookie_mutations": true,
+      "parameters": [
+        { "name": "id", "in": "path", "required": true }
+      ],
       "statuses": ["201", "400", "401", "403", "404", "409", "413", "503"],
-      "success_media_types": ["application/json"]
+      "response_media_types": {
+        "201": ["application/json"],
+        "400": ["application/json"],
+        "401": ["application/json"],
+        "403": ["application/json"],
+        "404": ["application/json"],
+        "409": ["application/json"],
+        "413": ["application/json"],
+        "503": ["application/json"]
+      },
+      "response_headers": {
+        "201": ["Cache-Control"]
+      }
     },
     {
       "method": "DELETE",
@@ -169,8 +464,25 @@
       "public": false,
       "all_current_permissions": false,
       "required_permissions": ["library:admin"],
+      "visibility_rule": "",
+      "csrf_for_cookie_mutations": true,
+      "parameters": [
+        { "name": "id", "in": "path", "required": true },
+        { "name": "root_id", "in": "path", "required": true }
+      ],
       "statuses": ["204", "400", "401", "403", "404", "409", "503"],
-      "success_media_types": []
+      "response_media_types": {
+        "204": [],
+        "400": ["application/json"],
+        "401": ["application/json"],
+        "403": ["application/json"],
+        "404": ["application/json"],
+        "409": ["application/json"],
+        "503": ["application/json"]
+      },
+      "response_headers": {
+        "204": ["Cache-Control"]
+      }
     },
     {
       "method": "POST",
@@ -179,8 +491,24 @@
       "public": false,
       "all_current_permissions": false,
       "required_permissions": ["library:admin"],
+      "visibility_rule": "",
+      "csrf_for_cookie_mutations": true,
+      "parameters": [
+        { "name": "id", "in": "path", "required": true }
+      ],
       "statuses": ["202", "400", "401", "403", "404", "409", "503"],
-      "success_media_types": ["application/json"]
+      "response_media_types": {
+        "202": ["application/json"],
+        "400": ["application/json"],
+        "401": ["application/json"],
+        "403": ["application/json"],
+        "404": ["application/json"],
+        "409": ["application/json"],
+        "503": ["application/json"]
+      },
+      "response_headers": {
+        "202": ["Cache-Control"]
+      }
     },
     {
       "method": "POST",
@@ -189,8 +517,25 @@
       "public": false,
       "all_current_permissions": false,
       "required_permissions": ["library:admin"],
+      "visibility_rule": "",
+      "csrf_for_cookie_mutations": true,
+      "parameters": [
+        { "name": "id", "in": "path", "required": true }
+      ],
       "statuses": ["202", "400", "401", "403", "404", "409", "413", "503"],
-      "success_media_types": ["application/json"]
+      "response_media_types": {
+        "202": ["application/json"],
+        "400": ["application/json"],
+        "401": ["application/json"],
+        "403": ["application/json"],
+        "404": ["application/json"],
+        "409": ["application/json"],
+        "413": ["application/json"],
+        "503": ["application/json"]
+      },
+      "response_headers": {
+        "202": ["Cache-Control"]
+      }
     },
     {
       "method": "GET",
@@ -210,8 +555,20 @@
         "trash:purge",
         "users:admin"
       ],
+      "visibility_rule": "",
+      "csrf_for_cookie_mutations": false,
+      "parameters": [],
       "statuses": ["200", "401", "403", "500", "503"],
-      "success_media_types": ["application/json"]
+      "response_media_types": {
+        "200": ["application/json"],
+        "401": ["application/json"],
+        "403": ["application/json"],
+        "500": ["application/json"],
+        "503": ["application/json"]
+      },
+      "response_headers": {
+        "200": ["Cache-Control"]
+      }
     }
   ]
 }

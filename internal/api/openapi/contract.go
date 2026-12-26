@@ -480,26 +480,77 @@ func jobAndEventOperations(m *Module) []Operation {
 	}
 }
 
+func thumbnailHeaderParams() []ParameterSpec {
+	return []ParameterSpec{
+		headerParam("If-Match", "Optional strong ETag precondition; mismatch returns 412 Precondition Failed with an empty body."),
+		headerParam("If-None-Match", "Optional ETag validator; match returns 304 Not Modified with an empty body."),
+		headerParam("Range", "Optional HTTP byte range specifier (e.g. bytes=0-1)."),
+		headerParam("If-Range", "Optional strong ETag condition gating whether Range is honored (206) or full content is returned (200)."),
+	}
+}
+
 func thumbnailResponses() []ResponseSpec {
+	imageContent := map[string]MediaContent{
+		"image/jpeg": {Schema: binaryBytesSchema()},
+		"image/png":  {Schema: binaryBytesSchema()},
+		"image/webp": {Schema: binaryBytesSchema()},
+	}
+	partialContent := map[string]MediaContent{
+		"image/jpeg":           {Schema: binaryBytesSchema()},
+		"image/png":            {Schema: binaryBytesSchema()},
+		"image/webp":           {Schema: binaryBytesSchema()},
+		"multipart/byteranges": {Schema: binaryBytesSchema()},
+	}
 	return []ResponseSpec{
 		{
 			Status:      http.StatusOK,
 			Description: "Encoded cover thumbnail bytes.",
 			Headers: map[string]HeaderSpec{
+				"Accept-Ranges":  stringHeader("Set to bytes."),
+				"Cache-Control":  stringHeader("Set to private, no-cache."),
+				"Content-Length": stringHeader("Total byte length of the thumbnail representation."),
+				"ETag":           stringHeader("Strong or weak entity tag for conditional requests."),
+			},
+			Content: imageContent,
+		},
+		{
+			Status:      http.StatusPartialContent,
+			Description: "Partial byte range(s) of the cover thumbnail.",
+			Headers: map[string]HeaderSpec{
+				"Accept-Ranges":  stringHeader("Set to bytes."),
+				"Cache-Control":  stringHeader("Set to private, no-cache."),
+				"Content-Length": stringHeader("Byte length of the partial response payload."),
+				"Content-Range":  stringHeader("Single-range bounds (bytes <start>-<end>/<size>); omitted for multipart/byteranges."),
+				"ETag":           stringHeader("Strong or weak entity tag for conditional requests."),
+			},
+			Content: partialContent,
+		},
+		{
+			Status:      http.StatusNotModified,
+			Description: "Cached thumbnail representation is still current (If-None-Match matched ETag).",
+			Headers: map[string]HeaderSpec{
 				"Cache-Control": stringHeader("Set to private, no-cache."),
 				"ETag":          stringHeader("Strong or weak entity tag for conditional requests."),
 			},
-			Content: map[string]MediaContent{
-				"image/jpeg": {Schema: binaryBytesSchema()},
-				"image/png":  {Schema: binaryBytesSchema()},
-				"image/webp": {Schema: binaryBytesSchema()},
-			},
 		},
-		{Status: http.StatusNotModified, Description: "Cached thumbnail representation is still current."},
 		errorJSONResponse(http.StatusBadRequest, "Invalid identifier."),
 		errorJSONResponse(http.StatusUnauthorized, "Authentication required."),
 		errorJSONResponse(http.StatusForbidden, "Missing library:read permission."),
 		errorJSONResponse(http.StatusNotFound, "Resource or thumbnail not found or not visible."),
+		{
+			Status:      http.StatusPreconditionFailed,
+			Description: "Precondition failed (If-Match did not match current ETag).",
+		},
+		{
+			Status:      http.StatusRequestedRangeNotSatisfiable,
+			Description: "Requested byte range is invalid or does not overlap the thumbnail.",
+			Headers: map[string]HeaderSpec{
+				"Content-Range": stringHeader("Set to bytes */<size> when the requested range does not overlap."),
+			},
+			Content: map[string]MediaContent{
+				"text/plain": {Schema: strSchema()},
+			},
+		},
 		errorJSONResponse(http.StatusServiceUnavailable, "Curation service unavailable."),
 		errorJSONResponse(http.StatusInternalServerError, "Invalid cover rendition."),
 	}
@@ -595,7 +646,7 @@ func seriesReadOperations(m *Module, libReadAccess AccessRule) []Operation {
 			Summary:     "Get a series thumbnail",
 			Description: "Returns the authorized thumbnail image bytes for a visible series.",
 			Access:      libReadAccess,
-			Parameters:  []ParameterSpec{pathIDParam("id", "Opaque series identifier.")},
+			Parameters:  append([]ParameterSpec{pathIDParam("id", "Opaque series identifier.")}, thumbnailHeaderParams()...),
 			Responses:   thumbnailResponses(),
 			Handler:     m.handleGetSeriesThumbnail,
 		},
@@ -640,7 +691,7 @@ func volumeReadOperations(m *Module, libReadAccess AccessRule) []Operation {
 			Summary:     "Get a volume thumbnail",
 			Description: "Returns the authorized thumbnail image bytes for a visible volume.",
 			Access:      libReadAccess,
-			Parameters:  []ParameterSpec{pathIDParam("id", "Opaque volume identifier.")},
+			Parameters:  append([]ParameterSpec{pathIDParam("id", "Opaque volume identifier.")}, thumbnailHeaderParams()...),
 			Responses:   thumbnailResponses(),
 			Handler:     m.handleGetVolumeThumbnail,
 		},
@@ -815,6 +866,16 @@ func queryStringParam(name, desc string) ParameterSpec {
 	return ParameterSpec{
 		Name:        name,
 		In:          ParamInQuery,
+		Required:    false,
+		Description: desc,
+		Schema:      &Schema{Type: "string"},
+	}
+}
+
+func headerParam(name, desc string) ParameterSpec {
+	return ParameterSpec{
+		Name:        name,
+		In:          ParamInHeader,
 		Required:    false,
 		Description: desc,
 		Schema:      &Schema{Type: "string"},
