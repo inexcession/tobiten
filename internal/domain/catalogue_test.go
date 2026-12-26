@@ -800,15 +800,10 @@ func TestAssetCompatibilityDiagnosticsSnapshotAndJSON(t *testing.T) {
 		t.Fatalf("snapshot JSON = %s", raw)
 	}
 
-	// Mutating the snapshot or a clone must not mutate the source observation.
+	// Mutating the snapshot must not mutate the source observation.
 	snap.ImageCodecs[0] = "mutated"
 	if obs.ImageCodecs[0] != "jxl" {
 		t.Fatalf("mutating snapshot altered source observation: %v", obs.ImageCodecs)
-	}
-	cloned := snap.Clone()
-	cloned.ImageCodecs[1] = "other"
-	if snap.ImageCodecs[1] != "avif" {
-		t.Fatalf("mutating clone altered snapshot: %v", snap.ImageCodecs)
 	}
 
 	// Empty observation emits non-nil [] and explicit false.

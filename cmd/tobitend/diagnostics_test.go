@@ -1,6 +1,8 @@
 package main
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -29,6 +31,72 @@ import (
 	"github.com/inexcession/tobiten/internal/storage/postgres"
 	"github.com/inexcession/tobiten/internal/testdb"
 )
+
+func buildDiagnosticPlainCBZ(t *testing.T) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	files := map[string]string{
+		"ComicInfo.xml": `<ComicInfo><Series>Ordinary Run</Series><Number>1</Number><Title>Plain</Title></ComicInfo>`,
+		"001.jpg":       "plain-jpeg",
+		"002.png":       "plain-png",
+	}
+	for name, body := range files {
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatalf("create zip entry %s: %v", name, err)
+		}
+		if _, err := w.Write([]byte(body)); err != nil {
+			t.Fatalf("write zip entry %s: %v", name, err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("close zip: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func loadStoredAssetAddedEvent(ctx context.Context, t *testing.T, db *testdb.TestDB, assetID string) domain.AssetEventPayloadV1 {
+	t.Helper()
+	var raw []byte
+	if err := db.QueryRow(ctx, `
+		SELECT payload FROM domain_events
+		WHERE kind = $1 AND aggregate_id = $2
+		ORDER BY id ASC LIMIT 1`,
+		string(domain.EventAssetAdded), assetID,
+	).Scan(&raw); err != nil {
+		t.Fatalf("query stored asset.added event for %s: %v", assetID, err)
+	}
+	var ev domain.AssetEventPayloadV1
+	if err := json.Unmarshal(raw, &ev); err != nil {
+		t.Fatalf("unmarshal stored event for %s: %v", assetID, err)
+	}
+	return ev
+}
+
+func assertVolumeDiagnosticsMatchEventAndAsset(
+	t *testing.T,
+	label string,
+	got *app.VolumeDiagnostics,
+	asset domain.MediaAsset,
+	ev domain.AssetEventPayloadV1,
+	wantCodecs []string,
+	wantSolid bool,
+) {
+	t.Helper()
+	wantSnap := asset.Diagnostics.CompatibilityDiagnostics()
+	if ev.Diagnostics == nil || ev.AssetID != asset.ID ||
+		ev.Diagnostics.SolidArchive != wantSolid || !reflect.DeepEqual(ev.Diagnostics.ImageCodecs, wantCodecs) ||
+		ev.Diagnostics.SolidArchive != wantSnap.SolidArchive || !reflect.DeepEqual(ev.Diagnostics.ImageCodecs, wantSnap.ImageCodecs) {
+		t.Fatalf("%s event diagnostics = %#v (asset=%+v), want solid=%v codecs=%#v", label, ev.Diagnostics, wantSnap, wantSolid, wantCodecs)
+	}
+	if got == nil || got.AssetID != asset.ID || got.SolidArchive != wantSolid ||
+		got.ImageCodecs == nil || !reflect.DeepEqual(got.ImageCodecs, wantCodecs) ||
+		got.AssetID != ev.AssetID || got.SolidArchive != ev.Diagnostics.SolidArchive ||
+		!reflect.DeepEqual(got.ImageCodecs, ev.Diagnostics.ImageCodecs) {
+		t.Fatalf("%s API diagnostics = %#v, want match with asset=%s event=%#v", label, got, asset.ID, ev.Diagnostics)
+	}
+}
 
 func TestDaemonVolumeDiagnostics_AuthenticatedJoinedFixture(t *testing.T) {
 	db := testdb.NewMigrated(t)
@@ -79,22 +147,41 @@ func TestDaemonVolumeDiagnostics_AuthenticatedJoinedFixture(t *testing.T) {
 	admin := createTestUserWithPassword(ctx, t, userRepo, "diagadmin", "admin-pass-123", domain.RoleAdminID)
 	reader := createTestUserWithPassword(ctx, t, userRepo, "diagreader", "reader-pass-123", domain.RoleReaderID)
 
-	// Scan real T1.6 solid JXL/AVIF fixture into a disposable temp root with injected formats.
+	// Scan real mixed solid CBR, single-codec stored RAR4, and ordinary CBZ into a disposable temp root.
 	rootDir := t.TempDir()
 	solidBytes, err := os.ReadFile(filepath.Join("..", "..", "internal", "library", "scanner", "testdata", "solid-comic.cbr"))
 	if err != nil {
 		t.Fatalf("read solid-comic.cbr fixture: %v", err)
 	}
-	solidFile := filepath.Join(rootDir, "Series/vol01-solid.cbr")
-	if err := os.MkdirAll(filepath.Dir(solidFile), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(solidFile, solidBytes, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	beforeInfo, err := os.Stat(solidFile)
+	rar4Bytes, err := os.ReadFile(filepath.Join("..", "..", "internal", "library", "scanner", "testdata", "rar4-stored-comic.cbr"))
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("read rar4-stored-comic.cbr fixture: %v", err)
+	}
+	cbzBytes := buildDiagnosticPlainCBZ(t)
+
+	type diskFixture struct {
+		rel  string
+		data []byte
+	}
+	fixtures := []diskFixture{
+		{rel: "Solid/vol01-solid.cbr", data: solidBytes},
+		{rel: "Legacy/vol01-rar4.cbr", data: rar4Bytes},
+		{rel: "Ordinary/vol01-plain.cbz", data: cbzBytes},
+	}
+	beforeInfo := make(map[string]os.FileInfo, len(fixtures))
+	for _, f := range fixtures {
+		full := filepath.Join(rootDir, f.rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, f.data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		info, err := os.Stat(full)
+		if err != nil {
+			t.Fatal(err)
+		}
+		beforeInfo[f.rel] = info
 	}
 
 	transactor := postgres.NewTransactor(db.Pool)
@@ -132,22 +219,28 @@ func TestDaemonVolumeDiagnostics_AuthenticatedJoinedFixture(t *testing.T) {
 		t.Fatalf("NewScanner: %v", err)
 	}
 	res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{Formats: fmtReg})
-	if err != nil || res.IndexedCount != 1 {
-		t.Fatalf("ScanLibrary = (%+v, %v), want 1 indexed", res, err)
+	if err != nil || res.IndexedCount != len(fixtures) {
+		t.Fatalf("ScanLibrary = (%+v, %v), want %d indexed", res, err, len(fixtures))
 	}
 
-	// Verify source file was untouched by scan.
-	afterInfo, err := os.Stat(solidFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if afterInfo.Size() != beforeInfo.Size() || !afterInfo.ModTime().Equal(beforeInfo.ModTime()) {
-		t.Fatalf("source file mutated during scan")
+	// Verify none of the scanned source archives were modified.
+	for _, f := range fixtures {
+		after, err := os.Stat(filepath.Join(rootDir, f.rel))
+		if err != nil {
+			t.Fatal(err)
+		}
+		before := beforeInfo[f.rel]
+		if after.Size() != before.Size() || !after.ModTime().Equal(before.ModTime()) {
+			t.Fatalf("source file %s mutated during scan", f.rel)
+		}
 	}
 
-	// Attach a second ordinary CBZ asset to the same volume and mark the solid CBR asset restricted for reader.
+	// Attach a plain CBZ fallback variant to the solid volume, restrict the solid asset for reader,
+	// and add a volume with zero assets for explicit null diagnostics.
 	var (
 		solidAsset domain.MediaAsset
+		rar4Asset  domain.MediaAsset
+		cbzAsset   domain.MediaAsset
 		plainAsset domain.MediaAsset
 		noFileVol  domain.Volume
 	)
@@ -157,12 +250,18 @@ func TestDaemonVolumeDiagnostics_AuthenticatedJoinedFixture(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		if len(assets) != 1 {
-			t.Fatalf("expected 1 scanned asset, got %d", len(assets))
+		if len(assets) != len(fixtures) {
+			t.Fatalf("expected %d scanned assets, got %d", len(fixtures), len(assets))
 		}
-		solidAsset = assets[0]
+		byPath := make(map[string]domain.MediaAsset, len(assets))
+		for _, a := range assets {
+			byPath[string(a.RelPathBytes)] = a
+		}
+		solidAsset = byPath["Solid/vol01-solid.cbr"]
+		rar4Asset = byPath["Legacy/vol01-rar4.cbr"]
+		cbzAsset = byPath["Ordinary/vol01-plain.cbz"]
 
-		ident := domain.NewPathIdentity([]byte("Series/vol01-plain.cbz"))
+		ident := domain.NewPathIdentity([]byte("Solid/vol01-fallback.cbz"))
 		plainAsset = domain.MediaAsset{
 			VolumeID:       solidAsset.VolumeID,
 			LibraryRootID:  rootID,
@@ -179,7 +278,7 @@ func TestDaemonVolumeDiagnostics_AuthenticatedJoinedFixture(t *testing.T) {
 			return err
 		}
 
-		// Explicitly prefer the restricted solid asset on the volume.
+		// Explicitly prefer the restricted solid asset on the solid volume.
 		vol, err := tx.CatalogueWrites().GetVolumeByIDForUpdate(ctx, solidAsset.VolumeID)
 		if err != nil {
 			return err
@@ -221,43 +320,67 @@ func TestDaemonVolumeDiagnostics_AuthenticatedJoinedFixture(t *testing.T) {
 		t.Fatalf("seed joined variant fixture: %v", err)
 	}
 
-	// Read the stored asset.added event and verify it matches the persisted solid asset.
-	var storedRaw []byte
-	if err := db.QueryRow(ctx, `
-		SELECT payload FROM domain_events
-		WHERE kind = $1 AND aggregate_id = $2
-		ORDER BY id ASC LIMIT 1`,
-		string(domain.EventAssetAdded), solidAsset.ID,
-	).Scan(&storedRaw); err != nil {
-		t.Fatalf("query stored asset.added event: %v", err)
+	if solidAsset.VolumeID == rar4Asset.VolumeID || solidAsset.VolumeID == cbzAsset.VolumeID || rar4Asset.VolumeID == cbzAsset.VolumeID {
+		t.Fatalf("expected distinct volumes for scanned fixtures, got solid=%s rar4=%s cbz=%s",
+			solidAsset.VolumeID, rar4Asset.VolumeID, cbzAsset.VolumeID)
 	}
-	var storedEvent domain.AssetEventPayloadV1
-	if err := json.Unmarshal(storedRaw, &storedEvent); err != nil {
-		t.Fatalf("unmarshal stored event: %v", err)
-	}
-	if storedEvent.Diagnostics == nil || !storedEvent.Diagnostics.SolidArchive ||
-		!reflect.DeepEqual(storedEvent.Diagnostics.ImageCodecs, []string{"jxl", "avif"}) {
-		t.Fatalf("stored event diagnostics = %+v, want solid [jxl avif]", storedEvent.Diagnostics)
-	}
+
+	solidEvent := loadStoredAssetAddedEvent(ctx, t, db, solidAsset.ID)
+	rar4Event := loadStoredAssetAddedEvent(ctx, t, db, rar4Asset.ID)
+	cbzEvent := loadStoredAssetAddedEvent(ctx, t, db, cbzAsset.ID)
 
 	client := &http.Client{Timeout: 5 * time.Second}
 
-	// Admin sees the preferred solid asset's diagnostics matching the stored event.
-	code, body := doBasicGet(t, client, ts.URL+"/api/v1/volumes/"+solidAsset.VolumeID, admin.Username, "admin-pass-123")
+	// Admin list and detail match persisted asset and stored event for all three scanned controls.
+	code, adminListBody := doBasicGet(t, client, ts.URL+"/api/v1/volumes?limit=10", admin.Username, "admin-pass-123")
 	if code != http.StatusOK {
-		t.Fatalf("admin GET volume = %d (%s), want 200", code, body)
+		t.Fatalf("admin GET volumes = %d (%s), want 200", code, adminListBody)
 	}
-	var adminVol app.Volume
-	if err := json.Unmarshal([]byte(body), &adminVol); err != nil {
-		t.Fatalf("unmarshal admin volume: %v", err)
+	var adminPage app.VolumePage
+	if err := json.Unmarshal([]byte(adminListBody), &adminPage); err != nil {
+		t.Fatalf("unmarshal admin page: %v", err)
 	}
-	if adminVol.Diagnostics == nil || adminVol.Diagnostics.AssetID != storedEvent.AssetID ||
-		adminVol.Diagnostics.SolidArchive != storedEvent.Diagnostics.SolidArchive ||
-		!reflect.DeepEqual(adminVol.Diagnostics.ImageCodecs, storedEvent.Diagnostics.ImageCodecs) {
-		t.Fatalf("admin volume diagnostics = %+v, want match with stored event %+v", adminVol.Diagnostics, storedEvent.Diagnostics)
+	adminByID := make(map[string]app.Volume, len(adminPage.Items))
+	for _, v := range adminPage.Items {
+		adminByID[v.ID] = v
+	}
+	assertVolumeDiagnosticsMatchEventAndAsset(t, "admin list solid", adminByID[solidAsset.VolumeID].Diagnostics, solidAsset, solidEvent, []string{"jxl", "avif"}, true)
+	assertVolumeDiagnosticsMatchEventAndAsset(t, "admin list rar4", adminByID[rar4Asset.VolumeID].Diagnostics, rar4Asset, rar4Event, []string{"jxl"}, false)
+	assertVolumeDiagnosticsMatchEventAndAsset(t, "admin list cbz", adminByID[cbzAsset.VolumeID].Diagnostics, cbzAsset, cbzEvent, []string{}, false)
+	if adminByID[noFileVol.ID].Diagnostics != nil {
+		t.Fatalf("admin no-file volume diagnostics = %+v, want nil", adminByID[noFileVol.ID].Diagnostics)
+	}
+	if !strings.Contains(adminListBody, `"image_codecs":[],"solid_archive":false`) {
+		t.Fatalf("expected explicit empty image_codecs and false solid_archive in admin list JSON: %s", adminListBody)
+	}
+	if !strings.Contains(adminListBody, `"diagnostics":null`) {
+		t.Fatalf("expected explicit null diagnostics in admin list JSON: %s", adminListBody)
 	}
 
-	// Reader with restriction on the solid asset sees only the ordinary CBZ asset on both list and detail.
+	for _, tc := range []struct {
+		label  string
+		asset  domain.MediaAsset
+		event  domain.AssetEventPayloadV1
+		codecs []string
+		solid  bool
+	}{
+		{"admin detail solid", solidAsset, solidEvent, []string{"jxl", "avif"}, true},
+		{"admin detail rar4", rar4Asset, rar4Event, []string{"jxl"}, false},
+		{"admin detail cbz", cbzAsset, cbzEvent, []string{}, false},
+	} {
+		code, body := doBasicGet(t, client, ts.URL+"/api/v1/volumes/"+tc.asset.VolumeID, admin.Username, "admin-pass-123")
+		if code != http.StatusOK {
+			t.Fatalf("%s GET = %d (%s), want 200", tc.label, code, body)
+		}
+		var vol app.Volume
+		if err := json.Unmarshal([]byte(body), &vol); err != nil {
+			t.Fatalf("%s unmarshal: %v", tc.label, err)
+		}
+		assertVolumeDiagnosticsMatchEventAndAsset(t, tc.label, vol.Diagnostics, tc.asset, tc.event, tc.codecs, tc.solid)
+	}
+
+	// Reader sees fallback CBZ on the solid volume without leaking the restricted asset ID,
+	// plus the exact single-codec RAR4 and scanned ordinary CBZ diagnostics and null on noFileVol.
 	code, listBody := doBasicGet(t, client, ts.URL+"/api/v1/volumes?limit=10", reader.Username, "reader-pass-123")
 	if code != http.StatusOK {
 		t.Fatalf("reader GET volumes = %d (%s), want 200", code, listBody)
@@ -273,8 +396,10 @@ func TestDaemonVolumeDiagnostics_AuthenticatedJoinedFixture(t *testing.T) {
 	rv := byID[solidAsset.VolumeID]
 	if rv.Diagnostics == nil || rv.Diagnostics.AssetID != plainAsset.ID ||
 		rv.Diagnostics.SolidArchive || rv.Diagnostics.ImageCodecs == nil || len(rv.Diagnostics.ImageCodecs) != 0 {
-		t.Fatalf("reader list diagnostics = %#v, want ordinary %s", rv.Diagnostics, plainAsset.ID)
+		t.Fatalf("reader list solid fallback diagnostics = %#v, want ordinary %s", rv.Diagnostics, plainAsset.ID)
 	}
+	assertVolumeDiagnosticsMatchEventAndAsset(t, "reader list rar4", byID[rar4Asset.VolumeID].Diagnostics, rar4Asset, rar4Event, []string{"jxl"}, false)
+	assertVolumeDiagnosticsMatchEventAndAsset(t, "reader list cbz", byID[cbzAsset.VolumeID].Diagnostics, cbzAsset, cbzEvent, []string{}, false)
 	if byID[noFileVol.ID].Diagnostics != nil {
 		t.Fatalf("reader no-file volume diagnostics = %+v, want nil", byID[noFileVol.ID].Diagnostics)
 	}
@@ -294,8 +419,30 @@ func TestDaemonVolumeDiagnostics_AuthenticatedJoinedFixture(t *testing.T) {
 		t.Fatalf("unmarshal reader detail: %v", err)
 	}
 	if readerVol.Diagnostics == nil || readerVol.Diagnostics.AssetID != plainAsset.ID ||
-		readerVol.Diagnostics.SolidArchive || len(readerVol.Diagnostics.ImageCodecs) != 0 {
-		t.Fatalf("reader detail diagnostics = %#v, want ordinary %s", readerVol.Diagnostics, plainAsset.ID)
+		readerVol.Diagnostics.SolidArchive || readerVol.Diagnostics.ImageCodecs == nil || len(readerVol.Diagnostics.ImageCodecs) != 0 {
+		t.Fatalf("reader detail solid fallback diagnostics = %#v, want ordinary %s", readerVol.Diagnostics, plainAsset.ID)
+	}
+
+	// Verify reader detail also matches scanned single-codec RAR4 and ordinary CBZ.
+	for _, tc := range []struct {
+		label  string
+		asset  domain.MediaAsset
+		event  domain.AssetEventPayloadV1
+		codecs []string
+		solid  bool
+	}{
+		{"reader detail rar4", rar4Asset, rar4Event, []string{"jxl"}, false},
+		{"reader detail cbz", cbzAsset, cbzEvent, []string{}, false},
+	} {
+		code, body := doBasicGet(t, client, ts.URL+"/api/v1/volumes/"+tc.asset.VolumeID, reader.Username, "reader-pass-123")
+		if code != http.StatusOK {
+			t.Fatalf("%s GET = %d (%s), want 200", tc.label, code, body)
+		}
+		var vol app.Volume
+		if err := json.Unmarshal([]byte(body), &vol); err != nil {
+			t.Fatalf("%s unmarshal: %v", tc.label, err)
+		}
+		assertVolumeDiagnosticsMatchEventAndAsset(t, tc.label, vol.Diagnostics, tc.asset, tc.event, tc.codecs, tc.solid)
 	}
 
 	// Verify no reading progress rows were created by browsing.

@@ -1309,6 +1309,9 @@ func TestWriteLibraryJSON_ErrorHandlingHEADAndWriterFailure(t *testing.T) {
 		if rec.Code != http.StatusInternalServerError || rec.Body.Len() != 0 {
 			t.Fatalf("HEAD = (%d, %q), want (500, empty)", rec.Code, rec.Body.String())
 		}
+		if ct := rec.Header().Get("Content-Type"); ct != "application/json; charset=utf-8" {
+			t.Fatalf("Content-Type = %q", ct)
+		}
 	})
 
 	t.Run("post-commit writer failure does not write second status", func(t *testing.T) {

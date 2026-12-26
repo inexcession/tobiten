@@ -872,16 +872,6 @@ func (d AssetDiagnostics) CompatibilityDiagnostics() AssetCompatibilityDiagnosti
 	}
 }
 
-// Clone returns an independent copy of d with a non-nil ImageCodecs slice.
-func (d AssetCompatibilityDiagnostics) Clone() AssetCompatibilityDiagnostics {
-	codecs := make([]string, len(d.ImageCodecs))
-	copy(codecs, d.ImageCodecs)
-	return AssetCompatibilityDiagnostics{
-		ImageCodecs:  codecs,
-		SolidArchive: d.SolidArchive,
-	}
-}
-
 // MediaAsset represents a digital file manifestation of a Volume (ADR-0003, ADR-0018 S5).
 type MediaAsset struct {
 	ID              string           `json:"id"`

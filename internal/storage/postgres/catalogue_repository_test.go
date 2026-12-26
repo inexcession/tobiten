@@ -2630,4 +2630,30 @@ func TestCatalogueRepository_AssetDiagnosticsAuthorization(t *testing.T) {
 	if readerLocDTO.Diagnostics == nil || readerLocDTO.Diagnostics.AssetID != "ast-diag-cbz" || readerLocDTO.Diagnostics.SolidArchive {
 		t.Fatalf("reader locator diagnostics = %+v, want ast-diag-cbz", readerLocDTO.Diagnostics)
 	}
+
+	locList, err := repo.ListVolumesPaged(ctx, storage.CatalogueReadScope{Principal: readerPrincipal}, storage.VolumeReadFilter{Limit: 10})
+	if err != nil {
+		t.Fatalf("reader locator ListVolumesPaged: %v", err)
+	}
+	if len(locList.Items) != 2 {
+		t.Fatalf("reader locator ListVolumesPaged count = %d, want 2 (auth + empty-visible)", len(locList.Items))
+	}
+	locByID := make(map[string]domain.Volume, len(locList.Items))
+	for _, item := range locList.Items {
+		locByID[item.ID] = item
+	}
+	locAuthVol := locByID["vol-diag-auth"]
+	if locAuthVol.LocatorAssetID != "" {
+		t.Fatalf("expected restricted LocatorAssetID cleared in ListVolumesPaged, got %q", locAuthVol.LocatorAssetID)
+	}
+	locListDTO := app.VolumeFromDomain(locAuthVol)
+	if locListDTO.Diagnostics == nil || locListDTO.Diagnostics.AssetID != "ast-diag-cbz" ||
+		locListDTO.Diagnostics.SolidArchive || locListDTO.Diagnostics.ImageCodecs == nil || len(locListDTO.Diagnostics.ImageCodecs) != 0 {
+		t.Fatalf("reader locator list diagnostics = %#v, want ordinary ast-diag-cbz", locListDTO.Diagnostics)
+	}
+	locHiddenDTO := app.VolumeFromDomain(locByID["vol-diag-hidden-only"])
+	if locHiddenDTO.Diagnostics != nil || locHiddenDTO.AssetCount != 0 || !locHiddenDTO.IsMissing {
+		t.Fatalf("reader locator hidden-only diagnostics = %+v (assets=%d missing=%v), want nil/0/true",
+			locHiddenDTO.Diagnostics, locHiddenDTO.AssetCount, locHiddenDTO.IsMissing)
+	}
 }

@@ -13,6 +13,7 @@ import (
 	"io"
 	"math"
 	"runtime"
+	"slices"
 	"testing"
 
 	"golang.org/x/image/webp"
@@ -520,8 +521,15 @@ func TestRenderCover_JXLAndAVIFReturnPlaceholderWithCodec(t *testing.T) {
 			if !bytes.Equal(res.Data, resDirect.Data) {
 				t.Error("expected deterministic placeholder bytes")
 			}
-			if got := reg.ServerCodecSupport(tc.wantCodec); got != tobitenimage.CodecSupportPlaceholder {
-				t.Errorf("ServerCodecSupport(%q) = %q, want placeholder", tc.wantCodec, got)
+			if slices.Contains(reg.DecodeFormats(), tc.wantCodec) {
+				t.Errorf("DecodeFormats() unexpectedly includes %q: %v", tc.wantCodec, reg.DecodeFormats())
+			}
+			if !slices.Contains(reg.PlaceholderFormats(), tc.wantCodec) {
+				t.Errorf("PlaceholderFormats() missing %q: %v", tc.wantCodec, reg.PlaceholderFormats())
+			}
+			sel, err := reg.Select(tc.wantCodec, tobitenimage.CodecJPEG)
+			if err != nil || sel.Name() != p.Name() {
+				t.Errorf("Select(%q, jpeg) = (%v, %v), want %q", tc.wantCodec, sel, err, p.Name())
 			}
 		})
 	}
