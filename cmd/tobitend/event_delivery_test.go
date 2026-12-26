@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,6 +19,7 @@ import (
 	"github.com/inexcession/tobiten/internal/storage"
 	"github.com/inexcession/tobiten/internal/storage/postgres"
 	"github.com/inexcession/tobiten/internal/testdb"
+	"github.com/jackc/pgx/v5"
 )
 
 func waitEventSubscriberPosition(ctx context.Context, t *testing.T, repo storage.EventRepository, id string, want int64) {
@@ -204,5 +207,248 @@ func TestRunDaemonRegularJobPositiveControlAndEventDeliverySuppression(t *testin
 	nonScanEvents := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id <> $1`, scanJobID)
 	if totalEvents != 2 || nonScanEvents != 0 {
 		t.Fatalf("totalEvents=%d nonScanEvents=%d, want total=2 nonScan=0", totalEvents, nonScanEvents)
+	}
+}
+
+func TestRunDaemonEventDeliveryInvertedCommitContentionRetryAndRestart(t *testing.T) {
+	db := testdb.NewMigrated(t)
+	putSetting(t, db, "jobs.pool.EVENT_DELIVERY", "2")
+
+	originalLogger := slog.Default()
+	t.Cleanup(func() {
+		slog.SetDefault(originalLogger)
+	})
+	deps := defaultDaemonDependencies()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	eventRepo := postgres.NewEventRepository(db.Pool)
+	outbox := events.NewOutbox()
+
+	// Invert producer commit order across separate PostgreSQL connections, with a rolled-back middle ID.
+	connLow, err := pgx.Connect(ctx, db.URL)
+	if err != nil {
+		t.Fatalf("connect connLow: %v", err)
+	}
+	defer func() { _ = connLow.Close(context.Background()) }()
+
+	connMid, err := pgx.Connect(ctx, db.URL)
+	if err != nil {
+		t.Fatalf("connect connMid: %v", err)
+	}
+	defer func() { _ = connMid.Close(context.Background()) }()
+
+	connHigh, err := pgx.Connect(ctx, db.URL)
+	if err != nil {
+		t.Fatalf("connect connHigh: %v", err)
+	}
+	defer func() { _ = connHigh.Close(context.Background()) }()
+
+	txLow, err := connLow.Begin(ctx)
+	if err != nil {
+		t.Fatalf("Begin txLow: %v", err)
+	}
+	defer func() { _ = txLow.Rollback(context.Background()) }()
+
+	evLow, err := outbox.AppendPayload(ctx, postgres.NewEventRepository(txLow),
+		domain.EventAssetAdded, 1, domain.AggregateTypeAsset, "inv-low-raw", nil)
+	if err != nil {
+		t.Fatalf("append evLow: %v", err)
+	}
+
+	txMid, err := connMid.Begin(ctx)
+	if err != nil {
+		t.Fatalf("Begin txMid: %v", err)
+	}
+	evMid, err := outbox.AppendPayload(ctx, postgres.NewEventRepository(txMid),
+		domain.EventAssetAdded, 1, domain.AggregateTypeAsset, "inv-mid-rollback", nil)
+	if err != nil {
+		t.Fatalf("append evMid: %v", err)
+	}
+	if err := txMid.Rollback(ctx); err != nil {
+		t.Fatalf("Rollback txMid: %v", err)
+	}
+
+	txHigh, err := connHigh.Begin(ctx)
+	if err != nil {
+		t.Fatalf("Begin txHigh: %v", err)
+	}
+	defer func() { _ = txHigh.Rollback(context.Background()) }()
+
+	evHigh, err := outbox.AppendPayload(ctx, postgres.NewEventRepository(txHigh),
+		domain.EventAssetAdded, 1, domain.AggregateTypeAsset, "inv-high-raw", nil)
+	if err != nil {
+		t.Fatalf("append evHigh: %v", err)
+	}
+	if err := txHigh.Commit(ctx); err != nil {
+		t.Fatalf("Commit txHigh: %v", err)
+	}
+	if evLow.ID >= evMid.ID || evMid.ID >= evHigh.ID {
+		t.Fatalf("expected raw IDs low < mid < high, got %d, %d, %d", evLow.ID, evMid.ID, evHigh.ID)
+	}
+
+	seq1Entered := make(chan struct{})
+	releaseSeq1 := make(chan struct{})
+	var seq1Once sync.Once
+	var blockedAttempts atomic.Int32
+	var blockedInFlight atomic.Int32
+	var blockedMaxInFlight atomic.Int32
+
+	var mu sync.Mutex
+	var blockedSeqs []int64
+	var blockedIDs []string
+	var fastSeqs []int64
+	var fastIDs []string
+
+	buildRegistry := func(cfg *config.Config, services *app.Services, _ RegistryDeps) module.Registry {
+		reg := BuildRegistryWithServices(cfg, services)
+		_ = reg.Register(&module.SimpleModule{
+			ModuleName: "test-event-ordering-e2e",
+			Subscribers: []module.EventSubscriber{
+				module.EventSubscriberSpec{
+					ID:      "sub:blocked",
+					SubKind: "webhook",
+					DeliverFunc: func(delCtx context.Context, ev domain.DomainEvent) (domain.EventDeliveryOutcome, error) {
+						cur := blockedInFlight.Add(1)
+						defer blockedInFlight.Add(-1)
+						for {
+							prev := blockedMaxInFlight.Load()
+							if cur <= prev || blockedMaxInFlight.CompareAndSwap(prev, cur) {
+								break
+							}
+						}
+						if *ev.PublishedSequence == 1 && blockedAttempts.Add(1) == 1 {
+							seq1Once.Do(func() { close(seq1Entered) })
+							select {
+							case <-releaseSeq1:
+							case <-delCtx.Done():
+								return 0, delCtx.Err()
+							}
+							mu.Lock()
+							blockedSeqs = append(blockedSeqs, *ev.PublishedSequence)
+							blockedIDs = append(blockedIDs, ev.AggregateID)
+							mu.Unlock()
+							return 0, errors.New("transient downstream error on held seq 1")
+						}
+						mu.Lock()
+						blockedSeqs = append(blockedSeqs, *ev.PublishedSequence)
+						blockedIDs = append(blockedIDs, ev.AggregateID)
+						mu.Unlock()
+						if ev.AggregateID == "inv-skip-3" {
+							return domain.DeliverySkipped, nil
+						}
+						return domain.DeliveryAcknowledged, nil
+					},
+				},
+				module.EventSubscriberSpec{
+					ID:      "sub:fast",
+					SubKind: "webhook",
+					DeliverFunc: func(_ context.Context, ev domain.DomainEvent) (domain.EventDeliveryOutcome, error) {
+						mu.Lock()
+						fastSeqs = append(fastSeqs, *ev.PublishedSequence)
+						fastIDs = append(fastIDs, ev.AggregateID)
+						mu.Unlock()
+						return domain.DeliveryAcknowledged, nil
+					},
+				},
+			},
+		})
+		return reg
+	}
+	deps.buildDaemonRegistry = buildRegistry
+
+	// Run #1: holds seq=1 on sub:blocked while two EVENT_DELIVERY workers contend,
+	// commits inverted low raw ID (seq=2) and skip event (seq=3), lets sub:fast finish,
+	// then fails seq=1 so retry is persisted and shuts down before retry runs.
+	err = deps.runDaemon(ctx, hostedConfig(t, db.URL), func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, _ *app.Services) error {
+		select {
+		case <-seq1Entered:
+		case <-serveCtx.Done():
+			return serveCtx.Err()
+		}
+
+		// Ensure inv-high-raw is published and delivered as seq=1 before committing txLow.
+		waitEventSubscriberPosition(serveCtx, t, eventRepo, "sub:fast", 1)
+
+		if err := txLow.Commit(serveCtx); err != nil {
+			t.Fatalf("Commit txLow: %v", err)
+		}
+		waitEventSubscriberPosition(serveCtx, t, eventRepo, "sub:fast", 2)
+
+		if err := eventRepo.WithTx(serveCtx, func(txRepo storage.EventRepository) error {
+			_, err := outbox.AppendPayload(serveCtx, txRepo, domain.EventAssetAdded, 1, domain.AggregateTypeAsset, "inv-skip-3", nil)
+			return err
+		}); err != nil {
+			t.Fatalf("append inv-skip-3: %v", err)
+		}
+		waitEventSubscriberPosition(serveCtx, t, eventRepo, "sub:fast", 3)
+
+		// While lower delivery seq=1 is held, sub:blocked stays at 0 with 1 active delivery job.
+		blockedSub, err := eventRepo.GetEventSubscriber(serveCtx, "sub:blocked")
+		if err != nil || blockedSub.Position != 0 {
+			t.Fatalf("sub:blocked while held = (%+v, %v), want position 0", blockedSub, err)
+		}
+		if active := testdb.QueryVal[int](serveCtx, t, db,
+			`SELECT COUNT(*) FROM jobs WHERE kind = 'EVENT_DELIVERY' AND dedupe_key = 'EVENT_DELIVERY:sub:blocked' AND state IN ('QUEUED', 'RUNNING')`,
+		); active != 1 {
+			t.Fatalf("active jobs for sub:blocked while held = %d, want 1", active)
+		}
+		if subRows := testdb.QueryVal[int](serveCtx, t, db, `SELECT COUNT(*) FROM event_subscribers`); subRows != 2 {
+			t.Fatalf("event_subscribers row count = %d, want 2", subRows)
+		}
+
+		// Release seq=1 to fail transiently; wait until the QUEUED retry row (attempts=1) commits.
+		close(releaseSeq1)
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if queued := testdb.QueryVal[int](serveCtx, t, db,
+				`SELECT COUNT(*) FROM jobs WHERE kind = 'EVENT_DELIVERY' AND dedupe_key = 'EVENT_DELIVERY:sub:blocked' AND state = 'QUEUED' AND attempts = 1`,
+			); queued == 1 {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		blockedAfterFail, err := eventRepo.GetEventSubscriber(serveCtx, "sub:blocked")
+		if err != nil || blockedAfterFail.Position != 0 {
+			t.Fatalf("sub:blocked after transient failure = (%+v, %v), want position 0", blockedAfterFail, err)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("runDaemon #1 err = %v", err)
+	}
+
+	// Run #2 (restart): resumes from durable positions (sub:blocked=0 with pending retry, sub:fast=3).
+	err = deps.runDaemon(ctx, hostedConfig(t, db.URL), func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, _ *app.Services) error {
+		waitEventSubscriberPosition(serveCtx, t, eventRepo, "sub:blocked", 3)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("runDaemon #2 err = %v", err)
+	}
+
+	if blockedMaxInFlight.Load() != 1 {
+		t.Fatalf("max concurrent callbacks for sub:blocked = %d, want 1", blockedMaxInFlight.Load())
+	}
+
+	mu.Lock()
+	gotBlockedSeqs := slices.Clone(blockedSeqs)
+	gotBlockedIDs := slices.Clone(blockedIDs)
+	gotFastSeqs := slices.Clone(fastSeqs)
+	gotFastIDs := slices.Clone(fastIDs)
+	mu.Unlock()
+
+	if !slices.Equal(gotFastSeqs, []int64{1, 2, 3}) || !slices.Equal(gotFastIDs, []string{"inv-high-raw", "inv-low-raw", "inv-skip-3"}) {
+		t.Fatalf("sub:fast delivered = (%v, %v), want ([1 2 3], [inv-high-raw inv-low-raw inv-skip-3])", gotFastSeqs, gotFastIDs)
+	}
+	if !slices.Equal(gotBlockedSeqs, []int64{1, 1, 2, 3}) || !slices.Equal(gotBlockedIDs, []string{"inv-high-raw", "inv-high-raw", "inv-low-raw", "inv-skip-3"}) {
+		t.Fatalf("sub:blocked delivered = (%v, %v), want ([1 1 2 3], [inv-high-raw inv-high-raw inv-low-raw inv-skip-3])", gotBlockedSeqs, gotBlockedIDs)
+	}
+	if jobEventCount := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM domain_events WHERE kind LIKE 'job.%'`); jobEventCount != 0 {
+		t.Fatalf("expected 0 job.* events from EVENT_DELIVERY execution, got %d", jobEventCount)
+	}
+	if subRows := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM event_subscribers`); subRows != 2 {
+		t.Fatalf("final event_subscribers row count = %d, want 2", subRows)
 	}
 }

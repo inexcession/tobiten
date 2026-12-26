@@ -1751,3 +1751,331 @@ func TestDelivery_BlockedProgressLookupAtCompletionLeavesRateLimitCleared(t *tes
 		t.Fatalf("total domain_events = %d, want 2 (no progress rows)", totalCount)
 	}
 }
+
+func TestDelivery_HeldLowerDeliveryTwoWorkersContentionAndIndependentSubscriber(t *testing.T) {
+	t.Parallel()
+	db, tx, eventRepo, jobRepo, _ := setupOutboxTestDB(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	var clockMu sync.Mutex
+	currentTime := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return currentTime
+	}
+	advanceTime := func(d time.Duration) {
+		clockMu.Lock()
+		currentTime = currentTime.Add(d)
+		clockMu.Unlock()
+	}
+
+	appendPublishedCatalogEvents(ctx, t, tx, eventRepo, nowFn(), "c-1", "c-2", "c-3")
+
+	seq1Entered := make(chan struct{})
+	releaseSeq1 := make(chan struct{})
+	var blockedOnce sync.Once
+	var blockedAttempts atomic.Int32
+	var blockedInFlight atomic.Int32
+	var blockedMaxInFlight atomic.Int32
+
+	var mu sync.Mutex
+	var blockedDelivered []int64
+	var fastDelivered []int64
+
+	runner := jobs.NewRunner(jobRepo, jobs.RunnerOptions{
+		Now:          nowFn,
+		PollInterval: 10 * time.Millisecond,
+	})
+	delivery := events.NewDeliveryCoordinator(eventRepo, jobRepo, runner, events.DeliveryOptions{
+		Now:          nowFn,
+		PollInterval: 10 * time.Millisecond,
+		MaxAttempts:  3,
+	})
+	if err := delivery.RegisterSubscriber(events.SubscriberSpec{
+		SubscriberID:   "sub:blocked",
+		SubscriberKind: "webhook",
+		DeliverFn: func(delCtx context.Context, ev domain.DomainEvent) (domain.EventDeliveryOutcome, error) {
+			cur := blockedInFlight.Add(1)
+			defer blockedInFlight.Add(-1)
+			for {
+				prev := blockedMaxInFlight.Load()
+				if cur <= prev || blockedMaxInFlight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			if *ev.PublishedSequence == 1 && blockedAttempts.Add(1) == 1 {
+				blockedOnce.Do(func() { close(seq1Entered) })
+				select {
+				case <-releaseSeq1:
+				case <-delCtx.Done():
+					return 0, delCtx.Err()
+				}
+				return 0, errors.New("transient 503 on held lower delivery")
+			}
+			mu.Lock()
+			blockedDelivered = append(blockedDelivered, *ev.PublishedSequence)
+			mu.Unlock()
+			return domain.DeliveryAcknowledged, nil
+		},
+	}); err != nil {
+		t.Fatalf("RegisterSubscriber sub:blocked: %v", err)
+	}
+	if err := delivery.RegisterSubscriber(events.SubscriberSpec{
+		SubscriberID:   "sub:fast",
+		SubscriberKind: "webhook",
+		DeliverFn: func(_ context.Context, ev domain.DomainEvent) (domain.EventDeliveryOutcome, error) {
+			mu.Lock()
+			fastDelivered = append(fastDelivered, *ev.PublishedSequence)
+			mu.Unlock()
+			return domain.DeliveryAcknowledged, nil
+		},
+	}); err != nil {
+		t.Fatalf("RegisterSubscriber sub:fast: %v", err)
+	}
+	if err := delivery.RegisterJobs(runner); err != nil {
+		t.Fatalf("RegisterJobs: %v", err)
+	}
+	if err := delivery.SyncSubscribers(ctx); err != nil {
+		t.Fatalf("SyncSubscribers: %v", err)
+	}
+	if _, err := runner.Recover(ctx); err != nil {
+		t.Fatalf("Recover: %v", err)
+	}
+	if err := runner.SetPoolSizes(map[domain.JobKind]int{domain.JobKindEventDelivery: 2}); err != nil {
+		t.Fatalf("SetPoolSizes: %v", err)
+	}
+	if err := runner.Start(ctx); err != nil {
+		t.Fatalf("runner.Start: %v", err)
+	}
+	defer runner.Stop()
+	if err := delivery.Start(ctx); err != nil {
+		t.Fatalf("delivery.Start: %v", err)
+	}
+	defer delivery.Stop()
+
+	select {
+	case <-seq1Entered:
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for sub:blocked seq=1 hold: %v", ctx.Err())
+	}
+
+	// While sub:blocked holds seq=1 with 2 workers running, sub:fast completes all 3 events independently.
+	waitSubscriberPosition(ctx, t, eventRepo, "sub:fast", 3)
+
+	// Two contending DrainOnce calls must enqueue nothing extra for sub:blocked while seq=1 is held.
+	var drainWG sync.WaitGroup
+	drainErrs := make(chan error, 2)
+	for range 2 {
+		drainWG.Add(1)
+		go func() {
+			defer drainWG.Done()
+			n, err := delivery.DrainOnce(ctx)
+			if err != nil {
+				drainErrs <- err
+				return
+			}
+			if n != 0 {
+				drainErrs <- fmt.Errorf("expected 0 newly enqueued jobs while seq=1 held, got %d", n)
+			}
+		}()
+	}
+	drainWG.Wait()
+	close(drainErrs)
+	for err := range drainErrs {
+		t.Fatal(err)
+	}
+
+	// Check persisted DB positions and row counts while lower delivery is still held.
+	blockedSub, err := eventRepo.GetEventSubscriber(ctx, "sub:blocked")
+	if err != nil || blockedSub.Position != 0 {
+		t.Fatalf("blocked subscriber while seq=1 held = (%+v, %v), want position 0", blockedSub, err)
+	}
+	if count := testdb.QueryVal[int](ctx, t, db,
+		`SELECT COUNT(*) FROM jobs WHERE kind = 'EVENT_DELIVERY' AND dedupe_key = 'EVENT_DELIVERY:sub:blocked' AND state IN ('QUEUED', 'RUNNING')`,
+	); count != 1 {
+		t.Fatalf("active jobs for sub:blocked while held = %d, want 1", count)
+	}
+	if subRows := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM event_subscribers`); subRows != 2 {
+		t.Fatalf("event_subscribers row count = %d, want 2", subRows)
+	}
+
+	// Release seq=1 to fail once; persisted position must remain 0 until retry succeeds.
+	close(releaseSeq1)
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		queued := testdb.QueryVal[int](ctx, t, db,
+			`SELECT COUNT(*) FROM jobs WHERE kind = 'EVENT_DELIVERY' AND dedupe_key = 'EVENT_DELIVERY:sub:blocked' AND state = 'QUEUED' AND attempts = 1`,
+		)
+		if queued == 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	blockedAfterFail, err := eventRepo.GetEventSubscriber(ctx, "sub:blocked")
+	if err != nil || blockedAfterFail.Position != 0 {
+		t.Fatalf("blocked subscriber after attempt 1 failure = (%+v, %v), want position 0", blockedAfterFail, err)
+	}
+
+	// Advance fake clock past backoff so attempt 2 runs and completes seq=1, then 2 and 3.
+	advanceTime(6 * time.Second)
+	waitSubscriberPosition(ctx, t, eventRepo, "sub:blocked", 3)
+
+	if blockedMaxInFlight.Load() != 1 {
+		t.Fatalf("max concurrent callbacks for sub:blocked = %d, want 1", blockedMaxInFlight.Load())
+	}
+	mu.Lock()
+	gotBlocked := slices.Clone(blockedDelivered)
+	gotFast := slices.Clone(fastDelivered)
+	mu.Unlock()
+	if !slices.Equal(gotBlocked, []int64{1, 2, 3}) {
+		t.Fatalf("sub:blocked delivered = %v, want [1 2 3]", gotBlocked)
+	}
+	if !slices.Equal(gotFast, []int64{1, 2, 3}) {
+		t.Fatalf("sub:fast delivered = %v, want [1 2 3]", gotFast)
+	}
+	if countJobLifecycleEvents(ctx, t, db) != 0 {
+		t.Fatalf("expected 0 job.* events")
+	}
+}
+
+func TestDelivery_InvalidOutcomeAndRestartBeforeCursorCommitAtLeastOnce(t *testing.T) {
+	t.Parallel()
+	db, tx, eventRepo, jobRepo, _ := setupOutboxTestDB(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	currentTime := time.Date(2026, 12, 26, 10, 15, 0, 0, time.UTC)
+	nowFn := func() time.Time { return currentTime }
+
+	appendPublishedCatalogEvents(ctx, t, tx, eventRepo, currentTime, "at-1", "at-2")
+
+	var delivered []int64
+	var phase atomic.Int32
+	runner1 := jobs.NewRunner(jobRepo, jobs.RunnerOptions{Now: nowFn})
+	delivery1 := events.NewDeliveryCoordinator(eventRepo, jobRepo, runner1, events.DeliveryOptions{
+		Now:         nowFn,
+		MaxAttempts: 3,
+	})
+	makeSpec := func(cancelOnAck context.CancelFunc) events.SubscriberSpec {
+		return events.SubscriberSpec{
+			SubscriberID:   "sub:atleastonce",
+			SubscriberKind: "webhook",
+			DeliverFn: func(_ context.Context, ev domain.DomainEvent) (domain.EventDeliveryOutcome, error) {
+				if *ev.PublishedSequence == 1 && phase.Load() == 0 {
+					// Invalid outcome (neither ack nor authorized skip) must not advance cursor.
+					return domain.EventDeliveryOutcome(0), nil
+				}
+				delivered = append(delivered, *ev.PublishedSequence)
+				if *ev.PublishedSequence == 1 && phase.Load() == 1 && cancelOnAck != nil {
+					// Simulate crash/cancellation after side effect but before cursor commit.
+					cancelOnAck()
+				}
+				return domain.DeliveryAcknowledged, nil
+			},
+		}
+	}
+	if err := delivery1.RegisterSubscriber(makeSpec(nil)); err != nil {
+		t.Fatalf("RegisterSubscriber: %v", err)
+	}
+	if err := delivery1.RegisterJobs(runner1); err != nil {
+		t.Fatalf("RegisterJobs: %v", err)
+	}
+	if err := delivery1.SyncSubscribers(ctx); err != nil {
+		t.Fatalf("SyncSubscribers: %v", err)
+	}
+	// Also seed a STALLED subscriber and confirm DrainOnce never schedules it.
+	stalledAt := currentTime
+	if _, err := eventRepo.EnsureEventSubscriber(ctx, domain.EventSubscriber{
+		ID:        "sub:stalled",
+		Kind:      "webhook",
+		State:     domain.SubscriberStateStalled,
+		StalledAt: &stalledAt,
+		UpdatedAt: currentTime,
+	}); err != nil {
+		t.Fatalf("EnsureEventSubscriber sub:stalled: %v", err)
+	}
+	if _, err := runner1.Recover(ctx); err != nil {
+		t.Fatalf("Recover runner1: %v", err)
+	}
+
+	// Attempt 1: invalid outcome -> cursor remains 0, job stays QUEUED for retry.
+	if n, err := delivery1.DrainOnce(ctx); err != nil || n != 1 {
+		t.Fatalf("DrainOnce = (%d, %v), want (1, nil)", n, err)
+	}
+	if claimed, err := runner1.ClaimAndRunNext(ctx, domain.JobKindEventDelivery); err != nil || !claimed {
+		t.Fatalf("ClaimAndRunNext invalid outcome = (%v, %v)", claimed, err)
+	}
+	subAfterInvalid, err := eventRepo.GetEventSubscriber(ctx, "sub:atleastonce")
+	if err != nil || subAfterInvalid.Position != 0 {
+		t.Fatalf("sub after invalid outcome = (%+v, %v), want position 0", subAfterInvalid, err)
+	}
+	if n, err := delivery1.DrainOnce(ctx); err != nil || n != 0 {
+		t.Fatalf("DrainOnce with STALLED + queued retry = (%d, %v), want (0, nil)", n, err)
+	}
+
+	// Attempt 2: cancel right after handler side effect, before cursor advance commits.
+	phase.Store(1)
+	currentTime = currentTime.Add(6 * time.Second)
+	execCtx, execCancel := context.WithCancel(ctx)
+	runnerCancel := jobs.NewRunner(jobRepo, jobs.RunnerOptions{Now: nowFn})
+	deliveryCancel := events.NewDeliveryCoordinator(eventRepo, jobRepo, runnerCancel, events.DeliveryOptions{
+		Now:         nowFn,
+		MaxAttempts: 3,
+	})
+	_ = deliveryCancel.RegisterSubscriber(makeSpec(execCancel))
+	_ = deliveryCancel.RegisterJobs(runnerCancel)
+	if _, err := runnerCancel.Recover(ctx); err != nil {
+		t.Fatalf("Recover runnerCancel: %v", err)
+	}
+	if claimed, err := runnerCancel.ClaimAndRunNext(execCtx, domain.JobKindEventDelivery); err != nil && !errors.Is(err, context.Canceled) {
+		t.Fatalf("ClaimAndRunNext cancel-after-effect = (%v, %v)", claimed, err)
+	}
+	subAfterCancel, err := eventRepo.GetEventSubscriber(ctx, "sub:atleastonce")
+	if err != nil || subAfterCancel.Position != 0 {
+		t.Fatalf("sub after cancel-before-commit = (%+v, %v), want position 0", subAfterCancel, err)
+	}
+
+	// Simulate process restart: runner2 recovers the unfinished RUNNING job (requeue) and
+	// redelivers seq=1 (at-least-once), then delivers seq=2.
+	phase.Store(2)
+	currentTime = currentTime.Add(11 * time.Second)
+	runner2 := jobs.NewRunner(jobRepo, jobs.RunnerOptions{Now: nowFn})
+	delivery2 := events.NewDeliveryCoordinator(eventRepo, jobRepo, runner2, events.DeliveryOptions{
+		Now:         nowFn,
+		MaxAttempts: 3,
+	})
+	_ = delivery2.RegisterSubscriber(makeSpec(nil))
+	_ = delivery2.RegisterJobs(runner2)
+	report, err := runner2.Recover(ctx)
+	if err != nil {
+		t.Fatalf("Recover runner2: %v", err)
+	}
+	if report.RequeuedRestart != 1 {
+		t.Fatalf("recovery report.RequeuedRestart = %d, want 1", report.RequeuedRestart)
+	}
+
+	if claimed, err := runner2.ClaimAndRunNext(ctx, domain.JobKindEventDelivery); err != nil || !claimed {
+		t.Fatalf("ClaimAndRunNext redeliver seq=1 = (%v, %v)", claimed, err)
+	}
+	if n, err := delivery2.DrainOnce(ctx); err != nil || n != 1 {
+		t.Fatalf("DrainOnce seq=2 = (%d, %v), want (1, nil)", n, err)
+	}
+	if claimed, err := runner2.ClaimAndRunNext(ctx, domain.JobKindEventDelivery); err != nil || !claimed {
+		t.Fatalf("ClaimAndRunNext seq=2 = (%v, %v)", claimed, err)
+	}
+
+	if !slices.Equal(delivered, []int64{1, 1, 2}) {
+		t.Fatalf("delivered = %v, want [1 1 2] (at-least-once redelivery of seq=1)", delivered)
+	}
+	stalledAfter, err := eventRepo.GetEventSubscriber(ctx, "sub:stalled")
+	if err != nil || stalledAfter.Position != 0 || stalledAfter.State != domain.SubscriberStateStalled {
+		t.Fatalf("stalled subscriber mutated = (%+v, %v), want STALLED position 0", stalledAfter, err)
+	}
+	if countJobLifecycleEvents(ctx, t, db) != 0 {
+		t.Fatalf("expected 0 job.* events")
+	}
+}

@@ -2054,3 +2054,202 @@ func TestEventRepository_GetLatestPublishedSequence(t *testing.T) {
 		t.Fatalf("latest sequence after publish = %d, want 1", seq)
 	}
 }
+
+func TestEventRepository_PublishUnsequenced_InvertedIDsWithRollbackAndReadOrder(t *testing.T) {
+	t.Parallel()
+	db, poolRepo := setupEventTestDB(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	connLow, err := pgx.Connect(ctx, db.URL)
+	if err != nil {
+		t.Fatalf("connect connLow: %v", err)
+	}
+	defer func() { _ = connLow.Close(context.Background()) }()
+
+	connMid, err := pgx.Connect(ctx, db.URL)
+	if err != nil {
+		t.Fatalf("connect connMid: %v", err)
+	}
+	defer func() { _ = connMid.Close(context.Background()) }()
+
+	connHigh, err := pgx.Connect(ctx, db.URL)
+	if err != nil {
+		t.Fatalf("connect connHigh: %v", err)
+	}
+	defer func() { _ = connHigh.Close(context.Background()) }()
+
+	txLow, err := connLow.Begin(ctx)
+	if err != nil {
+		t.Fatalf("Begin txLow: %v", err)
+	}
+	defer func() { _ = txLow.Rollback(context.Background()) }()
+
+	evLow, err := domain.NewDomainEvent(domain.EventAssetAdded, 1, domain.AggregateTypeAsset, "inv-low", nil, time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := postgres.NewEventRepository(txLow).AppendEvent(ctx, &evLow); err != nil {
+		t.Fatalf("AppendEvent evLow: %v", err)
+	}
+
+	txMid, err := connMid.Begin(ctx)
+	if err != nil {
+		t.Fatalf("Begin txMid: %v", err)
+	}
+	evMid, err := domain.NewDomainEvent(domain.EventAssetAdded, 1, domain.AggregateTypeAsset, "inv-mid-rollback", nil, time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := postgres.NewEventRepository(txMid).AppendEvent(ctx, &evMid); err != nil {
+		t.Fatalf("AppendEvent evMid: %v", err)
+	}
+	if err := txMid.Rollback(ctx); err != nil {
+		t.Fatalf("Rollback txMid: %v", err)
+	}
+
+	txHigh, err := connHigh.Begin(ctx)
+	if err != nil {
+		t.Fatalf("Begin txHigh: %v", err)
+	}
+	defer func() { _ = txHigh.Rollback(context.Background()) }()
+
+	evHigh, err := domain.NewDomainEvent(domain.EventAssetAdded, 1, domain.AggregateTypeAsset, "inv-high", nil, time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := postgres.NewEventRepository(txHigh).AppendEvent(ctx, &evHigh); err != nil {
+		t.Fatalf("AppendEvent evHigh: %v", err)
+	}
+	if err := txHigh.Commit(ctx); err != nil {
+		t.Fatalf("Commit txHigh: %v", err)
+	}
+
+	if evLow.ID >= evMid.ID || evMid.ID >= evHigh.ID {
+		t.Fatalf("expected raw IDs low < mid < high, got %d, %d, %d", evLow.ID, evMid.ID, evHigh.ID)
+	}
+
+	t1 := time.Date(2026, 12, 26, 9, 0, 0, 0, time.UTC)
+	pass1, err := poolRepo.PublishUnsequencedEvents(ctx, t1)
+	if err != nil {
+		t.Fatalf("PublishUnsequencedEvents pass1: %v", err)
+	}
+	if len(pass1) != 1 || pass1[0].AggregateID != "inv-high" || *pass1[0].PublishedSequence != 1 {
+		t.Fatalf("pass1 = %+v, want [inv-high seq=1]", pass1)
+	}
+
+	if err := txLow.Commit(ctx); err != nil {
+		t.Fatalf("Commit txLow: %v", err)
+	}
+	pass2, err := poolRepo.PublishUnsequencedEvents(ctx, t1.Add(time.Second))
+	if err != nil {
+		t.Fatalf("PublishUnsequencedEvents pass2: %v", err)
+	}
+	if len(pass2) != 1 || pass2[0].AggregateID != "inv-low" || *pass2[0].PublishedSequence != 2 {
+		t.Fatalf("pass2 = %+v, want [inv-low seq=2]", pass2)
+	}
+
+	listed, err := poolRepo.ListPublishedEventsAfter(ctx, 0, 10)
+	if err != nil {
+		t.Fatalf("ListPublishedEventsAfter: %v", err)
+	}
+	if len(listed) != 2 || listed[0].ID != evHigh.ID || listed[1].ID != evLow.ID {
+		t.Fatalf("listed order = %+v, want [high(%d), low(%d)]", listed, evHigh.ID, evLow.ID)
+	}
+	if *listed[0].PublishedSequence != 1 || *listed[1].PublishedSequence != 2 {
+		t.Fatalf("listed sequences = [%d %d], want [1 2]", *listed[0].PublishedSequence, *listed[1].PublishedSequence)
+	}
+	next1, err := poolRepo.GetNextPublishedEventAfter(ctx, 0)
+	if err != nil || next1.ID != evHigh.ID {
+		t.Fatalf("GetNextPublishedEventAfter(0) = (%+v, %v), want high(%d)", next1, err, evHigh.ID)
+	}
+	next2, err := poolRepo.GetNextPublishedEventAfter(ctx, 1)
+	if err != nil || next2.ID != evLow.ID {
+		t.Fatalf("GetNextPublishedEventAfter(1) = (%+v, %v), want low(%d)", next2, err, evLow.ID)
+	}
+	if _, err := poolRepo.GetEventByID(ctx, evMid.ID); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("rolled-back evMid (%d) err = %v, want ErrNotFound", evMid.ID, err)
+	}
+}
+
+func TestEventRepository_SubscriberCursorMonotonicAndStalledGuard(t *testing.T) {
+	t.Parallel()
+	db, repo := setupEventTestDB(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	t0 := time.Date(2026, 12, 26, 9, 10, 0, 0, time.UTC)
+	if err := repo.WithTx(ctx, func(txRepo storage.EventRepository) error {
+		for _, id := range []string{"m1", "m2", "m3"} {
+			ev, err := domain.NewDomainEvent(domain.EventAssetAdded, 1, domain.AggregateTypeAsset, id, nil, t0)
+			if err != nil {
+				return err
+			}
+			if err := txRepo.AppendEvent(ctx, &ev); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("append events: %v", err)
+	}
+	if _, err := repo.PublishUnsequencedEvents(ctx, t0); err != nil {
+		t.Fatalf("PublishUnsequencedEvents: %v", err)
+	}
+
+	if _, err := repo.EnsureEventSubscriber(ctx, domain.EventSubscriber{
+		ID:        "sub:mono",
+		Kind:      "webhook",
+		State:     domain.SubscriberStateActive,
+		UpdatedAt: t0,
+	}); err != nil {
+		t.Fatalf("EnsureEventSubscriber: %v", err)
+	}
+	if rowCount := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM event_subscribers WHERE id = $1`, "sub:mono"); rowCount != 1 {
+		t.Fatalf("event_subscribers row count = %d, want 1", rowCount)
+	}
+
+	if _, err := repo.AdvanceEventSubscriberCursor(ctx, "sub:mono", 0, t0); !errors.Is(err, domain.ErrInvalidPublishedSeq) {
+		t.Fatalf("advance to 0 err = %v, want ErrInvalidPublishedSeq", err)
+	}
+	if _, err := repo.AdvanceEventSubscriberCursor(ctx, "sub:mono", 1, t0.Add(time.Second)); err != nil {
+		t.Fatalf("advance to 1: %v", err)
+	}
+	if _, err := repo.AdvanceEventSubscriberCursor(ctx, "sub:mono", 2, t0.Add(2*time.Second)); err != nil {
+		t.Fatalf("advance to 2: %v", err)
+	}
+	if _, err := repo.AdvanceEventSubscriberCursor(ctx, "sub:mono", 4, t0.Add(3*time.Second)); !errors.Is(err, domain.ErrCursorSequenceMismatch) {
+		t.Fatalf("skip advance err = %v, want ErrCursorSequenceMismatch", err)
+	}
+
+	// Regression attempt (targetSeq < position) must preserve position=2 without going backward.
+	noRegress, err := repo.AdvanceEventSubscriberCursor(ctx, "sub:mono", 1, t0.Add(4*time.Second))
+	if err != nil || noRegress.Position != 2 {
+		t.Fatalf("regression attempt = (%+v, %v), want position 2", noRegress, err)
+	}
+
+	// STALLED subscriber refuses cursor advance and is excluded from ACTIVE listing.
+	stalledAt := t0.Add(5 * time.Second)
+	stalled, err := repo.UpdateEventSubscriberState(ctx, "sub:mono", domain.SubscriberStateStalled, &stalledAt, stalledAt)
+	if err != nil || stalled.State != domain.SubscriberStateStalled {
+		t.Fatalf("UpdateEventSubscriberState STALLED = (%+v, %v)", stalled, err)
+	}
+	if _, err := repo.AdvanceEventSubscriberCursor(ctx, "sub:mono", 3, stalledAt.Add(time.Second)); !errors.Is(err, domain.ErrSubscriberNotActive) {
+		t.Fatalf("advance while STALLED err = %v, want ErrSubscriberNotActive", err)
+	}
+	persisted, err := repo.GetEventSubscriber(ctx, "sub:mono")
+	if err != nil || persisted.Position != 2 {
+		t.Fatalf("persisted position after STALLED advance = (%+v, %v), want 2", persisted, err)
+	}
+
+	activeState := domain.SubscriberStateActive
+	if activeSubs, err := repo.ListEventSubscribers(ctx, &activeState); err != nil || len(activeSubs) != 0 {
+		t.Fatalf("ListEventSubscribers(ACTIVE) = (%+v, %v), want empty", activeSubs, err)
+	}
+	stalledState := domain.SubscriberStateStalled
+	if stalledSubs, err := repo.ListEventSubscribers(ctx, &stalledState); err != nil || len(stalledSubs) != 1 || stalledSubs[0].ID != "sub:mono" {
+		t.Fatalf("ListEventSubscribers(STALLED) = (%+v, %v), want [sub:mono]", stalledSubs, err)
+	}
+}
