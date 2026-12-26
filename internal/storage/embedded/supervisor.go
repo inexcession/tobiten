@@ -19,10 +19,11 @@ import (
 
 // Sentinel errors returned by the supervisor.
 var (
-	ErrRootForbidden     = errors.New("embedded postgresql cannot run as root: run as a non-root user")
-	ErrAlreadyRunning    = errors.New("embedded postgresql is already running")
-	ErrNotRunning        = errors.New("embedded postgresql is not running")
-	ErrSocketPathTooLong = errors.New("unix domain socket path too long")
+	ErrRootForbidden         = errors.New("embedded postgresql cannot run as root: run as a non-root user")
+	ErrAlreadyRunning        = errors.New("embedded postgresql is already running")
+	ErrNotRunning            = errors.New("embedded postgresql is not running")
+	ErrSocketPathTooLong     = errors.New("unix domain socket path too long")
+	ErrClusterNotInitialized = errors.New("embedded postgresql cluster is not initialized")
 )
 
 func defaultIsRoot() bool {
@@ -44,6 +45,8 @@ type Options struct {
 	LogFile string
 	// NoSync instructs initdb to skip syncing to disk (--no-sync), useful for fast test runs.
 	NoSync bool
+	// RequireExistingCluster prevents Start from initializing a missing data directory with initdb.
+	RequireExistingCluster bool
 
 	// Logger specifies the logger used by the supervisor. If nil, slog.Default() is used.
 	Logger *slog.Logger
@@ -323,12 +326,25 @@ func (s *Supervisor) validateBinaries(ctx context.Context) error {
 }
 
 func (s *Supervisor) ensureClusterInitialized(ctx context.Context) error {
+	pgVersionFile := filepath.Join(s.dataDir, "PG_VERSION")
+	if s.opts.RequireExistingCluster {
+		if _, err := os.Stat(pgVersionFile); err != nil {
+			if os.IsNotExist(err) {
+				return fmt.Errorf("%w: missing %s", ErrClusterNotInitialized, pgVersionFile)
+			}
+			return fmt.Errorf("failed to inspect cluster version file %q: %w", pgVersionFile, err)
+		}
+		return nil
+	}
+
 	if err := os.MkdirAll(s.dataDir, 0700); err != nil {
 		return fmt.Errorf("failed to create data directory: %w", err)
 	}
 
-	pgVersionFile := filepath.Join(s.dataDir, "PG_VERSION")
-	if _, err := os.Stat(pgVersionFile); os.IsNotExist(err) {
+	if _, err := os.Stat(pgVersionFile); err != nil {
+		if !os.IsNotExist(err) {
+			return fmt.Errorf("failed to inspect cluster version file %q: %w", pgVersionFile, err)
+		}
 		initdbArgs := []string{
 			"-D", s.dataDir,
 			"-U", "postgres",
@@ -556,6 +572,17 @@ func (s *Supervisor) Start(ctx context.Context) error {
 
 	if err := s.validateStartPreconditions(); err != nil {
 		return err
+	}
+
+	// Refuse absent clusters before creating parent or lock files when initialization is disabled.
+	if s.opts.RequireExistingCluster {
+		pgVersionFile := filepath.Join(s.dataDir, "PG_VERSION")
+		if _, err := os.Stat(pgVersionFile); err != nil {
+			if os.IsNotExist(err) {
+				return fmt.Errorf("%w: missing %s", ErrClusterNotInitialized, pgVersionFile)
+			}
+			return fmt.Errorf("failed to inspect cluster version file %q: %w", pgVersionFile, err)
+		}
 	}
 
 	// 0. Acquire exclusive lifetime ownership of the data directory before any inspection, mutation, or launch (ADR-0001 §3).
