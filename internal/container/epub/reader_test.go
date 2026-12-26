@@ -408,6 +408,14 @@ func TestReader_Rejections(t *testing.T) {
 			want: epub.ErrAmbiguousResource,
 		},
 		{
+			name: "duplicate invalid utf8 raw name",
+			data: minimalEPUB(t, simpleContainerXML, simpleOPFXML, ch1,
+				zipItem{name: "OEBPS/\xff", data: []byte("one")},
+				zipItem{name: "OEBPS/\xff", data: []byte("two")},
+			),
+			want: epub.ErrAmbiguousResource,
+		},
+		{
 			name: "missing manifest resource",
 			data: minimalEPUB(t, simpleContainerXML, simpleOPFXML),
 			want: container.ErrEntryNotFound,
@@ -621,6 +629,72 @@ func TestReader_CreateHeaderMimetypeBadCentralCRC(t *testing.T) {
 	corrupt[dir.Offset+16] ^= 0xff
 	if _, err := epub.NewReader(bytes.NewReader(corrupt), int64(len(corrupt))); !errors.Is(err, container.ErrCorrupt) {
 		t.Fatalf("bad central CRC for mimetype error = %v, want ErrCorrupt", err)
+	}
+}
+
+func TestReader_InvalidUTF8Names(t *testing.T) {
+	ch1 := zipItem{name: "OEBPS/ch1.xhtml", data: []byte("<html/>")}
+
+	// Single unreferenced non-UTF-8 member: accepted with InvalidUTF8Path set.
+	single := minimalEPUB(t, simpleContainerXML, simpleOPFXML, ch1,
+		zipItem{name: "OEBPS/\xff", data: []byte("raw-ff")},
+	)
+	r1, err := epub.NewReader(bytes.NewReader(single), int64(len(single)))
+	if err != nil {
+		t.Fatalf("single invalid UTF-8 member failed: %v", err)
+	}
+	if !r1.Diagnostics().InvalidUTF8Path {
+		t.Fatal("expected InvalidUTF8Path for single non-UTF-8 entry")
+	}
+	if got := len(r1.Entries()); got != 5 {
+		t.Fatalf("len(Entries) = %d, want 5", got)
+	}
+	rc1, err := r1.Open(4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b1, err := io.ReadAll(rc1)
+	_ = rc1.Close()
+	_ = r1.Close()
+	if err != nil || string(b1) != "raw-ff" {
+		t.Fatalf("Open(4) = (%q, %v), want raw-ff", b1, err)
+	}
+
+	// Distinct raw non-UTF-8 members: accepted and both readable by ordinal.
+	distinct := minimalEPUB(t, simpleContainerXML, simpleOPFXML, ch1,
+		zipItem{name: "OEBPS/\xfe", data: []byte("raw-fe")},
+		zipItem{name: "OEBPS/\xff", data: []byte("raw-ff")},
+	)
+	r2, err := epub.NewReader(bytes.NewReader(distinct), int64(len(distinct)))
+	if err != nil {
+		t.Fatalf("distinct invalid UTF-8 members failed: %v", err)
+	}
+	defer func() { _ = r2.Close() }()
+	if !r2.Diagnostics().InvalidUTF8Path {
+		t.Fatal("expected InvalidUTF8Path for distinct non-UTF-8 entries")
+	}
+	if got := len(r2.Entries()); got != 6 {
+		t.Fatalf("len(Entries) = %d, want 6", got)
+	}
+	for idx, want := range map[int]string{4: "raw-fe", 5: "raw-ff"} {
+		rc, err := r2.Open(idx)
+		if err != nil {
+			t.Fatalf("Open(%d): %v", idx, err)
+		}
+		got, err := io.ReadAll(rc)
+		_ = rc.Close()
+		if err != nil || string(got) != want {
+			t.Fatalf("Open(%d) = (%q, %v), want %q", idx, got, err, want)
+		}
+	}
+
+	// Identical raw non-UTF-8 members: rejected at open with ErrAmbiguousResource.
+	dup := minimalEPUB(t, simpleContainerXML, simpleOPFXML, ch1,
+		zipItem{name: "OEBPS/\xff", data: []byte("one")},
+		zipItem{name: "OEBPS/\xff", data: []byte("two")},
+	)
+	if _, err := epub.NewReader(bytes.NewReader(dup), int64(len(dup))); !errors.Is(err, epub.ErrAmbiguousResource) {
+		t.Fatalf("duplicate invalid UTF-8 member error = %v, want ErrAmbiguousResource", err)
 	}
 }
 

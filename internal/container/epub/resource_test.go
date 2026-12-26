@@ -203,6 +203,13 @@ func TestMemberIndex_DuplicatesAndCollisions(t *testing.T) {
 				{Index: 0, NameBytes: []byte("OEBPS/./alias.xhtml"), Name: "OEBPS/./alias.xhtml"},
 			},
 		},
+		{
+			name: "duplicate invalid utf8 raw name",
+			entries: []container.Entry{
+				{Index: 0, NameBytes: []byte("OEBPS/\xff"), Name: `OEBPS/\xff`},
+				{Index: 1, NameBytes: []byte("OEBPS/\xff"), Name: `OEBPS/\xff`},
+			},
+		},
 	}
 	for _, tc := range rejectCases {
 		t.Run(tc.name, func(t *testing.T) {

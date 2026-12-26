@@ -47,13 +47,13 @@ func buildMemberIndex(entries []container.Entry, maxPathBytes, maxDepth int) (*m
 			return nil, fmt.Errorf("%w: entry %d path length %d exceeds limit %d", ErrLimitExceeded, e.Index, len(e.NameBytes), maxPathBytes)
 		}
 		raw := string(e.NameBytes)
+		if seenRaw[raw] {
+			return nil, fmt.Errorf("%w: %q", ErrAmbiguousResource, e.Name)
+		}
+		seenRaw[raw] = true
 		if !utf8.ValidString(raw) {
 			continue
 		}
-		if seenRaw[raw] {
-			return nil, fmt.Errorf("%w: %q", ErrAmbiguousResource, raw)
-		}
-		seenRaw[raw] = true
 		if e.IsDir {
 			if depth := pathEdgeDepth(strings.TrimSuffix(raw, "/")); depth > maxDepth {
 				return nil, fmt.Errorf("%w: directory %q depth %d exceeds limit %d", ErrLimitExceeded, e.Name, depth, maxDepth)
