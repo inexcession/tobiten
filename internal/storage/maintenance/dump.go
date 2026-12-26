@@ -27,7 +27,6 @@ type DumpOptions struct {
 	Logger                *slog.Logger
 	MonitorInterval       time.Duration
 	ConnectTimeout        time.Duration
-	CleanupMaxAttempts    int
 	CleanupRetryInterval  time.Duration
 	CleanupAttemptTimeout time.Duration
 	LocalPostgresFactory  func(embedded.Options) (LocalPostgres, error)
@@ -193,22 +192,19 @@ func Dump(ctx context.Context, cfg *config.Config, opts DumpOptions) (res *DumpR
 		return nil, err
 	}
 
+	// Dump cannot return a *Session handle, so CleanupMaxAttempts stays 0 to
+	// guarantee bounded shutdown retries continue until the child stops.
 	session, err := OpenSession(ctx, &resolved, SessionOptions{
 		Logger:                 opts.Logger,
 		RequireExistingCluster: true,
 		MonitorInterval:        opts.MonitorInterval,
 		ConnectTimeout:         opts.ConnectTimeout,
-		CleanupMaxAttempts:     opts.CleanupMaxAttempts,
+		CleanupMaxAttempts:     0,
 		CleanupRetryInterval:   opts.CleanupRetryInterval,
 		CleanupAttemptTimeout:  opts.CleanupAttemptTimeout,
 		LocalPostgresFactory:   opts.LocalPostgresFactory,
 	})
 	if err != nil {
-		if session != nil && session.NeedsCleanup() {
-			if cleanupErr := session.FinishCleanup(); cleanupErr != nil {
-				return nil, errors.Join(err, cleanupErr)
-			}
-		}
 		return nil, err
 	}
 	defer func() {

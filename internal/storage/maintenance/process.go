@@ -6,7 +6,6 @@ package maintenance
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
@@ -400,26 +399,25 @@ func resolveEffectiveSecurityParams(urlParams map[string]string, pinned *PinnedE
 }
 
 // captureEffectiveSecurityParams records the effective TLS/connection policy
-// for the owner connection from rawURL and the current environment. If the
-// connected pgx config enables TLS without an explicit sslmode, the policy is
-// derived conservatively (matching verify-full / verify-ca / require).
-func captureEffectiveSecurityParams(rawURL string, tlsCfg *tls.Config) (map[string]string, error) {
+// for the owner connection from rawURL and the current environment.
+// When sslmode is omitted on TCP, it never infers "require" from pgx's initial
+// TLSConfig candidate; instead it pins "require" only if the established
+// connection actually negotiated TLS, and otherwise preserves "prefer" to match
+// pgx's fallback default.
+func captureEffectiveSecurityParams(rawURL string, isTCP, negotiatedTLS bool) (map[string]string, error) {
 	urlParams := extractConnQueryParams(rawURL)
-	if pw := os.Getenv("PGSSLPASSWORD"); pw != "" {
+	if os.Getenv("PGSSLPASSWORD") != "" {
 		return nil, errors.New("PGSSLPASSWORD is not supported for child tool execution")
 	}
-	if pw := urlParams["sslpassword"]; pw != "" {
+	if urlParams["sslpassword"] != "" {
 		return nil, errors.New("sslpassword is not supported for child tool execution")
 	}
 	merged := resolveEffectiveSecurityParams(urlParams, nil)
-	if tlsCfg != nil && merged["sslmode"] == "" {
-		switch {
-		case !tlsCfg.InsecureSkipVerify && tlsCfg.ServerName != "":
-			merged["sslmode"] = "verify-full"
-		case !tlsCfg.InsecureSkipVerify && tlsCfg.RootCAs != nil:
-			merged["sslmode"] = "verify-ca"
-		default:
+	if isTCP && merged["sslmode"] == "" {
+		if negotiatedTLS {
 			merged["sslmode"] = "require"
+		} else {
+			merged["sslmode"] = "prefer"
 		}
 	}
 	return merged, nil

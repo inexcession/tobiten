@@ -342,7 +342,7 @@ func TestPreparePinnedConnEnv_DNSHostWithPeerIPAndEnvTLS(t *testing.T) {
 	t.Setenv("PGHOST", "ambient-wrong-host")
 
 	rawURL := "postgres://alice:pw@one.invalid:5432/checked_db"
-	effective, err := captureEffectiveSecurityParams(rawURL, nil)
+	effective, err := captureEffectiveSecurityParams(rawURL, true, false)
 	if err != nil {
 		t.Fatalf("captureEffectiveSecurityParams: %v", err)
 	}
@@ -382,6 +382,38 @@ func TestPreparePinnedConnEnv_DNSHostWithPeerIPAndEnvTLS(t *testing.T) {
 	}
 	if envMap["PGSSLMODE"] != "verify-full" || envMap["PGSSLROOTCERT"] != caPath {
 		t.Fatalf("expected env TLS settings forwarded to child, got: %v", envMap)
+	}
+}
+
+func TestCaptureEffectiveSecurityParams_ImplicitSSLMode(t *testing.T) {
+	t.Setenv("PGSSLMODE", "")
+	t.Setenv("PGSSLROOTCERT", "")
+
+	// Omitted sslmode on non-TLS TCP must stay "prefer", never "require".
+	nonTLS, err := captureEffectiveSecurityParams("postgres://reader@one.invalid:5432/demo", true, false)
+	if err != nil {
+		t.Fatalf("non-TLS TCP: %v", err)
+	}
+	if nonTLS["sslmode"] != "prefer" {
+		t.Fatalf("non-TLS omitted sslmode = %q, want prefer", nonTLS["sslmode"])
+	}
+
+	// Omitted sslmode when TLS was actually negotiated upgrades pinned policy to "require".
+	tlsOn, err := captureEffectiveSecurityParams("postgres://reader@one.invalid:5432/demo", true, true)
+	if err != nil {
+		t.Fatalf("TLS TCP: %v", err)
+	}
+	if tlsOn["sslmode"] != "require" {
+		t.Fatalf("TLS omitted sslmode = %q, want require", tlsOn["sslmode"])
+	}
+
+	// Omitted sslmode on Unix socket leaves sslmode unset.
+	sock, err := captureEffectiveSecurityParams("postgres://reader@/demo?host=/tmp/sock", false, false)
+	if err != nil {
+		t.Fatalf("unix socket: %v", err)
+	}
+	if sock["sslmode"] != "" {
+		t.Fatalf("unix socket omitted sslmode = %q, want empty", sock["sslmode"])
 	}
 }
 

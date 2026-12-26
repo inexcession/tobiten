@@ -1,10 +1,13 @@
 package maintenance
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"log/slog"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -255,7 +258,6 @@ func TestDump_CleanupRetriesUntilStoppedBeyondInitialBudget(t *testing.T) {
 
 	res, err := Dump(ctx, cfg, DumpOptions{
 		OutputPath:            outPath,
-		CleanupMaxAttempts:    0, // Production default: keep retrying until shutdown is confirmed.
 		CleanupRetryInterval:  5 * time.Millisecond,
 		CleanupAttemptTimeout: 5 * time.Second,
 		LocalPostgresFactory:  wrappedFactory,
@@ -275,6 +277,74 @@ func TestDump_CleanupRetriesUntilStoppedBeyondInitialBudget(t *testing.T) {
 		t.Fatalf("expected data directory lock released after confirmed shutdown, got: %v", lockErr)
 	}
 	_ = unlock()
+}
+
+func testJSONLogger(buf *bytes.Buffer) *slog.Logger {
+	return slog.New(slog.NewJSONHandler(buf, nil))
+}
+
+func TestDump_FailedStartRetriesCleanupUntilStopped(t *testing.T) {
+	startErr := errors.New("simulated dump start failure")
+	stopSecret := "secret-dump-stop-token"
+	cfg := localConfigForDir(t, t.TempDir())
+	fake := &fakeLocalPostgres{
+		startErr:      startErr,
+		stopFailCount: 4,
+		stopErr:       errors.New("transient stop failure password=" + stopSecret),
+	}
+
+	var logBuf bytes.Buffer
+	res, err := Dump(t.Context(), cfg, DumpOptions{
+		OutputPath:            filepath.Join(t.TempDir(), "failed-start.dump"),
+		CleanupRetryInterval:  2 * time.Millisecond,
+		CleanupAttemptTimeout: time.Second,
+		LocalPostgresFactory:  func(embedded.Options) (LocalPostgres, error) { return fake, nil },
+		Logger:                testJSONLogger(&logBuf),
+	})
+	if res != nil {
+		t.Fatalf("expected nil result on failed start, got: %+v", res)
+	}
+	if !errors.Is(err, startErr) {
+		t.Fatalf("expected original startErr, got: %v", err)
+	}
+	if errors.Is(err, ErrCleanupFailed) {
+		t.Fatalf("expected Dump to finish cleanup instead of dropping handle with ErrCleanupFailed: %v", err)
+	}
+	if fake.stopCalls != 5 || fake.Running() {
+		t.Fatalf("expected 5 stop attempts and confirmed shutdown, got calls=%d running=%v", fake.stopCalls, fake.Running())
+	}
+	if strings.Contains(err.Error(), stopSecret) || strings.Contains(logBuf.String(), stopSecret) {
+		t.Fatalf("stop secret leaked in err=%q or logs=%q", err.Error(), logBuf.String())
+	}
+}
+
+func TestDump_OmittedSSLModeConnectsNonTLS(t *testing.T) {
+	t.Setenv("PGSSLMODE", "")
+	t.Setenv("PGSSLROOTCERT", "")
+
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	db := testdb.NewMigrated(t)
+	db.Close()
+
+	u, err := url.Parse(db.URL)
+	if err != nil {
+		t.Fatalf("parse testdb URL: %v", err)
+	}
+	q := u.Query()
+	q.Del("sslmode")
+	u.RawQuery = q.Encode()
+
+	cfg := hostedConfigForURL(t, u.String())
+	outPath := filepath.Join(t.TempDir(), "implicit-prefer.dump")
+	res, err := Dump(ctx, cfg, DumpOptions{OutputPath: outPath})
+	if err != nil {
+		t.Fatalf("Dump with omitted sslmode against non-TLS server failed: %v", err)
+	}
+	if res.ArchiveEntries == 0 || res.SizeBytes == 0 {
+		t.Fatalf("unexpected DumpResult: %+v", res)
+	}
 }
 
 type failingStopSupervisor struct {

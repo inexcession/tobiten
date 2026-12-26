@@ -25,7 +25,6 @@ type RestoreOptions struct {
 	Logger                *slog.Logger
 	MonitorInterval       time.Duration
 	ConnectTimeout        time.Duration
-	CleanupMaxAttempts    int
 	CleanupRetryInterval  time.Duration
 	CleanupAttemptTimeout time.Duration
 }
@@ -89,21 +88,18 @@ func Restore(ctx context.Context, cfg *config.Config, opts RestoreOptions) (res 
 		return nil, err
 	}
 
+	// Restore cannot return a *Session handle, so CleanupMaxAttempts stays 0 to
+	// guarantee cleanup completes before returning.
 	session, err := OpenSession(ctx, cfg, SessionOptions{
 		Logger:                opts.Logger,
 		MonitorInterval:       opts.MonitorInterval,
 		ConnectTimeout:        opts.ConnectTimeout,
-		CleanupMaxAttempts:    opts.CleanupMaxAttempts,
+		CleanupMaxAttempts:    0,
 		CleanupRetryInterval:  opts.CleanupRetryInterval,
 		CleanupAttemptTimeout: opts.CleanupAttemptTimeout,
 		OverrideURL:           opts.TargetURL,
 	})
 	if err != nil {
-		if session != nil && session.NeedsCleanup() {
-			if cleanupErr := session.FinishCleanup(); cleanupErr != nil {
-				return nil, errors.Join(err, cleanupErr)
-			}
-		}
 		return nil, err
 	}
 	defer func() {

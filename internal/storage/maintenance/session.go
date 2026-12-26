@@ -2,6 +2,7 @@ package maintenance
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -408,11 +409,13 @@ func (s *Session) open(ctx context.Context, opts SessionOptions) error {
 	}
 	s.dbName = actualDB
 	connectedCfg := s.owner.Config()
-	effectiveParams, secErr := captureEffectiveSecurityParams(s.connURL, connectedCfg.TLSConfig)
+	rawConn := s.owner.PgConn().Conn()
+	peerIP, peerPort := peerTCPAddress(rawConn.RemoteAddr())
+	_, negotiatedTLS := rawConn.(*tls.Conn)
+	effectiveParams, secErr := captureEffectiveSecurityParams(s.connURL, peerIP != "", negotiatedTLS)
 	if secErr != nil {
 		return fmt.Errorf("invalid connection security policy: %s", RedactSecrets(secErr.Error(), s.secrets...))
 	}
-	peerIP, peerPort := peerTCPAddress(s.owner.PgConn().Conn().RemoteAddr())
 	pinnedPort := connectedCfg.Port
 	if peerPort > 0 {
 		pinnedPort = peerPort
