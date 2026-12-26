@@ -106,13 +106,25 @@ func TestCLI_DumpLocalDefaultPathPermissionsAndNoOverwrite(t *testing.T) {
 		t.Fatalf("backups dir perm = %v (err=%v), want 0700", dirInfo.Mode().Perm(), err)
 	}
 	entries, err := os.ReadDir(backupsDir)
-	if err != nil || len(entries) != 1 {
-		t.Fatalf("expected 1 dump file in %s, got %v (err=%v)", backupsDir, entries, err)
+	if err != nil || len(entries) != 2 {
+		t.Fatalf("expected 2 files (.dump and .sha256) in %s, got %v (err=%v)", backupsDir, entries, err)
 	}
-	archivePath := filepath.Join(backupsDir, entries[0].Name())
+	var archivePath string
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".dump") {
+			archivePath = filepath.Join(backupsDir, e.Name())
+		}
+	}
+	if archivePath == "" {
+		t.Fatalf("expected .dump archive in %s, got %v", backupsDir, entries)
+	}
 	fileInfo, err := os.Stat(archivePath)
 	if err != nil || fileInfo.Mode().Perm() != 0600 {
 		t.Fatalf("archive perm = %v (err=%v), want 0600", fileInfo.Mode().Perm(), err)
+	}
+	digestInfo, err := os.Stat(maintenance.DigestPath(archivePath))
+	if err != nil || digestInfo.Mode().Perm() != 0600 {
+		t.Fatalf("digest sidecar perm = %v (err=%v), want 0600", digestInfo.Mode().Perm(), err)
 	}
 	assertArchiveListsZstd(t, archivePath)
 

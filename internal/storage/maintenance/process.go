@@ -58,11 +58,26 @@ var (
 		"PGSSLROOTCERT":              true,
 		"PGSSLCERT":                  true,
 		"PGSSLKEY":                   true,
+		"PGSSLCRL":                   true,
+		"PGSSLCRLDIR":                true,
 		"PGSSLPASSWORD":              true,
+		"PGSSLMINPROTOCOLVERSION":    true,
+		"PGSSLMAXPROTOCOLVERSION":    true,
+		"PGCHANNELBINDING":           true,
+		"PGCONNECT_TIMEOUT":          true,
+		"PGAPPNAME":                  true,
+		"PGTARGETSESSIONATTRS":       true,
+		"PGLOADBALANCEHOSTS":         true,
 		"PGSERVICE":                  true,
 		"PGSERVICEFILE":              true,
 		"PGOPTIONS":                  true,
 		"LANG":                       true,
+	}
+	ambiguousConnParams = map[string]bool{
+		"target_session_attrs": true,
+		"load_balance_hosts":   true,
+		"service":              true,
+		"servicefile":          true,
 	}
 )
 
@@ -226,6 +241,16 @@ func probeToolBinary(ctx context.Context, binPath, name string, match func(major
 	return major, verLine, nil
 }
 
+// PinnedEndpoint captures the exact PostgreSQL endpoint verified by the owner
+// session so child tools connect to the same database without ambient defaults.
+type PinnedEndpoint struct {
+	Host     string
+	Port     uint16
+	Database string
+	User     string
+	Password string
+}
+
 // ConnEnv holds a sanitized environment and temporary 0600 pgpass file for
 // invoking pg_dump or pg_restore without secret-bearing child arguments.
 type ConnEnv struct {
@@ -238,10 +263,24 @@ type ConnEnv struct {
 
 // PrepareConnEnv parses rawURL and builds a child environment plus an optional
 // temporary 0600 pgpass file so credentials never appear in argv.
+// It rejects ambiguous multi-host/routing parameters and missing explicit database names.
 func PrepareConnEnv(rawURL string) (*ConnEnv, error) {
+	return PreparePinnedConnEnv(rawURL, nil)
+}
+
+// PreparePinnedConnEnv builds a child environment pinned to the specified
+// verified owner endpoint (when non-nil) and the safe connection parameters
+// from rawURL, rejecting ambiguous multi-host/routing parameters and missing
+// explicit database names.
+func PreparePinnedConnEnv(rawURL string, pinned *PinnedEndpoint) (*ConnEnv, error) {
 	secrets := extractSecrets(rawURL)
 	if strings.TrimSpace(rawURL) == "" {
 		return nil, errors.New("database connection URL is empty")
+	}
+
+	params, explicitDB, err := validateSingleEndpointURL(rawURL)
+	if err != nil {
+		return nil, fmt.Errorf("invalid database connection URL: %s", RedactSecrets(err.Error(), secrets...))
 	}
 
 	cfg, err := pgconn.ParseConfig(rawURL)
@@ -251,64 +290,170 @@ func PrepareConnEnv(rawURL string) (*ConnEnv, error) {
 	if cfg.Password != "" {
 		secrets = appendSecret(secrets, cfg.Password)
 	}
+	if pinned != nil && pinned.Password != "" {
+		secrets = appendSecret(secrets, pinned.Password)
+	}
 	secrets = appendSecret(secrets, rawURL)
 
-	if err := validateSafeDBName(cfg.Database); err != nil {
+	host, port, dbName, user, password := resolveEffectiveEndpoint(cfg, explicitDB, pinned)
+	if err := validateSafeDBName(dbName); err != nil {
 		return nil, err
 	}
 
-	params := extractConnQueryParams(rawURL)
 	if pw, ok := params["sslpassword"]; ok && pw != "" {
 		return nil, errors.New("sslpassword in database URL is not supported for child tool execution; use an unencrypted key file or external credential mechanism")
 	}
 
 	ce := &ConnEnv{
-		env:     sanitizedBaseEnv(),
-		dbName:  cfg.Database,
+		env:     buildChildPGEnv(host, port, dbName, user, params),
+		dbName:  dbName,
 		secrets: secrets,
 	}
 
-	if cfg.Host != "" {
-		ce.env = append(ce.env, "PGHOST="+cfg.Host)
+	if password != "" {
+		dir, err := writeTempPGPass(host, port, dbName, user, password)
+		if err != nil {
+			return nil, err
+		}
+		ce.tempDir = dir
+		ce.env = append(ce.env, "PGPASSFILE="+filepath.Join(dir, "pgpass"))
 	}
-	if cfg.Port > 0 {
-		ce.env = append(ce.env, "PGPORT="+strconv.Itoa(int(cfg.Port)))
+
+	return ce, nil
+}
+
+func resolveEffectiveEndpoint(cfg *pgconn.Config, explicitDB string, pinned *PinnedEndpoint) (string, uint16, string, string, string) {
+	host, port, dbName, user, password := cfg.Host, cfg.Port, explicitDB, cfg.User, cfg.Password
+	if pinned == nil {
+		return host, port, dbName, user, password
 	}
-	if cfg.User != "" {
-		ce.env = append(ce.env, "PGUSER="+cfg.User)
+	if pinned.Host != "" {
+		host = pinned.Host
 	}
-	ce.env = append(ce.env, "PGDATABASE="+cfg.Database)
+	if pinned.Port > 0 {
+		port = pinned.Port
+	}
+	if pinned.Database != "" {
+		dbName = pinned.Database
+	}
+	if pinned.User != "" {
+		user = pinned.User
+	}
+	if pinned.Password != "" {
+		password = pinned.Password
+	}
+	return host, port, dbName, user, password
+}
+
+func buildChildPGEnv(host string, port uint16, dbName, user string, params map[string]string) []string {
+	env := sanitizedBaseEnv()
+	if host != "" {
+		env = append(env, "PGHOST="+host)
+	}
+	if port > 0 {
+		env = append(env, "PGPORT="+strconv.Itoa(int(port)))
+	}
+	if user != "" {
+		env = append(env, "PGUSER="+user)
+	}
+	env = append(env, "PGDATABASE="+dbName)
 
 	for _, key := range []struct{ queryKey, envKey string }{
+		{"hostaddr", "PGHOSTADDR"},
 		{"sslmode", "PGSSLMODE"},
 		{"sslrootcert", "PGSSLROOTCERT"},
 		{"sslcert", "PGSSLCERT"},
 		{"sslkey", "PGSSLKEY"},
+		{"sslcrl", "PGSSLCRL"},
+		{"sslcrldir", "PGSSLCRLDIR"},
+		{"ssl_min_protocol_version", "PGSSLMINPROTOCOLVERSION"},
+		{"ssl_max_protocol_version", "PGSSLMAXPROTOCOLVERSION"},
 		{"channel_binding", "PGCHANNELBINDING"},
 		{"connect_timeout", "PGCONNECT_TIMEOUT"},
 		{"application_name", "PGAPPNAME"},
 	} {
 		if val, ok := params[key.queryKey]; ok && val != "" {
-			ce.env = append(ce.env, key.envKey+"="+val)
+			env = append(env, key.envKey+"="+val)
 		}
 	}
+	return env
+}
 
-	if cfg.Password != "" {
-		dir, err := os.MkdirTemp("", "tobiten-pgpass-*")
+func writeTempPGPass(host string, port uint16, dbName, user, password string) (string, error) {
+	dir, err := os.MkdirTemp("", "tobiten-pgpass-*")
+	if err != nil {
+		return "", fmt.Errorf("failed to create credential directory: %w", err)
+	}
+	pgpassPath := filepath.Join(dir, "pgpass")
+	line := formatPGPassLine(host, port, dbName, user, password)
+	if err := writePrivateFile(pgpassPath, []byte(line)); err != nil {
+		_ = os.RemoveAll(dir)
+		return "", fmt.Errorf("failed to write temporary pgpass file: %w", err)
+	}
+	return dir, nil
+}
+
+// validateSingleEndpointURL inspects the raw URI or keyword/value string without
+// consulting ambient PG* environment variables. It rejects ambiguous multi-host
+// routing, service files, and missing explicit database names.
+func validateSingleEndpointURL(rawURL string) (map[string]string, string, error) {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return nil, "", errors.New("database connection URL is empty")
+	}
+
+	params := extractConnQueryParams(trimmed)
+	for key := range ambiguousConnParams {
+		if val, ok := params[key]; ok && strings.TrimSpace(val) != "" {
+			return nil, "", fmt.Errorf("unsupported ambiguous connection parameter %q", key)
+		}
+	}
+	if strings.Contains(params["host"], ",") {
+		return nil, "", errors.New("multiple hosts in connection URL are not supported")
+	}
+	if strings.Contains(params["hostaddr"], ",") {
+		return nil, "", errors.New("multiple hostaddr values in connection URL are not supported")
+	}
+	if strings.Contains(params["port"], ",") {
+		return nil, "", errors.New("multiple ports in connection URL are not supported")
+	}
+
+	var explicitDB string
+	lower := strings.ToLower(trimmed)
+	if strings.HasPrefix(lower, "postgres://") || strings.HasPrefix(lower, "postgresql://") {
+		u, err := url.Parse(trimmed)
 		if err != nil {
-			return nil, fmt.Errorf("failed to create credential directory: %w", err)
+			return nil, "", err
 		}
-		pgpassPath := filepath.Join(dir, "pgpass")
-		line := formatPGPassLine(cfg.Host, cfg.Port, cfg.Database, cfg.User, cfg.Password)
-		if err := writePrivateFile(pgpassPath, []byte(line)); err != nil {
-			_ = os.RemoveAll(dir)
-			return nil, fmt.Errorf("failed to write temporary pgpass file: %w", err)
+		if strings.Contains(u.Host, ",") {
+			return nil, "", errors.New("multiple hosts in connection URL are not supported")
 		}
-		ce.tempDir = dir
-		ce.env = append(ce.env, "PGPASSFILE="+pgpassPath)
+		if pathDB := strings.TrimPrefix(u.Path, "/"); pathDB != "" {
+			explicitDB = pathDB
+		}
+	}
+	if qDB := strings.TrimSpace(params["dbname"]); qDB != "" {
+		explicitDB = qDB
+	}
+	if explicitDB == "" {
+		return nil, "", errors.New("database connection URL must explicitly specify a database name")
+	}
+	if err := validateSafeDBName(explicitDB); err != nil {
+		return nil, "", err
 	}
 
-	return ce, nil
+	// Cross-check pgconn.ParseConfig to ensure no multi-endpoint fallbacks exist.
+	cfg, err := pgconn.ParseConfig(trimmed)
+	if err != nil {
+		return nil, "", err
+	}
+	for _, fb := range cfg.Fallbacks {
+		if canonicalHost(fb.Host) != canonicalHost(cfg.Host) || canonicalPort(fb.Port) != canonicalPort(cfg.Port) {
+			return nil, "", errors.New("multiple connection endpoints in connection URL are not supported")
+		}
+	}
+
+	return params, explicitDB, nil
 }
 
 func validateSafeDBName(dbName string) error {
@@ -578,8 +723,16 @@ func TargetDescription(rawURL string) string {
 }
 
 // SameDatabaseTarget reports whether urlA and urlB refer to the same PostgreSQL
-// host, port, and database name.
+// host, port, and explicit database name (independent of ambient PGDATABASE).
 func SameDatabaseTarget(urlA, urlB string) (bool, error) {
+	_, dbA, err := validateSingleEndpointURL(urlA)
+	if err != nil {
+		return false, fmt.Errorf("invalid source database URL: %s", RedactSecrets(err.Error(), urlA))
+	}
+	_, dbB, err := validateSingleEndpointURL(urlB)
+	if err != nil {
+		return false, fmt.Errorf("invalid target database URL: %s", RedactSecrets(err.Error(), urlB))
+	}
 	cfgA, err := pgconn.ParseConfig(urlA)
 	if err != nil {
 		return false, fmt.Errorf("invalid source database URL: %s", RedactSecrets(err.Error(), urlA))
@@ -590,7 +743,7 @@ func SameDatabaseTarget(urlA, urlB string) (bool, error) {
 	}
 	return canonicalHost(cfgA.Host) == canonicalHost(cfgB.Host) &&
 		canonicalPort(cfgA.Port) == canonicalPort(cfgB.Port) &&
-		cfgA.Database == cfgB.Database, nil
+		dbA == dbB, nil
 }
 
 func canonicalHost(host string) string {

@@ -2,7 +2,14 @@ package maintenance
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"errors"
+	"math/big"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -262,4 +269,101 @@ func TestRunChild_CancellationAndRedaction(t *testing.T) {
 	if slices.ContainsFunc(ce.Env(), func(kv string) bool { return strings.HasPrefix(kv, "PGPASSFILE=") }) {
 		t.Fatal("expected no PGPASSFILE when password is empty")
 	}
+}
+
+func TestPrepareConnEnv_RejectsAmbiguousRoutingAndAmbientDB(t *testing.T) {
+	t.Setenv("PGDATABASE", "ambient_wrong_db")
+	t.Setenv("PGHOST", "ambient-wrong-host")
+
+	ambiguous := []struct {
+		name string
+		url  string
+	}{
+		{"multi-host URI", "postgres://u:p@host1:5432,host2:5433/tobiten"},
+		{"multi-host query", "postgres://u:p@/tobiten?host=/tmp/s1,/tmp/s2"},
+		{"multi-hostaddr", "postgres://u:p@db/tobiten?hostaddr=127.0.0.1,127.0.0.2"},
+		{"multi-port", "postgres://u:p@db/tobiten?port=5432,5433"},
+		{"target_session_attrs", "postgres://u:p@127.0.0.1:5432/tobiten?target_session_attrs=read-write"},
+		{"load_balance_hosts", "postgres://u:p@127.0.0.1:5432/tobiten?load_balance_hosts=random"},
+		{"service", "postgres://u:p@127.0.0.1:5432/tobiten?service=prod"},
+		{"servicefile", "postgres://u:p@127.0.0.1:5432/tobiten?servicefile=/tmp/pg_service.conf"},
+		{"database-less URI with ambient PGDATABASE", "postgres://u:p@127.0.0.1:5432"},
+		{"database-less kv with ambient PGDATABASE", "host=127.0.0.1 port=5432 user=u password=p"},
+	}
+	for _, tc := range ambiguous {
+		if _, err := PrepareConnEnv(tc.url); err == nil {
+			t.Fatalf("%s: expected error, got nil", tc.name)
+		}
+	}
+
+	if _, err := SameDatabaseTarget("postgres://u:p@127.0.0.1:5432/src", "postgres://u:p@127.0.0.1:5432"); err == nil {
+		t.Fatal("SameDatabaseTarget should reject database-less URL even when PGDATABASE is set")
+	}
+
+	// Create a real temporary self-signed CA cert so pgconn.ParseConfig accepts verify-full.
+	caPath := writeTempSelfSignedCA(t)
+
+	// Pinned endpoint overrides ambient PG* env vars and preserves TLS settings.
+	pinned := &PinnedEndpoint{
+		Host:     "10.0.0.5",
+		Port:     5439,
+		Database: "checked_db",
+		User:     "checked_user",
+		Password: "checked-password",
+	}
+	ce, err := PreparePinnedConnEnv(
+		"postgres://u:orig@127.0.0.1:5432/orig_db?sslmode=verify-full&sslrootcert="+url.QueryEscape(caPath)+"&ssl_min_protocol_version=TLSv1.3",
+		pinned,
+	)
+	if err != nil {
+		t.Fatalf("PreparePinnedConnEnv: %v", err)
+	}
+	t.Cleanup(func() { _ = ce.Close() })
+
+	envMap := make(map[string]string)
+	for _, kv := range ce.Env() {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			envMap[k] = v
+		}
+	}
+	if envMap["PGHOST"] != "10.0.0.5" || envMap["PGPORT"] != "5439" || envMap["PGDATABASE"] != "checked_db" || envMap["PGUSER"] != "checked_user" {
+		t.Fatalf("expected pinned endpoint in env, got: %v", envMap)
+	}
+	if envMap["PGSSLMODE"] != "verify-full" || envMap["PGSSLROOTCERT"] != caPath || envMap["PGSSLMINPROTOCOLVERSION"] != "TLSv1.3" {
+		t.Fatalf("expected TLS params preserved in env, got: %v", envMap)
+	}
+}
+
+func writeTempSelfSignedCA(t *testing.T) string {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate CA key: %v", err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "tobiten-test-ca"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatalf("create CA cert: %v", err)
+	}
+	caPath := filepath.Join(t.TempDir(), "ca.pem")
+	f, err := os.OpenFile(caPath, os.O_CREATE|os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatalf("create CA file: %v", err)
+	}
+	if err := pem.Encode(f, &pem.Block{Type: "CERTIFICATE", Bytes: der}); err != nil {
+		_ = f.Close()
+		t.Fatalf("encode CA PEM: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close CA file: %v", err)
+	}
+	return caPath
 }

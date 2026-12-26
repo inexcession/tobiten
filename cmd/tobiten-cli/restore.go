@@ -77,6 +77,8 @@ func runRestoreCommand(ctx context.Context, args []string, ioSet cliIO) int {
 
 	fmt.Fprintf(ioSet.stdout, "Restore completed successfully.\n")
 	fmt.Fprintf(ioSet.stdout, "  Archive:     %s\n", res.InputPath)
+	fmt.Fprintf(ioSet.stdout, "  Checksum:    %s\n", res.DigestPath)
+	fmt.Fprintf(ioSet.stdout, "  SHA-256:     %s\n", res.SHA256)
 	fmt.Fprintf(ioSet.stdout, "  Target:      %s (PostgreSQL %d)\n", res.Target, res.TargetMajor)
 	fmt.Fprintf(ioSet.stdout, "  Entries:     %d\n", res.ArchiveEntries)
 	fmt.Fprintf(ioSet.stdout, "  pg_restore:  %s\n", res.PgRestoreVersion)

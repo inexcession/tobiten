@@ -2,6 +2,8 @@ package maintenance
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"os"
 	"path/filepath"
@@ -111,10 +113,36 @@ func TestDump_HostedZstdAndNoPartialOnFailureOrCancel(t *testing.T) {
 	if err != nil || fileInfo.Mode().Perm() != 0600 {
 		t.Fatalf("dump file perm = %v (err=%v), want 0600", fileInfo.Mode().Perm(), err)
 	}
+	digestPath := DigestPath(outPath)
+	digestInfo, err := os.Stat(digestPath)
+	if err != nil || digestInfo.Mode().Perm() != 0600 {
+		t.Fatalf("digest file perm = %v (err=%v), want 0600", digestInfo.Mode().Perm(), err)
+	}
+	rawArchive, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatalf("read archive: %v", err)
+	}
+	sum := sha256.Sum256(rawArchive)
+	wantHex := hex.EncodeToString(sum[:])
+	if res.SHA256 != wantHex || res.DigestPath != digestPath {
+		t.Fatalf("unexpected digest result: got (%s, %s), want (%s, %s)", res.SHA256, res.DigestPath, wantHex, digestPath)
+	}
+	sidecarBytes, err := os.ReadFile(digestPath)
+	if err != nil || string(sidecarBytes) != FormatDigestLine(wantHex, outPath) {
+		t.Fatalf("unexpected sidecar content: %q (err=%v)", string(sidecarBytes), err)
+	}
 
-	// Refuse overwrite.
+	// Refuse overwrite if archive exists.
 	if _, err := Dump(ctx, cfg, DumpOptions{OutputPath: outPath}); !errors.Is(err, ErrBackupExists) {
 		t.Fatalf("expected ErrBackupExists on overwrite attempt, got: %v", err)
+	}
+	// Refuse overwrite if only sidecar checksum file exists.
+	onlyDigestOut := filepath.Join(outDir, "only-digest.dump")
+	if err := os.WriteFile(DigestPath(onlyDigestOut), []byte("placeholder\n"), 0600); err != nil {
+		t.Fatalf("write placeholder sidecar: %v", err)
+	}
+	if _, err := Dump(ctx, cfg, DumpOptions{OutputPath: onlyDigestOut}); !errors.Is(err, ErrBackupExists) {
+		t.Fatalf("expected ErrBackupExists when sidecar exists, got: %v", err)
 	}
 
 	// Wrapper verifying zero secrets in argv and partial cleanup on tool failure / cancellation.
@@ -186,4 +214,77 @@ exec sleep 30
 	if len(entries) != 0 {
 		t.Fatalf("expected no partial or temp files after cancellation, found: %v", entries)
 	}
+}
+
+func TestDump_CleanupFailurePreventsSuccess(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	// Seed a real disposable local cluster so pg_dump succeeds, then wrap Stop to fail.
+	dataDir := filepath.Join(t.TempDir(), "data")
+	sup, err := embedded.New(embedded.Options{
+		DataDir: filepath.Join(dataDir, "postgres"),
+		NoSync:  true,
+	})
+	if err != nil {
+		t.Fatalf("embedded.New: %v", err)
+	}
+	if err := sup.Start(ctx); err != nil {
+		t.Fatalf("sup.Start: %v", err)
+	}
+	if err := sup.Stop(ctx); err != nil {
+		t.Fatalf("sup.Stop: %v", err)
+	}
+
+	cfg := localConfigForDir(t, dataDir)
+	outPath := filepath.Join(t.TempDir(), "cleanup-fail.dump")
+
+	var realSup *embedded.Supervisor
+	wrappedFactory := func(opts embedded.Options) (LocalPostgres, error) {
+		s, sErr := embedded.New(opts)
+		if sErr != nil {
+			return nil, sErr
+		}
+		realSup = s
+		return &failingStopSupervisor{
+			inner:         s,
+			failStopCount: 10,
+		}, nil
+	}
+
+	res, err := Dump(ctx, cfg, DumpOptions{
+		OutputPath:            outPath,
+		CleanupMaxAttempts:    2,
+		CleanupRetryInterval:  5 * time.Millisecond,
+		CleanupAttemptTimeout: 5 * time.Second,
+		LocalPostgresFactory:  wrappedFactory,
+	})
+	// Always stop the real underlying supervisor after verifying Dump propagated the failure.
+	if realSup != nil {
+		_ = realSup.Stop(context.Background())
+	}
+	if !errors.Is(err, ErrCleanupFailed) {
+		t.Fatalf("expected ErrCleanupFailed when local stop fails, got: %v", err)
+	}
+	if res != nil {
+		t.Fatalf("dump must not return success result when cleanup fails, got: %+v", res)
+	}
+}
+
+type failingStopSupervisor struct {
+	inner         *embedded.Supervisor
+	failStopCount int
+	stopCalls     int
+}
+
+func (f *failingStopSupervisor) Start(ctx context.Context) error { return f.inner.Start(ctx) }
+func (f *failingStopSupervisor) Running() bool                   { return f.inner.Running() }
+func (f *failingStopSupervisor) DatabaseURL() string             { return f.inner.DatabaseURL() }
+func (f *failingStopSupervisor) BinDir() string                  { return f.inner.BinDir() }
+func (f *failingStopSupervisor) Stop(ctx context.Context) error {
+	f.stopCalls++
+	if f.stopCalls <= f.failStopCount {
+		return errors.New("simulated stop failure")
+	}
+	return f.inner.Stop(ctx)
 }

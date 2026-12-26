@@ -58,6 +58,8 @@ func runDumpCommand(ctx context.Context, args []string, ioSet cliIO) int {
 
 	fmt.Fprintf(ioSet.stdout, "Dump completed successfully.\n")
 	fmt.Fprintf(ioSet.stdout, "  Archive:     %s\n", res.OutputPath)
+	fmt.Fprintf(ioSet.stdout, "  Checksum:    %s\n", res.DigestPath)
+	fmt.Fprintf(ioSet.stdout, "  SHA-256:     %s\n", res.SHA256)
 	fmt.Fprintf(ioSet.stdout, "  Size:        %d bytes\n", res.SizeBytes)
 	fmt.Fprintf(ioSet.stdout, "  Entries:     %d\n", res.ArchiveEntries)
 	fmt.Fprintf(ioSet.stdout, "  Compression: %s\n", res.Compression)

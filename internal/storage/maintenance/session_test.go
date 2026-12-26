@@ -237,3 +237,205 @@ func TestCheckFreshTarget(t *testing.T) {
 		t.Fatalf("expected ErrTargetNotEmpty, got: %v", err)
 	}
 }
+
+func TestCheckFreshTarget_RejectsRangeTypeLargeObjectAndExtraExtension(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+
+	// 1. User-created public range type only.
+	rangeDB := testdb.New(t)
+	if _, err := rangeDB.Exec(ctx, "CREATE TYPE custom_int_range AS RANGE (subtype = int4)"); err != nil {
+		t.Fatalf("create range type: %v", err)
+	}
+	rangeDB.Close()
+	sRange, err := OpenSession(ctx, hostedConfigForURL(t, rangeDB.URL), SessionOptions{})
+	if err != nil {
+		t.Fatalf("OpenSession rangeDB: %v", err)
+	}
+	if err := sRange.CheckFreshTarget(ctx); !errors.Is(err, ErrTargetNotEmpty) {
+		_ = sRange.Close(ctx)
+		t.Fatalf("expected range type DB to fail CheckFreshTarget, got: %v", err)
+	}
+	_ = sRange.Close(ctx)
+
+	checkRange, err := pgx.Connect(ctx, rangeDB.URL)
+	if err != nil {
+		t.Fatalf("reconnect rangeDB: %v", err)
+	}
+	var rangeExists bool
+	if err := checkRange.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'custom_int_range')").Scan(&rangeExists); err != nil || !rangeExists {
+		_ = checkRange.Close(ctx)
+		t.Fatalf("range type was altered or missing: (%v, %v)", rangeExists, err)
+	}
+	_ = checkRange.Close(ctx)
+
+	// 2. Large object only.
+	loDB := testdb.New(t)
+	var oid uint32
+	if err := loDB.QueryRow(ctx, "SELECT lo_create(0)").Scan(&oid); err != nil {
+		t.Fatalf("lo_create: %v", err)
+	}
+	loDB.Close()
+	sLO, err := OpenSession(ctx, hostedConfigForURL(t, loDB.URL), SessionOptions{})
+	if err != nil {
+		t.Fatalf("OpenSession loDB: %v", err)
+	}
+	if err := sLO.CheckFreshTarget(ctx); !errors.Is(err, ErrTargetNotEmpty) {
+		_ = sLO.Close(ctx)
+		t.Fatalf("expected large-object DB to fail CheckFreshTarget, got: %v", err)
+	}
+	_ = sLO.Close(ctx)
+
+	checkLO, err := pgx.Connect(ctx, loDB.URL)
+	if err != nil {
+		t.Fatalf("reconnect loDB: %v", err)
+	}
+	var loCount int
+	if err := checkLO.QueryRow(ctx, "SELECT COUNT(*) FROM pg_largeobject_metadata WHERE oid = $1", oid).Scan(&loCount); err != nil || loCount != 1 {
+		_ = checkLO.Close(ctx)
+		t.Fatalf("large object was altered or missing: (%d, %v)", loCount, err)
+	}
+	_ = checkLO.Close(ctx)
+
+	// 3. Non-baseline extension only.
+	extDB := testdb.New(t)
+	if _, err := extDB.Exec(ctx, "CREATE EXTENSION hstore"); err != nil {
+		t.Fatalf("create hstore: %v", err)
+	}
+	extDB.Close()
+	sExt, err := OpenSession(ctx, hostedConfigForURL(t, extDB.URL), SessionOptions{})
+	if err != nil {
+		t.Fatalf("OpenSession hstore DB: %v", err)
+	}
+	if err := sExt.CheckFreshTarget(ctx); !errors.Is(err, ErrTargetNotEmpty) {
+		_ = sExt.Close(ctx)
+		t.Fatalf("expected non-baseline extension DB to fail CheckFreshTarget, got: %v", err)
+	}
+	_ = sExt.Close(ctx)
+}
+
+func TestRunWithOwnership_AlreadyLostAndShortOperationLoss(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	// 1. Closed / already-lost session must fail synchronously without running callback.
+	db := testdb.New(t)
+	db.Close()
+	s, err := OpenSession(ctx, hostedConfigForURL(t, db.URL), SessionOptions{
+		MonitorInterval: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	if err := s.Close(ctx); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	called := false
+	err = s.RunWithOwnership(ctx, func(context.Context) error {
+		called = true
+		return nil
+	})
+	if !errors.Is(err, ErrOwnershipLost) {
+		t.Fatalf("closed session err = %v, want ErrOwnershipLost", err)
+	}
+	if called {
+		t.Fatal("callback must not execute when ownership is already lost")
+	}
+
+	// 2. Lock released during a callback shorter than one monitor interval must fail.
+	s2, err := OpenSession(ctx, hostedConfigForURL(t, db.URL), SessionOptions{
+		MonitorInterval: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("OpenSession s2: %v", err)
+	}
+	defer func() { _ = s2.Close(context.Background()) }()
+
+	err = s2.RunWithOwnership(ctx, func(opCtx context.Context) error {
+		s2.ownerMu.Lock()
+		_, unlockErr := s2.owner.Exec(opCtx, "SELECT pg_advisory_unlock($1)", DaemonLockID)
+		s2.ownerMu.Unlock()
+		return unlockErr
+	})
+	if !errors.Is(err, ErrOwnershipLost) {
+		t.Fatalf("short callback ownership loss err = %v, want ErrOwnershipLost", err)
+	}
+}
+
+type fakeLocalPostgres struct {
+	startErr      error
+	running       bool
+	stopFailCount int
+	stopCalls     int
+	stopErr       error
+}
+
+func (f *fakeLocalPostgres) Start(context.Context) error {
+	f.running = true
+	return f.startErr
+}
+
+func (f *fakeLocalPostgres) Stop(context.Context) error {
+	f.stopCalls++
+	if f.stopCalls <= f.stopFailCount {
+		return f.stopErr
+	}
+	f.running = false
+	return nil
+}
+
+func (f *fakeLocalPostgres) Running() bool { return f.running }
+func (f *fakeLocalPostgres) DatabaseURL() string {
+	return "postgres://postgres@127.0.0.1:5432/postgres"
+}
+func (f *fakeLocalPostgres) BinDir() string { return "/fake/bin" }
+
+func TestOpenSession_RetainsCleanupAndRetriesTransientStopFailure(t *testing.T) {
+	startErr := errors.New("simulated post-launch start failure")
+	stopSecret := "secret-stop-token"
+	cfg := localConfigForDir(t, t.TempDir())
+
+	// Transient Stop failure recovers on retry #2.
+	transient := &fakeLocalPostgres{
+		startErr:      startErr,
+		stopFailCount: 1,
+		stopErr:       errors.New("transient stop failed password=" + stopSecret),
+	}
+	_, err := OpenSession(t.Context(), cfg, SessionOptions{
+		CleanupMaxAttempts:    3,
+		CleanupRetryInterval:  5 * time.Millisecond,
+		CleanupAttemptTimeout: time.Second,
+		LocalPostgresFactory:  func(embedded.Options) (LocalPostgres, error) { return transient, nil },
+	})
+	if !errors.Is(err, startErr) {
+		t.Fatalf("expected startErr, got: %v", err)
+	}
+	if errors.Is(err, ErrCleanupFailed) {
+		t.Fatalf("did not expect ErrCleanupFailed after transient recovery, got: %v", err)
+	}
+	if transient.stopCalls != 2 || transient.Running() {
+		t.Fatalf("expected 2 stop calls and stopped child, got calls=%d running=%v", transient.stopCalls, transient.Running())
+	}
+
+	// Persistent Stop failure exhausts bounded retries, retains Running state, and surfaces ErrCleanupFailed redacted.
+	persistent := &fakeLocalPostgres{
+		startErr:      startErr,
+		stopFailCount: 10,
+		stopErr:       errors.New("stuck stop password=" + stopSecret),
+	}
+	_, err = OpenSession(t.Context(), cfg, SessionOptions{
+		CleanupMaxAttempts:    3,
+		CleanupRetryInterval:  5 * time.Millisecond,
+		CleanupAttemptTimeout: time.Second,
+		LocalPostgresFactory:  func(embedded.Options) (LocalPostgres, error) { return persistent, nil },
+	})
+	if !errors.Is(err, startErr) || !errors.Is(err, ErrCleanupFailed) {
+		t.Fatalf("expected startErr and ErrCleanupFailed, got: %v", err)
+	}
+	if persistent.stopCalls != 3 || !persistent.Running() {
+		t.Fatalf("expected 3 stop calls and retained running child, got calls=%d running=%v", persistent.stopCalls, persistent.Running())
+	}
+	if strings.Contains(err.Error(), stopSecret) {
+		t.Fatalf("cleanup error leaked secret: %v", err)
+	}
+}

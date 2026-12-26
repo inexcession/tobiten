@@ -19,10 +19,12 @@ import (
 const DaemonLockID int64 = 0x746f626974656e64
 
 const (
-	defaultConnectTimeout  = 30 * time.Second
-	defaultMonitorInterval = 500 * time.Millisecond
-	defaultCloseTimeout    = 15 * time.Second
-	minServerVersionNum    = 180000
+	defaultConnectTimeout       = 30 * time.Second
+	defaultMonitorInterval      = 500 * time.Millisecond
+	defaultCloseTimeout         = 15 * time.Second
+	defaultCleanupMaxAttempts   = 3
+	defaultCleanupRetryInterval = 250 * time.Millisecond
+	minServerVersionNum         = 180000
 
 	checkOwnershipSQL = `SELECT EXISTS (
 		SELECT 1
@@ -41,16 +43,24 @@ const (
 		  AND pid <> pg_backend_pid()
 		  AND backend_type = 'client backend'`
 
+	// checkTargetNotEmptySQL rejects any user-created schema, extension beyond the
+	// supported baseline (plpgsql, pg_trgm), relation, routine, type (including
+	// range, multirange, domain, enum, composite, and base types), collation,
+	// operator, operator class/family, text search object, conversion, large object,
+	// event trigger, publication, or foreign server/wrapper.
 	checkTargetNotEmptySQL = `SELECT EXISTS (
 		SELECT 1 FROM pg_namespace n
 		WHERE n.nspname NOT IN ('public', 'information_schema')
 		  AND n.nspname NOT LIKE 'pg\_%' ESCAPE '\'
 	)
 	OR EXISTS (
+		SELECT 1 FROM pg_extension e
+		WHERE e.extname NOT IN ('plpgsql', 'pg_trgm')
+	)
+	OR EXISTS (
 		SELECT 1 FROM pg_class c
 		JOIN pg_namespace n ON n.oid = c.relnamespace
 		WHERE n.nspname = 'public'
-		  AND c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f')
 		  AND NOT EXISTS (
 		      SELECT 1 FROM pg_depend d
 		      WHERE d.classid = 'pg_class'::regclass
@@ -73,18 +83,138 @@ const (
 		SELECT 1 FROM pg_type t
 		JOIN pg_namespace n ON n.oid = t.typnamespace
 		WHERE n.nspname = 'public'
-		  AND t.typtype IN ('e', 'd', 'c')
-		  AND NOT EXISTS (
-		      SELECT 1 FROM pg_class c
-		      WHERE c.oid = t.typrelid
-		        AND c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f')
-		  )
 		  AND NOT EXISTS (
 		      SELECT 1 FROM pg_depend d
 		      WHERE d.classid = 'pg_type'::regclass
 		        AND d.objid = t.oid
 		        AND d.deptype = 'e'
 		  )
+	)
+	OR EXISTS (
+		SELECT 1 FROM pg_collation co
+		JOIN pg_namespace n ON n.oid = co.collnamespace
+		WHERE n.nspname = 'public'
+		  AND NOT EXISTS (
+		      SELECT 1 FROM pg_depend d
+		      WHERE d.classid = 'pg_collation'::regclass
+		        AND d.objid = co.oid
+		        AND d.deptype = 'e'
+		  )
+	)
+	OR EXISTS (
+		SELECT 1 FROM pg_operator o
+		JOIN pg_namespace n ON n.oid = o.oprnamespace
+		WHERE n.nspname = 'public'
+		  AND NOT EXISTS (
+		      SELECT 1 FROM pg_depend d
+		      WHERE d.classid = 'pg_operator'::regclass
+		        AND d.objid = o.oid
+		        AND d.deptype = 'e'
+		  )
+	)
+	OR EXISTS (
+		SELECT 1 FROM pg_opclass oc
+		JOIN pg_namespace n ON n.oid = oc.opcnamespace
+		WHERE n.nspname = 'public'
+		  AND NOT EXISTS (
+		      SELECT 1 FROM pg_depend d
+		      WHERE d.classid = 'pg_opclass'::regclass
+		        AND d.objid = oc.oid
+		        AND d.deptype = 'e'
+		  )
+	)
+	OR EXISTS (
+		SELECT 1 FROM pg_opfamily ofm
+		JOIN pg_namespace n ON n.oid = ofm.opfnamespace
+		WHERE n.nspname = 'public'
+		  AND NOT EXISTS (
+		      SELECT 1 FROM pg_depend d
+		      WHERE d.classid = 'pg_opfamily'::regclass
+		        AND d.objid = ofm.oid
+		        AND d.deptype = 'e'
+		  )
+	)
+	OR EXISTS (
+		SELECT 1 FROM pg_ts_config tc
+		JOIN pg_namespace n ON n.oid = tc.cfgnamespace
+		WHERE n.nspname = 'public'
+		  AND NOT EXISTS (
+		      SELECT 1 FROM pg_depend d
+		      WHERE d.classid = 'pg_ts_config'::regclass
+		        AND d.objid = tc.oid
+		        AND d.deptype = 'e'
+		  )
+	)
+	OR EXISTS (
+		SELECT 1 FROM pg_ts_dict td
+		JOIN pg_namespace n ON n.oid = td.dictnamespace
+		WHERE n.nspname = 'public'
+		  AND NOT EXISTS (
+		      SELECT 1 FROM pg_depend d
+		      WHERE d.classid = 'pg_ts_dict'::regclass
+		        AND d.objid = td.oid
+		        AND d.deptype = 'e'
+		  )
+	)
+	OR EXISTS (
+		SELECT 1 FROM pg_ts_parser tp
+		JOIN pg_namespace n ON n.oid = tp.prsnamespace
+		WHERE n.nspname = 'public'
+		  AND NOT EXISTS (
+		      SELECT 1 FROM pg_depend d
+		      WHERE d.classid = 'pg_ts_parser'::regclass
+		        AND d.objid = tp.oid
+		        AND d.deptype = 'e'
+		  )
+	)
+	OR EXISTS (
+		SELECT 1 FROM pg_ts_template tt
+		JOIN pg_namespace n ON n.oid = tt.tmplnamespace
+		WHERE n.nspname = 'public'
+		  AND NOT EXISTS (
+		      SELECT 1 FROM pg_depend d
+		      WHERE d.classid = 'pg_ts_template'::regclass
+		        AND d.objid = tt.oid
+		        AND d.deptype = 'e'
+		  )
+	)
+	OR EXISTS (
+		SELECT 1 FROM pg_conversion cv
+		JOIN pg_namespace n ON n.oid = cv.connamespace
+		WHERE n.nspname = 'public'
+		  AND NOT EXISTS (
+		      SELECT 1 FROM pg_depend d
+		      WHERE d.classid = 'pg_conversion'::regclass
+		        AND d.objid = cv.oid
+		        AND d.deptype = 'e'
+		  )
+	)
+	OR EXISTS (
+		SELECT 1 FROM pg_largeobject_metadata
+	)
+	OR EXISTS (
+		SELECT 1 FROM pg_event_trigger
+	)
+	OR EXISTS (
+		SELECT 1 FROM pg_publication
+	)
+	OR EXISTS (
+		SELECT 1 FROM pg_foreign_server fs
+		WHERE NOT EXISTS (
+		    SELECT 1 FROM pg_depend d
+		    WHERE d.classid = 'pg_foreign_server'::regclass
+		      AND d.objid = fs.oid
+		      AND d.deptype = 'e'
+		)
+	)
+	OR EXISTS (
+		SELECT 1 FROM pg_foreign_data_wrapper fdw
+		WHERE NOT EXISTS (
+		    SELECT 1 FROM pg_depend d
+		    WHERE d.classid = 'pg_foreign_data_wrapper'::regclass
+		      AND d.objid = fdw.oid
+		      AND d.deptype = 'e'
+		)
 	)`
 )
 
@@ -93,11 +223,13 @@ var (
 	ErrDatabaseLocked           = errors.New("another tobitend or maintenance process already owns this database; stop it before retrying")
 	ErrActiveConnections        = errors.New("other active database connections exist; stop all writers and clients before running maintenance")
 	ErrOwnershipLost            = errors.New("database ownership lost during maintenance operation")
+	ErrCleanupFailed            = errors.New("failed to stop PostgreSQL cleanly; ownership retained")
 	ErrUnsupportedServerVersion = errors.New("PostgreSQL 18 or later is required")
 	ErrWrongTarget              = errors.New("invalid restore target database")
 	ErrTargetNotEmpty           = errors.New("restore target database is not empty; restore requires a fresh target database")
 	ErrBackupExists             = errors.New("backup output file already exists")
 	ErrArchiveInvalid           = errors.New("backup archive is invalid or unreadable")
+	ErrArchiveIntegrity         = fmt.Errorf("%w: integrity verification failed", ErrArchiveInvalid)
 )
 
 // LocalPostgres abstracts the embedded PostgreSQL supervisor for local maintenance sessions.
@@ -115,6 +247,9 @@ type SessionOptions struct {
 	RequireExistingCluster bool
 	MonitorInterval        time.Duration
 	ConnectTimeout         time.Duration
+	CleanupMaxAttempts     int
+	CleanupRetryInterval   time.Duration
+	CleanupAttemptTimeout  time.Duration
 	// OverrideURL connects directly to the specified database URL instead of using
 	// cfg.StorageMode / cfg.DatabaseURL (used by restore --target).
 	OverrideURL          string
@@ -124,16 +259,20 @@ type SessionOptions struct {
 // Session holds exclusive maintenance ownership of a local or hosted PostgreSQL
 // database without HTTP handlers, background workers, or implicit migrations.
 type Session struct {
-	cfg             *config.Config
-	connURL         string
-	safeTarget      string
-	dbName          string
-	secrets         []string
-	isLocal         bool
-	binDir          string
-	serverMajor     int
-	monitorInterval time.Duration
-	logger          *slog.Logger
+	cfg                   *config.Config
+	connURL               string
+	pinned                *PinnedEndpoint
+	safeTarget            string
+	dbName                string
+	secrets               []string
+	isLocal               bool
+	binDir                string
+	serverMajor           int
+	monitorInterval       time.Duration
+	cleanupMaxAttempts    int
+	cleanupRetryInterval  time.Duration
+	cleanupAttemptTimeout time.Duration
+	logger                *slog.Logger
 
 	ownerMu sync.Mutex
 	owner   *pgx.Conn
@@ -172,21 +311,36 @@ func OpenSession(ctx context.Context, cfg *config.Config, opts SessionOptions) (
 	if interval <= 0 {
 		interval = defaultMonitorInterval
 	}
+	maxAttempts := opts.CleanupMaxAttempts
+	if maxAttempts <= 0 {
+		maxAttempts = defaultCleanupMaxAttempts
+	}
+	retryInterval := opts.CleanupRetryInterval
+	if retryInterval <= 0 {
+		retryInterval = defaultCleanupRetryInterval
+	}
+	attemptTimeout := opts.CleanupAttemptTimeout
+	if attemptTimeout <= 0 {
+		attemptTimeout = defaultCloseTimeout
+	}
 	logger := opts.Logger
 	if logger == nil {
 		logger = slog.Default()
 	}
 
 	s := &Session{
-		cfg:             &resolved,
-		monitorInterval: interval,
-		logger:          logger,
+		cfg:                   &resolved,
+		monitorInterval:       interval,
+		cleanupMaxAttempts:    maxAttempts,
+		cleanupRetryInterval:  retryInterval,
+		cleanupAttemptTimeout: attemptTimeout,
+		logger:                logger,
 	}
 
 	if err := s.open(opCtx, opts); err != nil {
-		closeCtx, closeCancel := context.WithTimeout(context.Background(), defaultCloseTimeout)
-		defer closeCancel()
-		_ = s.Close(closeCtx)
+		if cleanupErr := s.FinishCleanup(); cleanupErr != nil {
+			return nil, errors.Join(err, cleanupErr)
+		}
 		return nil, err
 	}
 	return s, nil
@@ -231,17 +385,42 @@ func (s *Session) open(ctx context.Context, opts SessionOptions) error {
 	s.secrets = extractSecrets(s.connURL)
 	s.safeTarget = TargetDescription(s.connURL)
 
+	_, explicitDB, err := validateSingleEndpointURL(s.connURL)
+	if err != nil {
+		return fmt.Errorf("invalid database connection configuration: %s", RedactSecrets(err.Error(), s.secrets...))
+	}
+
 	connCfg, err := pgx.ParseConfig(s.connURL)
 	if err != nil {
 		return fmt.Errorf("invalid database connection configuration: %s", RedactSecrets(err.Error(), s.secrets...))
 	}
-	s.dbName = connCfg.Database
+	connCfg.Database = explicitDB
 
 	owner, err := pgx.ConnectConfig(ctx, connCfg)
 	if err != nil {
 		return fmt.Errorf("could not connect to PostgreSQL (%s): %s", s.safeTarget, RedactSecrets(err.Error(), s.secrets...))
 	}
 	s.owner = owner
+
+	var actualDB string
+	if err := s.owner.QueryRow(ctx, "SELECT current_database()").Scan(&actualDB); err != nil {
+		return fmt.Errorf("failed to verify connected database: %s", RedactSecrets(err.Error(), s.secrets...))
+	}
+	if actualDB != explicitDB {
+		return fmt.Errorf("connected database %q does not match requested database %q", actualDB, explicitDB)
+	}
+	s.dbName = actualDB
+	connectedCfg := s.owner.Config()
+	s.pinned = &PinnedEndpoint{
+		Host:     connectedCfg.Host,
+		Port:     connectedCfg.Port,
+		Database: actualDB,
+		User:     connectedCfg.User,
+		Password: connectedCfg.Password,
+	}
+	if connectedCfg.Password != "" {
+		s.secrets = appendSecret(s.secrets, connectedCfg.Password)
+	}
 
 	var versionNum int
 	if err := s.owner.QueryRow(ctx, "SELECT current_setting('server_version_num')::int").Scan(&versionNum); err != nil {
@@ -304,13 +483,32 @@ func (s *Session) CheckFreshTarget(ctx context.Context) error {
 	return nil
 }
 
-// RunWithOwnership runs fn while periodically verifying that the dedicated owner
-// session still holds DaemonLockID. Losing the connection or lock cancels opCtx
-// with a cause wrapping ErrOwnershipLost.
+// VerifyOwnership synchronously verifies that the dedicated owner session is
+// still open and holds DaemonLockID.
+func (s *Session) VerifyOwnership(ctx context.Context) error {
+	if s == nil {
+		return ErrOwnershipLost
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := s.verifyOwnershipOnce(ctx); err != nil {
+		return fmt.Errorf("%w: %s", ErrOwnershipLost, RedactSecrets(err.Error(), s.secrets...))
+	}
+	return nil
+}
+
+// RunWithOwnership runs fn while synchronously verifying ownership before work
+// starts, continuously monitoring ownership during work (cancelling opCtx on
+// loss), and synchronously verifying ownership before reporting success.
 func (s *Session) RunWithOwnership(parentCtx context.Context, fn func(opCtx context.Context) error) error {
 	if parentCtx == nil {
 		parentCtx = context.Background()
 	}
+	if err := s.VerifyOwnership(parentCtx); err != nil {
+		return err
+	}
+
 	opCtx, cancelOp := context.WithCancelCause(parentCtx)
 	defer cancelOp(nil)
 
@@ -326,7 +524,16 @@ func (s *Session) RunWithOwnership(parentCtx context.Context, fn func(opCtx cont
 	if cause := context.Cause(opCtx); errors.Is(cause, ErrOwnershipLost) {
 		return cause
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	if parentCtx.Err() != nil {
+		if cause := context.Cause(parentCtx); cause != nil {
+			return cause
+		}
+		return parentCtx.Err()
+	}
+	return s.VerifyOwnership(parentCtx)
 }
 
 func (s *Session) monitorOwnership(ctx context.Context, cancelOp context.CancelCauseFunc, done chan struct{}) {
@@ -371,7 +578,8 @@ func (s *Session) verifyOwnershipOnce(ctx context.Context) error {
 	return nil
 }
 
-// Close releases the maintenance session and stops any supervised local PostgreSQL subprocess.
+// Close performs a single attempt to stop any supervised local PostgreSQL
+// subprocess and close the owner connection. If Stop fails, ownership is retained.
 func (s *Session) Close(ctx context.Context) error {
 	if s == nil {
 		return nil
@@ -390,18 +598,79 @@ func (s *Session) Close(ctx context.Context) error {
 	// mirroring cmd/tobitend/startup.go ownership cleanup discipline.
 	if s.local != nil && s.local.Running() {
 		if err := s.local.Stop(ctx); err != nil {
-			return err
+			return fmt.Errorf("%w: %s", ErrCleanupFailed, RedactSecrets(err.Error(), s.secrets...))
 		}
 	}
 
 	var closeErr error
 	if s.owner != nil {
-		closeErr = s.owner.Close(ctx)
+		if err := s.owner.Close(ctx); err != nil {
+			closeErr = fmt.Errorf("closing ownership connection: %s", RedactSecrets(err.Error(), s.secrets...))
+		}
 		s.owner = nil
 	}
 	s.closed = true
 	s.secrets = nil
 	return closeErr
+}
+
+// FinishCleanup mirrors daemon finishCleanup discipline with bounded retries
+// independent of caller cancellation. If Stop fails on all attempts, ownership
+// remains retained and ErrCleanupFailed is returned.
+func (s *Session) FinishCleanup() error {
+	if s == nil {
+		return nil
+	}
+	maxAttempts := s.cleanupMaxAttempts
+	if maxAttempts <= 0 {
+		maxAttempts = defaultCleanupMaxAttempts
+	}
+	attemptTimeout := s.cleanupAttemptTimeout
+	if attemptTimeout <= 0 {
+		attemptTimeout = defaultCloseTimeout
+	}
+	retryInterval := s.cleanupRetryInterval
+	if retryInterval <= 0 {
+		retryInterval = defaultCleanupRetryInterval
+	}
+
+	var lastErr error
+	failed := false
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		attemptCtx, cancel := context.WithTimeout(context.Background(), attemptTimeout)
+		err := s.Close(attemptCtx)
+		cancel()
+		if err == nil {
+			if failed && s.logger != nil {
+				s.logger.Info("PostgreSQL cleanup completed", slog.Int("attempt", attempt))
+			}
+			return nil
+		}
+		lastErr = err
+		failed = true
+		if s.logger != nil {
+			s.logger.Error("PostgreSQL cleanup failed; retaining ownership and retrying",
+				slog.Int("attempt", attempt),
+				slog.Int("max_attempts", maxAttempts),
+				slog.String("error", RedactSecrets(err.Error(), s.secrets...)),
+			)
+		}
+		if attempt < maxAttempts {
+			time.Sleep(retryInterval * time.Duration(attempt))
+		}
+	}
+	return lastErr
+}
+
+// Pinned returns a copy of the verified owner endpoint for binding child tools.
+func (s *Session) Pinned() *PinnedEndpoint {
+	s.ownerMu.Lock()
+	defer s.ownerMu.Unlock()
+	if s.pinned == nil {
+		return nil
+	}
+	cp := *s.pinned
+	return &cp
 }
 
 // OwnerPID returns the PostgreSQL backend PID holding DaemonLockID, or 0 if unavailable.

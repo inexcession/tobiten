@@ -2,8 +2,11 @@ package maintenance
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -20,10 +23,14 @@ import (
 type DumpOptions struct {
 	// OutputPath specifies the destination dump archive path.
 	// If empty, DefaultDumpPath(cfg.BackupsDir, now) is used.
-	OutputPath      string
-	Logger          *slog.Logger
-	MonitorInterval time.Duration
-	ConnectTimeout  time.Duration
+	OutputPath            string
+	Logger                *slog.Logger
+	MonitorInterval       time.Duration
+	ConnectTimeout        time.Duration
+	CleanupMaxAttempts    int
+	CleanupRetryInterval  time.Duration
+	CleanupAttemptTimeout time.Duration
+	LocalPostgresFactory  func(embedded.Options) (LocalPostgres, error)
 	// Now overrides the clock for default output filenames (primarily for tests).
 	Now func() time.Time
 }
@@ -31,6 +38,8 @@ type DumpOptions struct {
 // DumpResult describes a completed and verified dump archive.
 type DumpResult struct {
 	OutputPath       string
+	DigestPath       string
+	SHA256           string
 	SizeBytes        int64
 	ArchiveEntries   int
 	PgDumpVersion    string
@@ -38,6 +47,27 @@ type DumpResult struct {
 	SourceMode       string
 	Compression      string
 	Target           string
+}
+
+// DigestPath returns the companion SHA-256 sidecar path for archivePath.
+func DigestPath(archivePath string) string {
+	return archivePath + ".sha256"
+}
+
+// FormatDigestLine formats a standard sha256sum-compatible sidecar line.
+func FormatDigestLine(hexDigest, archivePath string) string {
+	return fmt.Sprintf("%s  %s\n", strings.ToLower(hexDigest), filepath.Base(archivePath))
+}
+
+func computeFileSHA256(f *os.File) (string, error) {
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return "", fmt.Errorf("seeking archive for checksum: %w", err)
+	}
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", fmt.Errorf("hashing archive: %w", err)
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 // DefaultDumpPath returns the default timestamped dump archive path inside backupsDir.
@@ -125,8 +155,9 @@ func ListArchive(ctx context.Context, tools Tools, archivePath string) ([]string
 
 // Dump creates a custom-format PostgreSQL dump compressed with native zstd while
 // holding exclusive maintenance ownership, verifies the archive with pg_restore --list,
-// and publishes it atomically without overwriting any existing file.
-func Dump(ctx context.Context, cfg *config.Config, opts DumpOptions) (*DumpResult, error) {
+// writes a companion SHA-256 sidecar, and publishes both atomically without overwriting
+// any existing file. Cleanup errors are propagated and never silently discarded.
+func Dump(ctx context.Context, cfg *config.Config, opts DumpOptions) (res *DumpResult, err error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -149,7 +180,11 @@ func Dump(ctx context.Context, cfg *config.Config, opts DumpOptions) (*DumpResul
 	if err != nil {
 		return nil, err
 	}
+	digestPath := DigestPath(outputPath)
 	if err := ensureOutputPathAbsent(outputPath); err != nil {
+		return nil, err
+	}
+	if err := ensureOutputPathAbsent(digestPath); err != nil {
 		return nil, err
 	}
 
@@ -163,14 +198,19 @@ func Dump(ctx context.Context, cfg *config.Config, opts DumpOptions) (*DumpResul
 		RequireExistingCluster: true,
 		MonitorInterval:        opts.MonitorInterval,
 		ConnectTimeout:         opts.ConnectTimeout,
+		CleanupMaxAttempts:     opts.CleanupMaxAttempts,
+		CleanupRetryInterval:   opts.CleanupRetryInterval,
+		CleanupAttemptTimeout:  opts.CleanupAttemptTimeout,
+		LocalPostgresFactory:   opts.LocalPostgresFactory,
 	})
 	if err != nil {
 		return nil, err
 	}
 	defer func() {
-		closeCtx, cancel := context.WithTimeout(context.Background(), defaultCloseTimeout)
-		defer cancel()
-		_ = session.Close(closeCtx)
+		if closeErr := session.FinishCleanup(); closeErr != nil {
+			err = errors.Join(err, closeErr)
+			res = nil
+		}
 	}()
 
 	if err := checkToolCompatibility(tools, session.ServerMajor(), session.IsLocal()); err != nil {
@@ -180,7 +220,7 @@ func Dump(ctx context.Context, cfg *config.Config, opts DumpOptions) (*DumpResul
 		return nil, err
 	}
 
-	return executeDump(ctx, session, tools, resolved.StorageMode, outputPath)
+	return executeDump(ctx, session, tools, resolved.StorageMode, outputPath, digestPath)
 }
 
 func resolveDumpOutputPath(cfg *config.Config, opts DumpOptions) (string, error) {
@@ -236,13 +276,36 @@ func checkToolCompatibility(tools Tools, serverMajor int, isLocal bool) error {
 	return nil
 }
 
-func executeDump(ctx context.Context, session *Session, tools Tools, storageMode, outputPath string) (*DumpResult, error) {
+func writeTempDigest(outDir, digestHex, outputPath string) (string, error) {
+	f, err := os.CreateTemp(outDir, ".tobiten-dump-*.sha256.tmp")
+	if err != nil {
+		return "", fmt.Errorf("creating temporary checksum file: %w", err)
+	}
+	tmpPath := f.Name()
+	if _, err := f.WriteString(FormatDigestLine(digestHex, outputPath)); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmpPath)
+		return "", fmt.Errorf("writing temporary checksum file: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmpPath)
+		return "", fmt.Errorf("syncing temporary checksum file: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", fmt.Errorf("closing temporary checksum file: %w", err)
+	}
+	return tmpPath, nil
+}
+
+func executeDump(ctx context.Context, session *Session, tools Tools, storageMode, outputPath, digestPath string) (*DumpResult, error) {
 	outDir := filepath.Dir(outputPath)
 	if err := os.MkdirAll(outDir, 0700); err != nil {
 		return nil, fmt.Errorf("creating backup directory %q: %w", outDir, err)
 	}
 
-	connEnv, err := PrepareConnEnv(session.ConnURL())
+	connEnv, err := PreparePinnedConnEnv(session.ConnURL(), session.Pinned())
 	if err != nil {
 		return nil, err
 	}
@@ -253,41 +316,35 @@ func executeDump(ctx context.Context, session *Session, tools Tools, storageMode
 		return nil, fmt.Errorf("creating temporary backup file: %w", err)
 	}
 	tmpPath := tmpFile.Name()
-	published := false
+	var tmpDigestPath string
+	publishedArchive := false
+	publishedDigest := false
 	defer func() {
 		if tmpFile != nil {
 			_ = tmpFile.Close()
 		}
-		if !published {
+		if !publishedArchive {
 			_ = os.Remove(tmpPath)
+		}
+		if tmpDigestPath != "" && !publishedDigest {
+			_ = os.Remove(tmpDigestPath)
+		}
+		if publishedArchive && !publishedDigest {
+			_ = os.Remove(outputPath)
 		}
 	}()
 
 	var entryCount int
 	var fileSize int64
+	var digestHex string
 
 	runErr := session.RunWithOwnership(ctx, func(opCtx context.Context) error {
-		args := []string{
-			"--format=custom",
-			"--compress=zstd",
-			"--no-password",
+		size, hexDigest, dumpErr := runPgDumpToFile(opCtx, tools, connEnv, tmpFile)
+		if dumpErr != nil {
+			return dumpErr
 		}
-		if err := runChild(opCtx, tools.PgDump, args, connEnv.Env(), tmpFile, connEnv.Secrets()); err != nil {
-			lower := strings.ToLower(err.Error())
-			if strings.Contains(lower, "zstd") && (strings.Contains(lower, "not supported") || strings.Contains(lower, "built without") || strings.Contains(lower, "invalid")) {
-				return fmt.Errorf("pg_dump does not support native zstd compression: %w", err)
-			}
-			return err
-		}
-
-		if err := tmpFile.Sync(); err != nil {
-			return fmt.Errorf("syncing temporary backup file: %w", err)
-		}
-		fi, err := tmpFile.Stat()
-		if err != nil {
-			return fmt.Errorf("stat temporary backup file: %w", err)
-		}
-		fileSize = fi.Size()
+		fileSize = size
+		digestHex = hexDigest
 
 		if err := tmpFile.Close(); err != nil {
 			tmpFile = nil
@@ -301,18 +358,14 @@ func executeDump(ctx context.Context, session *Session, tools Tools, storageMode
 		}
 		entryCount = len(entries)
 
-		if err := opCtx.Err(); err != nil {
-			if cause := context.Cause(opCtx); cause != nil {
-				return cause
-			}
+		tmpDigestPath, err = writeTempDigest(outDir, digestHex, outputPath)
+		if err != nil {
 			return err
 		}
-
-		if err := publishNoOverwrite(tmpPath, outputPath); err != nil {
+		if err := checkOpContextAndOwnership(opCtx, session); err != nil {
 			return err
 		}
-		published = true
-		return nil
+		return publishDumpPair(tmpPath, outputPath, tmpDigestPath, digestPath, &publishedArchive, &publishedDigest)
 	})
 	if runErr != nil {
 		return nil, runErr
@@ -320,6 +373,8 @@ func executeDump(ctx context.Context, session *Session, tools Tools, storageMode
 
 	return &DumpResult{
 		OutputPath:       outputPath,
+		DigestPath:       digestPath,
+		SHA256:           digestHex,
 		SizeBytes:        fileSize,
 		ArchiveEntries:   entryCount,
 		PgDumpVersion:    tools.PgDumpVersion,
@@ -328,6 +383,55 @@ func executeDump(ctx context.Context, session *Session, tools Tools, storageMode
 		Compression:      "zstd",
 		Target:           session.SafeTarget(),
 	}, nil
+}
+
+func checkOpContextAndOwnership(opCtx context.Context, session *Session) error {
+	if err := opCtx.Err(); err != nil {
+		if cause := context.Cause(opCtx); cause != nil {
+			return cause
+		}
+		return err
+	}
+	return session.VerifyOwnership(opCtx)
+}
+
+func publishDumpPair(tmpArchive, outputPath, tmpDigest, digestPath string, publishedArchive, publishedDigest *bool) error {
+	if err := publishNoOverwrite(tmpArchive, outputPath); err != nil {
+		return err
+	}
+	*publishedArchive = true
+	if err := publishNoOverwrite(tmpDigest, digestPath); err != nil {
+		return err
+	}
+	*publishedDigest = true
+	return nil
+}
+
+func runPgDumpToFile(opCtx context.Context, tools Tools, connEnv *ConnEnv, tmpFile *os.File) (int64, string, error) {
+	args := []string{
+		"--format=custom",
+		"--compress=zstd",
+		"--no-password",
+	}
+	if err := runChild(opCtx, tools.PgDump, args, connEnv.Env(), tmpFile, connEnv.Secrets()); err != nil {
+		lower := strings.ToLower(err.Error())
+		if strings.Contains(lower, "zstd") && (strings.Contains(lower, "not supported") || strings.Contains(lower, "built without") || strings.Contains(lower, "invalid")) {
+			return 0, "", fmt.Errorf("pg_dump does not support native zstd compression: %w", err)
+		}
+		return 0, "", err
+	}
+	if err := tmpFile.Sync(); err != nil {
+		return 0, "", fmt.Errorf("syncing temporary backup file: %w", err)
+	}
+	fi, err := tmpFile.Stat()
+	if err != nil {
+		return 0, "", fmt.Errorf("stat temporary backup file: %w", err)
+	}
+	digestHex, err := computeFileSHA256(tmpFile)
+	if err != nil {
+		return 0, "", err
+	}
+	return fi.Size(), digestHex, nil
 }
 
 // publishNoOverwrite atomically links tmpPath to dstPath without overwriting
