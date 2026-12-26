@@ -80,16 +80,36 @@ func mustRevision(t *testing.T, format string, data []byte) (extractcache.Revisi
 	return rev, key
 }
 
-func waitUntil(t *testing.T, timeout time.Duration, cond func() bool, desc string) {
+const testWaitTimeout = 2 * time.Second
+
+func waitUntilOrDone[T any](t *testing.T, cond func() bool, done <-chan T, desc string) {
 	t.Helper()
-	deadline := time.Now().Add(timeout)
+	deadline := time.Now().Add(testWaitTimeout)
 	for time.Now().Before(deadline) {
 		if cond() {
 			return
 		}
-		time.Sleep(2 * time.Millisecond)
+		select {
+		case res := <-done:
+			t.Fatalf("goroutine exited early waiting for %s: %+v", desc, res)
+		case <-time.After(2 * time.Millisecond):
+		}
 	}
 	t.Fatalf("timed out waiting for %s", desc)
+}
+
+func recvBounded[T any](t *testing.T, ch <-chan T, desc string) T {
+	t.Helper()
+	timer := time.NewTimer(testWaitTimeout)
+	defer timer.Stop()
+	select {
+	case v := <-ch:
+		return v
+	case <-timer.C:
+		var zero T
+		t.Fatalf("timed out waiting for %s", desc)
+		return zero
+	}
 }
 
 func countedFormat(f container.Format, visits *atomic.Int64) container.Format {
@@ -152,6 +172,7 @@ func TestAdmissionExtractCacheOptionsVisitorsAndNoPartialPublish(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = cb7Stream.Close() })
 	_, err = svc.Acquire(t.Context(), extractcache.AcquireRequest{
 		Revision: cbrRev,
 		OpenSource: func(context.Context) (extractcache.SourceHandle, int64, error) {
@@ -206,6 +227,7 @@ func TestAdmissionExtractCacheOptionsVisitorsAndNoPartialPublish(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = cbrStream.Close() })
 	_, err = svc.Acquire(t.Context(), extractcache.AcquireRequest{
 		Revision: cb7Rev,
 		OpenSource: func(context.Context) (extractcache.SourceHandle, int64, error) {
@@ -285,12 +307,14 @@ func TestAdmissionExtractCacheAcquireRequestVisitAndBoundedWait(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(func() { _ = cbrStream.Close() })
 		rev, _ := mustRevision(t, sevenzip.FormatName, cb7SolidZstd)
 
-		done := make(chan struct {
+		type acquireOutcome struct {
 			lease *extractcache.Lease
 			err   error
-		}, 1)
+		}
+		done := make(chan acquireOutcome, 1)
 		go func() {
 			lease, err := svc.Acquire(t.Context(), extractcache.AcquireRequest{
 				Revision: rev,
@@ -299,17 +323,14 @@ func TestAdmissionExtractCacheAcquireRequestVisitAndBoundedWait(t *testing.T) {
 					return &countingSourceHandle{Reader: bytes.NewReader(cb7SolidZstd)}, int64(len(cb7SolidZstd)), nil
 				},
 			})
-			done <- struct {
-				lease *extractcache.Lease
-				err   error
-			}{lease, err}
+			done <- acquireOutcome{lease, err}
 		}()
 
-		waitUntil(t, time.Second, func() bool { return lim.Stats().Waiting == 1 }, "extractcache job queued on limiter")
+		waitUntilOrDone(t, func() bool { return lim.Stats().Waiting == 1 }, done, "extractcache job queued on limiter")
 		if err := cbrStream.Close(); err != nil {
 			t.Fatal(err)
 		}
-		res := <-done
+		res := recvBounded(t, done, "queued Acquire completion")
 		if res.err != nil {
 			t.Fatalf("queued Acquire failed: %v", res.err)
 		}
@@ -349,6 +370,7 @@ func TestAdmissionExtractCacheAcquireRequestVisitAndBoundedWait(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(func() { _ = cbrStream.Close() })
 		rev, key := mustRevision(t, sevenzip.FormatName, cb7SolidDeflate)
 		cb7Fmt := countedFormat(sevenzip.Format(), &cb7Visits)
 		_, err = svc.Acquire(t.Context(), extractcache.AcquireRequest{
@@ -419,6 +441,7 @@ func TestAdmissionExtractCacheMixedCapacityTwoAndFailureCleanup(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(func() { _ = cb7Stream.Close() })
 		rev, _ := mustRevision(t, rar.FormatName, cbrSolidDup)
 		lease, err := svc.Acquire(t.Context(), extractcache.AcquireRequest{
 			Revision: rev,
@@ -480,6 +503,9 @@ func TestAdmissionExtractCacheMixedCapacityTwoAndFailureCleanup(t *testing.T) {
 
 		// Mid-visit shutdown releases permit and publishes nothing.
 		entered := make(chan struct{})
+		releaseVisitor := make(chan struct{})
+		var unlockOnce sync.Once
+		unlockVisitor := func() { unlockOnce.Do(func() { close(releaseVisitor) }) }
 		pauseFmt := container.Format{
 			Name:  sevenzip.FormatName,
 			Sniff: sevenzip.Sniff,
@@ -491,8 +517,12 @@ func TestAdmissionExtractCacheMixedCapacityTwoAndFailureCleanup(t *testing.T) {
 					default:
 						close(entered)
 					}
-					<-ctx.Done()
-					return ctx.Err()
+					select {
+					case <-ctx.Done():
+						return ctx.Err()
+					case <-releaseVisitor:
+						return errors.New("test cleanup abort")
+					}
 				})
 			},
 		}
@@ -507,6 +537,9 @@ func TestAdmissionExtractCacheMixedCapacityTwoAndFailureCleanup(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		// LIFO cleanup order: unlockVisitor runs before stopSvc.Close waits on worker shutdown.
+		t.Cleanup(func() { _ = stopSvc.Close() })
+		t.Cleanup(unlockVisitor)
 		if err := stopSvc.Start(t.Context()); err != nil {
 			t.Fatal(err)
 		}
@@ -520,18 +553,28 @@ func TestAdmissionExtractCacheMixedCapacityTwoAndFailureCleanup(t *testing.T) {
 			})
 			errCh <- err
 		}()
-		<-entered
+		waitTimer := time.NewTimer(testWaitTimeout)
+		select {
+		case <-entered:
+		case err := <-errCh:
+			waitTimer.Stop()
+			t.Fatalf("Acquire exited before entering visitor: %v", err)
+		case <-waitTimer.C:
+			t.Fatal("timed out waiting for paused visitor entry")
+		}
+		waitTimer.Stop()
 		if st := lim.Stats(); st.Active != 1 {
 			t.Fatalf("expected active=1 while paused in visitor, got %+v", st)
 		}
 		stopSvc.Stop()
-		if err := <-errCh; !errors.Is(err, extractcache.ErrShutdown) {
+		if err := recvBounded(t, errCh, "shutdown Acquire error"); !errors.Is(err, extractcache.ErrShutdown) {
 			t.Fatalf("shutdown Acquire err = %v, want ErrShutdown", err)
 		}
 		if st := lim.Stats(); st.Active != 0 || st.Retained != 0 {
 			t.Fatalf("permit leaked after shutdown: %+v", st)
 		}
 		assertNoCacheEntry(t, stopSvc, key)
+		unlockVisitor()
 		_ = stopSvc.Close()
 
 		// Healthy follow-up succeeds on the shared limiter.

@@ -346,7 +346,11 @@ func (l *DecoderLimiter) InspectDirect(ctx context.Context, format Format, ra io
 	cra := &openContextReaderAt{ctx: ctx, ra: ra}
 	r, err := format.Open(cra, size)
 	if err != nil {
-		return DirectMetadata{}, normalizeOpenErr(ctx, cra, err)
+		openErr := normalizeOpenErr(ctx, cra, err)
+		if r != nil {
+			return DirectMetadata{}, errors.Join(openErr, r.Close())
+		}
+		return DirectMetadata{}, openErr
 	}
 	comicInfo, hasComicInfo := r.ComicInfo()
 	meta := DirectMetadata{
@@ -358,11 +362,8 @@ func (l *DecoderLimiter) InspectDirect(ctx context.Context, format Format, ra io
 		Diagnostics:  r.Diagnostics(),
 	}
 	closeErr := r.Close()
-	if err := ctx.Err(); err != nil {
+	if err := errors.Join(ctx.Err(), closeErr); err != nil {
 		return DirectMetadata{}, err
-	}
-	if closeErr != nil {
-		return DirectMetadata{}, closeErr
 	}
 	return meta, nil
 }
@@ -391,57 +392,111 @@ func (l *DecoderLimiter) OpenMember(ctx context.Context, format Format, ra io.Re
 	cra := &openContextReaderAt{ctx: ctx, ra: ra}
 	r, err := format.Open(cra, size)
 	if err != nil {
-		return nil, normalizeOpenErr(ctx, cra, err)
+		openErr := normalizeOpenErr(ctx, cra, err)
+		if r != nil {
+			return nil, errors.Join(openErr, r.Close())
+		}
+		return nil, openErr
 	}
 	if err := ctx.Err(); err != nil {
-		_ = r.Close()
-		return nil, err
+		return nil, errors.Join(err, r.Close())
 	}
 	rc, err := r.Open(index)
 	if err != nil {
-		_ = r.Close()
-		return nil, normalizeOpenErr(ctx, cra, err)
+		openErr := normalizeOpenErr(ctx, cra, err)
+		var rcCloseErr error
+		if rc != nil {
+			rcCloseErr = rc.Close()
+		}
+		return nil, errors.Join(openErr, rcCloseErr, r.Close())
 	}
 	if err := ctx.Err(); err != nil {
-		_ = rc.Close()
-		_ = r.Close()
-		return nil, err
+		rcCloseErr := rc.Close()
+		readerCloseErr := r.Close()
+		return nil, errors.Join(err, rcCloseErr, readerCloseErr)
 	}
 	cra.detach()
 	permit.markRetained()
 	owned = true
-	return &admittedMemberStream{
-		rc:     rc,
-		reader: r,
-		permit: permit,
-	}, nil
+	return newAdmittedMemberStream(rc, r, permit), nil
 }
 
 type admittedMemberStream struct {
 	rc       io.ReadCloser
 	reader   ContainerReader
 	permit   *decoderPermit
-	closed   atomic.Bool
-	once     sync.Once
+	mu       sync.Mutex
+	closing  bool
+	closed   bool
+	reads    int
+	readDone *sync.Cond
 	closeErr error
 }
 
+func newAdmittedMemberStream(rc io.ReadCloser, reader ContainerReader, permit *decoderPermit) *admittedMemberStream {
+	s := &admittedMemberStream{
+		rc:     rc,
+		reader: reader,
+		permit: permit,
+	}
+	s.readDone = sync.NewCond(&s.mu)
+	return s
+}
+
 func (s *admittedMemberStream) Read(p []byte) (int, error) {
-	if s.closed.Load() {
+	s.mu.Lock()
+	if s.closing || s.closed {
+		s.mu.Unlock()
 		return 0, fs.ErrClosed
 	}
+	s.reads++
+	s.mu.Unlock()
+
+	defer func() {
+		s.mu.Lock()
+		s.reads--
+		if s.reads == 0 && s.closing {
+			s.readDone.Broadcast()
+		}
+		s.mu.Unlock()
+	}()
 	return s.rc.Read(p)
 }
 
 func (s *admittedMemberStream) Close() error {
-	s.once.Do(func() {
-		s.closed.Store(true)
-		rcErr := s.rc.Close()
-		readerErr := s.reader.Close()
+	s.mu.Lock()
+	if s.closed {
+		err := s.closeErr
+		s.mu.Unlock()
+		return err
+	}
+	if s.closing {
+		for !s.closed {
+			s.readDone.Wait()
+		}
+		err := s.closeErr
+		s.mu.Unlock()
+		return err
+	}
+	s.closing = true
+	for s.reads > 0 {
+		s.readDone.Wait()
+	}
+	s.mu.Unlock()
+
+	var closeErr error
+	defer func() {
 		s.permit.release()
-		s.closeErr = errors.Join(rcErr, readerErr)
-	})
-	return s.closeErr
+		s.mu.Lock()
+		s.closeErr = closeErr
+		s.closed = true
+		s.readDone.Broadcast()
+		s.mu.Unlock()
+	}()
+	rcErr := s.rc.Close()
+	readerErr := s.reader.Close()
+	closeErr = errors.Join(rcErr, readerErr)
+	return closeErr
 }
 
 // ListSolid acquires one permit and lists archive members via format.ListSolid.

@@ -240,33 +240,38 @@ func TestAdmissionMixedCBRAndCB7DirectAndSolidContention(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(func() { _ = cbrStream.Close() })
 		cb7Stream, err := lim.OpenMember(context.Background(), cb7Fmt.format, bytes.NewReader(cb7DirectLZMA), int64(len(cb7DirectLZMA)), 1)
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(func() { _ = cb7Stream.Close() })
 		if st := lim.Stats(); st.Active != 2 || st.Retained != 2 || st.PeakActive != 2 || st.PeakRetained != 2 {
 			t.Fatalf("expected active/retained/peaks=2, got %+v", st)
 		}
 
 		ctx1, cancel1 := context.WithCancel(context.Background())
+		defer cancel1()
 		w1Err := make(chan error, 1)
 		go func() {
 			_, err := lim.ListSolid(ctx1, cb7Fmt.format, bytes.NewReader(cb7SolidZstd), int64(len(cb7SolidZstd)))
 			w1Err <- err
 		}()
-		waitForCondition(t, func() bool { return lim.Stats().Waiting == 1 }, "cb7 waiter queued")
+		waitConditionOrErr(t, func() bool { return lim.Stats().Waiting == 1 }, w1Err, "cb7 waiter queued")
 
+		ctx2, cancel2 := context.WithCancel(context.Background())
+		defer cancel2()
 		w2Err := make(chan error, 1)
-		var visited int
+		var visited atomic.Int64
 		go func() {
-			err := lim.VisitSolid(context.Background(), cbrFmt.format, bytes.NewReader(cbrSolidCtrl), int64(len(cbrSolidCtrl)), 1<<16, func(_ container.Entry, r io.Reader) error {
-				visited++
+			err := lim.VisitSolid(ctx2, cbrFmt.format, bytes.NewReader(cbrSolidCtrl), int64(len(cbrSolidCtrl)), 1<<16, func(_ container.Entry, r io.Reader) error {
+				visited.Add(1)
 				_, err := io.Copy(io.Discard, r)
 				return err
 			})
 			w2Err <- err
 		}()
-		waitForCondition(t, func() bool { return lim.Stats().Waiting == 2 }, "cbr waiter queued")
+		waitConditionOrErr(t, func() bool { return lim.Stats().Waiting == 2 }, w2Err, "cbr waiter queued")
 
 		// Fifth concurrent call is refused immediately.
 		_, err = lim.InspectDirect(context.Background(), cbrFmt.format, bytes.NewReader(cbrDirectCtrl), int64(len(cbrDirectCtrl)))
@@ -274,7 +279,7 @@ func TestAdmissionMixedCBRAndCB7DirectAndSolidContention(t *testing.T) {
 
 		// Cancel first waiter and verify constructor was not called.
 		cancel1()
-		if err := <-w1Err; !errors.Is(err, context.Canceled) {
+		if err := recvErr(t, w1Err, "canceled cb7 waiter"); !errors.Is(err, context.Canceled) {
 			t.Fatalf("canceled cb7 waiter err = %v, want context.Canceled", err)
 		}
 		if cb7Fmt.listCalls.Load() != 0 {
@@ -288,11 +293,11 @@ func TestAdmissionMixedCBRAndCB7DirectAndSolidContention(t *testing.T) {
 		if err := cbrStream.Close(); err != nil {
 			t.Fatal(err)
 		}
-		if err := <-w2Err; err != nil {
+		if err := recvErr(t, w2Err, "queued cbr VisitSolid"); err != nil {
 			t.Fatalf("queued cbr VisitSolid err = %v", err)
 		}
-		if visited != 7 {
-			t.Fatalf("visited %d solid-control.cbr entries, want 7", visited)
+		if got := visited.Load(); got != 7 {
+			t.Fatalf("visited %d solid-control.cbr entries, want 7", got)
 		}
 
 		// Close CB7 stream and confirm full release.
@@ -554,7 +559,7 @@ func TestAdmissionLowLevelConcurrentReadsIntact(t *testing.T) {
 			}(idx)
 		}
 	}
-	wg.Wait()
+	waitGroupBounded(t, &wg, "concurrent low-level reads finished")
 	close(errs)
 	for err := range errs {
 		t.Fatalf("concurrent low-level read failed: %v", err)

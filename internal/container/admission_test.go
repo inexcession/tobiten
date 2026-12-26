@@ -66,11 +66,15 @@ func (r *fakeAdmissionReader) Close() error {
 type fakeAdmissionStream struct {
 	data    []byte
 	pos     int
+	readFn  func([]byte) (int, error)
 	closeFn func() error
 	closes  atomic.Int64
 }
 
 func (s *fakeAdmissionStream) Read(p []byte) (int, error) {
+	if s.readFn != nil {
+		return s.readFn(p)
+	}
 	if s.pos >= len(s.data) {
 		return 0, io.EOF
 	}
@@ -152,9 +156,11 @@ func assertBusyDistinct(t *testing.T, err error, want error) {
 	}
 }
 
+const testWaitTimeout = 2 * time.Second
+
 func waitForCondition(t *testing.T, fn func() bool, msg string) {
 	t.Helper()
-	deadline := time.Now().Add(time.Second)
+	deadline := time.Now().Add(testWaitTimeout)
 	for time.Now().Before(deadline) {
 		if fn() {
 			return
@@ -162,6 +168,69 @@ func waitForCondition(t *testing.T, fn func() bool, msg string) {
 		time.Sleep(2 * time.Millisecond)
 	}
 	t.Fatalf("timed out waiting for: %s", msg)
+}
+
+func waitConditionOrErr(t *testing.T, fn func() bool, errCh <-chan error, msg string) {
+	t.Helper()
+	deadline := time.Now().Add(testWaitTimeout)
+	for time.Now().Before(deadline) {
+		if fn() {
+			return
+		}
+		select {
+		case err := <-errCh:
+			t.Fatalf("goroutine exited early waiting for %s: %v", msg, err)
+		case <-time.After(2 * time.Millisecond):
+		}
+	}
+	t.Fatalf("timed out waiting for: %s", msg)
+}
+
+func waitSignalOrDone(t *testing.T, sig <-chan struct{}, done <-chan struct{}, msg string) {
+	t.Helper()
+	timer := time.NewTimer(testWaitTimeout)
+	defer timer.Stop()
+	select {
+	case <-sig:
+	case <-done:
+		t.Fatalf("goroutines finished before signaling: %s", msg)
+	case <-timer.C:
+		t.Fatalf("timed out waiting for: %s", msg)
+	}
+}
+
+func waitSignal(t *testing.T, ch <-chan struct{}, msg string) {
+	t.Helper()
+	timer := time.NewTimer(testWaitTimeout)
+	defer timer.Stop()
+	select {
+	case <-ch:
+	case <-timer.C:
+		t.Fatalf("timed out waiting for: %s", msg)
+	}
+}
+
+func recvErr(t *testing.T, ch <-chan error, msg string) error {
+	t.Helper()
+	timer := time.NewTimer(testWaitTimeout)
+	defer timer.Stop()
+	select {
+	case err := <-ch:
+		return err
+	case <-timer.C:
+		t.Fatalf("timed out waiting for error from: %s", msg)
+		return nil
+	}
+}
+
+func waitGroupBounded(t *testing.T, wg *sync.WaitGroup, msg string) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	waitSignal(t, done, msg)
 }
 
 func TestAdmissionConfigValidation(t *testing.T) {
@@ -332,21 +401,25 @@ func TestAdmissionBoundedWaitQueueTimeoutAndCancellation(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(func() { _ = holder.Close() })
 
 		ctx1, cancel1 := context.WithCancel(context.Background())
+		defer cancel1()
 		err1Ch := make(chan error, 1)
 		go func() {
 			_, err := lim.ListSolid(ctx1, fmtFake, src, 7)
 			err1Ch <- err
 		}()
-		waitForCondition(t, func() bool { return lim.Stats().Waiting == 1 }, "first waiter queued")
+		waitConditionOrErr(t, func() bool { return lim.Stats().Waiting == 1 }, err1Ch, "first waiter queued")
 
+		ctx2, cancel2 := context.WithCancel(context.Background())
+		defer cancel2()
 		err2Ch := make(chan error, 1)
 		go func() {
-			_, err := lim.ListSolid(context.Background(), fmtFake, src, 7)
+			_, err := lim.ListSolid(ctx2, fmtFake, src, 7)
 			err2Ch <- err
 		}()
-		waitForCondition(t, func() bool { return lim.Stats().Waiting == 2 }, "second waiter queued")
+		waitConditionOrErr(t, func() bool { return lim.Stats().Waiting == 2 }, err2Ch, "second waiter queued")
 
 		// Third waiter exceeds MaxWaiters and must fail immediately.
 		_, err = lim.ListSolid(context.Background(), fmtFake, src, 7)
@@ -354,7 +427,7 @@ func TestAdmissionBoundedWaitQueueTimeoutAndCancellation(t *testing.T) {
 
 		// Cancel first queued waiter.
 		cancel1()
-		if err := <-err1Ch; !errors.Is(err, context.Canceled) {
+		if err := recvErr(t, err1Ch, "first waiter cancel"); !errors.Is(err, context.Canceled) {
 			t.Fatalf("canceled waiter err = %v, want context.Canceled", err)
 		}
 		waitForCondition(t, func() bool { return lim.Stats().Waiting == 1 }, "first waiter removed")
@@ -366,7 +439,7 @@ func TestAdmissionBoundedWaitQueueTimeoutAndCancellation(t *testing.T) {
 		if err := holder.Close(); err != nil {
 			t.Fatal(err)
 		}
-		if err := <-err2Ch; err != nil {
+		if err := recvErr(t, err2Ch, "second waiter grant"); err != nil {
 			t.Fatalf("second waiter err = %v, want nil", err)
 		}
 		st := lim.Stats()
@@ -460,6 +533,8 @@ func TestAdmissionReleaseOnEveryErrorAndClosePath(t *testing.T) {
 	//    concurrent double Close calls underlying Close exactly once, post-close Read returns fs.ErrClosed.
 	closeEntered := make(chan struct{})
 	releaseClose := make(chan struct{})
+	var unlockOnce sync.Once
+	unlockClose := func() { unlockOnce.Do(func() { close(releaseClose) }) }
 	var fakeR *fakeAdmissionReader
 	var fakeS *fakeAdmissionStream
 	gatedFmt := newFakeAdmissionFormat("gated", nil, nil, nil, func(io.ReaderAt, int64) (container.ContainerReader, error) {
@@ -484,9 +559,12 @@ func TestAdmissionReleaseOnEveryErrorAndClosePath(t *testing.T) {
 	}
 	var partial [3]byte
 	if n, err := rc.Read(partial[:]); err != nil || string(partial[:n]) != "hel" {
+		unlockClose()
+		_ = rc.Close()
 		t.Fatalf("partial read = (%q, %v), want hel", partial[:n], err)
 	}
 	var wg sync.WaitGroup
+	closersDone := make(chan struct{})
 	errs := make([]error, 8)
 	for i := range errs {
 		wg.Add(1)
@@ -495,15 +573,23 @@ func TestAdmissionReleaseOnEveryErrorAndClosePath(t *testing.T) {
 			errs[idx] = rc.Close()
 		}(i)
 	}
-	<-closeEntered
+	go func() {
+		wg.Wait()
+		close(closersDone)
+	}()
+	// LIFO: unlockClose runs before waiting on closersDone so t.Fatalf never strands goroutines.
+	defer waitSignal(t, closersDone, "gated closers finished")
+	defer unlockClose()
+
+	waitSignalOrDone(t, closeEntered, closersDone, "reader.Close entered")
 	if st := lim.Stats(); st.Active != 1 || st.Retained != 1 {
 		t.Fatalf("permit released while reader.Close blocked: %+v", st)
 	}
 	if _, err := lim.ListSolid(context.Background(), gatedFmt, src, 7); !errors.Is(err, container.ErrDecoderSaturated) {
 		t.Fatalf("expected saturation during blocked close, got %v", err)
 	}
-	close(releaseClose)
-	wg.Wait()
+	unlockClose()
+	waitSignal(t, closersDone, "gated closers completed")
 	for i, ce := range errs {
 		if !errors.Is(ce, sentinelStreamClose) || !errors.Is(ce, sentinelReaderClose) {
 			t.Fatalf("close[%d] = %v, want joined stream+reader errors", i, ce)
@@ -661,7 +747,7 @@ func TestAdmissionConcurrentRaceStress(t *testing.T) {
 			}
 		}(g)
 	}
-	wg.Wait()
+	waitGroupBounded(t, &wg, "race stress workers finished")
 
 	st := lim.Stats()
 	if maxSeen.Load() > capacity {
@@ -671,6 +757,301 @@ func TestAdmissionConcurrentRaceStress(t *testing.T) {
 		t.Fatalf("unexpected final stats = %+v", st)
 	}
 	if _, err := lim.InspectDirect(context.Background(), fmtFake, src, 7); err != nil {
+		t.Fatalf("healthy follow-up failed: %v", err)
+	}
+}
+
+func TestAdmissionInFlightReadBlocksCloseAndRetainsPermit(t *testing.T) {
+	setup := func(t *testing.T, cfg container.DecoderLimiterConfig) (
+		lim *container.DecoderLimiter,
+		fmtFake container.Format,
+		openCalls *atomic.Int64,
+		rc io.ReadCloser,
+		fakeR *fakeAdmissionReader,
+		fakeS *fakeAdmissionStream,
+		readErrCh <-chan error,
+		closersDone <-chan struct{},
+		closeErrs []error,
+		unlockRead func(),
+	) {
+		t.Helper()
+		var err error
+		lim, err = container.NewDecoderLimiter(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		openCalls = &atomic.Int64{}
+		entered := make(chan struct{})
+		var enteredOnce sync.Once
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		unlockRead = func() { releaseOnce.Do(func() { close(release) }) }
+
+		sentinelClose := errors.New("stream close err")
+		var blockedFirst atomic.Bool
+		fakeS = &fakeAdmissionStream{
+			readFn: func(p []byte) (int, error) {
+				if blockedFirst.CompareAndSwap(false, true) {
+					enteredOnce.Do(func() { close(entered) })
+					<-release
+					return copy(p, "ok"), nil
+				}
+				return 0, nil
+			},
+			closeFn: func() error { return sentinelClose },
+		}
+		fakeR = &fakeAdmissionReader{
+			format: "overlap",
+			openFn: func(int) (io.ReadCloser, error) { return fakeS, nil },
+		}
+		fmtFake = newFakeAdmissionFormat("overlap", openCalls, nil, nil, func(io.ReaderAt, int64) (container.ContainerReader, error) {
+			if openCalls.Load() == 1 {
+				return fakeR, nil
+			}
+			return &fakeAdmissionReader{format: "overlap"}, nil
+		}, nil, nil)
+
+		rc, err = lim.OpenMember(context.Background(), fmtFake, bytes.NewReader([]byte("x")), 1, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		rErr := make(chan error, 1)
+		var readWG sync.WaitGroup
+		readWG.Add(1)
+		go func() {
+			defer readWG.Done()
+			var buf [4]byte
+			n, err := rc.Read(buf[:])
+			if err == nil && string(buf[:n]) != "ok" {
+				rErr <- errors.New("unexpected read payload")
+				return
+			}
+			rErr <- err
+		}()
+
+		cDone := make(chan struct{})
+		closeErrs = make([]error, 4)
+		var closeWG sync.WaitGroup
+		t.Cleanup(func() {
+			unlockRead()
+			waitGroupBounded(t, &readWG, "in-flight read cleanup")
+			waitGroupBounded(t, &closeWG, "concurrent closers cleanup")
+		})
+
+		waitSignalOrDone(t, entered, nil, "in-flight Read entered")
+
+		for i := range closeErrs {
+			closeWG.Add(1)
+			go func(idx int) {
+				defer closeWG.Done()
+				closeErrs[idx] = rc.Close()
+			}(i)
+		}
+		go func() {
+			closeWG.Wait()
+			close(cDone)
+		}()
+
+		// New reads must be rejected with fs.ErrClosed once Close starts waiting.
+		waitForCondition(t, func() bool {
+			var probe [1]byte
+			_, err := rc.Read(probe[:])
+			return errors.Is(err, fs.ErrClosed)
+		}, "Close entered closing state and blocked new Read")
+
+		if fakeS.closes.Load() != 0 || fakeR.closes.Load() != 0 {
+			t.Fatalf("Close ran teardown while Read was in flight: streamCloses=%d readerCloses=%d", fakeS.closes.Load(), fakeR.closes.Load())
+		}
+		select {
+		case <-cDone:
+			t.Fatal("Close returned while Read was still in flight")
+		default:
+		}
+		if st := lim.Stats(); st.Active != 1 || st.Retained != 1 {
+			t.Fatalf("permit not retained while Read in flight: %+v", st)
+		}
+		return lim, fmtFake, openCalls, rc, fakeR, fakeS, rErr, cDone, closeErrs, unlockRead
+	}
+
+	t.Run("immediate-refusal", func(t *testing.T) {
+		lim, fmtFake, openCalls, rc, fakeR, fakeS, readErrCh, closersDone, closeErrs, unlockRead :=
+			setup(t, container.DecoderLimiterConfig{Capacity: 1})
+
+		beforeOpen := openCalls.Load()
+		_, err := lim.InspectDirect(context.Background(), fmtFake, bytes.NewReader([]byte("x")), 1)
+		assertBusyDistinct(t, err, container.ErrDecoderSaturated)
+		if openCalls.Load() != beforeOpen {
+			t.Fatalf("refused InspectDirect invoked constructor")
+		}
+
+		unlockRead()
+		if err := recvErr(t, readErrCh, "blocked Read"); err != nil {
+			t.Fatalf("in-flight Read failed: %v", err)
+		}
+		waitSignal(t, closersDone, "all concurrent closers finished")
+		for i, ce := range closeErrs {
+			if ce == nil || ce.Error() != "stream close err" {
+				t.Fatalf("close[%d] = %v, want stream close err", i, ce)
+			}
+		}
+		if fakeS.closes.Load() != 1 || fakeR.closes.Load() != 1 {
+			t.Fatalf("teardown counts stream=%d reader=%d, want 1 each", fakeS.closes.Load(), fakeR.closes.Load())
+		}
+		if st := lim.Stats(); st.Active != 0 || st.Retained != 0 || st.Waiting != 0 {
+			t.Fatalf("unexpected stats after close: %+v", st)
+		}
+		var probe [1]byte
+		if _, err := rc.Read(probe[:]); !errors.Is(err, fs.ErrClosed) {
+			t.Fatalf("post-close Read err = %v, want fs.ErrClosed", err)
+		}
+		if ce := rc.Close(); ce == nil || ce.Error() != "stream close err" {
+			t.Fatalf("idempotent Close err = %v, want stream close err", ce)
+		}
+		if _, err := lim.InspectDirect(context.Background(), fmtFake, bytes.NewReader([]byte("x")), 1); err != nil {
+			t.Fatalf("healthy follow-up InspectDirect failed: %v", err)
+		}
+	})
+
+	t.Run("queued-waiter", func(t *testing.T) {
+		lim, fmtFake, openCalls, _, fakeR, fakeS, readErrCh, closersDone, _, unlockRead :=
+			setup(t, container.DecoderLimiterConfig{Capacity: 1, MaxWaiters: 1, WaitTimeout: testWaitTimeout})
+
+		beforeOpen := openCalls.Load()
+		waiterErrCh := make(chan error, 1)
+		go func() {
+			_, err := lim.InspectDirect(context.Background(), fmtFake, bytes.NewReader([]byte("x")), 1)
+			waiterErrCh <- err
+		}()
+		waitConditionOrErr(t, func() bool { return lim.Stats().Waiting == 1 }, waiterErrCh, "contending InspectDirect queued")
+		if fakeR.closes.Load() != 0 || fakeS.closes.Load() != 0 || openCalls.Load() != beforeOpen {
+			t.Fatalf("queued waiter proceeded before in-flight Read finished")
+		}
+
+		unlockRead()
+		if err := recvErr(t, readErrCh, "blocked Read"); err != nil {
+			t.Fatalf("in-flight Read failed: %v", err)
+		}
+		waitSignal(t, closersDone, "all concurrent closers finished")
+		if err := recvErr(t, waiterErrCh, "queued InspectDirect"); err != nil {
+			t.Fatalf("queued InspectDirect failed: %v", err)
+		}
+		if fakeS.closes.Load() != 1 || fakeR.closes.Load() != 1 {
+			t.Fatalf("teardown counts stream=%d reader=%d, want 1 each", fakeS.closes.Load(), fakeR.closes.Load())
+		}
+		if st := lim.Stats(); st.Active != 0 || st.Retained != 0 || st.Waiting != 0 {
+			t.Fatalf("unexpected stats after queued completion: %+v", st)
+		}
+	})
+}
+
+func TestAdmissionCleanupErrorsPreservedOnFailureAndCancel(t *testing.T) {
+	lim, err := container.NewDecoderLimiter(container.DecoderLimiterConfig{Capacity: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := bytes.NewReader([]byte("archive"))
+	sentinelMember := errors.New("member open failed")
+	sentinelStreamClose := errors.New("stream close failed")
+	sentinelReaderClose := errors.New("reader close failed")
+
+	t.Run("open-member-failure-and-reader-close-error", func(t *testing.T) {
+		var closeSawActive bool
+		f := newFakeAdmissionFormat("mfail", nil, nil, nil, func(io.ReaderAt, int64) (container.ContainerReader, error) {
+			return &fakeAdmissionReader{
+				format: "mfail",
+				openFn: func(int) (io.ReadCloser, error) { return nil, sentinelMember },
+				closeFn: func() error {
+					closeSawActive = lim.Stats().Active == 1
+					return sentinelReaderClose
+				},
+			}, nil
+		}, nil, nil)
+		_, err := lim.OpenMember(context.Background(), f, src, 7, 0)
+		if !errors.Is(err, sentinelMember) || !errors.Is(err, sentinelReaderClose) || !closeSawActive {
+			t.Fatalf("err=%v closeSawActive=%v, want sentinelMember+sentinelReaderClose with active=1", err, closeSawActive)
+		}
+		if st := lim.Stats(); st.Active != 0 || st.Retained != 0 {
+			t.Fatalf("permit leaked: %+v", st)
+		}
+	})
+
+	t.Run("open-member-cancel-in-open-and-reader-close-error", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		var closeSawActive bool
+		f := newFakeAdmissionFormat("ocancel", nil, nil, nil, func(io.ReaderAt, int64) (container.ContainerReader, error) {
+			cancel()
+			return &fakeAdmissionReader{
+				format: "ocancel",
+				closeFn: func() error {
+					closeSawActive = lim.Stats().Active == 1
+					return sentinelReaderClose
+				},
+			}, nil
+		}, nil, nil)
+		_, err := lim.OpenMember(ctx, f, src, 7, 0)
+		if !errors.Is(err, context.Canceled) || !errors.Is(err, sentinelReaderClose) || !closeSawActive {
+			t.Fatalf("err=%v closeSawActive=%v, want context.Canceled+sentinelReaderClose with active=1", err, closeSawActive)
+		}
+		if st := lim.Stats(); st.Active != 0 || st.Retained != 0 {
+			t.Fatalf("permit leaked: %+v", st)
+		}
+	})
+
+	t.Run("open-member-cancel-in-member-open-and-both-close-errors", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		var streamCloseActive, readerCloseActive bool
+		f := newFakeAdmissionFormat("mcancel", nil, nil, nil, func(io.ReaderAt, int64) (container.ContainerReader, error) {
+			return &fakeAdmissionReader{
+				format: "mcancel",
+				openFn: func(int) (io.ReadCloser, error) {
+					cancel()
+					return &fakeAdmissionStream{
+						closeFn: func() error {
+							streamCloseActive = lim.Stats().Active == 1
+							return sentinelStreamClose
+						},
+					}, nil
+				},
+				closeFn: func() error {
+					readerCloseActive = lim.Stats().Active == 1
+					return sentinelReaderClose
+				},
+			}, nil
+		}, nil, nil)
+		_, err := lim.OpenMember(ctx, f, src, 7, 0)
+		if !errors.Is(err, context.Canceled) || !errors.Is(err, sentinelStreamClose) || !errors.Is(err, sentinelReaderClose) || !streamCloseActive || !readerCloseActive {
+			t.Fatalf("err=%v streamActive=%v readerActive=%v, want all three errors with active=1", err, streamCloseActive, readerCloseActive)
+		}
+		if st := lim.Stats(); st.Active != 0 || st.Retained != 0 {
+			t.Fatalf("permit leaked: %+v", st)
+		}
+	})
+
+	t.Run("inspect-direct-cancel-and-reader-close-error", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		var closeSawActive bool
+		f := newFakeAdmissionFormat("icancel", nil, nil, nil, func(io.ReaderAt, int64) (container.ContainerReader, error) {
+			cancel()
+			return &fakeAdmissionReader{
+				format: "icancel",
+				closeFn: func() error {
+					closeSawActive = lim.Stats().Active == 1
+					return sentinelReaderClose
+				},
+			}, nil
+		}, nil, nil)
+		_, err := lim.InspectDirect(ctx, f, src, 7)
+		if !errors.Is(err, context.Canceled) || !errors.Is(err, sentinelReaderClose) || !closeSawActive {
+			t.Fatalf("err=%v closeSawActive=%v, want context.Canceled+sentinelReaderClose with active=1", err, closeSawActive)
+		}
+		if st := lim.Stats(); st.Active != 0 || st.Retained != 0 {
+			t.Fatalf("permit leaked: %+v", st)
+		}
+	})
+
+	healthyFmt := newFakeAdmissionFormat("healthy", nil, nil, nil, nil, nil, nil)
+	if _, err := lim.InspectDirect(context.Background(), healthyFmt, src, 7); err != nil {
 		t.Fatalf("healthy follow-up failed: %v", err)
 	}
 }
