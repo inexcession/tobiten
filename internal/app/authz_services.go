@@ -32,6 +32,9 @@ func NewAuthorizingServices(next *Services) *Services {
 	if next.LibraryConfig != nil {
 		out.LibraryConfig = NewAuthorizingLibraryConfigService(next.LibraryConfig)
 	}
+	if next.Metadata != nil {
+		out.Metadata = NewAuthorizingMetadataService(next.Metadata)
+	}
 	if next.Pages != nil {
 		out.Pages = NewAuthorizingPageService(next.Pages)
 	}
@@ -575,4 +578,52 @@ func (s *authorizingSystemDiagnosticsService) GetDiagnostics(ctx context.Context
 		return nil, ErrNotImplemented
 	}
 	return s.next.GetDiagnostics(ctx, principal)
+}
+
+type authorizingMetadataService struct {
+	next MetadataService
+}
+
+// NewAuthorizingMetadataService wraps next with library:read checks on reads and
+// library:read + metadata:edit checks on mutations (ADR-0006 §4, M2-T4.4).
+func NewAuthorizingMetadataService(next MetadataService) MetadataService {
+	return &authorizingMetadataService{next: next}
+}
+
+func (s *authorizingMetadataService) GetSeriesMetadata(ctx context.Context, principal *domain.Principal, seriesID string) (*SeriesMetadataSnapshot, error) {
+	return AuthorizeValue(principal, domain.PermissionLibraryRead, func() (*SeriesMetadataSnapshot, error) {
+		if s.next == nil {
+			return nil, ErrNotImplemented
+		}
+		return s.next.GetSeriesMetadata(ctx, principal, seriesID)
+	})
+}
+
+func (s *authorizingMetadataService) UpdateSeriesMetadata(ctx context.Context, principal *domain.Principal, seriesID string, req UpdateSeriesMetadataRequest) (*SeriesMetadataSnapshot, error) {
+	if err := RequireAllPermissions(principal, domain.PermissionLibraryRead, domain.PermissionMetadataEdit); err != nil {
+		return nil, err
+	}
+	if s.next == nil {
+		return nil, ErrNotImplemented
+	}
+	return s.next.UpdateSeriesMetadata(ctx, principal, seriesID, req)
+}
+
+func (s *authorizingMetadataService) GetVolumeMetadata(ctx context.Context, principal *domain.Principal, volumeID string) (*VolumeMetadataSnapshot, error) {
+	return AuthorizeValue(principal, domain.PermissionLibraryRead, func() (*VolumeMetadataSnapshot, error) {
+		if s.next == nil {
+			return nil, ErrNotImplemented
+		}
+		return s.next.GetVolumeMetadata(ctx, principal, volumeID)
+	})
+}
+
+func (s *authorizingMetadataService) UpdateVolumeMetadata(ctx context.Context, principal *domain.Principal, volumeID string, req UpdateVolumeMetadataRequest) (*VolumeMetadataSnapshot, error) {
+	if err := RequireAllPermissions(principal, domain.PermissionLibraryRead, domain.PermissionMetadataEdit); err != nil {
+		return nil, err
+	}
+	if s.next == nil {
+		return nil, ErrNotImplemented
+	}
+	return s.next.UpdateVolumeMetadata(ctx, principal, volumeID, req)
 }

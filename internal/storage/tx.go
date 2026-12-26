@@ -14,6 +14,7 @@ type Tx interface {
 	Libraries() LibraryRepository
 	Catalogue() CatalogueRepository
 	CatalogueWrites() CatalogueWriteRepository
+	Metadata() MetadataRepository
 	ReadingProgress() ReadingProgressRepository
 	SeriesMemberships() SeriesMembershipRepository
 	People() PersonRepository
@@ -25,6 +26,7 @@ type Tx interface {
 type ReadTx interface {
 	Libraries() LibraryRepository
 	Catalogue() CatalogueRepository
+	Metadata() MetadataRepository
 }
 
 // Transactor executes multi-repository work atomically in one database transaction.

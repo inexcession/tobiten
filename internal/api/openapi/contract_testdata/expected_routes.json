@@ -1,6 +1,6 @@
 {
-  "explicit_count": 20,
-  "derived_head_count": 12,
+  "explicit_count": 24,
+  "derived_head_count": 14,
   "security_schemes": {
     "basicAuth": {
       "type": "http",
@@ -535,6 +535,110 @@
       },
       "response_headers": {
         "202": ["Cache-Control"]
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/series/{id}/metadata",
+      "operation_id": "getSeriesMetadata",
+      "public": false,
+      "all_current_permissions": false,
+      "required_permissions": ["library:read"],
+      "visibility_rule": "resource_visibility",
+      "csrf_for_cookie_mutations": false,
+      "parameters": [
+        { "name": "id", "in": "path", "required": true }
+      ],
+      "statuses": ["200", "400", "401", "403", "404", "503"],
+      "response_media_types": {
+        "200": ["application/json"],
+        "400": ["application/json"],
+        "401": ["application/json"],
+        "403": ["application/json"],
+        "404": ["application/json"],
+        "503": ["application/json"]
+      },
+      "response_headers": {
+        "200": ["Cache-Control"]
+      }
+    },
+    {
+      "method": "PATCH",
+      "path": "/api/v1/series/{id}/metadata",
+      "operation_id": "updateSeriesMetadata",
+      "public": false,
+      "all_current_permissions": false,
+      "required_permissions": ["library:read", "metadata:edit"],
+      "visibility_rule": "resource_visibility",
+      "csrf_for_cookie_mutations": true,
+      "parameters": [
+        { "name": "id", "in": "path", "required": true }
+      ],
+      "statuses": ["200", "400", "401", "403", "404", "409", "413", "503"],
+      "response_media_types": {
+        "200": ["application/json"],
+        "400": ["application/json"],
+        "401": ["application/json"],
+        "403": ["application/json"],
+        "404": ["application/json"],
+        "409": ["application/json"],
+        "413": ["application/json"],
+        "503": ["application/json"]
+      },
+      "response_headers": {
+        "200": ["Cache-Control"]
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/volumes/{id}/metadata",
+      "operation_id": "getVolumeMetadata",
+      "public": false,
+      "all_current_permissions": false,
+      "required_permissions": ["library:read"],
+      "visibility_rule": "resource_visibility",
+      "csrf_for_cookie_mutations": false,
+      "parameters": [
+        { "name": "id", "in": "path", "required": true }
+      ],
+      "statuses": ["200", "400", "401", "403", "404", "503"],
+      "response_media_types": {
+        "200": ["application/json"],
+        "400": ["application/json"],
+        "401": ["application/json"],
+        "403": ["application/json"],
+        "404": ["application/json"],
+        "503": ["application/json"]
+      },
+      "response_headers": {
+        "200": ["Cache-Control"]
+      }
+    },
+    {
+      "method": "PATCH",
+      "path": "/api/v1/volumes/{id}/metadata",
+      "operation_id": "updateVolumeMetadata",
+      "public": false,
+      "all_current_permissions": false,
+      "required_permissions": ["library:read", "metadata:edit"],
+      "visibility_rule": "resource_visibility",
+      "csrf_for_cookie_mutations": true,
+      "parameters": [
+        { "name": "id", "in": "path", "required": true }
+      ],
+      "statuses": ["200", "400", "401", "403", "404", "409", "413", "503"],
+      "response_media_types": {
+        "200": ["application/json"],
+        "400": ["application/json"],
+        "401": ["application/json"],
+        "403": ["application/json"],
+        "404": ["application/json"],
+        "409": ["application/json"],
+        "413": ["application/json"],
+        "503": ["application/json"]
+      },
+      "response_headers": {
+        "200": ["Cache-Control"]
       }
     },
     {

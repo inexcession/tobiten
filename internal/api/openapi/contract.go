@@ -336,6 +336,7 @@ func (m *Module) operations() []Operation {
 
 	ops := append(authOperations(m), jobAndEventOperations(m)...)
 	ops = append(ops, libraryReadOperations(m)...)
+	ops = append(ops, metadataOperations(m)...)
 	ops = append(ops, libraryAdminOperations(m, allPerms)...)
 	return ops
 }
@@ -694,6 +695,84 @@ func volumeReadOperations(m *Module, libReadAccess AccessRule) []Operation {
 			Parameters:  append([]ParameterSpec{pathIDParam("id", "Opaque volume identifier.")}, thumbnailHeaderParams()...),
 			Responses:   thumbnailResponses(),
 			Handler:     m.handleGetVolumeThumbnail,
+		},
+	}
+}
+
+func metadataOperations(m *Module) []Operation {
+	readAccess := AccessRule{
+		RequiredPermissions: []string{string(domain.PermissionLibraryRead)},
+		VisibilityRule:      "resource_visibility",
+		Rule:                "library:read and resource visibility",
+	}
+	editAccess := AccessRule{
+		RequiredPermissions:    []string{string(domain.PermissionLibraryRead), string(domain.PermissionMetadataEdit)},
+		VisibilityRule:         "resource_visibility",
+		Rule:                   "library:read, metadata:edit and resource visibility",
+		CSRFForCookieMutations: true,
+	}
+	editResponses := func(schemaName, okDesc string) []ResponseSpec {
+		return []ResponseSpec{
+			jsonResponse(http.StatusOK, okDesc, schemaRef(schemaName), noStoreHeaders()),
+			errorJSONResponse(http.StatusBadRequest, "Invalid metadata patch, unknown field, or invalid revision."),
+			errorJSONResponse(http.StatusUnauthorized, "Authentication required."),
+			errorJSONResponse(http.StatusForbidden, "Missing library:read or metadata:edit permission or invalid CSRF token."),
+			errorJSONResponse(http.StatusNotFound, "Resource, variant, or association not found or not visible."),
+			errorJSONResponse(http.StatusConflict, "Stale revision or conflicting cover-volume membership."),
+			errorJSONResponse(http.StatusRequestEntityTooLarge, "Request body too large."),
+			errorJSONResponse(http.StatusServiceUnavailable, "Metadata service unavailable."),
+		}
+	}
+	return []Operation{
+		{
+			ID:          "getSeriesMetadata",
+			Method:      http.MethodGet,
+			Path:        "/api/v1/series/{id}/metadata",
+			Tag:         "series",
+			Summary:     "Get editable series metadata",
+			Description: "Returns the authorized editable bibliographic metadata, credits, lock state, and opaque revision for a series.",
+			Access:      readAccess,
+			Parameters:  []ParameterSpec{pathIDParam("id", "Opaque series identifier.")},
+			Responses:   standardJSONReadResponses("SeriesMetadataSnapshot", "Series metadata snapshot."),
+			Handler:     m.handleGetSeriesMetadata,
+		},
+		{
+			ID:          "updateSeriesMetadata",
+			Method:      http.MethodPatch,
+			Path:        "/api/v1/series/{id}/metadata",
+			Tag:         "series",
+			Summary:     "Update editable series metadata",
+			Description: "Applies a revision-guarded, lock-aware partial metadata edit to a series and emits series.metadata_changed on actual change.",
+			Access:      editAccess,
+			Parameters:  []ParameterSpec{pathIDParam("id", "Opaque series identifier.")},
+			RequestBody: jsonBody("Revision-guarded series metadata patch.", schemaRef("UpdateSeriesMetadataRequest")),
+			Responses:   editResponses("SeriesMetadataSnapshot", "Updated series metadata snapshot."),
+			Handler:     m.handleUpdateSeriesMetadata,
+		},
+		{
+			ID:          "getVolumeMetadata",
+			Method:      http.MethodGet,
+			Path:        "/api/v1/volumes/{id}/metadata",
+			Tag:         "volumes",
+			Summary:     "Get editable volume metadata",
+			Description: "Returns the authorized editable bibliographic metadata, credits, visible memberships, lock state, and opaque revision for a volume.",
+			Access:      readAccess,
+			Parameters:  []ParameterSpec{pathIDParam("id", "Opaque volume identifier.")},
+			Responses:   standardJSONReadResponses("VolumeMetadataSnapshot", "Volume metadata snapshot."),
+			Handler:     m.handleGetVolumeMetadata,
+		},
+		{
+			ID:          "updateVolumeMetadata",
+			Method:      http.MethodPatch,
+			Path:        "/api/v1/volumes/{id}/metadata",
+			Tag:         "volumes",
+			Summary:     "Update editable volume metadata",
+			Description: "Applies a revision-guarded, lock-aware partial metadata edit to a volume (excluding chapter ranges per D9) and emits volume.metadata_changed on actual change.",
+			Access:      editAccess,
+			Parameters:  []ParameterSpec{pathIDParam("id", "Opaque volume identifier.")},
+			RequestBody: jsonBody("Revision-guarded volume metadata patch.", schemaRef("UpdateVolumeMetadataRequest")),
+			Responses:   editResponses("VolumeMetadataSnapshot", "Updated volume metadata snapshot."),
+			Handler:     m.handleUpdateVolumeMetadata,
 		},
 	}
 }

@@ -1102,3 +1102,58 @@ func TestImportVolumeCreditsAndEntities_ConcurrentOppositeOrderImports(t *testin
 		}
 	}
 }
+
+func TestImportVolumeCredits_ParentRoleLockPreservesClearedAndExistingRoles(t *testing.T) {
+	t.Parallel()
+	db, transactor := setupImporterTestDB(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	var vol domain.Volume
+	err := transactor.WithTx(ctx, func(tx storage.Tx) error {
+		_, vol = seedTestSeriesAndVolume(ctx, t, tx)
+		initialMeta := parseStrictXML(t, `<ComicInfo><Writer>Alice</Writer><Colorist>Bob</Colorist></ComicInfo>`)
+		if err := comicinfo.ImportVolumeCreditsAndEntities(ctx, tx, vol.ID, initialMeta); err != nil {
+			return err
+		}
+		// Curator clears writer role and locks credits.writer; colorist remains unlocked.
+		lockedVol, err := tx.CatalogueWrites().GetVolumeByIDForUpdate(ctx, vol.ID)
+		if err != nil {
+			return err
+		}
+		lockedVol.LockedFields = domain.FieldLocks{"credits.writer": true}
+		if err := tx.CatalogueWrites().UpdateVolume(ctx, lockedVol); err != nil {
+			return err
+		}
+		existing, err := tx.Credits().ListCreditsByVolume(ctx, vol.ID)
+		if err != nil {
+			return err
+		}
+		var keep []domain.Credit
+		for _, c := range existing {
+			if c.Role != domain.CreditRoleWriter {
+				keep = append(keep, c)
+			}
+		}
+		return tx.Credits().SetVolumeCredits(ctx, vol.ID, keep)
+	})
+	if err != nil {
+		t.Fatalf("setup locked cleared role: %v", err)
+	}
+
+	// Re-import with both Writer and Colorist changed.
+	reimportMeta := parseStrictXML(t, `<ComicInfo><Writer>New Writer</Writer><Colorist>Carol</Colorist></ComicInfo>`)
+	if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
+		return comicinfo.ImportVolumeCreditsAndEntities(ctx, tx, vol.ID, reimportMeta)
+	}); err != nil {
+		t.Fatalf("reimport: %v", err)
+	}
+
+	credits, err := postgres.NewCreditRepository(db.Pool).ListCreditsByVolume(ctx, vol.ID)
+	if err != nil {
+		t.Fatalf("ListCreditsByVolume: %v", err)
+	}
+	if len(credits) != 1 || credits[0].Role != domain.CreditRoleColorist {
+		t.Fatalf("expected locked cleared writer to stay empty and colorist updated, got %+v", credits)
+	}
+}

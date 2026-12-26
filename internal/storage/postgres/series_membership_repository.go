@@ -183,8 +183,16 @@ func (r *SeriesMembershipRepository) SyncResolverMemberships(
 	}
 
 	return runWriteTx(ctx, r.tx, r.scope, "sync resolver memberships", func(q *Queries) error {
-		if _, err := q.LockVolumeForMembershipUpdate(ctx, volumeID); err != nil {
+		vol, err := q.GetVolumeByIDForWriteForUpdate(ctx, volumeID)
+		if err != nil {
 			return mapPgError(err)
+		}
+		volLocks, err := decodeFieldLocks(vol.LockedFields)
+		if err != nil {
+			return fmt.Errorf("decoding volume locked_fields: %w", err)
+		}
+		if volLocks.IsLocked("*") || volLocks.IsLocked("memberships") {
+			return nil
 		}
 		existingRows, err := q.ListSeriesMembershipsByVolumeForUpdate(ctx, volumeID)
 		if err != nil {

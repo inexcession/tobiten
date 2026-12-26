@@ -558,8 +558,12 @@ func mergeSeriesForIndex(existing, proposed domain.Series, now time.Time) (domai
 	if unlocked("title") && proposed.Title != "" {
 		out.Title = proposed.Title
 	}
-	if unlocked("title_sort") && proposed.TitleSort != "" {
-		out.TitleSort = proposed.TitleSort
+	if unlocked("title_sort") {
+		if unlocked("title") && proposed.TitleSort != "" {
+			out.TitleSort = proposed.TitleSort
+		} else if !unlocked("title") && out.Title != "" {
+			out.TitleSort = resolver.BaselineTitleSort(out.Title)
+		}
 	}
 	if unlocked("language") && proposed.Language != nil {
 		l := *proposed.Language

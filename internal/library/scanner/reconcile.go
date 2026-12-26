@@ -1435,7 +1435,7 @@ func refreshModifiedCatalogue(
 		return err
 	}
 
-	if err := reconcileModifiedSeriesAndMemberships(ctx, tx, cw, lib.ID, vol.ID, res, inspected.ComicInfo, now); err != nil {
+	if err := reconcileModifiedSeriesAndMemberships(ctx, tx, cw, lib.ID, vol.ID, vol.LockedFields, res, inspected.ComicInfo, now); err != nil {
 		return err
 	}
 
@@ -1453,6 +1453,7 @@ func reconcileModifiedSeriesAndMemberships(
 	tx storage.Tx,
 	cw storage.CatalogueWriteRepository,
 	libraryID, volumeID string,
+	volLocks domain.FieldLocks,
 	res resolver.Result,
 	meta *comicinfo.Metadata,
 	now time.Time,
@@ -1473,6 +1474,13 @@ func reconcileModifiedSeriesAndMemberships(
 			existingPrimary = &m
 			break
 		}
+	}
+
+	if volLocks.IsLocked("*") || volLocks.IsLocked("memberships") {
+		if existingPrimary == nil {
+			return nil
+		}
+		return reconcileImmutableModifyPrimary(ctx, tx, cw, libraryID, volumeID, *existingPrimary, res, meta, now)
 	}
 
 	if existingPrimary != nil && isImmutableModifyPrimary(*existingPrimary) {

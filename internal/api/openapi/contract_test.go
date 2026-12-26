@@ -406,6 +406,9 @@ func validateScalarKeywords(schema map[string]any, instance any) error {
 		if minVal, ok := schema["minimum"].(float64); ok && f < minVal {
 			return fmt.Errorf("number %v < minimum %v", f, minVal)
 		}
+		if maxVal, ok := schema["maximum"].(float64); ok && f > maxVal {
+			return fmt.Errorf("number %v > maximum %v", f, maxVal)
+		}
 	}
 	return nil
 }
@@ -428,8 +431,15 @@ func validateCompositeKeywords(root, schema map[string]any, instance any) error 
 				}
 				continue
 			}
-			if allowAdd, ok := schema["additionalProperties"].(bool); ok && !allowAdd {
-				return fmt.Errorf("unexpected additional property %q", k)
+			switch ap := schema["additionalProperties"].(type) {
+			case bool:
+				if !ap {
+					return fmt.Errorf("unexpected additional property %q", k)
+				}
+			case map[string]any:
+				if err := validateJSONAgainstSchema(root, ap, v); err != nil {
+					return fmt.Errorf("additional property %q: %w", k, err)
+				}
 			}
 		}
 	}
@@ -604,6 +614,113 @@ func TestProvisioningPathSchemas_MatchMountedHandlers(t *testing.T) {
 				wantStatus := http.StatusBadRequest
 				if tc.wantValid {
 					wantStatus = ep.wantOKCode
+				}
+				if rec.Code != wantStatus {
+					t.Errorf("handler status for %s = %d, want %d (body: %s)", tc.body, rec.Code, wantStatus, rec.Body.String())
+				}
+			})
+		}
+	}
+}
+
+type schemaFakeMetadata struct{}
+
+func (schemaFakeMetadata) GetSeriesMetadata(context.Context, *domain.Principal, string) (*app.SeriesMetadataSnapshot, error) {
+	return &app.SeriesMetadataSnapshot{SeriesID: "s-1", Revision: "v1:abc"}, nil
+}
+func (schemaFakeMetadata) UpdateSeriesMetadata(context.Context, *domain.Principal, string, app.UpdateSeriesMetadataRequest) (*app.SeriesMetadataSnapshot, error) {
+	return &app.SeriesMetadataSnapshot{SeriesID: "s-1", Revision: "v1:def"}, nil
+}
+func (schemaFakeMetadata) GetVolumeMetadata(context.Context, *domain.Principal, string) (*app.VolumeMetadataSnapshot, error) {
+	return &app.VolumeMetadataSnapshot{VolumeID: "v-1", Revision: "v1:abc"}, nil
+}
+func (schemaFakeMetadata) UpdateVolumeMetadata(context.Context, *domain.Principal, string, app.UpdateVolumeMetadataRequest) (*app.VolumeMetadataSnapshot, error) {
+	return &app.VolumeMetadataSnapshot{VolumeID: "v-1", Revision: "v1:def"}, nil
+}
+
+func TestMetadataSchemas_MatchMountedHandlers(t *testing.T) {
+	rawDoc, err := NewModule(nil).MarshalOpenAPI()
+	if err != nil {
+		t.Fatalf("MarshalOpenAPI: %v", err)
+	}
+	var rootDoc map[string]any
+	if err := json.Unmarshal(rawDoc, &rootDoc); err != nil {
+		t.Fatalf("unmarshal OpenAPI JSON: %v", err)
+	}
+
+	mod := NewModule(app.NewAuthorizingServices(&app.Services{Metadata: schemaFakeMetadata{}}))
+	handler := mod.RouteMounts()[0].Handler
+	curator := &domain.Principal{
+		User:        domain.User{ID: "u-cur", Username: "curator"},
+		Permissions: []domain.Permission{domain.PermissionLibraryRead, domain.PermissionMetadataEdit},
+	}
+
+	type patchCase struct {
+		name      string
+		body      string
+		wantValid bool
+	}
+
+	seriesCases := []patchCase{
+		{name: "minimal revision only", body: `{"revision":"v1:abc"}`, wantValid: true},
+		{name: "full valid patch with nullable clear", body: `{"revision":"v1:abc","title":"New","imprint":null,"status":"ENDED","genres":["Sci-Fi"],"tags":[],"total_volumes":12,"release_year":2024,"external_ids":{"anilist":123,"isbn":"978"},"credits":[{"role":"WRITER","items":[{"name":"Alice"}]}],"locked_fields":{"title":true,"credits.writer":true}}`, wantValid: true},
+		{name: "missing revision", body: `{"title":"NoRev"}`, wantValid: false},
+		{name: "unknown field", body: `{"revision":"v1:abc","cover_policy":"MANUAL"}`, wantValid: false},
+		{name: "chapter range field rejected", body: `{"revision":"v1:abc","chapter_start":1}`, wantValid: false},
+		{name: "unknown lock key rejected", body: `{"revision":"v1:abc","locked_fields":{"*":true}}`, wantValid: false},
+		{name: "ambiguous credit input", body: `{"revision":"v1:abc","credits":[{"role":"WRITER","items":[{"person_id":"p1","name":"Alice"}]}]}`, wantValid: false},
+		{name: "invalid status", body: `{"revision":"v1:abc","status":"UNKNOWN"}`, wantValid: false},
+		{name: "negative total_volumes", body: `{"revision":"v1:abc","total_volumes":-1}`, wantValid: false},
+		{name: "release_year above max", body: `{"revision":"v1:abc","release_year":10000}`, wantValid: false},
+	}
+
+	volumeCases := []patchCase{
+		{name: "minimal revision only", body: `{"revision":"v1:abc"}`, wantValid: true},
+		{name: "clear summary and detach standalone", body: `{"revision":"v1:abc","summary":null,"number":2.5,"release_date":"2025-01-02","memberships":[]}`, wantValid: true},
+		{name: "primary membership", body: `{"revision":"v1:abc","memberships":[{"series_id":"s-1","is_primary":true,"kind":"SERIES","position":1}]}`, wantValid: true},
+		{name: "D9 chapter_start rejected", body: `{"revision":"v1:abc","chapter_start":1}`, wantValid: false},
+		{name: "D9 chapter_end rejected", body: `{"revision":"v1:abc","chapter_end":5}`, wantValid: false},
+		{name: "D9 chapter_range_source rejected", body: `{"revision":"v1:abc","chapter_range_source":"MANUAL"}`, wantValid: false},
+		{name: "D9 chapter lock key rejected", body: `{"revision":"v1:abc","locked_fields":{"chapter_start":true}}`, wantValid: false},
+		{name: "membership missing kind rejected", body: `{"revision":"v1:abc","memberships":[{"series_id":"s-1","is_primary":true}]}`, wantValid: false},
+		{name: "external_ids boolean value rejected", body: `{"revision":"v1:abc","external_ids":{"bad":true}}`, wantValid: false},
+	}
+
+	endpoints := []struct {
+		name     string
+		specPath string
+		target   string
+		cases    []patchCase
+	}{
+		{name: "series", specPath: "/api/v1/series/{id}/metadata", target: "/api/v1/series/s-1/metadata", cases: seriesCases},
+		{name: "volume", specPath: "/api/v1/volumes/{id}/metadata", target: "/api/v1/volumes/v-1/metadata", cases: volumeCases},
+	}
+
+	for _, ep := range endpoints {
+		schema := extractRequestSchema(t, rootDoc, ep.specPath, http.MethodPatch)
+		for _, tc := range ep.cases {
+			t.Run(ep.name+"/"+tc.name, func(t *testing.T) {
+				var instance any
+				if err := json.Unmarshal([]byte(tc.body), &instance); err != nil {
+					t.Fatalf("unmarshal test body %s: %v", tc.body, err)
+				}
+				schemaErr := validateJSONAgainstSchema(rootDoc, schema, instance)
+				if tc.wantValid && schemaErr != nil {
+					t.Errorf("schema rejected valid body %s: %v", tc.body, schemaErr)
+				}
+				if !tc.wantValid && schemaErr == nil {
+					t.Errorf("schema accepted invalid body %s", tc.body)
+				}
+
+				req := httptest.NewRequest(http.MethodPatch, ep.target, bytes.NewBufferString(tc.body))
+				req.Header.Set("Content-Type", "application/json")
+				req = req.WithContext(domain.ContextWithPrincipal(req.Context(), curator))
+				rec := httptest.NewRecorder()
+				handler.ServeHTTP(rec, req)
+
+				wantStatus := http.StatusBadRequest
+				if tc.wantValid {
+					wantStatus = http.StatusOK
 				}
 				if rec.Code != wantStatus {
 					t.Errorf("handler status for %s = %d, want %d (body: %s)", tc.body, rec.Code, wantStatus, rec.Body.String())

@@ -16,6 +16,7 @@ func NewStubServices() *Services {
 	return &Services{
 		Events:   NewStubEventService(),
 		Library:  NewStubLibraryService(),
+		Metadata: NewStubMetadataService(),
 		Pages:    NewStubPageService(),
 		Reading:  NewStubReadingService(),
 		Curation: NewStubCurationService(),
@@ -712,4 +713,59 @@ func (s *StubEventService) Stream(
 	}
 	<-ctx.Done()
 	return nil
+}
+
+// StubMetadataService implements MetadataService for testing and bootstrap composition.
+type StubMetadataService struct {
+	mu     sync.RWMutex
+	Series map[string]SeriesMetadataSnapshot
+	Volume map[string]VolumeMetadataSnapshot
+}
+
+// NewStubMetadataService creates a new StubMetadataService with empty snapshots.
+func NewStubMetadataService() *StubMetadataService {
+	return &StubMetadataService{
+		Series: make(map[string]SeriesMetadataSnapshot),
+		Volume: make(map[string]VolumeMetadataSnapshot),
+	}
+}
+
+func (s *StubMetadataService) GetSeriesMetadata(_ context.Context, _ *domain.Principal, seriesID string) (*SeriesMetadataSnapshot, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	snap, ok := s.Series[seriesID]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	return &snap, nil
+}
+
+func (s *StubMetadataService) UpdateSeriesMetadata(_ context.Context, _ *domain.Principal, seriesID string, _ UpdateSeriesMetadataRequest) (*SeriesMetadataSnapshot, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	snap, ok := s.Series[seriesID]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	return &snap, nil
+}
+
+func (s *StubMetadataService) GetVolumeMetadata(_ context.Context, _ *domain.Principal, volumeID string) (*VolumeMetadataSnapshot, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	snap, ok := s.Volume[volumeID]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	return &snap, nil
+}
+
+func (s *StubMetadataService) UpdateVolumeMetadata(_ context.Context, _ *domain.Principal, volumeID string, _ UpdateVolumeMetadataRequest) (*VolumeMetadataSnapshot, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	snap, ok := s.Volume[volumeID]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	return &snap, nil
 }

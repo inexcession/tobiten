@@ -337,6 +337,7 @@ type daemonServices struct {
 	app              *app.Services
 	jobs             *jobs.Service
 	events           *events.StreamService
+	metadata         *library.MetadataService
 	pages            *library.PageService
 	reading          *library.ReadingService
 	cover            *curation.CoverService
@@ -936,17 +937,7 @@ func (d daemonDependencies) newDaemonServices(
 	jobRepo := postgres.NewJobRepository(pool)
 	jobService := jobs.NewService(jobRepo, jobs.ServiceOptions{})
 	transactor := postgres.NewTransactor(pool)
-	libraryService, err := library.NewService(transactor, library.ServiceOptions{
-		ScanTrigger: jobService,
-	})
-	if err != nil {
-		return nil, err
-	}
-	pageService, err := newDaemonPageService(transactor)
-	if err != nil {
-		return nil, err
-	}
-	readingService, err := library.NewReadingService(transactor, transactor, library.ReadingServiceOptions{})
+	libraryService, metadataService, pageService, readingService, err := newDaemonCatalogueServices(transactor, jobService)
 	if err != nil {
 		return nil, err
 	}
@@ -965,6 +956,7 @@ func (d daemonDependencies) newDaemonServices(
 	ds := &daemonServices{
 		jobs:     jobService,
 		events:   eventService,
+		metadata: metadataService,
 		pages:    pageService,
 		reading:  readingService,
 		sessions: sessionRepo,
@@ -1004,6 +996,7 @@ func (d daemonDependencies) newDaemonServices(
 		Events:            eventService,
 		Library:           libraryService,
 		LibraryConfig:     libraryConfigService,
+		Metadata:          metadataService,
 		Pages:             pageService,
 		Reading:           readingService,
 		Curation:          coverService,
@@ -1100,6 +1093,28 @@ func newDaemonKomgaSessionService(
 		SubPathDecoded: subPathDecoded,
 		PAT:            patAuth,
 	})
+}
+
+func newDaemonCatalogueServices(transactor *postgres.Transactor, jobService *jobs.Service) (*library.Service, *library.MetadataService, *library.PageService, *library.ReadingService, error) {
+	libraryService, err := library.NewService(transactor, library.ServiceOptions{
+		ScanTrigger: jobService,
+	})
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	metadataService, err := library.NewMetadataService(transactor, transactor, library.MetadataServiceOptions{})
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	pageService, err := newDaemonPageService(transactor)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	readingService, err := library.NewReadingService(transactor, transactor, library.ReadingServiceOptions{})
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	return libraryService, metadataService, pageService, readingService, nil
 }
 
 func newDaemonPageService(tx storage.ReadTransactor) (*library.PageService, error) {
@@ -1213,6 +1228,13 @@ func (d daemonDependencies) runDaemon(ctx context.Context, cfg *config.Config, s
 	})
 	if ds.reading != nil {
 		ds.reading.SetOnEventsAppended(func() {
+			if workers != nil && workers.dispatcher != nil {
+				workers.dispatcher.Notify()
+			}
+		})
+	}
+	if ds.metadata != nil {
+		ds.metadata.SetOnEventsAppended(func() {
 			if workers != nil && workers.dispatcher != nil {
 				workers.dispatcher.Notify()
 			}

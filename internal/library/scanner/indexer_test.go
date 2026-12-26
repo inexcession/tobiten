@@ -2005,3 +2005,47 @@ func TestIndexer_ConcurrentExistingVolumesSeriesMetadataRefreshNoDeadlock(t *tes
 		t.Fatalf("series Imprint = %v, want %q", gotSeries.Imprint, "Refreshed Imprint")
 	}
 }
+
+func TestIndexer_LockedTitlePreservesDerivedTitleSort(t *testing.T) {
+	t.Parallel()
+	db, transactor := setupIndexerTestDB(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	lib, roots := seedLibrary(t, transactor, "TitleSortLib", nil, []byte(t.TempDir()+"/root"))
+	root := roots[0]
+	idx, err := scanner.NewIndexer(transactor, scanner.IndexerOptions{})
+	if err != nil {
+		t.Fatalf("NewIndexer: %v", err)
+	}
+
+	first, err := idx.IndexFile(ctx, indexFileInput(t, lib.ID, root.ID, "v1.cbz", "1000000000000001", &comicinfo.Metadata{Series: "Original Series", Number: "1"}))
+	if err != nil || first.Series == nil {
+		t.Fatalf("first IndexFile: res=%+v err=%v", first, err)
+	}
+
+	if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
+		ser, err := tx.CatalogueWrites().GetSeriesByIDForUpdate(ctx, first.Series.ID)
+		if err != nil {
+			return err
+		}
+		ser.Title = "Curated Title"
+		ser.TitleSort = "old stale sort"
+		ser.LockedFields = domain.FieldLocks{"title": true}
+		return tx.CatalogueWrites().UpdateSeriesMetadata(ctx, ser)
+	}); err != nil {
+		t.Fatalf("lock title: %v", err)
+	}
+
+	if _, err := idx.IndexFile(ctx, indexFileInput(t, lib.ID, root.ID, "v2.cbz", "1000000000000002", &comicinfo.Metadata{Series: "Original Series", Number: "2"})); err != nil {
+		t.Fatalf("second IndexFile: %v", err)
+	}
+
+	got, err := postgres.NewCatalogueWriteRepository(db.Pool).GetSeriesByID(ctx, first.Series.ID)
+	if err != nil {
+		t.Fatalf("GetSeriesByID: %v", err)
+	}
+	if got.Title != "Curated Title" || got.TitleSort != "curated title" {
+		t.Fatalf("expected locked title and derived title_sort, got title=%q sort=%q", got.Title, got.TitleSort)
+	}
+}

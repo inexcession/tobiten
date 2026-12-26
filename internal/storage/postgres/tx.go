@@ -336,6 +336,10 @@ func (s *pgTx) CatalogueWrites() storage.CatalogueWriteRepository {
 	return &CatalogueWriteRepository{q: s.q, tx: s.scope.tx, scope: s.scope}
 }
 
+func (s *pgTx) Metadata() storage.MetadataRepository {
+	return NewMetadataRepository(s.scope.tx)
+}
+
 func (s *pgTx) ReadingProgress() storage.ReadingProgressRepository {
 	return &ReadingProgressRepository{q: s.q, tx: s.scope.tx, scope: s.scope}
 }
@@ -367,4 +371,8 @@ func (s *pgReadTx) Libraries() storage.LibraryRepository {
 
 func (s *pgReadTx) Catalogue() storage.CatalogueRepository {
 	return NewCatalogueRepository(s.scope.tx)
+}
+
+func (s *pgReadTx) Metadata() storage.MetadataRepository {
+	return NewMetadataRepository(s.scope.tx)
 }

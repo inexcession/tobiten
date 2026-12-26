@@ -304,24 +304,39 @@ func (t creditTarget) validateInput(credits []domain.Credit) ([]domain.Credit, e
 	return normalized, nil
 }
 
-func (t creditTarget) lockAndListExisting(ctx context.Context, q *Queries) ([]domain.Credit, error) {
-	var rows []Credit
-	var err error
+func (t creditTarget) lockAndListExisting(ctx context.Context, q *Queries) ([]domain.Credit, domain.FieldLocks, error) {
+	var (
+		rows        []Credit
+		lockedBytes []byte
+		err         error
+	)
 	if t.seriesID != nil {
-		if _, err := q.LockSeriesForCreditUpdate(ctx, *t.seriesID); err != nil {
-			return nil, mapPgError(err)
+		ser, lockErr := q.GetSeriesByIDForWriteForUpdate(ctx, *t.seriesID)
+		if lockErr != nil {
+			return nil, nil, mapPgError(lockErr)
 		}
+		lockedBytes = ser.LockedFields
 		rows, err = q.ListCreditsBySeriesForUpdate(ctx, t.seriesID)
 	} else {
-		if _, err := q.LockVolumeForCreditUpdate(ctx, *t.volumeID); err != nil {
-			return nil, mapPgError(err)
+		vol, lockErr := q.GetVolumeByIDForWriteForUpdate(ctx, *t.volumeID)
+		if lockErr != nil {
+			return nil, nil, mapPgError(lockErr)
 		}
+		lockedBytes = vol.LockedFields
 		rows, err = q.ListCreditsByVolumeForUpdate(ctx, t.volumeID)
 	}
 	if err != nil {
-		return nil, mapPgError(err)
+		return nil, nil, mapPgError(err)
 	}
-	return creditModelsToDomain(rows)
+	parentLocks, err := decodeFieldLocks(lockedBytes)
+	if err != nil {
+		return nil, nil, fmt.Errorf("decoding parent locked_fields: %w", err)
+	}
+	credits, err := creditModelsToDomain(rows)
+	if err != nil {
+		return nil, nil, err
+	}
+	return credits, parentLocks, nil
 }
 
 func (r *CreditRepository) setCreditsForTarget(ctx context.Context, target creditTarget, credits []domain.Credit) error {
@@ -330,7 +345,7 @@ func (r *CreditRepository) setCreditsForTarget(ctx context.Context, target credi
 		return err
 	}
 	return runWriteTx(ctx, r.tx, r.scope, "set credits", func(q *Queries) error {
-		existing, err := target.lockAndListExisting(ctx, q)
+		existing, _, err := target.lockAndListExisting(ctx, q)
 		if err != nil {
 			return err
 		}
@@ -353,11 +368,11 @@ func (r *CreditRepository) syncCreditsForTarget(ctx context.Context, target cred
 		return err
 	}
 	return runWriteTx(ctx, r.tx, r.scope, "sync credits", func(q *Queries) error {
-		existing, err := target.lockAndListExisting(ctx, q)
+		existing, parentLocks, err := target.lockAndListExisting(ctx, q)
 		if err != nil {
 			return err
 		}
-		reconciled := reconcileCredits(existing, prepared)
+		reconciled := reconcileCreditsWithParentLocks(existing, prepared, parentLocks)
 		resolved, err := resolveCreditIDs(existing, reconciled)
 		if err != nil {
 			return err
@@ -983,16 +998,32 @@ type creditKey struct {
 	role     domain.CreditRole
 }
 
+func isCreditRoleParentLocked(parentLocks domain.FieldLocks, role domain.CreditRole) bool {
+	if len(parentLocks) == 0 {
+		return false
+	}
+	return parentLocks.IsLocked("*") ||
+		parentLocks.IsLocked("credits") ||
+		parentLocks.IsLocked("credits."+strings.ToLower(string(role)))
+}
+
 func reconcileCredits(existing, desired []domain.Credit) []domain.Credit {
+	return reconcileCreditsWithParentLocks(existing, desired, nil)
+}
+
+func reconcileCreditsWithParentLocks(existing, desired []domain.Credit, parentLocks domain.FieldLocks) []domain.Credit {
 	targetByKey := make(map[creditKey]domain.Credit, len(existing)+len(desired))
 	for _, e := range existing {
-		if e.LockedFields.HasAnyLock() {
+		if e.LockedFields.HasAnyLock() || isCreditRoleParentLocked(parentLocks, e.Role) {
 			c := e
 			c.LockedFields = maps.Clone(e.LockedFields)
 			targetByKey[creditKey{personID: e.PersonID, role: e.Role}] = c
 		}
 	}
 	for _, d := range desired {
+		if isCreditRoleParentLocked(parentLocks, d.Role) {
+			continue
+		}
 		key := creditKey{personID: d.PersonID, role: d.Role}
 		if _, locked := targetByKey[key]; locked {
 			continue

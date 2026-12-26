@@ -31,6 +31,7 @@ type Services struct {
 	Events            EventService
 	Library           LibraryService
 	LibraryConfig     LibraryConfigService
+	Metadata          MetadataService
 	Pages             PageService
 	Reading           ReadingService
 	Curation          CurationService

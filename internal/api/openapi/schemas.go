@@ -16,13 +16,14 @@ type Schema struct {
 	Enum                 []string           `json:"enum,omitempty"`
 	MinLength            *int               `json:"minLength,omitempty"`
 	Minimum              *int               `json:"minimum,omitempty"`
+	Maximum              *int               `json:"maximum,omitempty"`
 	Pattern              string             `json:"pattern,omitempty"`
 	Properties           map[string]*Schema `json:"properties,omitempty"`
 	Required             []string           `json:"required,omitempty"`
 	Items                *Schema            `json:"items,omitempty"`
 	OneOf                []*Schema          `json:"oneOf,omitempty"`
 	AllOf                []*Schema          `json:"allOf,omitempty"`
-	AdditionalProperties *bool              `json:"additionalProperties,omitempty"`
+	AdditionalProperties any                `json:"additionalProperties,omitempty"`
 }
 
 func schemaRef(name string) *Schema {
@@ -47,9 +48,18 @@ func cloneSchema(s *Schema) *Schema {
 		v := *s.Minimum
 		cp.Minimum = &v
 	}
-	if s.AdditionalProperties != nil {
-		v := *s.AdditionalProperties
-		cp.AdditionalProperties = &v
+	if s.Maximum != nil {
+		v := *s.Maximum
+		cp.Maximum = &v
+	}
+	switch ap := s.AdditionalProperties.(type) {
+	case *bool:
+		if ap != nil {
+			v := *ap
+			cp.AdditionalProperties = &v
+		}
+	case *Schema:
+		cp.AdditionalProperties = cloneSchema(ap)
 	}
 	if s.Items != nil {
 		cp.Items = cloneSchema(s.Items)
@@ -164,6 +174,7 @@ func componentSchemas() map[string]*Schema {
 	addCoreAndSystemSchemas(out)
 	addLibrarySchemas(out)
 	addCatalogueSchemas(out)
+	addMetadataSchemas(out)
 	return out
 }
 
@@ -383,4 +394,181 @@ func addCatalogueSchemas(out map[string]*Schema) {
 		"limit":       intSchema(),
 		"offset":      intSchema(),
 	}, "items", "total_count", "limit", "offset")
+}
+
+func addMetadataSchemas(out map[string]*Schema) {
+	addMetadataSnapshotSchemas(out)
+	addMetadataPatchSchemas(out)
+}
+
+func addMetadataSnapshotSchemas(out map[string]*Schema) {
+	out["ExternalIDsMap"] = &Schema{
+		Type:                 "object",
+		AdditionalProperties: &Schema{Type: []string{"string", "number"}},
+	}
+	out["FieldLocksMap"] = &Schema{
+		Type:                 "object",
+		AdditionalProperties: boolSchema(),
+	}
+	out["MetadataCredit"] = objectSchema(map[string]*Schema{
+		"id":        strSchema(),
+		"person_id": strSchema(),
+		"name":      strSchema(),
+		"role":      {Type: "string", Enum: creditRoleEnums()},
+		"position":  intSchema(),
+		"locked":    boolSchema(),
+	}, "id", "person_id", "name", "role", "position", "locked")
+	out["MetadataMembership"] = objectSchema(map[string]*Schema{
+		"series_id":  strSchema(),
+		"is_primary": boolSchema(),
+		"kind":       {Type: "string", Enum: membershipKindEnums()},
+		"position":   nullableNumberSchema(),
+		"source":     strSchema(),
+		"locked":     boolSchema(),
+	}, "series_id", "is_primary", "kind", "position", "source", "locked")
+	out["SeriesMetadataSnapshot"] = objectSchema(map[string]*Schema{
+		"series_id":      strSchema(),
+		"library_id":     strSchema(),
+		"revision":       strSchema(),
+		"title":          strSchema(),
+		"title_sort":     strSchema(),
+		"language":       nullableStrSchema(),
+		"original_title": nullableStrSchema(),
+		"romaji_title":   nullableStrSchema(),
+		"franchise":      nullableStrSchema(),
+		"edition_name":   nullableStrSchema(),
+		"publisher":      nullableStrSchema(),
+		"imprint":        nullableStrSchema(),
+		"status":         {Type: "string", Enum: seriesStatusEnums()},
+		"summary":        nullableStrSchema(),
+		"age_rating":     nullableStrSchema(),
+		"genres":         stringArraySchema(),
+		"tags":           stringArraySchema(),
+		"total_volumes":  nullableIntSchema(),
+		"release_year":   nullableIntSchema(),
+		"external_ids":   schemaRef("ExternalIDsMap"),
+		"credits":        {Type: "array", Items: schemaRef("MetadataCredit")},
+		"locked_fields":  schemaRef("FieldLocksMap"),
+		"updated_at":     dateTimeSchema(),
+	}, "series_id", "library_id", "revision", "title", "title_sort", "language", "original_title", "romaji_title", "franchise", "edition_name", "publisher", "imprint", "status", "summary", "age_rating", "genres", "tags", "total_volumes", "release_year", "external_ids", "credits", "locked_fields", "updated_at")
+	out["VolumeMetadataSnapshot"] = objectSchema(map[string]*Schema{
+		"volume_id":     strSchema(),
+		"library_id":    strSchema(),
+		"revision":      strSchema(),
+		"kind":          strSchema(),
+		"title":         nullableStrSchema(),
+		"number":        nullableNumberSchema(),
+		"summary":       nullableStrSchema(),
+		"release_date":  {Type: []string{"string", "null"}, Format: "date"},
+		"external_ids":  schemaRef("ExternalIDsMap"),
+		"credits":       {Type: "array", Items: schemaRef("MetadataCredit")},
+		"memberships":   {Type: "array", Items: schemaRef("MetadataMembership")},
+		"locked_fields": schemaRef("FieldLocksMap"),
+		"updated_at":    dateTimeSchema(),
+	}, "volume_id", "library_id", "revision", "kind", "title", "number", "summary", "release_date", "external_ids", "credits", "memberships", "locked_fields", "updated_at")
+}
+
+func addMetadataPatchSchemas(out map[string]*Schema) {
+	creditInput := objectSchema(map[string]*Schema{
+		"person_id": nullableNonEmptyStrSchema(),
+		"name":      nullableNonEmptyStrSchema(),
+	})
+	creditInput.OneOf = []*Schema{
+		{Required: []string{"person_id"}, Properties: map[string]*Schema{"person_id": nonEmptyStrSchema(), "name": nullSchema()}},
+		{Required: []string{"name"}, Properties: map[string]*Schema{"name": nonEmptyStrSchema(), "person_id": nullSchema()}},
+	}
+	out["CreditInput"] = creditInput
+	out["CreditRolePatch"] = objectSchema(map[string]*Schema{
+		"role":  {Type: "string", Enum: creditRoleEnums()},
+		"items": {Type: "array", Items: schemaRef("CreditInput")},
+	}, "role", "items")
+	out["VolumeMembershipInput"] = objectSchema(map[string]*Schema{
+		"series_id":  nonEmptyStrSchema(),
+		"is_primary": boolSchema(),
+		"kind":       {Type: "string", Enum: membershipKindEnums()},
+		"position":   nullableNumberSchema(),
+	}, "series_id", "is_primary", "kind")
+
+	zero := 0
+	one := 1
+	maxYear := 9999
+	out["SeriesMetadataLocksPatch"] = closedLockMapSchema(seriesLockKeyEnums())
+	out["VolumeMetadataLocksPatch"] = closedLockMapSchema(volumeLockKeyEnums())
+
+	out["UpdateSeriesMetadataRequest"] = objectSchema(map[string]*Schema{
+		"revision":       nonEmptyStrSchema(),
+		"title":          {Type: "string", MinLength: intPtr(1), Pattern: `\S`},
+		"title_sort":     {Type: "string", MinLength: intPtr(1), Pattern: `\S`},
+		"language":       nullableStrSchema(),
+		"original_title": nullableStrSchema(),
+		"romaji_title":   nullableStrSchema(),
+		"franchise":      nullableStrSchema(),
+		"edition_name":   nullableStrSchema(),
+		"publisher":      nullableStrSchema(),
+		"imprint":        nullableStrSchema(),
+		"status":         {Type: "string", Enum: seriesStatusEnums()},
+		"summary":        nullableStrSchema(),
+		"age_rating":     nullableStrSchema(),
+		"genres":         stringArraySchema(),
+		"tags":           stringArraySchema(),
+		"total_volumes":  {Type: []string{"integer", "null"}, Minimum: &zero},
+		"release_year":   {Type: []string{"integer", "null"}, Minimum: &one, Maximum: &maxYear},
+		"external_ids":   schemaRef("ExternalIDsMap"),
+		"credits":        {Type: "array", Items: schemaRef("CreditRolePatch")},
+		"locked_fields":  schemaRef("SeriesMetadataLocksPatch"),
+	}, "revision")
+
+	out["UpdateVolumeMetadataRequest"] = objectSchema(map[string]*Schema{
+		"revision":      nonEmptyStrSchema(),
+		"title":         nullableStrSchema(),
+		"number":        nullableNumberSchema(),
+		"summary":       nullableStrSchema(),
+		"release_date":  {Type: []string{"string", "null"}, Format: "date"},
+		"external_ids":  schemaRef("ExternalIDsMap"),
+		"credits":       {Type: "array", Items: schemaRef("CreditRolePatch")},
+		"memberships":   {Type: "array", Items: schemaRef("VolumeMembershipInput")},
+		"locked_fields": schemaRef("VolumeMetadataLocksPatch"),
+	}, "revision")
+}
+
+func closedLockMapSchema(keys []string) *Schema {
+	props := make(map[string]*Schema, len(keys))
+	for _, k := range keys {
+		props[k] = boolSchema()
+	}
+	return objectSchema(props)
+}
+
+func seriesStatusEnums() []string {
+	return []string{"ONGOING", "ENDED", "HIATUS", "ABANDONED"}
+}
+
+func creditRoleEnums() []string {
+	return []string{"WRITER", "ARTIST", "PENCILLER", "INKER", "COLORIST", "LETTERER", "COVER_ARTIST", "EDITOR", "TRANSLATOR", "AUTHOR"}
+}
+
+func membershipKindEnums() []string {
+	return []string{"SERIES", "SUB_SERIES", "UNIVERSE", "OTHER"}
+}
+
+func seriesLockKeyEnums() []string {
+	return []string{
+		"age_rating", "credits",
+		"credits.artist", "credits.author", "credits.colorist", "credits.cover_artist",
+		"credits.editor", "credits.inker", "credits.letterer", "credits.penciller",
+		"credits.translator", "credits.writer",
+		"edition_name", "external_ids", "franchise", "genres", "imprint", "language",
+		"original_title", "publisher", "release_year", "romaji_title", "status",
+		"summary", "tags", "title", "title_sort", "total_volumes",
+	}
+}
+
+func volumeLockKeyEnums() []string {
+	return []string{
+		"credits",
+		"credits.artist", "credits.author", "credits.colorist", "credits.cover_artist",
+		"credits.editor", "credits.inker", "credits.letterer", "credits.penciller",
+		"credits.translator", "credits.writer",
+		"external_ids", "memberships", "number", "release_date", "summary", "title",
+	}
 }

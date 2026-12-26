@@ -2655,3 +2655,64 @@ func TestReconcile_ConcurrentTargetedIndexFileAndMoveNoDeadlock(t *testing.T) {
 		}
 	})
 }
+
+func TestReconcile_VolumeMembershipsLockPreservesStandaloneDetachOnRescan(t *testing.T) {
+	t.Parallel()
+	db, transactor := setupIndexerTestDB(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	rootDir := filepath.Join(t.TempDir(), "root")
+	bookPath := filepath.Join(rootDir, "book1.cbz")
+	cbzOrig := buildDeterministicZip(t, "",
+		zipEntry{name: "01.jpg", data: []byte("page-1"), method: zip.Store},
+		zipEntry{name: "ComicInfo.xml", data: []byte(`<ComicInfo><Series>Original Series</Series><Number>1</Number></ComicInfo>`), method: zip.Deflate},
+	)
+	writeDiskFile(t, bookPath, cbzOrig)
+
+	lib, roots := seedLibrary(t, transactor, "DetachLib", nil, []byte(rootDir))
+	root := roots[0]
+
+	sc := mustScanner(t, transactor, scanner.Options{})
+	res1, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{})
+	if err != nil || res1.IndexedCount != 1 {
+		t.Fatalf("initial scan: res=%+v err=%v", res1, err)
+	}
+
+	assets := listAssetsForRoot(ctx, t, transactor, root.ID)
+	volID := assets[0].VolumeID
+	if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
+		vol, err := tx.CatalogueWrites().GetVolumeByIDForUpdate(ctx, volID)
+		if err != nil {
+			return err
+		}
+		vol.LockedFields = domain.FieldLocks{"memberships": true}
+		if err := tx.CatalogueWrites().UpdateVolume(ctx, vol); err != nil {
+			return err
+		}
+		return tx.SeriesMemberships().DetachVolumeToStandalone(ctx, volID)
+	}); err != nil {
+		t.Fatalf("detach standalone: %v", err)
+	}
+
+	// Modify file content so executeModifies runs reconciliation on the detached volume.
+	time.Sleep(15 * time.Millisecond)
+	cbzMod := buildDeterministicZip(t, "",
+		zipEntry{name: "01.jpg", data: []byte("page-1-modified"), method: zip.Store},
+		zipEntry{name: "ComicInfo.xml", data: []byte(`<ComicInfo><Series>Updated Series</Series><Number>1</Number><Summary>New summary</Summary></ComicInfo>`), method: zip.Deflate},
+	)
+	writeDiskFile(t, bookPath, cbzMod)
+
+	res2, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{})
+	if err != nil || res2.ModifiedCount != 1 {
+		t.Fatalf("rescan: res=%+v err=%v", res2, err)
+	}
+
+	mems, err := postgres.NewSeriesMembershipRepository(db.Pool).ListMembershipsByVolume(ctx, volID)
+	if err != nil {
+		t.Fatalf("ListMembershipsByVolume: %v", err)
+	}
+	if len(mems) != 0 {
+		t.Fatalf("expected locked standalone detach to survive rescan, got memberships: %+v", mems)
+	}
+}

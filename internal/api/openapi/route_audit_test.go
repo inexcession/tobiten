@@ -582,6 +582,22 @@ func TestNativeRouteAudit_DetectsMutations(t *testing.T) {
 				doc.Paths["/api/v1/volumes/{id}/thumbnail"]["get"] = op
 			},
 		},
+		{
+			name: "cleared cookie CSRF flag on updateVolumeMetadata",
+			mutate: func(doc *openapi.Document) {
+				op := doc.Paths["/api/v1/volumes/{id}/metadata"]["patch"]
+				op.Access.CSRFForCookieMutations = false
+				doc.Paths["/api/v1/volumes/{id}/metadata"]["patch"] = op
+			},
+		},
+		{
+			name: "dropped metadata:edit permission on updateSeriesMetadata",
+			mutate: func(doc *openapi.Document) {
+				op := doc.Paths["/api/v1/series/{id}/metadata"]["patch"]
+				op.Access.RequiredPermissions = []string{string(domain.PermissionLibraryRead)}
+				doc.Paths["/api/v1/series/{id}/metadata"]["patch"] = op
+			},
+		},
 	}
 
 	for _, tc := range cases {

@@ -949,3 +949,201 @@ func isIdentNamed(expr ast.Expr, name string) bool {
 func isBlankIdent(expr ast.Expr) bool {
 	return isIdentNamed(expr, "_")
 }
+
+func TestMetadataRepository_EveryMethodAppliesPredicate(t *testing.T) {
+	ifaceType := reflect.TypeOf((*storage.MetadataRepository)(nil)).Elem()
+	implType := reflect.TypeOf((*postgres.MetadataRepository)(nil))
+
+	ifaceMethods := make([]string, 0, ifaceType.NumMethod())
+	for i := range ifaceType.NumMethod() {
+		m := ifaceType.Method(i)
+		ifaceMethods = append(ifaceMethods, m.Name)
+		assertMethodHasCtxAndScope(t, "storage.MetadataRepository."+m.Name, m.Type, false)
+	}
+	slices.Sort(ifaceMethods)
+
+	implMethods := make([]string, 0, implType.NumMethod())
+	for i := range implType.NumMethod() {
+		m := implType.Method(i)
+		implMethods = append(implMethods, m.Name)
+		assertMethodHasCtxAndScope(t, "*postgres.MetadataRepository."+m.Name, m.Type, true)
+	}
+	slices.Sort(implMethods)
+
+	if !slices.Equal(ifaceMethods, implMethods) {
+		t.Fatalf("MetadataRepository interface and implementation diverged:\niface: %v\nimpl:  %v", ifaceMethods, implMethods)
+	}
+
+	var missing, extra []string
+	methodSet := make(map[string]bool, len(implMethods))
+	for _, m := range implMethods {
+		methodSet[m] = true
+		if _, ok := metadataReadEnforcementSpecs[m]; !ok {
+			missing = append(missing, m)
+		}
+	}
+	for k := range metadataReadEnforcementSpecs {
+		if !methodSet[k] {
+			extra = append(extra, k)
+		}
+	}
+	if len(missing) > 0 || len(extra) > 0 {
+		t.Fatalf("metadataReadEnforcementSpecs drift: missing=%v extra=%v", missing, extra)
+	}
+
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatalf("reading package directory: %v", err)
+	}
+	var pkgFiles []string
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") || strings.HasSuffix(name, ".sql.go") {
+			continue
+		}
+		pkgFiles = append(pkgFiles, filepath.Join(".", name))
+	}
+	report, err := auditMetadataRepositoryFiles(pkgFiles, nil)
+	if err != nil {
+		t.Fatalf("auditing MetadataRepository files: %v", err)
+	}
+	if !slices.Equal(report.exportedMethods, implMethods) {
+		t.Fatalf("AST exported methods %v != reflect methods %v", report.exportedMethods, implMethods)
+	}
+	if len(report.violations) > 0 {
+		t.Fatalf("MetadataRepository predicate audit violations:\n- %s", strings.Join(report.violations, "\n- "))
+	}
+}
+
+func TestMetadataRepository_PredicateAuditDetectsMissingPredicate(t *testing.T) {
+	baseSrc, err := os.ReadFile("metadata_repository.go")
+	if err != nil {
+		t.Fatalf("reading metadata_repository.go: %v", err)
+	}
+	mutated := string(baseSrc) + `
+func (r *MetadataRepository) GetSeriesMetadataUnsafe(ctx context.Context, scope storage.CatalogueReadScope, id string) (*storage.SeriesMetadataRecord, error) {
+	var out string
+	_ = r.guard.db.QueryRow(ctx, "SELECT title FROM series WHERE id = $1", id).Scan(&out)
+	return nil, nil
+}
+`
+	report, err := auditMetadataRepositoryFiles([]string{"catalogue_repository.go"}, map[string]string{"metadata_repository.go": mutated})
+	if err != nil {
+		t.Fatalf("audit error: %v", err)
+	}
+	for _, v := range report.violations {
+		if strings.Contains(v, "GetSeriesMetadataUnsafe") {
+			return
+		}
+	}
+	t.Fatalf("expected audit violation for GetSeriesMetadataUnsafe, got: %v", report.violations)
+}
+
+func auditMetadataRepositoryFiles(paths []string, inline map[string]string) (*cataloguePredicateAuditReport, error) {
+	fset := token.NewFileSet()
+	funcs := make(map[string]*auditedFuncInfo)
+	var structuralViolations []string
+	sawRepoStruct := false
+
+	parseOne := func(filename string, src any) error {
+		fileAST, err := parser.ParseFile(fset, filename, src, 0)
+		if err != nil {
+			return fmt.Errorf("parsing %s: %w", filename, err)
+		}
+		base := filepath.Base(filename)
+		for _, decl := range fileAST.Decls {
+			switch d := decl.(type) {
+			case *ast.GenDecl:
+				if found, v := checkGuardedStructNamed(d, "MetadataRepository"); found {
+					sawRepoStruct = true
+					structuralViolations = append(structuralViolations, v...)
+				}
+			case *ast.FuncDecl:
+				if d.Body == nil {
+					continue
+				}
+				recv, recvIdent := receiverTypeAndIdent(d)
+				key := funcKey(recv, d.Name.Name)
+				info := &auditedFuncInfo{
+					key:            key,
+					name:           d.Name.Name,
+					filename:       base,
+					receiverType:   recv,
+					receiverIdent:  recvIdent,
+					paramTypes:     collectParamBaseTypes(d),
+					exported:       ast.IsExported(d.Name.Name),
+					hasCtxAndScope: hasASTCtxAndScopeParams(d),
+					decl:           d,
+				}
+				inspectFuncStructure(info)
+				funcs[key] = info
+			}
+		}
+		return nil
+	}
+
+	for _, p := range paths {
+		if err := parseOne(p, nil); err != nil {
+			return nil, err
+		}
+	}
+	for name, src := range inline {
+		if err := parseOne(name, src); err != nil {
+			return nil, err
+		}
+	}
+
+	report := &cataloguePredicateAuditReport{}
+	if !sawRepoStruct {
+		structuralViolations = append(structuralViolations, "MetadataRepository struct declaration not found")
+	}
+	structuralViolations = append(structuralViolations, checkGuardedBoundaryImplementation(funcs)...)
+
+	for _, info := range funcs {
+		if info.filename != "metadata_repository.go" && info.receiverType != "MetadataRepository" {
+			continue
+		}
+		structuralViolations = append(structuralViolations, checkRawAccess(info)...)
+	}
+	for _, info := range funcs {
+		if info.receiverType != "MetadataRepository" || !info.exported {
+			continue
+		}
+		report.exportedMethods = append(report.exportedMethods, info.name)
+		structuralViolations = append(structuralViolations, verifyExportedMethodUsesBoundary(info, funcs)...)
+	}
+
+	seen := make(map[string]bool, len(structuralViolations))
+	for _, v := range structuralViolations {
+		if !seen[v] {
+			seen[v] = true
+			report.violations = append(report.violations, v)
+		}
+	}
+	slices.Sort(report.exportedMethods)
+	slices.Sort(report.violations)
+	return report, nil
+}
+
+func checkGuardedStructNamed(gd *ast.GenDecl, structName string) (bool, []string) {
+	if gd.Tok != token.TYPE {
+		return false, nil
+	}
+	for _, spec := range gd.Specs {
+		ts, ok := spec.(*ast.TypeSpec)
+		if !ok || ts.Name.Name != structName {
+			continue
+		}
+		st, ok := ts.Type.(*ast.StructType)
+		if !ok || st.Fields == nil || len(st.Fields.List) != 1 {
+			return true, []string{structName + " must contain only the guard guardedCatalogueDB field"}
+		}
+		field := st.Fields.List[0]
+		id, ok := field.Type.(*ast.Ident)
+		if len(field.Names) != 1 || field.Names[0].Name != "guard" || !ok || id.Name != "guardedCatalogueDB" {
+			return true, []string{structName + " must hold guard guardedCatalogueDB instead of raw DB handles"}
+		}
+		return true, nil
+	}
+	return false, nil
+}
