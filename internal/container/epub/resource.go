@@ -27,22 +27,21 @@ type indexedMember struct {
 }
 
 // memberIndex maps canonical archive-relative paths to unique non-directory
-// entry indices and records duplicate or colliding paths as ambiguous.
+// entry indices and rejects duplicate or colliding paths across the archive.
 type memberIndex struct {
-	entries   map[string]indexedMember
-	ambiguous map[string]bool
-	maxPath   int
-	maxDepth  int
+	entries  map[string]indexedMember
+	maxPath  int
+	maxDepth int
 }
 
 func buildMemberIndex(entries []container.Entry, maxPathBytes, maxDepth int) (*memberIndex, error) {
 	idx := &memberIndex{
-		entries:   make(map[string]indexedMember, len(entries)),
-		ambiguous: make(map[string]bool),
-		maxPath:   maxPathBytes,
-		maxDepth:  maxDepth,
+		entries:  make(map[string]indexedMember, len(entries)),
+		maxPath:  maxPathBytes,
+		maxDepth: maxDepth,
 	}
-	seenRaw := make(map[string]int, len(entries))
+	seenRaw := make(map[string]bool, len(entries))
+	seenClean := make(map[string]string, len(entries))
 	for _, e := range entries {
 		if len(e.NameBytes) > maxPathBytes {
 			return nil, fmt.Errorf("%w: entry %d path length %d exceeds limit %d", ErrLimitExceeded, e.Index, len(e.NameBytes), maxPathBytes)
@@ -51,55 +50,46 @@ func buildMemberIndex(entries []container.Entry, maxPathBytes, maxDepth int) (*m
 		if !utf8.ValidString(raw) {
 			continue
 		}
-		seenRaw[raw]++
-		if seenRaw[raw] > 1 {
-			idx.ambiguous[raw] = true
-			delete(idx.entries, raw)
-			if clean, ok := cleanMemberPath(raw); ok {
-				idx.ambiguous[clean] = true
-				delete(idx.entries, clean)
-			}
-			continue
+		if seenRaw[raw] {
+			return nil, fmt.Errorf("%w: %q", ErrAmbiguousResource, raw)
 		}
+		seenRaw[raw] = true
 		if e.IsDir {
 			if depth := pathEdgeDepth(strings.TrimSuffix(raw, "/")); depth > maxDepth {
 				return nil, fmt.Errorf("%w: directory %q depth %d exceeds limit %d", ErrLimitExceeded, e.Name, depth, maxDepth)
 			}
 			continue
 		}
-		clean, ok := cleanMemberPath(raw)
-		if !ok {
-			// Malformed member names cannot be resolved safely and mark raw ambiguous.
-			idx.ambiguous[raw] = true
-			continue
+		if err := idx.indexFile(e, raw, seenClean); err != nil {
+			return nil, err
 		}
-		if depth := pathEdgeDepth(clean); depth > maxDepth {
-			return nil, fmt.Errorf("%w: entry %q depth %d exceeds limit %d", ErrLimitExceeded, e.Name, depth, maxDepth)
-		}
-		if clean != raw {
-			// Uncleaned member names (such as "a/./b" or "a/x/../b") must not
-			// alias or shadow canonical targets.
-			idx.ambiguous[raw] = true
-			idx.ambiguous[clean] = true
-			delete(idx.entries, clean)
-			continue
-		}
-		if idx.ambiguous[raw] {
-			continue
-		}
-		idx.entries[raw] = indexedMember{index: e.Index, size: e.Size}
 	}
 	return idx, nil
 }
 
-// hasFile reports whether a container-relative file path exists and whether it
-// is ambiguous due to duplicate or colliding archive members.
-func (idx *memberIndex) hasFile(path string) (exists bool, ambiguous bool) {
-	if idx.ambiguous[path] {
-		return true, true
+func (idx *memberIndex) indexFile(e container.Entry, raw string, seenClean map[string]string) error {
+	clean, ok := cleanMemberPath(raw)
+	if !ok {
+		return fmt.Errorf("%w: invalid archive member path %q", ErrInvalidResource, raw)
 	}
+	if depth := pathEdgeDepth(clean); depth > idx.maxDepth {
+		return fmt.Errorf("%w: entry %q depth %d exceeds limit %d", ErrLimitExceeded, e.Name, depth, idx.maxDepth)
+	}
+	if prev, dup := seenClean[clean]; dup {
+		return fmt.Errorf("%w: %q collides with %q", ErrAmbiguousResource, raw, prev)
+	}
+	if clean != raw {
+		return fmt.Errorf("%w: unnormalized member path %q collides with %q", ErrAmbiguousResource, raw, clean)
+	}
+	seenClean[clean] = raw
+	idx.entries[raw] = indexedMember{index: e.Index, size: e.Size}
+	return nil
+}
+
+// hasFile reports whether a container-relative file path exists in the index.
+func (idx *memberIndex) hasFile(path string) bool {
 	_, ok := idx.entries[path]
-	return ok, false
+	return ok
 }
 
 // lookupContainerPath resolves a raw container-relative file path (such as
@@ -113,9 +103,11 @@ func (idx *memberIndex) lookupContainerPath(path string) (ResolvedResource, erro
 }
 
 // resolve maps a base archive path and a relative URI reference to an
-// unambiguous non-directory archive member.
+// unambiguous non-directory archive member. When basePath matches an existing
+// decoded archive member, literal '#' and '?' in that member name are accepted.
 func (idx *memberIndex) resolve(basePath, ref string) (ResolvedResource, error) {
-	target, fragment, err := resolveReference(basePath, ref, idx.maxPath, idx.maxDepth)
+	_, knownBase := idx.entries[basePath]
+	target, fragment, err := resolveReferenceWithMode(basePath, ref, idx.maxPath, idx.maxDepth, knownBase)
 	if err != nil {
 		return ResolvedResource{}, err
 	}
@@ -123,9 +115,6 @@ func (idx *memberIndex) resolve(basePath, ref string) (ResolvedResource, error) 
 }
 
 func (idx *memberIndex) lookupExact(path, fragment string) (ResolvedResource, error) {
-	if idx.ambiguous[path] {
-		return ResolvedResource{}, fmt.Errorf("%w: %q", ErrAmbiguousResource, path)
-	}
 	m, ok := idx.entries[path]
 	if !ok {
 		return ResolvedResource{}, fmt.Errorf("%w: %q", ErrResourceNotFound, path)
@@ -139,6 +128,10 @@ func (idx *memberIndex) lookupExact(path, fragment string) (ResolvedResource, er
 }
 
 func validateContainerPath(path string, maxPathBytes, maxDepth int) error {
+	return validatePath(path, maxPathBytes, maxDepth, false)
+}
+
+func validatePath(path string, maxPathBytes, maxDepth int, allowDecodedURIChars bool) error {
 	if path == "" {
 		return fmt.Errorf("%w: empty container path", ErrInvalidResource)
 	}
@@ -148,7 +141,11 @@ func validateContainerPath(path string, maxPathBytes, maxDepth int) error {
 	if !utf8.ValidString(path) {
 		return fmt.Errorf("%w: invalid UTF-8 container path", ErrInvalidResource)
 	}
-	if hasControlByte(path) || strings.ContainsAny(path, "\\?#") {
+	forbidden := "\\"
+	if !allowDecodedURIChars {
+		forbidden = "\\?#"
+	}
+	if hasControlByte(path) || strings.ContainsAny(path, forbidden) {
 		return fmt.Errorf("%w: illegal character in container path %q", ErrInvalidResource, path)
 	}
 	if strings.HasPrefix(path, "/") || strings.HasSuffix(path, "/") {
@@ -166,13 +163,20 @@ func validateContainerPath(path string, maxPathBytes, maxDepth int) error {
 	return nil
 }
 
-// resolveReference resolves a relative URI reference against a clean
-// archive-relative base file path. Parent steps ("..") are permitted only
-// within the archive root. External schemes, absolute paths, queries,
-// backslashes, control bytes, invalid escapes, encoded separators, and encoded
-// dot-segment traversals are rejected.
+// resolveReference resolves a relative URI reference against a strict
+// archive-relative base path (disallowing literal '?' and '#' in the base).
 func resolveReference(basePath, ref string, maxPathBytes, maxDepth int) (string, string, error) {
-	if err := validateContainerPath(basePath, maxPathBytes, maxDepth); err != nil {
+	return resolveReferenceWithMode(basePath, ref, maxPathBytes, maxDepth, false)
+}
+
+// resolveReferenceWithMode resolves a relative URI reference against basePath.
+// When knownBase is true, basePath has already been matched against an indexed
+// archive member and may contain literal '#' or '?' produced by percent-decoding.
+// Incoming references always enforce strict URI safeguards, including rejecting
+// query strings, external schemes, absolute paths, encoded separators, and
+// escaping or encoded traversals.
+func resolveReferenceWithMode(basePath, ref string, maxPathBytes, maxDepth int, knownBase bool) (string, string, error) {
+	if err := validatePath(basePath, maxPathBytes, maxDepth, knownBase); err != nil {
 		return "", "", fmt.Errorf("base path: %w", err)
 	}
 	if ref == "" || strings.TrimSpace(ref) == "" {
@@ -332,7 +336,7 @@ func pathEdgeDepth(path string) int {
 
 // cleanMemberPath normalizes non-escaping relative ZIP member names so that
 // uncleaned aliases (such as "OEBPS/./a.xhtml" or "OEBPS/x/../a.xhtml") can
-// be detected as collisions against canonical members.
+// be detected and rejected.
 func cleanMemberPath(raw string) (string, bool) {
 	if raw == "" || hasControlByte(raw) || strings.ContainsRune(raw, '\\') {
 		return "", false

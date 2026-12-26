@@ -122,34 +122,94 @@ func TestResolveReference_BoundsExactAndOneOver(t *testing.T) {
 }
 
 func TestMemberIndex_DuplicatesAndCollisions(t *testing.T) {
-	entries := []container.Entry{
-		{Index: 0, NameBytes: []byte("OEBPS/dup.xhtml"), Name: "OEBPS/dup.xhtml", Size: 1},
-		{Index: 1, NameBytes: []byte("OEBPS/dup.xhtml"), Name: "OEBPS/dup.xhtml", Size: 2},
-		{Index: 2, NameBytes: []byte("OEBPS/alias.xhtml"), Name: "OEBPS/alias.xhtml", Size: 3},
-		{Index: 3, NameBytes: []byte("OEBPS/sub/../alias.xhtml"), Name: "OEBPS/sub/../alias.xhtml", Size: 4},
-		{Index: 4, NameBytes: []byte("OEBPS/dir/"), Name: "OEBPS/dir/", IsDir: true},
-		{Index: 5, NameBytes: []byte("OEBPS/ok.xhtml"), Name: "OEBPS/ok.xhtml", Size: 5},
-		{Index: 6, NameBytes: []byte("OEBPS/content.opf"), Name: "OEBPS/content.opf", Size: 6},
+	// Unambiguous directory entries are preserved, while unresolvable as files.
+	valid := []container.Entry{
+		{Index: 0, NameBytes: []byte("OEBPS/dir/"), Name: "OEBPS/dir/", IsDir: true},
+		{Index: 1, NameBytes: []byte("OEBPS/ok.xhtml"), Name: "OEBPS/ok.xhtml", Size: 5},
+		{Index: 2, NameBytes: []byte("OEBPS/content.opf"), Name: "OEBPS/content.opf", Size: 6},
+		{Index: 3, NameBytes: []byte("OEBPS/c#sharp.xhtml"), Name: "OEBPS/c#sharp.xhtml", Size: 7},
+		{Index: 4, NameBytes: []byte("OEBPS/c?sharp.xhtml"), Name: "OEBPS/c?sharp.xhtml", Size: 8},
+		{Index: 5, NameBytes: []byte("OEBPS/other"), Name: "OEBPS/other", Size: 9},
 	}
-	idx, err := buildMemberIndex(entries, DefaultMaxPathBytes, DefaultMaxArchivePathDepth)
+	idx, err := buildMemberIndex(valid, DefaultMaxPathBytes, DefaultMaxArchivePathDepth)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("unexpected error on valid index with dir: %v", err)
 	}
 
-	if res, err := idx.resolve("OEBPS/content.opf", "ok.xhtml"); err != nil || res.EntryIndex != 5 || res.Size != 5 {
-		t.Fatalf("resolve(ok.xhtml) = (%+v, %v), want index 5", res, err)
-	}
-	if _, err := idx.resolve("OEBPS/content.opf", "dup.xhtml"); !errors.Is(err, ErrAmbiguousResource) {
-		t.Fatalf("duplicate member error = %v, want ErrAmbiguousResource", err)
-	}
-	if _, err := idx.resolve("OEBPS/content.opf", "alias.xhtml"); !errors.Is(err, ErrAmbiguousResource) {
-		t.Fatalf("colliding alias error = %v, want ErrAmbiguousResource", err)
+	if res, err := idx.resolve("OEBPS/content.opf", "ok.xhtml"); err != nil || res.EntryIndex != 1 || res.Size != 5 {
+		t.Fatalf("resolve(ok.xhtml) = (%+v, %v), want index 1", res, err)
 	}
 	if _, err := idx.resolve("OEBPS/content.opf", "dir"); !errors.Is(err, ErrResourceNotFound) {
 		t.Fatalf("directory lookup error = %v, want ErrResourceNotFound", err)
 	}
 	if _, err := idx.resolve("OEBPS/content.opf", "missing.xhtml"); !errors.Is(err, ErrResourceNotFound) || !errors.Is(err, container.ErrEntryNotFound) {
 		t.Fatalf("missing lookup error = %v, want ErrResourceNotFound", err)
+	}
+
+	// Known decoded members with literal '#' and '?' may serve as bases,
+	// while incoming references still reject query strings and unknown bases with '#'.
+	for _, base := range []string{"OEBPS/c#sharp.xhtml", "OEBPS/c?sharp.xhtml"} {
+		res, err := idx.resolve(base, "other")
+		if err != nil || res.Path != "OEBPS/other" || res.EntryIndex != 5 {
+			t.Fatalf("resolve(%q, other) = (%+v, %v), want OEBPS/other", base, res, err)
+		}
+		if res, err := idx.resolve(base, "#sec1"); err != nil || res.Path != base || res.Fragment != "sec1" {
+			t.Fatalf("resolve(%q, #sec1) = (%+v, %v)", base, res, err)
+		}
+		if _, err := idx.resolve(base, "other?v=1"); !errors.Is(err, ErrInvalidResource) {
+			t.Fatalf("resolve(%q, other?v=1) error = %v, want ErrInvalidResource", base, err)
+		}
+	}
+	if _, err := idx.resolve("OEBPS/unknown#frag.xhtml", "other"); !errors.Is(err, ErrInvalidResource) {
+		t.Fatalf("unknown base with # should fail ErrInvalidResource, got %v", err)
+	}
+
+	// Duplicates and collisions in either order must fail during indexing.
+	rejectCases := []struct {
+		name    string
+		entries []container.Entry
+	}{
+		{
+			name: "duplicate file",
+			entries: []container.Entry{
+				{Index: 0, NameBytes: []byte("OEBPS/other"), Name: "OEBPS/other"},
+				{Index: 1, NameBytes: []byte("OEBPS/other"), Name: "OEBPS/other"},
+			},
+		},
+		{
+			name: "duplicate directory",
+			entries: []container.Entry{
+				{Index: 0, NameBytes: []byte("OEBPS/dir/"), Name: "OEBPS/dir/", IsDir: true},
+				{Index: 1, NameBytes: []byte("OEBPS/dir/"), Name: "OEBPS/dir/", IsDir: true},
+			},
+		},
+		{
+			name: "canonical then alias",
+			entries: []container.Entry{
+				{Index: 0, NameBytes: []byte("OEBPS/alias.xhtml"), Name: "OEBPS/alias.xhtml"},
+				{Index: 1, NameBytes: []byte("OEBPS/sub/../alias.xhtml"), Name: "OEBPS/sub/../alias.xhtml"},
+			},
+		},
+		{
+			name: "alias then canonical",
+			entries: []container.Entry{
+				{Index: 0, NameBytes: []byte("OEBPS/sub/../alias.xhtml"), Name: "OEBPS/sub/../alias.xhtml"},
+				{Index: 1, NameBytes: []byte("OEBPS/alias.xhtml"), Name: "OEBPS/alias.xhtml"},
+			},
+		},
+		{
+			name: "dot alias alone",
+			entries: []container.Entry{
+				{Index: 0, NameBytes: []byte("OEBPS/./alias.xhtml"), Name: "OEBPS/./alias.xhtml"},
+			},
+		},
+	}
+	for _, tc := range rejectCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := buildMemberIndex(tc.entries, DefaultMaxPathBytes, DefaultMaxArchivePathDepth); !errors.Is(err, ErrAmbiguousResource) {
+				t.Fatalf("buildMemberIndex(%s) error = %v, want ErrAmbiguousResource", tc.name, err)
+			}
+		})
 	}
 }
 

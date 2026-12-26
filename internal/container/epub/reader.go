@@ -33,6 +33,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"math"
 
@@ -55,6 +56,13 @@ const (
 	zipFlagEncrypted   = 0x1
 	zipFlagDataDesc    = 0x8
 	zipLocalHeaderSign = "PK\x03\x04"
+	zipDataDescSign    = uint32(0x08074b50)
+	zipCDHeaderSign    = uint32(0x02014b50)
+	zipCDHeaderLen     = 46
+	zipEOCDSign        = uint32(0x06054b50)
+	zipEOCDLen         = 22
+	zip64EndSign       = uint32(0x06064b50)
+	zip64EndLen        = 56
 
 	// DefaultMaxEntries bounds ZIP central directory entries indexed on open.
 	DefaultMaxEntries = 10000
@@ -187,9 +195,15 @@ func Format() container.Format {
 	}
 }
 
+var epubMimetypeCRC = crc32.ChecksumIEEE([]byte(epubMimetype))
+
+type zipReaderConstructor func(io.ReaderAt, int64) (*zip.Reader, error)
+
 // Sniff reports whether header begins with a local ZIP file header for an
 // unencrypted, stored "mimetype" entry with exact payload "application/epub+zip"
-// contained within container.SniffLen bytes.
+// contained within container.SniffLen bytes. A data descriptor (flag 0x8) is
+// accepted only when a matching classic or ZIP64 descriptor (with or without
+// PK\x07\x08 signature) carrying the exact CRC and length immediately follows.
 func Sniff(header []byte) bool {
 	if len(header) > container.SniffLen {
 		header = header[:container.SniffLen]
@@ -198,18 +212,16 @@ func Sniff(header []byte) bool {
 		return false
 	}
 	flags := binary.LittleEndian.Uint16(header[6:8])
-	if flags&(zipFlagEncrypted|zipFlagDataDesc) != 0 {
+	if flags&zipFlagEncrypted != 0 {
 		return false
 	}
 	method := binary.LittleEndian.Uint16(header[8:10])
 	if method != zip.Store {
 		return false
 	}
+	lfhCRC := binary.LittleEndian.Uint32(header[14:18])
 	compSize := binary.LittleEndian.Uint32(header[18:22])
 	uncompSize := binary.LittleEndian.Uint32(header[22:26])
-	if compSize != uint32(len(epubMimetype)) || uncompSize != uint32(len(epubMimetype)) {
-		return false
-	}
 	nameLen := int(binary.LittleEndian.Uint16(header[26:28]))
 	if nameLen != len(epubMimetypeName) {
 		return false
@@ -221,8 +233,45 @@ func Sniff(header []byte) bool {
 	if dataEnd > len(header) {
 		return false
 	}
-	return string(header[zipLocalHeaderLen:nameEnd]) == epubMimetypeName &&
-		string(header[dataStart:dataEnd]) == epubMimetype
+	if string(header[zipLocalHeaderLen:nameEnd]) != epubMimetypeName ||
+		string(header[dataStart:dataEnd]) != epubMimetype {
+		return false
+	}
+	const mlen = uint32(len(epubMimetype))
+	if flags&zipFlagDataDesc == 0 {
+		return compSize == mlen && uncompSize == mlen
+	}
+	if lfhCRC != 0 && lfhCRC != epubMimetypeCRC {
+		return false
+	}
+	if (compSize != 0 || uncompSize != 0) && (compSize != mlen || uncompSize != mlen) {
+		return false
+	}
+	return hasValidMimetypeDescriptor(header[dataEnd:])
+}
+
+func hasValidMimetypeDescriptor(tail []byte) bool {
+	const mlen = uint64(len(epubMimetype))
+	if len(tail) >= 4 && binary.LittleEndian.Uint32(tail[:4]) == zipDataDescSign {
+		tail = tail[4:]
+	}
+	if len(tail) >= 12 {
+		crc := binary.LittleEndian.Uint32(tail[0:4])
+		c32 := uint64(binary.LittleEndian.Uint32(tail[4:8]))
+		u32 := uint64(binary.LittleEndian.Uint32(tail[8:12]))
+		if crc == epubMimetypeCRC && c32 == mlen && u32 == mlen {
+			return true
+		}
+	}
+	if len(tail) >= 20 {
+		crc := binary.LittleEndian.Uint32(tail[0:4])
+		c64 := binary.LittleEndian.Uint64(tail[4:12])
+		u64 := binary.LittleEndian.Uint64(tail[12:20])
+		if crc == epubMimetypeCRC && c64 == mlen && u64 == mlen {
+			return true
+		}
+	}
+	return false
 }
 
 // Open implements container.Format.Open using DefaultLimits.
@@ -274,6 +323,10 @@ func NewReader(ra io.ReaderAt, size int64) (*Reader, error) {
 
 // NewReaderWithLimits opens and validates an EPUB archive enforcing limits.
 func NewReaderWithLimits(ra io.ReaderAt, size int64, limits Limits) (*Reader, error) {
+	return newReaderWithZipConstructor(ra, size, limits, zip.NewReader)
+}
+
+func newReaderWithZipConstructor(ra io.ReaderAt, size int64, limits Limits, ctor zipReaderConstructor) (*Reader, error) {
 	if ra == nil {
 		return nil, fmt.Errorf("%w: nil source", ErrInvalidContainer)
 	}
@@ -287,7 +340,7 @@ func NewReaderWithLimits(ra io.ReaderAt, size int64, limits Limits) (*Reader, er
 	if err := verifyLeadingHeader(sra, size); err != nil {
 		return nil, err
 	}
-	zr, entries, diag, err := openBoundedZip(sra, size, limits)
+	zr, entries, diag, err := openBoundedZip(sra, size, limits, ctor)
 	if err != nil {
 		return nil, err
 	}
@@ -299,7 +352,7 @@ func NewReaderWithLimits(ra io.ReaderAt, size int64, limits Limits) (*Reader, er
 	if remaining, err = validateMimetype(zr, idx, remaining); err != nil {
 		return nil, err
 	}
-	if exists, _ := idx.hasFile(encryptionXMLPath); exists {
+	if idx.hasFile(encryptionXMLPath) {
 		return nil, fmt.Errorf("%w: %s present", ErrUnsupportedEncryption, encryptionXMLPath)
 	}
 	opfPath, remaining, err := readAndParseContainerXML(zr, idx, limits, remaining)
@@ -346,7 +399,7 @@ func verifyLeadingHeader(sra sourceReader, size int64) error {
 	return nil
 }
 
-func openBoundedZip(sra sourceReader, size int64, limits Limits) (*zip.Reader, []container.Entry, container.Diagnostics, error) {
+func openBoundedZip(sra sourceReader, size int64, limits Limits, ctor zipReaderConstructor) (*zip.Reader, []container.Entry, container.Diagnostics, error) {
 	dir, err := cbz.LocateDirectory(sra, size)
 	if err != nil {
 		if src := unwrapSourceErr(err); src != nil {
@@ -354,10 +407,10 @@ func openBoundedZip(sra sourceReader, size int64, limits Limits) (*zip.Reader, [
 		}
 		return nil, nil, container.Diagnostics{}, err
 	}
-	if dir.Size > limits.MaxCentralDirBytes {
-		return nil, nil, container.Diagnostics{}, fmt.Errorf("%w: central directory size %d exceeds limit %d", ErrLimitExceeded, dir.Size, limits.MaxCentralDirBytes)
+	if err := preflightZipDirectory(sra, dir, limits); err != nil {
+		return nil, nil, container.Diagnostics{}, err
 	}
-	zr, err := zip.NewReader(sra, size)
+	zr, err := ctor(sra, size)
 	if err != nil && (!errors.Is(err, zip.ErrInsecurePath) || zr == nil) {
 		if src := unwrapSourceErr(err); src != nil {
 			return nil, nil, container.Diagnostics{}, src
@@ -392,13 +445,126 @@ func openBoundedZip(sra sourceReader, size int64, limits Limits) (*zip.Reader, [
 	return zr, entries, diag, nil
 }
 
+// preflightZipDirectory verifies declared entry counts (classic and ZIP64),
+// directory byte size, and actual central directory record bounds before
+// archive/zip allocates its file table.
+func preflightZipDirectory(sra sourceReader, dir cbz.Directory, limits Limits) error {
+	if dir.Size < 0 || dir.Offset < 0 || dir.EndOffset < dir.Offset || dir.EndOffset-dir.Offset != dir.Size {
+		return fmt.Errorf("%w: invalid central directory range", ErrInvalidContainer)
+	}
+	if dir.Size > limits.MaxCentralDirBytes {
+		return fmt.Errorf("%w: central directory size %d exceeds limit %d", ErrLimitExceeded, dir.Size, limits.MaxCentralDirBytes)
+	}
+	declared, err := readDeclaredEntryCount(sra, dir)
+	if err != nil {
+		return err
+	}
+	if declared > uint64(limits.MaxEntries) {
+		return fmt.Errorf("%w: declared entry count %d exceeds limit %d", ErrLimitExceeded, declared, limits.MaxEntries)
+	}
+	if uint64(dir.Size)/zipCDHeaderLen < declared {
+		return fmt.Errorf("%w: declared entry count %d exceeds central directory size %d", ErrInvalidContainer, declared, dir.Size)
+	}
+	return walkCentralDirectory(sra, dir, declared, limits)
+}
+
+func readDeclaredEntryCount(sra sourceReader, dir cbz.Directory) (uint64, error) {
+	if dir.Zip64 {
+		var rec [zip64EndLen]byte
+		if err := container.ReadFullAt(sra, rec[:], dir.EndOffset); err != nil {
+			if src := unwrapSourceErr(err); src != nil {
+				return 0, src
+			}
+			return 0, fmt.Errorf("%w: read zip64 end record: %v", ErrInvalidContainer, err)
+		}
+		if binary.LittleEndian.Uint32(rec[0:4]) != zip64EndSign {
+			return 0, fmt.Errorf("%w: bad zip64 end record signature", ErrInvalidContainer)
+		}
+		diskNum := binary.LittleEndian.Uint32(rec[16:20])
+		cdDisk := binary.LittleEndian.Uint32(rec[20:24])
+		diskEntries := binary.LittleEndian.Uint64(rec[24:32])
+		totalEntries := binary.LittleEndian.Uint64(rec[32:40])
+		if diskNum != 0 || cdDisk != 0 || diskEntries != totalEntries {
+			return 0, fmt.Errorf("%w: inconsistent zip64 central directory counts", ErrInvalidContainer)
+		}
+		return totalEntries, nil
+	}
+	var eocd [zipEOCDLen]byte
+	if err := container.ReadFullAt(sra, eocd[:], dir.EndOffset); err != nil {
+		if src := unwrapSourceErr(err); src != nil {
+			return 0, src
+		}
+		return 0, fmt.Errorf("%w: read zip end record: %v", ErrInvalidContainer, err)
+	}
+	if binary.LittleEndian.Uint32(eocd[0:4]) != zipEOCDSign {
+		return 0, fmt.Errorf("%w: bad zip end record signature", ErrInvalidContainer)
+	}
+	diskNum := binary.LittleEndian.Uint16(eocd[4:6])
+	cdDisk := binary.LittleEndian.Uint16(eocd[6:8])
+	diskEntries := uint64(binary.LittleEndian.Uint16(eocd[8:10]))
+	totalEntries := uint64(binary.LittleEndian.Uint16(eocd[10:12]))
+	if diskNum != 0 || cdDisk != 0 || diskEntries != totalEntries {
+		return 0, fmt.Errorf("%w: inconsistent central directory counts", ErrInvalidContainer)
+	}
+	return totalEntries, nil
+}
+
+func walkCentralDirectory(sra sourceReader, dir cbz.Directory, declared uint64, limits Limits) error {
+	var hdr [zipCDHeaderLen]byte
+	pos := dir.Offset
+	var count uint64
+	for pos < dir.EndOffset {
+		if dir.EndOffset-pos < zipCDHeaderLen {
+			return fmt.Errorf("%w: truncated central directory header", ErrInvalidContainer)
+		}
+		if err := container.ReadFullAt(sra, hdr[:], pos); err != nil {
+			if src := unwrapSourceErr(err); src != nil {
+				return src
+			}
+			return fmt.Errorf("%w: read central directory header: %v", ErrInvalidContainer, err)
+		}
+		if binary.LittleEndian.Uint32(hdr[0:4]) != zipCDHeaderSign {
+			return fmt.Errorf("%w: bad central directory header signature", ErrInvalidContainer)
+		}
+		count++
+		if count > uint64(limits.MaxEntries) {
+			return fmt.Errorf("%w: central directory entry count exceeds limit %d", ErrLimitExceeded, limits.MaxEntries)
+		}
+		nameLen := int64(binary.LittleEndian.Uint16(hdr[28:30]))
+		extraLen := int64(binary.LittleEndian.Uint16(hdr[30:32]))
+		commentLen := int64(binary.LittleEndian.Uint16(hdr[32:34]))
+		recLen := int64(zipCDHeaderLen) + nameLen + extraLen + commentLen
+		if recLen > dir.EndOffset-pos {
+			return fmt.Errorf("%w: central directory record exceeds directory bounds", ErrInvalidContainer)
+		}
+		if nameLen > int64(limits.MaxPathBytes) {
+			return fmt.Errorf("%w: central directory entry name length %d exceeds limit %d", ErrLimitExceeded, nameLen, limits.MaxPathBytes)
+		}
+		if flags := binary.LittleEndian.Uint16(hdr[8:10]); flags&zipFlagEncrypted != 0 {
+			return fmt.Errorf("%w: encrypted central directory entry", ErrUnsupportedEncryption)
+		}
+		if lfhOff := binary.LittleEndian.Uint32(hdr[42:46]); lfhOff != 0xffffffff && int64(lfhOff) >= dir.Offset {
+			return fmt.Errorf("%w: central directory local header offset %d out of range", ErrInvalidContainer, lfhOff)
+		}
+		pos += recLen
+	}
+	if count != declared {
+		return fmt.Errorf("%w: central directory record count %d does not match declared %d", ErrInvalidContainer, count, declared)
+	}
+	return nil
+}
+
 func validateMimetype(zr *zip.Reader, idx *memberIndex, remaining int64) (int64, error) {
 	if len(zr.File) == 0 {
 		return 0, fmt.Errorf("%w: empty archive", ErrInvalidContainer)
 	}
 	first := zr.File[0]
-	if first.Name != epubMimetypeName || first.Method != zip.Store || first.Flags&(zipFlagEncrypted|zipFlagDataDesc) != 0 {
+	const mlen = uint64(len(epubMimetype))
+	if first.Name != epubMimetypeName || first.Method != zip.Store || first.Flags&zipFlagEncrypted != 0 {
 		return 0, fmt.Errorf("%w: first entry must be unencrypted stored %q", ErrInvalidContainer, epubMimetypeName)
+	}
+	if first.CompressedSize64 != mlen || first.UncompressedSize64 != mlen || first.CRC32 != epubMimetypeCRC {
+		return 0, fmt.Errorf("%w: invalid central directory metadata for %q", ErrInvalidContainer, epubMimetypeName)
 	}
 	res, err := idx.lookupContainerPath(epubMimetypeName)
 	if err != nil {

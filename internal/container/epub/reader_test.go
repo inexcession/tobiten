@@ -12,19 +12,21 @@ import (
 	"testing"
 
 	"github.com/inexcession/tobiten/internal/container"
+	"github.com/inexcession/tobiten/internal/container/cbz"
 	"github.com/inexcession/tobiten/internal/container/epub"
 	"github.com/inexcession/tobiten/internal/metadata/opf"
 )
 
 type zipItem struct {
-	name      string
-	data      []byte
-	method    uint16
-	flags     uint16
-	extra     []byte
-	badCRC    bool
-	lieSize   bool
-	fakeUnlen uint64
+	name        string
+	data        []byte
+	method      uint16
+	flags       uint16
+	extra       []byte
+	useDataDesc bool
+	badCRC      bool
+	lieSize     bool
+	fakeUnlen   uint64
 }
 
 func buildZip(t *testing.T, items ...zipItem) []byte {
@@ -42,7 +44,7 @@ func buildZip(t *testing.T, items ...zipItem) []byte {
 			Flags:  it.flags,
 			Extra:  it.extra,
 		}
-		if method == zip.Store && it.flags == 0 {
+		if method == zip.Store && it.flags == 0 && !it.useDataDesc {
 			h.CRC32 = crc32.ChecksumIEEE(it.data)
 			h.CompressedSize64 = uint64(len(it.data))
 			h.UncompressedSize64 = uint64(len(it.data))
@@ -133,28 +135,73 @@ func TestSniff_BoundariesAndNegatives(t *testing.T) {
 
 	const mime = "application/epub+zip"
 	const mlen = uint32(len(mime))
+	mcrc := crc32.ChecksumIEEE([]byte(mime))
 
-	// Exact SniffLen fit: 30 + 8 + extra + 20 = 1024 => extra = 966.
+	appendDesc := func(h []byte, withSig, zip64 bool, crc uint32, cLen, uLen uint64) []byte {
+		var b bytes.Buffer
+		b.Write(h)
+		if withSig {
+			_ = binary.Write(&b, binary.LittleEndian, uint32(0x08074b50))
+		}
+		_ = binary.Write(&b, binary.LittleEndian, crc)
+		if zip64 {
+			_ = binary.Write(&b, binary.LittleEndian, cLen)
+			_ = binary.Write(&b, binary.LittleEndian, uLen)
+		} else {
+			_ = binary.Write(&b, binary.LittleEndian, uint32(cLen))
+			_ = binary.Write(&b, binary.LittleEndian, uint32(uLen))
+		}
+		return b.Bytes()
+	}
+
+	// Exact SniffLen fit without descriptor: 30 + 8 + extra + 20 = 1024 => extra = 966.
 	exactExtra := container.SniffLen - 30 - len("mimetype") - len(mime)
 	if !epub.Sniff(makeLFH("mimetype", mime, 0, zip.Store, exactExtra, mlen, mlen)) {
 		t.Fatal("exact SniffLen header was not recognized")
 	}
-	// One byte past SniffLen.
 	if epub.Sniff(makeLFH("mimetype", mime, 0, zip.Store, exactExtra+1, mlen, mlen)) {
 		t.Fatal("header extending past SniffLen must be rejected")
 	}
 
+	// Stored mimetype with valid data descriptor (signatured/bare, classic/ZIP64).
+	for _, tc := range []struct {
+		name    string
+		withSig bool
+		zip64   bool
+		descLen int
+	}{
+		{"sig-classic", true, false, 16},
+		{"bare-classic", false, false, 12},
+		{"sig-zip64", true, true, 24},
+		{"bare-zip64", false, true, 20},
+	} {
+		t.Run("descriptor-"+tc.name, func(t *testing.T) {
+			extra := container.SniffLen - 30 - len("mimetype") - len(mime) - tc.descLen
+			exact := appendDesc(makeLFH("mimetype", mime, 0x8, zip.Store, extra, 0, 0), tc.withSig, tc.zip64, mcrc, uint64(mlen), uint64(mlen))
+			if !epub.Sniff(exact) {
+				t.Fatalf("valid %s data descriptor at exact SniffLen rejected", tc.name)
+			}
+			over := appendDesc(makeLFH("mimetype", mime, 0x8, zip.Store, extra+1, 0, 0), tc.withSig, tc.zip64, mcrc, uint64(mlen), uint64(mlen))
+			if epub.Sniff(over) {
+				t.Fatalf("truncated %s data descriptor past SniffLen accepted", tc.name)
+			}
+		})
+	}
+
 	negatives := map[string][]byte{
-		"empty":           nil,
-		"short":           []byte("PK\x03\x04mimetype"),
-		"deflated":        makeLFH("mimetype", mime, 0, zip.Deflate, 0, mlen, mlen),
-		"encrypted":       makeLFH("mimetype", mime, 0x1, zip.Store, 0, mlen, mlen),
-		"data descriptor": makeLFH("mimetype", mime, 0x8, zip.Store, 0, mlen, mlen),
-		"wrong name":      makeLFH("MIMETYPE", mime, 0, zip.Store, 0, mlen, mlen),
-		"wrong payload":   makeLFH("mimetype", mime+"\n", 0, zip.Store, 0, mlen+1, mlen+1),
-		"size mismatch":   makeLFH("mimetype", mime, 0, zip.Store, 0, mlen+1, mlen),
-		"not first":       makeLFH("page.jpg", mime, 0, zip.Store, 0, mlen, mlen),
-		"substring junk":  []byte("PK\x03\x04" + strings.Repeat("x", 40) + mime),
+		"empty":                  nil,
+		"short":                  []byte("PK\x03\x04mimetype"),
+		"deflated":               makeLFH("mimetype", mime, 0, zip.Deflate, 0, mlen, mlen),
+		"encrypted":              makeLFH("mimetype", mime, 0x1, zip.Store, 0, mlen, mlen),
+		"data descriptor alone":  makeLFH("mimetype", mime, 0x8, zip.Store, 0, 0, 0),
+		"descriptor bad crc":     appendDesc(makeLFH("mimetype", mime, 0x8, zip.Store, 0, 0, 0), true, false, mcrc^1, uint64(mlen), uint64(mlen)),
+		"descriptor bad length":  appendDesc(makeLFH("mimetype", mime, 0x8, zip.Store, 0, 0, 0), true, false, mcrc, uint64(mlen+1), uint64(mlen+1)),
+		"descriptor bad lfh len": appendDesc(makeLFH("mimetype", mime, 0x8, zip.Store, 0, 5, 5), true, false, mcrc, uint64(mlen), uint64(mlen)),
+		"wrong name":             makeLFH("MIMETYPE", mime, 0, zip.Store, 0, mlen, mlen),
+		"wrong payload":          makeLFH("mimetype", mime+"\n", 0, zip.Store, 0, mlen+1, mlen+1),
+		"size mismatch":          makeLFH("mimetype", mime, 0, zip.Store, 0, mlen+1, mlen),
+		"not first":              makeLFH("page.jpg", mime, 0, zip.Store, 0, mlen, mlen),
+		"substring junk":         []byte("PK\x03\x04" + strings.Repeat("x", 40) + mime),
 	}
 	for name, h := range negatives {
 		if epub.Sniff(h) {
@@ -332,6 +379,35 @@ func TestReader_Rejections(t *testing.T) {
 			want: epub.ErrInvalidResource,
 		},
 		{
+			name: "missing container attr separator",
+			data: minimalEPUB(t, strings.ReplaceAll(simpleContainerXML, `"1.0" xmlns`, `"1.0"xmlns`), simpleOPFXML, ch1),
+			want: container.ErrCorrupt,
+		},
+		{
+			name: "duplicate unreferenced file",
+			data: minimalEPUB(t, simpleContainerXML, simpleOPFXML, ch1,
+				zipItem{name: "OEBPS/other", data: []byte("one")},
+				zipItem{name: "OEBPS/other", data: []byte("two")},
+			),
+			want: epub.ErrAmbiguousResource,
+		},
+		{
+			name: "unreferenced collision canonical then alias",
+			data: minimalEPUB(t, simpleContainerXML, simpleOPFXML, ch1,
+				zipItem{name: "OEBPS/other.xhtml", data: []byte("one")},
+				zipItem{name: "OEBPS/sub/../other.xhtml", data: []byte("two")},
+			),
+			want: epub.ErrAmbiguousResource,
+		},
+		{
+			name: "unreferenced collision alias then canonical",
+			data: minimalEPUB(t, simpleContainerXML, simpleOPFXML, ch1,
+				zipItem{name: "OEBPS/sub/../other.xhtml", data: []byte("one")},
+				zipItem{name: "OEBPS/other.xhtml", data: []byte("two")},
+			),
+			want: epub.ErrAmbiguousResource,
+		},
+		{
 			name: "missing manifest resource",
 			data: minimalEPUB(t, simpleContainerXML, simpleOPFXML),
 			want: container.ErrEntryNotFound,
@@ -426,11 +502,125 @@ func TestReader_LimitsExactAndOneOver(t *testing.T) {
 		t.Fatalf("one-over MaxAssetBytes error = %v, want ErrLimitExceeded", err)
 	}
 
+	// MaxCentralDirBytes exact vs one-short.
+	dir, err := cbz.LocateDirectory(ra, size)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l = epub.DefaultLimits()
+	l.MaxCentralDirBytes = dir.Size
+	if r, err := epub.NewReaderWithLimits(ra, size, l); err != nil {
+		t.Fatalf("exact MaxCentralDirBytes (%d) failed: %v", dir.Size, err)
+	} else {
+		_ = r.Close()
+	}
+	l.MaxCentralDirBytes = dir.Size - 1
+	if _, err := epub.NewReaderWithLimits(ra, size, l); !errors.Is(err, epub.ErrLimitExceeded) {
+		t.Fatalf("one-over MaxCentralDirBytes (%d) error = %v, want ErrLimitExceeded", dir.Size-1, err)
+	}
+
 	// Invalid limits rejected.
 	l = epub.DefaultLimits()
 	l.MaxOPFBytes = opf.MaxBytes + 1
 	if _, err := epub.NewReaderWithLimits(ra, size, l); !errors.Is(err, epub.ErrInvalidContainer) {
 		t.Fatalf("MaxOPFBytes > opf.MaxBytes error = %v, want ErrInvalidContainer", err)
+	}
+}
+
+func TestReader_DecodedBasePathsAndUnambiguousDirs(t *testing.T) {
+	sharpData := []byte("<html><body>sharp</body></html>")
+	questData := []byte("<html><body>quest</body></html>")
+	otherData := []byte("sibling-bytes-exact")
+	opfXML := `<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="id1">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:identifier id="id1">urn:uuid:22222222-2222-4222-8222-222222222222</dc:identifier>
+    <dc:title>Decoded Base</dc:title>
+    <dc:language>en</dc:language>
+  </metadata>
+  <manifest>
+    <item id="s" href="c%23sharp.xhtml" media-type="application/xhtml+xml"/>
+    <item id="q" href="c%3Fsharp.xhtml" media-type="application/xhtml+xml"/>
+    <item id="o" href="other" media-type="text/plain"/>
+  </manifest>
+  <spine>
+    <itemref idref="s"/>
+    <itemref idref="q"/>
+  </spine>
+</package>`
+
+	raw := minimalEPUB(t, simpleContainerXML, opfXML,
+		zipItem{name: "OEBPS/", data: nil, method: zip.Store},
+		zipItem{name: "OEBPS/c#sharp.xhtml", data: sharpData},
+		zipItem{name: "OEBPS/c?sharp.xhtml", data: questData},
+		zipItem{name: "OEBPS/other", data: otherData},
+	)
+	r, err := epub.NewReader(bytes.NewReader(raw), int64(len(raw)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = r.Close() }()
+
+	spine := r.Spine()
+	wantSpine := []struct {
+		path string
+		body []byte
+	}{
+		{"OEBPS/c#sharp.xhtml", sharpData},
+		{"OEBPS/c?sharp.xhtml", questData},
+	}
+	for i, want := range wantSpine {
+		if spine.Items[i].Path != want.path {
+			t.Fatalf("spine[%d].Path = %q, want %q", i, spine.Items[i].Path, want.path)
+		}
+		rc, err := r.OpenSpine(i)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := io.ReadAll(rc)
+		_ = rc.Close()
+		if err != nil || !bytes.Equal(got, want.body) {
+			t.Fatalf("OpenSpine(%d) = (%q, %v), want %q", i, got, err, want.body)
+		}
+
+		res, arc, err := r.OpenResource(want.path, "other#frag1")
+		if err != nil {
+			t.Fatalf("OpenResource(%q, other#frag1): %v", want.path, err)
+		}
+		gotOther, err := io.ReadAll(arc)
+		_ = arc.Close()
+		if err != nil || res.Path != "OEBPS/other" || res.Fragment != "frag1" || !bytes.Equal(gotOther, otherData) {
+			t.Fatalf("OpenResource(%q, other#frag1) = (%+v, %q, %v)", want.path, res, gotOther, err)
+		}
+		if _, err := r.Resolve(want.path, "other?query=1"); !errors.Is(err, epub.ErrInvalidResource) {
+			t.Fatalf("incoming query ref from %q error = %v, want ErrInvalidResource", want.path, err)
+		}
+	}
+}
+
+func TestReader_CreateHeaderMimetypeBadCentralCRC(t *testing.T) {
+	raw := buildZip(t,
+		zipItem{name: "mimetype", data: []byte("application/epub+zip"), method: zip.Store, useDataDesc: true},
+		zipItem{name: "META-INF/container.xml", data: []byte(simpleContainerXML)},
+		zipItem{name: "OEBPS/content.opf", data: []byte(simpleOPFXML)},
+		zipItem{name: "OEBPS/ch1.xhtml", data: []byte("<html/>")},
+	)
+	// Valid CreateHeader archive opens cleanly.
+	r, err := epub.NewReader(bytes.NewReader(raw), int64(len(raw)))
+	if err != nil {
+		t.Fatalf("CreateHeader EPUB open failed: %v", err)
+	}
+	_ = r.Close()
+
+	// Corrupt central directory CRC for mimetype; Open must reject.
+	corrupt := append([]byte(nil), raw...)
+	dir, err := cbz.LocateDirectory(bytes.NewReader(corrupt), int64(len(corrupt)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	corrupt[dir.Offset+16] ^= 0xff
+	if _, err := epub.NewReader(bytes.NewReader(corrupt), int64(len(corrupt))); !errors.Is(err, container.ErrCorrupt) {
+		t.Fatalf("bad central CRC for mimetype error = %v, want ErrCorrupt", err)
 	}
 }
 

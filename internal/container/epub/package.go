@@ -282,11 +282,7 @@ func (cd *containerDecoder) handleToken(tok xml.Token, raw []byte, start int64) 
 	case xml.Directive:
 		return fmt.Errorf("%w: XML directives are not allowed in container.xml", ErrInvalidContainer)
 	case xml.ProcInst:
-		if strings.EqualFold(t.Target, "xml") {
-			if t.Target != "xml" || start != 0 || !xmlDeclPattern.Match(bytes.TrimSpace(t.Inst)) {
-				return fmt.Errorf("%w: invalid XML declaration in container.xml", ErrInvalidContainer)
-			}
-		}
+		return validateContainerProcInst(raw, t, start)
 	case xml.StartElement:
 		return cd.handleStart(t, raw)
 	case xml.EndElement:
@@ -294,6 +290,9 @@ func (cd *containerDecoder) handleToken(tok xml.Token, raw []byte, start int64) 
 	case xml.CharData:
 		if len(cd.stack) == 0 && len(bytes.Trim(raw, " \t\r\n")) != 0 {
 			return fmt.Errorf("%w: content outside root element in container.xml", ErrInvalidContainer)
+		}
+		if !bytes.HasPrefix(raw, []byte("<![CDATA[")) {
+			return validateCharRefs(raw)
 		}
 	}
 	return nil
@@ -314,10 +313,8 @@ func (cd *containerDecoder) handleStart(t xml.StartElement, raw []byte) error {
 	if len(cd.stack) >= cd.limits.MaxContainerXMLDepth {
 		return fmt.Errorf("%w: container.xml depth exceeds %d", ErrLimitExceeded, cd.limits.MaxContainerXMLDepth)
 	}
-	if bytes.Contains(raw, []byte("&#")) {
-		if err := validateCharRefs(raw); err != nil {
-			return err
-		}
+	if err := validateStartTag(raw); err != nil {
+		return err
 	}
 	if err := cd.ns.push(t.Attr); err != nil {
 		return err
@@ -375,6 +372,126 @@ func (cd *containerDecoder) handleEnd(raw xml.Name) error {
 	cd.rawTags = cd.rawTags[:len(cd.rawTags)-1]
 	cd.ns.pop()
 	return nil
+}
+
+func validateContainerProcInst(raw []byte, t xml.ProcInst, start int64) error {
+	if strings.EqualFold(t.Target, "xml") {
+		if t.Target != "xml" || start != 0 || !xmlDeclPattern.Match(bytes.TrimSpace(t.Inst)) {
+			return fmt.Errorf("%w: invalid XML declaration in container.xml", ErrInvalidContainer)
+		}
+		return nil
+	}
+	if !validNCName(t.Target) {
+		return fmt.Errorf("%w: invalid processing instruction target in container.xml", ErrInvalidContainer)
+	}
+	prefixLen := 2 + len(t.Target)
+	if len(raw) < prefixLen+2 || !bytes.HasPrefix(raw, []byte("<?")) || !bytes.HasSuffix(raw, []byte("?>")) {
+		return fmt.Errorf("%w: invalid processing instruction in container.xml", ErrInvalidContainer)
+	}
+	rest := raw[prefixLen : len(raw)-2]
+	if len(rest) > 0 && !isXMLSpace(rest[0]) {
+		return fmt.Errorf("%w: processing instruction missing whitespace in container.xml", ErrInvalidContainer)
+	}
+	return nil
+}
+
+func validateStartTag(tag []byte) error {
+	if len(tag) < 3 || tag[0] != '<' {
+		return fmt.Errorf("%w: invalid start tag in container.xml", ErrInvalidContainer)
+	}
+	i := 1
+	for i < len(tag) && !isXMLSpace(tag[i]) && tag[i] != '/' && tag[i] != '>' {
+		i++
+	}
+	for i < len(tag) {
+		hadSpace := false
+		for i < len(tag) && isXMLSpace(tag[i]) {
+			hadSpace = true
+			i++
+		}
+		if i == len(tag) {
+			return fmt.Errorf("%w: invalid start tag in container.xml", ErrInvalidContainer)
+		}
+		if tag[i] == '>' || tag[i] == '/' {
+			return nil
+		}
+		if !hadSpace {
+			return fmt.Errorf("%w: missing whitespace between attributes in container.xml", ErrInvalidContainer)
+		}
+		var err error
+		i, err = skipAttr(tag, i)
+		if err != nil {
+			return err
+		}
+	}
+	return fmt.Errorf("%w: invalid start tag in container.xml", ErrInvalidContainer)
+}
+
+func skipAttr(tag []byte, i int) (int, error) {
+	start := i
+	for i < len(tag) && !isXMLSpace(tag[i]) && tag[i] != '=' && tag[i] != '/' && tag[i] != '>' {
+		i++
+	}
+	if i == start {
+		return 0, fmt.Errorf("%w: missing attribute name in container.xml", ErrInvalidContainer)
+	}
+	for i < len(tag) && isXMLSpace(tag[i]) {
+		i++
+	}
+	if i == len(tag) || tag[i] != '=' {
+		return 0, fmt.Errorf("%w: missing equals sign in attribute in container.xml", ErrInvalidContainer)
+	}
+	i++
+	for i < len(tag) && isXMLSpace(tag[i]) {
+		i++
+	}
+	if i == len(tag) || (tag[i] != '\'' && tag[i] != '"') {
+		return 0, fmt.Errorf("%w: unquoted attribute value in container.xml", ErrInvalidContainer)
+	}
+	quote := tag[i]
+	i++
+	end := bytes.IndexByte(tag[i:], quote)
+	if end < 0 {
+		return 0, fmt.Errorf("%w: unterminated attribute value in container.xml", ErrInvalidContainer)
+	}
+	if err := validateCharRefs(tag[i : i+end]); err != nil {
+		return 0, err
+	}
+	return i + end + 1, nil
+}
+
+func isXMLSpace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+var nameStartRanges = [][2]rune{
+	{'A', 'Z'}, {'a', 'z'}, {'_', '_'}, {0xC0, 0xD6}, {0xD8, 0xF6}, {0xF8, 0x2FF},
+	{0x370, 0x37D}, {0x37F, 0x1FFF}, {0x200C, 0x200D}, {0x2070, 0x218F},
+	{0x2C00, 0x2FEF}, {0x3001, 0xD7FF}, {0xF900, 0xFDCF}, {0xFDF0, 0xFFFD}, {0x10000, 0xEFFFF},
+}
+
+var nameExtraRanges = [][2]rune{
+	{'-', '-'}, {'.', '.'}, {'0', '9'}, {0xB7, 0xB7}, {0x300, 0x36F}, {0x203F, 0x2040},
+}
+
+func inRanges(r rune, ranges [][2]rune) bool {
+	for _, pair := range ranges {
+		if r >= pair[0] && r <= pair[1] {
+			return true
+		}
+	}
+	return false
+}
+
+func validNCName(s string) bool {
+	first := true
+	for _, r := range s {
+		if !inRanges(r, nameStartRanges) && (first || !inRanges(r, nameExtraRanges)) {
+			return false
+		}
+		first = false
+	}
+	return !first
 }
 
 func validateXMLChars(data []byte) error {

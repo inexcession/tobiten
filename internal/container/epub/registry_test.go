@@ -19,6 +19,15 @@ func TestRegistryEPUBAndCBZ_BothOrders(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	createHeaderEPUB := buildZip(t,
+		zipItem{name: "mimetype", data: []byte("application/epub+zip"), method: zip.Store, useDataDesc: true},
+		zipItem{name: "META-INF/container.xml", data: []byte(simpleContainerXML)},
+		zipItem{name: "OEBPS/content.opf", data: []byte(simpleOPFXML)},
+		zipItem{name: "OEBPS/ch1.xhtml", data: []byte("<html/>")},
+	)
+	createRawEPUB := minimalEPUB(t, simpleContainerXML, simpleOPFXML,
+		zipItem{name: "OEBPS/ch1.xhtml", data: []byte("<html/>")},
+	)
 	incidentalCBZ, err := os.ReadFile("testdata/incidental-opf.cbz")
 	if err != nil {
 		t.Fatal(err)
@@ -61,6 +70,8 @@ func TestRegistryEPUBAndCBZ_BothOrders(t *testing.T) {
 				wantErr    error
 			}{
 				{"nested-epub", epubBytes, epub.FormatName, 0, nil},
+				{"create-header-epub", createHeaderEPUB, epub.FormatName, 0, nil},
+				{"create-raw-epub", createRawEPUB, epub.FormatName, 0, nil},
 				{"incidental-opf-cbz", incidentalCBZ, cbz.FormatName, 2, nil},
 				{"deflated-mimetype-cbz", deflatedMimeCBZ, cbz.FormatName, 1, nil},
 				{"second-mimetype-cbz", secondMimeCBZ, cbz.FormatName, 1, nil},
