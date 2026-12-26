@@ -216,11 +216,12 @@ exec sleep 30
 	}
 }
 
-func TestDump_CleanupFailurePreventsSuccess(t *testing.T) {
+func TestDump_CleanupRetriesUntilStoppedBeyondInitialBudget(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 
-	// Seed a real disposable local cluster so pg_dump succeeds, then wrap Stop to fail.
+	// Seed a real disposable local cluster so pg_dump succeeds, then wrap Stop
+	// to fail 4 times (beyond the previous 3-attempt cap) before stopping cleanly.
 	dataDir := filepath.Join(t.TempDir(), "data")
 	sup, err := embedded.New(embedded.Options{
 		DataDir: filepath.Join(dataDir, "postgres"),
@@ -237,38 +238,43 @@ func TestDump_CleanupFailurePreventsSuccess(t *testing.T) {
 	}
 
 	cfg := localConfigForDir(t, dataDir)
-	outPath := filepath.Join(t.TempDir(), "cleanup-fail.dump")
+	outPath := filepath.Join(t.TempDir(), "cleanup-retry.dump")
 
-	var realSup *embedded.Supervisor
+	var wrapper *failingStopSupervisor
 	wrappedFactory := func(opts embedded.Options) (LocalPostgres, error) {
 		s, sErr := embedded.New(opts)
 		if sErr != nil {
 			return nil, sErr
 		}
-		realSup = s
-		return &failingStopSupervisor{
+		wrapper = &failingStopSupervisor{
 			inner:         s,
-			failStopCount: 10,
-		}, nil
+			failStopCount: 4,
+		}
+		return wrapper, nil
 	}
 
 	res, err := Dump(ctx, cfg, DumpOptions{
 		OutputPath:            outPath,
-		CleanupMaxAttempts:    2,
+		CleanupMaxAttempts:    0, // Production default: keep retrying until shutdown is confirmed.
 		CleanupRetryInterval:  5 * time.Millisecond,
 		CleanupAttemptTimeout: 5 * time.Second,
 		LocalPostgresFactory:  wrappedFactory,
 	})
-	// Always stop the real underlying supervisor after verifying Dump propagated the failure.
-	if realSup != nil {
-		_ = realSup.Stop(context.Background())
+	if err != nil {
+		t.Fatalf("expected production FinishCleanup to recover and stop cleanly, got: %v", err)
 	}
-	if !errors.Is(err, ErrCleanupFailed) {
-		t.Fatalf("expected ErrCleanupFailed when local stop fails, got: %v", err)
+	if res == nil {
+		t.Fatal("expected DumpResult after confirmed shutdown")
 	}
-	if res != nil {
-		t.Fatalf("dump must not return success result when cleanup fails, got: %+v", res)
+	if wrapper == nil || wrapper.stopCalls != 5 || wrapper.Running() {
+		t.Fatalf("expected 5 stop attempts and confirmed stop inside production code, got wrapper=%+v", wrapper)
 	}
+	// Verify data-directory lock was released only after confirmed shutdown.
+	unlock, lockErr := embedded.LockDataDir(filepath.Join(dataDir, "postgres"))
+	if lockErr != nil {
+		t.Fatalf("expected data directory lock released after confirmed shutdown, got: %v", lockErr)
+	}
+	_ = unlock()
 }
 
 type failingStopSupervisor struct {

@@ -6,9 +6,10 @@ package maintenance
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
-	"io"
+	"net"
 	"net/url"
 	"os"
 	"os/exec"
@@ -243,12 +244,16 @@ func probeToolBinary(ctx context.Context, binPath, name string, match func(major
 
 // PinnedEndpoint captures the exact PostgreSQL endpoint verified by the owner
 // session so child tools connect to the same database without ambient defaults.
+// For TCP connections, Host preserves the DNS name for TLS certificate checks
+// while HostAddr pins libpq to the numeric peer IP actually connected to.
 type PinnedEndpoint struct {
-	Host     string
-	Port     uint16
-	Database string
-	User     string
-	Password string
+	Host            string
+	HostAddr        string
+	Port            uint16
+	Database        string
+	User            string
+	Password        string
+	EffectiveParams map[string]string
 }
 
 // ConnEnv holds a sanitized environment and temporary 0600 pgpass file for
@@ -295,17 +300,24 @@ func PreparePinnedConnEnv(rawURL string, pinned *PinnedEndpoint) (*ConnEnv, erro
 	}
 	secrets = appendSecret(secrets, rawURL)
 
-	host, port, dbName, user, password := resolveEffectiveEndpoint(cfg, explicitDB, pinned)
+	host, hostAddr, port, dbName, user, password := resolveEffectiveEndpoint(cfg, explicitDB, pinned)
 	if err := validateSafeDBName(dbName); err != nil {
 		return nil, err
 	}
 
-	if pw, ok := params["sslpassword"]; ok && pw != "" {
-		return nil, errors.New("sslpassword in database URL is not supported for child tool execution; use an unencrypted key file or external credential mechanism")
+	effectiveParams := resolveEffectiveSecurityParams(params, pinned)
+	if pw, ok := effectiveParams["sslpassword"]; ok && pw != "" {
+		return nil, errors.New("sslpassword is not supported for child tool execution; use an unencrypted key file or external credential mechanism")
+	}
+	if os.Getenv("PGSSLPASSWORD") != "" {
+		return nil, errors.New("PGSSLPASSWORD is not supported for child tool execution; use an unencrypted key file or external credential mechanism")
+	}
+	if hostAddr != "" {
+		effectiveParams["hostaddr"] = hostAddr
 	}
 
 	ce := &ConnEnv{
-		env:     buildChildPGEnv(host, port, dbName, user, params),
+		env:     buildChildPGEnv(host, port, dbName, user, effectiveParams),
 		dbName:  dbName,
 		secrets: secrets,
 	}
@@ -322,13 +334,16 @@ func PreparePinnedConnEnv(rawURL string, pinned *PinnedEndpoint) (*ConnEnv, erro
 	return ce, nil
 }
 
-func resolveEffectiveEndpoint(cfg *pgconn.Config, explicitDB string, pinned *PinnedEndpoint) (string, uint16, string, string, string) {
-	host, port, dbName, user, password := cfg.Host, cfg.Port, explicitDB, cfg.User, cfg.Password
+func resolveEffectiveEndpoint(cfg *pgconn.Config, explicitDB string, pinned *PinnedEndpoint) (string, string, uint16, string, string, string) {
+	host, hostAddr, port, dbName, user, password := cfg.Host, "", cfg.Port, explicitDB, cfg.User, cfg.Password
 	if pinned == nil {
-		return host, port, dbName, user, password
+		return host, hostAddr, port, dbName, user, password
 	}
 	if pinned.Host != "" {
 		host = pinned.Host
+	}
+	if pinned.HostAddr != "" {
+		hostAddr = pinned.HostAddr
 	}
 	if pinned.Port > 0 {
 		port = pinned.Port
@@ -342,7 +357,80 @@ func resolveEffectiveEndpoint(cfg *pgconn.Config, explicitDB string, pinned *Pin
 	if pinned.Password != "" {
 		password = pinned.Password
 	}
-	return host, port, dbName, user, password
+	return host, hostAddr, port, dbName, user, password
+}
+
+var effectiveSecurityEnvMapping = []struct{ queryKey, envKey string }{
+	{"sslmode", "PGSSLMODE"},
+	{"sslrootcert", "PGSSLROOTCERT"},
+	{"sslcert", "PGSSLCERT"},
+	{"sslkey", "PGSSLKEY"},
+	{"sslcrl", "PGSSLCRL"},
+	{"sslcrldir", "PGSSLCRLDIR"},
+	{"ssl_min_protocol_version", "PGSSLMINPROTOCOLVERSION"},
+	{"ssl_max_protocol_version", "PGSSLMAXPROTOCOLVERSION"},
+	{"channel_binding", "PGCHANNELBINDING"},
+	{"connect_timeout", "PGCONNECT_TIMEOUT"},
+	{"application_name", "PGAPPNAME"},
+}
+
+// resolveEffectiveSecurityParams merges security/TLS parameters from the URL,
+// the pinned owner snapshot, and ambient PG* env vars (in priority order:
+// pinned > URL > environment) so verified TLS settings always reach the child.
+func resolveEffectiveSecurityParams(urlParams map[string]string, pinned *PinnedEndpoint) map[string]string {
+	merged := make(map[string]string, len(effectiveSecurityEnvMapping)+1)
+	for _, entry := range effectiveSecurityEnvMapping {
+		if val := strings.TrimSpace(os.Getenv(entry.envKey)); val != "" {
+			merged[entry.queryKey] = val
+		}
+	}
+	for k, v := range urlParams {
+		if strings.TrimSpace(v) != "" {
+			merged[k] = v
+		}
+	}
+	if pinned != nil {
+		for k, v := range pinned.EffectiveParams {
+			if strings.TrimSpace(v) != "" {
+				merged[k] = v
+			}
+		}
+	}
+	return merged
+}
+
+// captureEffectiveSecurityParams records the effective TLS/connection policy
+// for the owner connection from rawURL and the current environment. If the
+// connected pgx config enables TLS without an explicit sslmode, the policy is
+// derived conservatively (matching verify-full / verify-ca / require).
+func captureEffectiveSecurityParams(rawURL string, tlsCfg *tls.Config) (map[string]string, error) {
+	urlParams := extractConnQueryParams(rawURL)
+	if pw := os.Getenv("PGSSLPASSWORD"); pw != "" {
+		return nil, errors.New("PGSSLPASSWORD is not supported for child tool execution")
+	}
+	if pw := urlParams["sslpassword"]; pw != "" {
+		return nil, errors.New("sslpassword is not supported for child tool execution")
+	}
+	merged := resolveEffectiveSecurityParams(urlParams, nil)
+	if tlsCfg != nil && merged["sslmode"] == "" {
+		switch {
+		case !tlsCfg.InsecureSkipVerify && tlsCfg.ServerName != "":
+			merged["sslmode"] = "verify-full"
+		case !tlsCfg.InsecureSkipVerify && tlsCfg.RootCAs != nil:
+			merged["sslmode"] = "verify-ca"
+		default:
+			merged["sslmode"] = "require"
+		}
+	}
+	return merged, nil
+}
+
+func peerTCPAddress(remote net.Addr) (string, uint16) {
+	tcpAddr, ok := remote.(*net.TCPAddr)
+	if !ok || tcpAddr == nil || tcpAddr.IP == nil {
+		return "", 0
+	}
+	return tcpAddr.IP.String(), uint16(tcpAddr.Port)
 }
 
 func buildChildPGEnv(host string, port uint16, dbName, user string, params map[string]string) []string {
@@ -855,7 +943,7 @@ func (b *boundedBuffer) String() string {
 	return s
 }
 
-func runChild(ctx context.Context, binPath string, args, env []string, stdout io.Writer, secrets []string) error {
+func runChild(ctx context.Context, binPath string, args, env, secrets []string) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -867,15 +955,10 @@ func runChild(ctx context.Context, binPath string, args, env []string, stdout io
 	}
 
 	stderrBuf := newBoundedBuffer(maxCapturedStderrBytes)
-	var outBuf *boundedBuffer
+	outBuf := newBoundedBuffer(maxCapturedStderrBytes)
 	cmd := exec.CommandContext(ctx, binPath, args...)
 	cmd.Env = env
-	if stdout != nil {
-		cmd.Stdout = stdout
-	} else {
-		outBuf = newBoundedBuffer(maxCapturedStderrBytes)
-		cmd.Stdout = outBuf
-	}
+	cmd.Stdout = outBuf
 	cmd.Stderr = stderrBuf
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error {

@@ -27,14 +27,17 @@ are tracked separately.
 - Ownership is verified synchronously before work starts, continuously during
   child execution (cancelling the child on loss), immediately before dump
   publication, and before reporting success.
-- Cleanup of a supervised local PostgreSQL subprocess uses bounded retries
-  independent of caller cancellation; if shutdown still fails, ownership is
-  retained and an error is returned.
+- Cleanup of a supervised local PostgreSQL subprocess uses bounded per-attempt
+  timeouts independent of caller cancellation and retries until shutdown is
+  confirmed so the CLI does not exit while a child process is unaccounted for.
+  Ownership is released only after confirmed shutdown.
 - `db dump` refuses to initialize a missing local cluster.
-- `db dump` publishes completed archives atomically together with a companion
-  `<archive>.sha256` checksum file without overwriting any existing file or
-  symlink. Default backup directories are created with mode `0700` and output
-  files with mode `0600`. Partial files are removed on error or cancellation.
+- `db dump` publishes the archive and its companion `<archive>.sha256` checksum
+  file using two separate no-overwrite hard links (it removes the archive if
+  publishing the sidecar fails). Only a complete verified `.dump` +
+  `.dump.sha256` pair is usable. Default backup directories are created with
+  mode `0700` and output files with mode `0600`. Partial files are removed on
+  error or cancellation.
 - `db restore` requires the companion `<archive>.sha256` file, stages a
   private `0700`/`0600` verified snapshot of the exact bytes being restored,
   and rejects any checksum mismatch before touching the target database.
@@ -96,9 +99,10 @@ export TOBITEN_RESTORE_TARGET_URL='postgres://tobiten:<password>@db.example.com:
 tobiten-cli db restore --file '/backups/tobiten-pre-cutover.dump'
 ```
 
-`db restore` runs with `--exit-on-error` and `--single-transaction`, so a
-corrupt archive or interrupted restore rolls back cleanly and never reports
-success.
+`db restore` runs with `--exit-on-error` and `--single-transaction`, so errors
+detected by `pg_restore` (or interruptions) roll back the transaction and never
+report success. Whole-file byte changes are detected before `pg_restore` runs
+by verifying the companion `.sha256` checksum into a private staged snapshot.
 
 The fresh-target check requires an empty target database with no user-created
 schemas, relations, routines, types (including range, multirange, domain, enum,
@@ -151,6 +155,10 @@ target starts and cutover is complete.
 - **Corrupt archive or interruption:** Restore rolls back its single
   transaction; verify the target is empty and retry with a verified archive.
   The original source database remains untouched throughout.
-- **Local cleanup failure:** If stopping the local PostgreSQL subprocess fails,
-  ownership is retained and `tobiten-cli` reports the redacted error. Confirm
-  no leftover PostgreSQL process owns the data directory before retrying.
+- **Incomplete dump pair (missing `.sha256` after crash):** Treat a `.dump`
+  without its matching `.dump.sha256` as unusable. Move it aside or take a fresh
+  dump before attempting restore.
+- **Local cleanup failure:** `tobiten-cli` retains ownership and retries bounded
+  shutdown attempts until the local PostgreSQL subprocess confirms exit. If you
+  force-kill the CLI during cleanup, confirm no leftover PostgreSQL process owns
+  the data directory before retrying.

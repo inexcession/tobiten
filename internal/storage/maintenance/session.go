@@ -22,8 +22,8 @@ const (
 	defaultConnectTimeout       = 30 * time.Second
 	defaultMonitorInterval      = 500 * time.Millisecond
 	defaultCloseTimeout         = 15 * time.Second
-	defaultCleanupMaxAttempts   = 3
 	defaultCleanupRetryInterval = 250 * time.Millisecond
+	maxCleanupRetryInterval     = time.Second
 	minServerVersionNum         = 180000
 
 	checkOwnershipSQL = `SELECT EXISTS (
@@ -311,10 +311,6 @@ func OpenSession(ctx context.Context, cfg *config.Config, opts SessionOptions) (
 	if interval <= 0 {
 		interval = defaultMonitorInterval
 	}
-	maxAttempts := opts.CleanupMaxAttempts
-	if maxAttempts <= 0 {
-		maxAttempts = defaultCleanupMaxAttempts
-	}
 	retryInterval := opts.CleanupRetryInterval
 	if retryInterval <= 0 {
 		retryInterval = defaultCleanupRetryInterval
@@ -331,7 +327,7 @@ func OpenSession(ctx context.Context, cfg *config.Config, opts SessionOptions) (
 	s := &Session{
 		cfg:                   &resolved,
 		monitorInterval:       interval,
-		cleanupMaxAttempts:    maxAttempts,
+		cleanupMaxAttempts:    opts.CleanupMaxAttempts,
 		cleanupRetryInterval:  retryInterval,
 		cleanupAttemptTimeout: attemptTimeout,
 		logger:                logger,
@@ -339,7 +335,8 @@ func OpenSession(ctx context.Context, cfg *config.Config, opts SessionOptions) (
 
 	if err := s.open(opCtx, opts); err != nil {
 		if cleanupErr := s.FinishCleanup(); cleanupErr != nil {
-			return nil, errors.Join(err, cleanupErr)
+			// Retain the active cleanup owner so the caller cannot drop a live child handle.
+			return s, errors.Join(err, cleanupErr)
 		}
 		return nil, err
 	}
@@ -411,12 +408,23 @@ func (s *Session) open(ctx context.Context, opts SessionOptions) error {
 	}
 	s.dbName = actualDB
 	connectedCfg := s.owner.Config()
+	effectiveParams, secErr := captureEffectiveSecurityParams(s.connURL, connectedCfg.TLSConfig)
+	if secErr != nil {
+		return fmt.Errorf("invalid connection security policy: %s", RedactSecrets(secErr.Error(), s.secrets...))
+	}
+	peerIP, peerPort := peerTCPAddress(s.owner.PgConn().Conn().RemoteAddr())
+	pinnedPort := connectedCfg.Port
+	if peerPort > 0 {
+		pinnedPort = peerPort
+	}
 	s.pinned = &PinnedEndpoint{
-		Host:     connectedCfg.Host,
-		Port:     connectedCfg.Port,
-		Database: actualDB,
-		User:     connectedCfg.User,
-		Password: connectedCfg.Password,
+		Host:            connectedCfg.Host,
+		HostAddr:        peerIP,
+		Port:            pinnedPort,
+		Database:        actualDB,
+		User:            connectedCfg.User,
+		Password:        connectedCfg.Password,
+		EffectiveParams: effectiveParams,
 	}
 	if connectedCfg.Password != "" {
 		s.secrets = appendSecret(s.secrets, connectedCfg.Password)
@@ -614,17 +622,34 @@ func (s *Session) Close(ctx context.Context) error {
 	return closeErr
 }
 
-// FinishCleanup mirrors daemon finishCleanup discipline with bounded retries
-// independent of caller cancellation. If Stop fails on all attempts, ownership
-// remains retained and ErrCleanupFailed is returned.
+// NeedsCleanup reports whether this session still owns a live local subprocess
+// or unclosed owner connection requiring cleanup.
+func (s *Session) NeedsCleanup() bool {
+	if s == nil {
+		return false
+	}
+	s.ownerMu.Lock()
+	defer s.ownerMu.Unlock()
+	if s.closed {
+		return false
+	}
+	if s.local != nil && s.local.Running() {
+		return true
+	}
+	return s.owner != nil
+}
+
+// FinishCleanup mirrors daemon finishCleanup discipline with bounded per-attempt
+// Stop calls independent of caller cancellation. When CleanupMaxAttempts <= 0
+// (the production default), it retries until shutdown is confirmed so the CLI
+// cannot exit while a child is unaccounted for. When CleanupMaxAttempts > 0 is
+// explicitly set and exhausted, ownership remains retained and ErrCleanupFailed
+// is returned so the caller can continue retrying via FinishCleanup.
 func (s *Session) FinishCleanup() error {
 	if s == nil {
 		return nil
 	}
 	maxAttempts := s.cleanupMaxAttempts
-	if maxAttempts <= 0 {
-		maxAttempts = defaultCleanupMaxAttempts
-	}
 	attemptTimeout := s.cleanupAttemptTimeout
 	if attemptTimeout <= 0 {
 		attemptTimeout = defaultCloseTimeout
@@ -636,7 +661,7 @@ func (s *Session) FinishCleanup() error {
 
 	var lastErr error
 	failed := false
-	for attempt := 1; attempt <= maxAttempts; attempt++ {
+	for attempt := 1; ; attempt++ {
 		attemptCtx, cancel := context.WithTimeout(context.Background(), attemptTimeout)
 		err := s.Close(attemptCtx)
 		cancel()
@@ -647,19 +672,25 @@ func (s *Session) FinishCleanup() error {
 			return nil
 		}
 		lastErr = err
+		if !failed || maxAttempts > 0 {
+			if s.logger != nil {
+				s.logger.Error("PostgreSQL cleanup failed; retaining ownership and retrying",
+					slog.Int("attempt", attempt),
+					slog.Int("max_attempts", maxAttempts),
+					slog.String("error", RedactSecrets(err.Error(), s.secrets...)),
+				)
+			}
+		}
 		failed = true
-		if s.logger != nil {
-			s.logger.Error("PostgreSQL cleanup failed; retaining ownership and retrying",
-				slog.Int("attempt", attempt),
-				slog.Int("max_attempts", maxAttempts),
-				slog.String("error", RedactSecrets(err.Error(), s.secrets...)),
-			)
+		if maxAttempts > 0 && attempt >= maxAttempts {
+			return lastErr
 		}
-		if attempt < maxAttempts {
-			time.Sleep(retryInterval * time.Duration(attempt))
+		delay := retryInterval * time.Duration(attempt)
+		if delay > maxCleanupRetryInterval {
+			delay = maxCleanupRetryInterval
 		}
+		time.Sleep(delay)
 	}
-	return lastErr
 }
 
 // Pinned returns a copy of the verified owner endpoint for binding child tools.
@@ -670,6 +701,12 @@ func (s *Session) Pinned() *PinnedEndpoint {
 		return nil
 	}
 	cp := *s.pinned
+	if s.pinned.EffectiveParams != nil {
+		cp.EffectiveParams = make(map[string]string, len(s.pinned.EffectiveParams))
+		for k, v := range s.pinned.EffectiveParams {
+			cp.EffectiveParams[k] = v
+		}
+	}
 	return &cp
 }
 

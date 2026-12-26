@@ -228,7 +228,7 @@ func TestRunChild_CancellationAndRedaction(t *testing.T) {
 	if err := os.WriteFile(failScript, []byte(body), 0755); err != nil {
 		t.Fatalf("write fail script: %v", err)
 	}
-	err := runChild(t.Context(), failScript, nil, sanitizedBaseEnv(), nil, []string{secret})
+	err := runChild(t.Context(), failScript, nil, sanitizedBaseEnv(), []string{secret})
 	if err == nil {
 		t.Fatal("expected failure")
 	}
@@ -246,7 +246,7 @@ func TestRunChild_CancellationAndRedaction(t *testing.T) {
 		cancel(ErrOwnershipLost)
 	}()
 	start := time.Now()
-	err = runChild(ctx, sleepScript, nil, sanitizedBaseEnv(), nil, nil)
+	err = runChild(ctx, sleepScript, nil, sanitizedBaseEnv(), nil)
 	if !errors.Is(err, ErrOwnershipLost) {
 		t.Fatalf("expected ErrOwnershipLost, got: %v", err)
 	}
@@ -331,6 +331,57 @@ func TestPrepareConnEnv_RejectsAmbiguousRoutingAndAmbientDB(t *testing.T) {
 	}
 	if envMap["PGSSLMODE"] != "verify-full" || envMap["PGSSLROOTCERT"] != caPath || envMap["PGSSLMINPROTOCOLVERSION"] != "TLSv1.3" {
 		t.Fatalf("expected TLS params preserved in env, got: %v", envMap)
+	}
+}
+
+func TestPreparePinnedConnEnv_DNSHostWithPeerIPAndEnvTLS(t *testing.T) {
+	caPath := writeTempSelfSignedCA(t)
+	t.Setenv("PGSSLMODE", "verify-full")
+	t.Setenv("PGSSLROOTCERT", caPath)
+	t.Setenv("PGDATABASE", "ambient_wrong_db")
+	t.Setenv("PGHOST", "ambient-wrong-host")
+
+	rawURL := "postgres://alice:pw@one.invalid:5432/checked_db"
+	effective, err := captureEffectiveSecurityParams(rawURL, nil)
+	if err != nil {
+		t.Fatalf("captureEffectiveSecurityParams: %v", err)
+	}
+	if effective["sslmode"] != "verify-full" || effective["sslrootcert"] != caPath {
+		t.Fatalf("expected env TLS settings captured, got: %v", effective)
+	}
+
+	pinned := &PinnedEndpoint{
+		Host:            "one.invalid",
+		HostAddr:        "127.0.0.1",
+		Port:            5439,
+		Database:        "checked_db",
+		User:            "alice",
+		Password:        "pw",
+		EffectiveParams: effective,
+	}
+	ce, err := PreparePinnedConnEnv(rawURL, pinned)
+	if err != nil {
+		t.Fatalf("PreparePinnedConnEnv: %v", err)
+	}
+	t.Cleanup(func() { _ = ce.Close() })
+
+	envMap := make(map[string]string)
+	for _, kv := range ce.Env() {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			envMap[k] = v
+		}
+	}
+	if envMap["PGHOST"] != "one.invalid" {
+		t.Fatalf("PGHOST = %q, want one.invalid (for TLS cert check)", envMap["PGHOST"])
+	}
+	if envMap["PGHOSTADDR"] != "127.0.0.1" {
+		t.Fatalf("PGHOSTADDR = %q, want 127.0.0.1 (pinned peer IP)", envMap["PGHOSTADDR"])
+	}
+	if envMap["PGPORT"] != "5439" || envMap["PGDATABASE"] != "checked_db" || envMap["PGUSER"] != "alice" {
+		t.Fatalf("unexpected pinned endpoint env: %v", envMap)
+	}
+	if envMap["PGSSLMODE"] != "verify-full" || envMap["PGSSLROOTCERT"] != caPath {
+		t.Fatalf("expected env TLS settings forwarded to child, got: %v", envMap)
 	}
 }
 

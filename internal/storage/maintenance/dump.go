@@ -204,6 +204,11 @@ func Dump(ctx context.Context, cfg *config.Config, opts DumpOptions) (res *DumpR
 		LocalPostgresFactory:   opts.LocalPostgresFactory,
 	})
 	if err != nil {
+		if session != nil && session.NeedsCleanup() {
+			if cleanupErr := session.FinishCleanup(); cleanupErr != nil {
+				return nil, errors.Join(err, cleanupErr)
+			}
+		}
 		return nil, err
 	}
 	defer func() {
@@ -339,18 +344,14 @@ func executeDump(ctx context.Context, session *Session, tools Tools, storageMode
 	var digestHex string
 
 	runErr := session.RunWithOwnership(ctx, func(opCtx context.Context) error {
-		size, hexDigest, dumpErr := runPgDumpToFile(opCtx, tools, connEnv, tmpFile)
+		tmpFileToClose := tmpFile
+		tmpFile = nil
+		size, hexDigest, dumpErr := runPgDumpToFile(opCtx, tools, connEnv, tmpFileToClose)
 		if dumpErr != nil {
 			return dumpErr
 		}
 		fileSize = size
 		digestHex = hexDigest
-
-		if err := tmpFile.Close(); err != nil {
-			tmpFile = nil
-			return fmt.Errorf("closing temporary backup file: %w", err)
-		}
-		tmpFile = nil
 
 		entries, err := ListArchive(opCtx, tools, tmpPath)
 		if err != nil {
@@ -408,26 +409,39 @@ func publishDumpPair(tmpArchive, outputPath, tmpDigest, digestPath string, publi
 }
 
 func runPgDumpToFile(opCtx context.Context, tools Tools, connEnv *ConnEnv, tmpFile *os.File) (int64, string, error) {
+	tmpPath := tmpFile.Name()
+	// Close our descriptor before handing --file to pg_dump so pg_dump writes
+	// a seekable custom-format archive without duplicating the TOC (observed on
+	// PostgreSQL 18.7 Alpine when writing to stdout), while keeping mode 0600.
+	if err := tmpFile.Close(); err != nil {
+		return 0, "", fmt.Errorf("closing temporary backup file before dump: %w", err)
+	}
 	args := []string{
 		"--format=custom",
 		"--compress=zstd",
 		"--no-password",
+		"--file=" + tmpPath,
 	}
-	if err := runChild(opCtx, tools.PgDump, args, connEnv.Env(), tmpFile, connEnv.Secrets()); err != nil {
+	if err := runChild(opCtx, tools.PgDump, args, connEnv.Env(), connEnv.Secrets()); err != nil {
 		lower := strings.ToLower(err.Error())
 		if strings.Contains(lower, "zstd") && (strings.Contains(lower, "not supported") || strings.Contains(lower, "built without") || strings.Contains(lower, "invalid")) {
 			return 0, "", fmt.Errorf("pg_dump does not support native zstd compression: %w", err)
 		}
 		return 0, "", err
 	}
-	if err := tmpFile.Sync(); err != nil {
+	f, err := os.OpenFile(tmpPath, os.O_RDWR, 0)
+	if err != nil {
+		return 0, "", fmt.Errorf("opening completed temporary backup file: %w", err)
+	}
+	defer func() { _ = f.Close() }()
+	if err := f.Sync(); err != nil {
 		return 0, "", fmt.Errorf("syncing temporary backup file: %w", err)
 	}
-	fi, err := tmpFile.Stat()
+	fi, err := f.Stat()
 	if err != nil {
 		return 0, "", fmt.Errorf("stat temporary backup file: %w", err)
 	}
-	digestHex, err := computeFileSHA256(tmpFile)
+	digestHex, err := computeFileSHA256(f)
 	if err != nil {
 		return 0, "", err
 	}

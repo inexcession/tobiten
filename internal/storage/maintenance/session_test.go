@@ -417,14 +417,15 @@ func TestOpenSession_RetainsCleanupAndRetriesTransientStopFailure(t *testing.T) 
 		t.Fatalf("expected 2 stop calls and stopped child, got calls=%d running=%v", transient.stopCalls, transient.Running())
 	}
 
-	// Persistent Stop failure exhausts bounded retries, retains Running state, and surfaces ErrCleanupFailed redacted.
+	// Persistent Stop failure beyond initial 2-attempt budget retains the active
+	// cleanup handle so the caller finishes shutdown on attempt #3 (never drops owner).
 	persistent := &fakeLocalPostgres{
 		startErr:      startErr,
-		stopFailCount: 10,
+		stopFailCount: 2,
 		stopErr:       errors.New("stuck stop password=" + stopSecret),
 	}
-	_, err = OpenSession(t.Context(), cfg, SessionOptions{
-		CleanupMaxAttempts:    3,
+	sess, err := OpenSession(t.Context(), cfg, SessionOptions{
+		CleanupMaxAttempts:    2,
 		CleanupRetryInterval:  5 * time.Millisecond,
 		CleanupAttemptTimeout: time.Second,
 		LocalPostgresFactory:  func(embedded.Options) (LocalPostgres, error) { return persistent, nil },
@@ -432,10 +433,22 @@ func TestOpenSession_RetainsCleanupAndRetriesTransientStopFailure(t *testing.T) 
 	if !errors.Is(err, startErr) || !errors.Is(err, ErrCleanupFailed) {
 		t.Fatalf("expected startErr and ErrCleanupFailed, got: %v", err)
 	}
-	if persistent.stopCalls != 3 || !persistent.Running() {
-		t.Fatalf("expected 3 stop calls and retained running child, got calls=%d running=%v", persistent.stopCalls, persistent.Running())
+	if sess == nil || !sess.NeedsCleanup() {
+		t.Fatalf("expected non-nil retained cleanup owner with NeedsCleanup()==true, got sess=%v", sess)
+	}
+	if persistent.stopCalls != 2 || !persistent.Running() {
+		t.Fatalf("expected 2 stop calls and retained running child, got calls=%d running=%v", persistent.stopCalls, persistent.Running())
 	}
 	if strings.Contains(err.Error(), stopSecret) {
 		t.Fatalf("cleanup error leaked secret: %v", err)
+	}
+
+	// Completing cleanup through the retained owner recovers on attempt #3 and releases ownership.
+	if err := sess.FinishCleanup(); err != nil {
+		t.Fatalf("retained FinishCleanup failed: %v", err)
+	}
+	if persistent.stopCalls != 3 || persistent.Running() || sess.NeedsCleanup() {
+		t.Fatalf("expected attempt #3 shutdown and released ownership, got calls=%d running=%v needsCleanup=%v",
+			persistent.stopCalls, persistent.Running(), sess.NeedsCleanup())
 	}
 }

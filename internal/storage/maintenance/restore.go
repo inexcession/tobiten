@@ -99,6 +99,11 @@ func Restore(ctx context.Context, cfg *config.Config, opts RestoreOptions) (res 
 		OverrideURL:           opts.TargetURL,
 	})
 	if err != nil {
+		if session != nil && session.NeedsCleanup() {
+			if cleanupErr := session.FinishCleanup(); cleanupErr != nil {
+				return nil, errors.Join(err, cleanupErr)
+			}
+		}
 		return nil, err
 	}
 	defer func() {
@@ -136,7 +141,7 @@ func Restore(ctx context.Context, cfg *config.Config, opts RestoreOptions) (res 
 			"--dbname=" + connEnv.DBName(),
 			snapshotPath,
 		}
-		return runChild(opCtx, tools.PgRestore, args, connEnv.Env(), nil, connEnv.Secrets())
+		return runChild(opCtx, tools.PgRestore, args, connEnv.Env(), connEnv.Secrets())
 	})
 	if runErr != nil {
 		return nil, runErr

@@ -163,6 +163,35 @@ func TestRestore_CorruptTailAndChecksumFailuresRejected(t *testing.T) {
 	}
 }
 
+func findLargestZstdFrame(raw []byte) (int, int) {
+	magic := []byte{0x28, 0xb5, 0x2f, 0xfd}
+	var positions []int
+	offset := 0
+	for {
+		idx := bytes.Index(raw[offset:], magic)
+		if idx == -1 {
+			break
+		}
+		positions = append(positions, offset+idx)
+		offset += idx + len(magic)
+	}
+	if len(positions) == 0 {
+		return -1, 0
+	}
+	bestStart, bestLen := -1, 0
+	for i, start := range positions {
+		end := len(raw)
+		if i+1 < len(positions) {
+			end = positions[i+1]
+		}
+		if end-start > bestLen {
+			bestStart = start
+			bestLen = end - start
+		}
+	}
+	return bestStart, bestLen
+}
+
 func TestRestore_TruncatedDataPassesListAndRollsBack(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
@@ -171,7 +200,7 @@ func TestRestore_TruncatedDataPassesListAndRollsBack(t *testing.T) {
 	if _, err := srcDB.Exec(ctx, "CREATE TABLE big_payload (id int primary key, body text not null)"); err != nil {
 		t.Fatalf("create table: %v", err)
 	}
-	// Insert high-entropy rows so the compressed data section is much larger than the TOC header.
+	// Insert high-entropy rows so the compressed data frame is unambiguously the largest zstd frame.
 	if _, err := srcDB.Exec(ctx, "INSERT INTO big_payload SELECT g, encode(sha256((g::text || ':a')::bytea), 'hex') || encode(sha256((g::text || ':b')::bytea), 'hex') || encode(sha256((g::text || ':c')::bytea), 'hex') FROM generate_series(1, 1500) g"); err != nil {
 		t.Fatalf("seed big_payload: %v", err)
 	}
@@ -183,51 +212,89 @@ func TestRestore_TruncatedDataPassesListAndRollsBack(t *testing.T) {
 		t.Fatalf("Dump: %v", err)
 	}
 
+	// Verify healthy payload restores completely and all 1,500 rows are readable.
+	healthyTarget := testdb.New(t)
+	healthyTarget.Close()
+	if _, err := Restore(ctx, srcCfg, RestoreOptions{InputPath: goodDump, TargetURL: healthyTarget.URL}); err != nil {
+		t.Fatalf("healthy restore failed: %v", err)
+	}
+	healthyConn, err := pgx.Connect(ctx, healthyTarget.URL)
+	if err != nil {
+		t.Fatalf("connect healthy target: %v", err)
+	}
+	var healthyRows int
+	if err := healthyConn.QueryRow(ctx, "SELECT COUNT(*) FROM big_payload").Scan(&healthyRows); err != nil || healthyRows != 1500 {
+		_ = healthyConn.Close(ctx)
+		t.Fatalf("healthy big_payload rows = %d (err=%v), want 1500", healthyRows, err)
+	}
+	_ = healthyConn.Close(ctx)
+
 	raw, err := os.ReadFile(goodDump)
 	if err != nil {
 		t.Fatalf("read good dump: %v", err)
+	}
+	frameStart, frameLen := findLargestZstdFrame(raw)
+	if frameStart < 0 || frameLen < 32*1024 {
+		t.Fatalf("expected large compressed data frame (>32KiB), got start=%d len=%d total=%d", frameStart, frameLen, len(raw))
 	}
 	tools, err := ResolveTools(ctx, "", func(major int) bool { return major == 18 }, false)
 	if err != nil {
 		t.Fatalf("ResolveTools: %v", err)
 	}
 
-	// Verify truncating inside the data payload leaves pg_restore --list readable
-	// while real pg_restore fails mid-stream and rolls back the entire transaction.
-	var truncPath string
-	var listErrs []error
-	for _, frac := range []int{90, 80, 70, 60, 50, 95} {
-		cut := len(raw) * frac / 100
-		candidate := filepath.Join(t.TempDir(), "truncated.dump")
-		if err := os.WriteFile(candidate, raw[:cut], 0600); err != nil {
-			t.Fatalf("write truncated candidate: %v", err)
-		}
-		entries, listErr := ListArchive(ctx, tools, candidate)
-		if listErr == nil && len(entries) > 0 {
-			truncPath = candidate
-			break
-		}
-		listErrs = append(listErrs, listErr)
+	// Case 1: Truncate directly inside the largest zstd data frame (TOC remains readable).
+	truncCut := frameStart + frameLen/2
+	truncPath := filepath.Join(t.TempDir(), "truncated.dump")
+	if err := os.WriteFile(truncPath, raw[:truncCut], 0600); err != nil {
+		t.Fatalf("write truncated dump: %v", err)
 	}
-	if truncPath == "" {
-		t.Fatalf("failed to construct truncated archive with readable TOC header (size=%d, errs=%v)", len(raw), listErrs)
+	if entries, listErr := ListArchive(ctx, tools, truncPath); listErr != nil || len(entries) == 0 {
+		t.Fatalf("expected readable TOC on truncated data block, got entries=%d err=%v", len(entries), listErr)
 	}
-	truncBytes, err := os.ReadFile(truncPath)
-	if err != nil {
-		t.Fatalf("read truncated archive: %v", err)
-	}
-	sum := sha256.Sum256(truncBytes)
-	if err := os.WriteFile(DigestPath(truncPath), []byte(FormatDigestLine(hex.EncodeToString(sum[:]), truncPath)), 0600); err != nil {
+	truncSum := sha256.Sum256(raw[:truncCut])
+	if err := os.WriteFile(DigestPath(truncPath), []byte(FormatDigestLine(hex.EncodeToString(truncSum[:]), truncPath)), 0600); err != nil {
 		t.Fatalf("write truncated sidecar: %v", err)
 	}
-
-	target := testdb.New(t)
-	target.Close()
-	_, err = Restore(ctx, srcCfg, RestoreOptions{InputPath: truncPath, TargetURL: target.URL})
+	truncTarget := testdb.New(t)
+	truncTarget.Close()
+	_, err = Restore(ctx, srcCfg, RestoreOptions{InputPath: truncPath, TargetURL: truncTarget.URL})
 	if err == nil {
-		t.Fatal("expected truncated archive restore to fail inside pg_restore")
+		t.Fatal("expected truncated data block restore to fail inside pg_restore")
 	}
-	assertTargetHasNoPublicTables(ctx, t, target.URL)
+	if !strings.Contains(err.Error(), "pg_restore failed") || !strings.Contains(strings.ToLower(err.Error()), "end of file") {
+		t.Fatalf("expected pg_restore end-of-file failure during data phase, got: %v", err)
+	}
+	assertTargetHasNoPublicTables(ctx, t, truncTarget.URL)
+
+	// Case 2: Flip bytes in the middle of the largest zstd data frame (same length, readable TOC).
+	corruptData := bytes.Clone(raw)
+	mid := frameStart + frameLen/2
+	for i := mid; i < mid+32; i++ {
+		corruptData[i] ^= 0xFF
+	}
+	corruptPath := filepath.Join(t.TempDir(), "corrupt-frame.dump")
+	if err := os.WriteFile(corruptPath, corruptData, 0600); err != nil {
+		t.Fatalf("write corrupt-frame dump: %v", err)
+	}
+	if entries, listErr := ListArchive(ctx, tools, corruptPath); listErr != nil || len(entries) == 0 {
+		t.Fatalf("expected readable TOC on corrupt zstd frame, got entries=%d err=%v", len(entries), listErr)
+	}
+	corruptSum := sha256.Sum256(corruptData)
+	if err := os.WriteFile(DigestPath(corruptPath), []byte(FormatDigestLine(hex.EncodeToString(corruptSum[:]), corruptPath)), 0600); err != nil {
+		t.Fatalf("write corrupt-frame sidecar: %v", err)
+	}
+	corruptTarget := testdb.New(t)
+	corruptTarget.Close()
+	_, err = Restore(ctx, srcCfg, RestoreOptions{InputPath: corruptPath, TargetURL: corruptTarget.URL})
+	if err == nil {
+		t.Fatal("expected corrupt zstd data frame restore to fail inside pg_restore")
+	}
+	errLower := strings.ToLower(err.Error())
+	if !strings.Contains(errLower, "pg_restore failed") ||
+		(!strings.Contains(errLower, "decompress") && !strings.Contains(errLower, `copy failed for table "big_payload"`)) {
+		t.Fatalf("expected pg_restore data-phase failure for big_payload, got: %v", err)
+	}
+	assertTargetHasNoPublicTables(ctx, t, corruptTarget.URL)
 }
 
 func TestRestore_InterruptedProcessFails(t *testing.T) {
