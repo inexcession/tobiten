@@ -26,8 +26,10 @@ import (
 	"github.com/inexcession/tobiten/internal/app"
 	"github.com/inexcession/tobiten/internal/container"
 	"github.com/inexcession/tobiten/internal/container/cbz"
+	"github.com/inexcession/tobiten/internal/container/extractcache"
 	"github.com/inexcession/tobiten/internal/domain"
 	"github.com/inexcession/tobiten/internal/image"
+	"github.com/inexcession/tobiten/internal/library"
 	"github.com/inexcession/tobiten/internal/library/paths"
 	"github.com/inexcession/tobiten/internal/library/scanner"
 	"github.com/inexcession/tobiten/internal/storage"
@@ -153,10 +155,13 @@ type statReadAtCloser interface {
 // up or generate a cover rendition without holding a database transaction open.
 type coverAssetSource struct {
 	AssetID         string
+	VolumeID        string
+	LibraryID       string
 	LibraryRootID   string
 	RootPathBytes   []byte
 	RootState       domain.LibraryRootState
 	RelPathBytes    []byte
+	RelPathDisplay  string
 	FileSize        int64
 	Format          domain.MediaFormat
 	DigestKind      domain.DigestKind
@@ -175,6 +180,7 @@ type CoverServiceOptions struct {
 	Cache               *image.CoverCache
 	Pipelines           *image.Registry
 	Formats             *container.FormatRegistry
+	ArchiveOpener       *library.ArchiveOpener
 	Workers             int
 	WaitTimeout         time.Duration
 	MaxQueueSize        int
@@ -292,11 +298,13 @@ func (m *coverFailureMemo) put(key coverFailureMemoKey, reason string, err error
 type archiveCoverSpec struct {
 	key           image.CoverKey
 	assetID       string
+	format        domain.MediaFormat
 	joinedPath    []byte
 	fileSize      int64
 	pageIdx       int
 	suppressedSet map[int]bool
 	rendition     image.RenderOptions
+	fileSnapshot  *storage.AuthorizedAssetFile
 }
 
 var _ app.CurationService = (*CoverService)(nil)
@@ -305,15 +313,16 @@ var _ app.CurationService = (*CoverService)(nil)
 // on a daemon-owned bounded in-process worker pool deduplicated by full CoverKey
 // (ADR-0015 §4, ADR-0017 §6, M1B-D8).
 type CoverService struct {
-	readTx       storage.ReadTransactor
-	cache        *image.CoverCache
-	pipelines    *image.Registry
-	formats      *container.FormatRegistry
-	workers      int
-	waitTimeout  time.Duration
-	maxQueueSize int
-	now          func() time.Time
-	openFile     func(ctx context.Context, rawPath []byte) (ReadAtCloser, error)
+	readTx        storage.ReadTransactor
+	cache         *image.CoverCache
+	pipelines     *image.Registry
+	formats       *container.FormatRegistry
+	archiveOpener *library.ArchiveOpener
+	workers       int
+	waitTimeout   time.Duration
+	maxQueueSize  int
+	now           func() time.Time
+	openFile      func(ctx context.Context, rawPath []byte) (ReadAtCloser, error)
 
 	mu               sync.Mutex
 	cond             *sync.Cond
@@ -395,6 +404,7 @@ func NewCoverService(opts CoverServiceOptions) (*CoverService, error) {
 		cache:            opts.Cache,
 		pipelines:        opts.Pipelines,
 		formats:          formats,
+		archiveOpener:    opts.ArchiveOpener,
 		workers:          workers,
 		waitTimeout:      waitTimeout,
 		maxQueueSize:     maxQueueSize,
@@ -545,6 +555,13 @@ func (s *CoverService) getOrGenerateCover(
 	if err != nil {
 		return image.CoverEntry{}, err
 	}
+	if usesArchiveOpener(spec.format) && s.archiveOpener == nil {
+		return image.CoverEntry{}, &CoverUnavailableError{
+			AssetID: spec.assetID,
+			Reason:  "corrupt_or_unsupported_archive",
+			Err:     container.ErrUnsupported,
+		}
+	}
 
 	cached, err := s.cache.Get(ctx, spec.key)
 	if err == nil {
@@ -645,12 +662,66 @@ func prepareArchiveCoverSpec(src coverAssetSource, rendition image.RenderOptions
 	return archiveCoverSpec{
 		key:           normKey,
 		assetID:       src.AssetID,
+		format:        src.Format,
 		joinedPath:    joined,
 		fileSize:      src.FileSize,
 		pageIdx:       pageIdx,
 		suppressedSet: suppressedSet,
 		rendition:     rendition,
+		fileSnapshot: &storage.AuthorizedAssetFile{
+			AssetID:         src.AssetID,
+			VolumeID:        src.VolumeID,
+			LibraryID:       src.LibraryID,
+			LibraryRootID:   src.LibraryRootID,
+			RootPathBytes:   slices.Clone(src.RootPathBytes),
+			RootState:       string(src.RootState),
+			RelPathBytes:    slices.Clone(src.RelPathBytes),
+			RelPathDisplay:  src.RelPathDisplay,
+			FileSize:        src.FileSize,
+			Format:          src.Format,
+			DigestKind:      src.DigestKind,
+			Digest:          src.Digest,
+			PageCount:       src.PageCount,
+			CoverPageIndex:  src.CoverPageIndex,
+			SuppressedPages: slices.Clone(src.SuppressedPages),
+			MissingSince:    cloneTimePtr(src.MissingSince),
+			RetiredAt:       cloneTimePtr(src.RetiredAt),
+		},
 	}, nil
+}
+
+func usesArchiveOpener(format domain.MediaFormat) bool {
+	return format == domain.MediaFormatCBR || format == domain.MediaFormatCB7
+}
+
+func isArchiveTransientBusyError(err error) bool {
+	return errors.Is(err, container.ErrDecoderBusy) ||
+		errors.Is(err, extractcache.ErrQueueFull) ||
+		errors.Is(err, extractcache.ErrWaitTimeout) ||
+		errors.Is(err, extractcache.ErrCapacity) ||
+		errors.Is(err, extractcache.ErrShutdown) ||
+		errors.Is(err, extractcache.ErrNotRunning)
+}
+
+func cloneTimePtr(t *time.Time) *time.Time {
+	if t == nil {
+		return nil
+	}
+	cp := *t
+	return &cp
+}
+
+func cloneAuthorizedAssetFile(file *storage.AuthorizedAssetFile) *storage.AuthorizedAssetFile {
+	if file == nil {
+		return nil
+	}
+	cp := *file
+	cp.RootPathBytes = slices.Clone(file.RootPathBytes)
+	cp.RelPathBytes = slices.Clone(file.RelPathBytes)
+	cp.SuppressedPages = slices.Clone(file.SuppressedPages)
+	cp.MissingSince = cloneTimePtr(file.MissingSince)
+	cp.RetiredAt = cloneTimePtr(file.RetiredAt)
+	return &cp
 }
 
 func resolveCoverPageIndex(pageCount, recordedCoverIndex int, suppressedPages []int) (int, map[int]bool, error) {
@@ -879,6 +950,9 @@ func (s *CoverService) executeTask(genCtx context.Context, task *coverTask) (ima
 }
 
 func (s *CoverService) generateArchiveCover(genCtx context.Context, spec archiveCoverSpec) (image.CoverEntry, error) {
+	if usesArchiveOpener(spec.format) {
+		return s.generateArchiveOpenerCover(genCtx, spec)
+	}
 	f, err := s.openFile(genCtx, spec.joinedPath)
 	if err != nil {
 		if genCtx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
@@ -933,6 +1007,129 @@ func (s *CoverService) generateArchiveCover(genCtx context.Context, spec archive
 		return image.CoverEntry{}, fmt.Errorf("curation: cache cover %s: %w", spec.assetID, err)
 	}
 	return entry, nil
+}
+
+func (s *CoverService) generateArchiveOpenerCover(genCtx context.Context, spec archiveCoverSpec) (image.CoverEntry, error) {
+	if s.archiveOpener == nil {
+		return image.CoverEntry{}, &CoverUnavailableError{
+			AssetID: spec.assetID,
+			Reason:  "corrupt_or_unsupported_archive",
+			Err:     container.ErrUnsupported,
+		}
+	}
+	meta, err := s.archiveOpener.Inspect(genCtx, cloneAuthorizedAssetFile(spec.fileSnapshot))
+	if err != nil {
+		return image.CoverEntry{}, classifyArchiveOpenerCoverError(genCtx, spec.assetID, "inspect archive", err)
+	}
+	if spec.pageIdx < 0 || spec.pageIdx >= len(meta.Pages) || meta.Pages[spec.pageIdx].Suppressed || spec.suppressedSet[spec.pageIdx] {
+		return image.CoverEntry{}, &CoverUnavailableError{AssetID: spec.assetID, Reason: "no_displayable_page"}
+	}
+	expectedRev := meta.Provenance.Revision
+	if _, ok := expectedRev.ExtractKey(); !ok {
+		return image.CoverEntry{}, &CoverUnavailableError{
+			AssetID: spec.assetID,
+			Reason:  "source_changed",
+			Err:     library.ErrArchiveStale,
+		}
+	}
+	selected := meta.Pages[spec.pageIdx]
+	stream, err := s.archiveOpener.OpenMember(genCtx, cloneAuthorizedAssetFile(spec.fileSnapshot), library.OpenMemberRequest{
+		Ordinal:          selected.Ordinal,
+		ExpectedRevision: &expectedRev,
+	})
+	if err != nil {
+		op := fmt.Sprintf("open cover page %d of", spec.pageIdx)
+		return image.CoverEntry{}, classifyArchiveOpenerCoverError(genCtx, spec.assetID, op, err)
+	}
+	closeStream := true
+	defer func() {
+		if closeStream {
+			_ = stream.Close()
+		}
+	}()
+
+	renderOpts := spec.rendition
+	if codec := image.NormalizeCodec(container.PageCodec(selected.Entry.NameBytes)); codec != "" {
+		renderOpts.SourceCodec = codec
+	}
+	tracker := &archiveCoverReadErrTracker{r: stream}
+	limitedRC := &limitedCoverPageReader{
+		r:         tracker,
+		remaining: defaultMaxCoverPageBytes,
+	}
+	rendered, renderErr := s.pipelines.RenderCover(genCtx, limitedRC, renderOpts)
+	// Release the decoder permit or extraction cache pin before publishing to CoverCache.
+	closeErr := stream.Close()
+	closeStream = false
+
+	if limitedRC.exceeded || errors.Is(renderErr, errCoverPageLimitExceeded) {
+		return image.CoverEntry{}, &CoverUnavailableError{
+			AssetID: spec.assetID,
+			Reason:  "page_too_large",
+			Err:     errors.Join(fmt.Errorf("%w (%d bytes)", errCoverPageLimitExceeded, defaultMaxCoverPageBytes), closeErr),
+		}
+	}
+	if readErr := tracker.Err(); readErr != nil {
+		op := fmt.Sprintf("render cover page %d of", spec.pageIdx)
+		return image.CoverEntry{}, classifyArchiveOpenerCoverError(genCtx, spec.assetID, op, errors.Join(readErr, closeErr))
+	}
+	if renderErr != nil {
+		op := fmt.Sprintf("render cover page %d of", spec.pageIdx)
+		return image.CoverEntry{}, classifyArchiveOpenerCoverError(genCtx, spec.assetID, op, errors.Join(renderErr, closeErr))
+	}
+	if closeErr != nil {
+		op := fmt.Sprintf("close cover page %d of", spec.pageIdx)
+		return image.CoverEntry{}, classifyArchiveOpenerCoverError(genCtx, spec.assetID, op, closeErr)
+	}
+
+	entry, err := s.cache.Put(genCtx, spec.key, rendered.Data)
+	if err != nil {
+		return image.CoverEntry{}, fmt.Errorf("curation: cache cover %s: %w", spec.assetID, err)
+	}
+	return entry, nil
+}
+
+func classifyArchiveOpenerCoverError(genCtx context.Context, assetID, op string, err error) error {
+	if genCtx != nil && genCtx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+		return err
+	}
+	switch {
+	case isArchiveTransientBusyError(err):
+		return fmt.Errorf("curation: %s %s: %w", op, assetID, err)
+	case errors.Is(err, library.ErrArchiveRootOffline):
+		return &CoverUnavailableError{AssetID: assetID, Reason: "root_offline", Err: err}
+	case errors.Is(err, library.ErrArchiveStale),
+		errors.Is(err, extractcache.ErrStaleSource):
+		return &CoverUnavailableError{AssetID: assetID, Reason: "source_changed", Err: err}
+	case errors.Is(err, os.ErrNotExist),
+		errors.Is(err, library.ErrArchiveUnavailable):
+		return &CoverUnavailableError{AssetID: assetID, Reason: "file_missing", Err: err}
+	case errors.Is(err, library.ErrArchivePageSuppressed),
+		errors.Is(err, extractcache.ErrInvalidMemberIndex):
+		return &CoverUnavailableError{AssetID: assetID, Reason: "no_displayable_page", Err: err}
+	case errors.Is(err, library.ErrArchiveFormatMismatch),
+		errors.Is(err, library.ErrArchiveCacheUnavailable),
+		errors.Is(err, container.ErrCorrupt),
+		errors.Is(err, container.ErrUnknownFormat),
+		errors.Is(err, container.ErrEncrypted),
+		errors.Is(err, container.ErrUnsupported),
+		errors.Is(err, container.ErrEntryNotFound),
+		errors.Is(err, container.ErrExtractionLimit),
+		errors.Is(err, extractcache.ErrExtractionLimit),
+		errors.Is(err, io.ErrUnexpectedEOF):
+		return &CoverUnavailableError{AssetID: assetID, Reason: "corrupt_or_unsupported_archive", Err: err}
+	case errors.Is(err, image.ErrCorrupt),
+		errors.Is(err, image.ErrUnsupportedFormat),
+		errors.Is(err, image.ErrPixelLimitExceeded),
+		errors.Is(err, image.ErrPreflightLimitExceeded):
+		return &CoverUnavailableError{AssetID: assetID, Reason: "corrupt_or_unsupported_image", Err: err}
+	default:
+		return &CoverUnavailableError{
+			AssetID: assetID,
+			Reason:  "file_unreadable",
+			Err:     fmt.Errorf("curation: %s %s: %w", op, assetID, err),
+		}
+	}
 }
 
 func (s *CoverService) renderArchiveCoverPage(
@@ -1104,6 +1301,32 @@ func (t *errTrackingReaderAt) ReadAt(p []byte, off int64) (int, error) {
 }
 
 func (t *errTrackingReaderAt) readErr() error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.err
+}
+
+// archiveCoverReadErrTracker records the first non-EOF error returned directly
+// by an admitted member reader before image helpers can format or reclassify it.
+type archiveCoverReadErrTracker struct {
+	r   io.Reader
+	mu  sync.Mutex
+	err error
+}
+
+func (t *archiveCoverReadErrTracker) Read(p []byte) (int, error) {
+	n, err := t.r.Read(p)
+	if err != nil && !errors.Is(err, io.EOF) {
+		t.mu.Lock()
+		if t.err == nil {
+			t.err = err
+		}
+		t.mu.Unlock()
+	}
+	return n, err
+}
+
+func (t *archiveCoverReadErrTracker) Err() error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.err
@@ -1429,7 +1652,11 @@ func (s *CoverService) tryVolumeAssetCandidates(
 				ETag:        computeCoverETag(targetKind, targetID, volumeID, src.AssetID, entry),
 			}, nil, nil, nil
 		}
-		if errors.Is(genErr, ErrCoverPoolNotRunning) || errors.Is(genErr, ErrCoverPoolClosed) || errors.Is(genErr, ErrCoverWaitTimeout) || errors.Is(genErr, ErrCoverQueueFull) {
+		if errors.Is(genErr, ErrCoverPoolNotRunning) ||
+			errors.Is(genErr, ErrCoverPoolClosed) ||
+			errors.Is(genErr, ErrCoverWaitTimeout) ||
+			errors.Is(genErr, ErrCoverQueueFull) ||
+			isArchiveTransientBusyError(genErr) {
 			return nil, nil, nil, fmt.Errorf("%w: %w", app.ErrServiceBusy, genErr)
 		}
 		if isCandidateUnavailableError(genErr) {
@@ -1451,10 +1678,13 @@ func coverAssetSourceFromAuthorizedFile(file *storage.AuthorizedAssetFile) cover
 	}
 	return coverAssetSource{
 		AssetID:         file.AssetID,
+		VolumeID:        file.VolumeID,
+		LibraryID:       file.LibraryID,
 		LibraryRootID:   file.LibraryRootID,
 		RootPathBytes:   slices.Clone(file.RootPathBytes),
 		RootState:       domain.LibraryRootState(file.RootState),
 		RelPathBytes:    slices.Clone(file.RelPathBytes),
+		RelPathDisplay:  file.RelPathDisplay,
 		FileSize:        file.FileSize,
 		Format:          file.Format,
 		DigestKind:      file.DigestKind,
@@ -1462,8 +1692,8 @@ func coverAssetSourceFromAuthorizedFile(file *storage.AuthorizedAssetFile) cover
 		PageCount:       file.PageCount,
 		CoverPageIndex:  file.CoverPageIndex,
 		SuppressedPages: slices.Clone(file.SuppressedPages),
-		MissingSince:    file.MissingSince,
-		RetiredAt:       file.RetiredAt,
+		MissingSince:    cloneTimePtr(file.MissingSince),
+		RetiredAt:       cloneTimePtr(file.RetiredAt),
 	}
 }
 

@@ -1604,10 +1604,23 @@ func streamSpringPage[In any, Out any](
 	_ = sw.flushChunk()
 }
 
+var errEncodeKomgaJSON = errors.New("failed to encode komga JSON response")
+
 func writeJSON(w http.ResponseWriter, r *http.Request, status int, v any) {
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(v); err != nil {
+		middleware.WriteAppError(w, r, errEncodeKomgaJSON)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
-	if r.Method != http.MethodHead {
-		_ = json.NewEncoder(w).Encode(v)
+	if r != nil && r.Method == http.MethodHead {
+		return
+	}
+	if _, err := w.Write(buf.Bytes()); err != nil && r != nil {
+		slog.WarnContext(r.Context(), "komga JSON response write failed",
+			slog.String("path", r.URL.Path),
+			slog.Any("error", err),
+		)
 	}
 }
