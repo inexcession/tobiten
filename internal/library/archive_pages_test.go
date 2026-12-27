@@ -86,8 +86,9 @@ func (c *countingPageFile) Close() error {
 	return c.err
 }
 
-func makeTestBMPBytes(t *testing.T, w, h int, c color.RGBA) []byte {
+func makeTestBMPBytes(t *testing.T, c color.RGBA) []byte {
 	t.Helper()
+	const w, h = 4, 4
 	img := stdimage.NewRGBA(stdimage.Rect(0, 0, w, h))
 	for y := range h {
 		for x := range w {
@@ -745,8 +746,8 @@ func TestArchivePageService_SharedColdAndWarmCacheWithPoolWaitSync(t *testing.T)
 
 func TestArchivePageService_EqualStatReplacementNoFalse304OrStaleConversion(t *testing.T) {
 	front := bytes.Repeat([]byte("F"), 5000)
-	bmpA := makeTestBMPBytes(t, 4, 4, color.RGBA{R: 220, G: 20, B: 20, A: 255})
-	bmpB := makeTestBMPBytes(t, 4, 4, color.RGBA{R: 20, G: 200, B: 40, A: 255})
+	bmpA := makeTestBMPBytes(t, color.RGBA{R: 220, G: 20, B: 20, A: 255})
+	bmpB := makeTestBMPBytes(t, color.RGBA{R: 20, G: 200, B: 40, A: 255})
 	if len(bmpA) != len(bmpB) || bytes.Equal(bmpA, bmpB) {
 		t.Fatalf("expected distinct equal-size BMPs: %d vs %d", len(bmpA), len(bmpB))
 	}
@@ -956,152 +957,384 @@ func TestArchivePageService_ConversionReleaseBeforeWaitSnapshotReuseAndTimeout(t
 		t.Fatalf("read solid-images.cb7: %v", err)
 	}
 	_, gtPages, _, _, _, gtPayloads := readFixtureGroundTruth(t, sevenzip.Format(), rawArchive)
-	pngOut := makeTestPNGBytes(t, 4, 6)
 
-	limiter, cache, opener, openHandles := newTestArchivePageEnv(t, 1, 2, 4<<20)
-	file := makeAuthorizedAssetFile(t, "ast-conv", root, "solid-images.cb7", domain.MediaFormatCB7, domain.DigestKindXXH364Partial, nil)
+	limiter := newTestLimiter(t, container.DecoderLimiterConfig{Capacity: 1, MaxWaiters: 2, WaitTimeout: testOpenerWaitTimeout})
+	cache := newTestExtractCache(t, 4<<20, 2)
+	var openHandles atomic.Int64
 
-	var calls atomic.Int32
-	started := make(chan int, 4)
-	release := make(chan struct{})
-	var sawFileID string
+	origFile := makeAuthorizedAssetFile(t, "ast-conv", root, "solid-images.cb7", domain.MediaFormatCB7, domain.DigestKindXXH364Partial, nil)
+	file1 := cloneAuthorizedAssetFile(origFile)
+	file2 := cloneAuthorizedAssetFile(origFile)
+	origAssetID := origFile.AssetID
+	origRoot := slices.Clone(origFile.RootPathBytes)
+	origRel := slices.Clone(origFile.RelPathBytes)
+
+	var workerOpenFiles atomic.Int64
+	var workerSolidReopens atomic.Int64
+	var caller2Closes atomic.Int64
 	var sawActive, sawPinned int
-	var mu sync.Mutex
+	var sawHandles int64
+	var stateMu sync.Mutex
+	workerAtGate := make(chan struct{}, 2)
+	releaseWorker := make(chan struct{})
+	ctx2 := newWaitSignalContext(withArchiveTestRole(context.Background(), "caller2"))
 
-	svc, err := NewPageService(stubPageReadTx{file: file}, PageServiceOptions{
+	baseSevenZip := sevenzip.Format()
+	wrappedSevenZip := baseSevenZip
+	origListSolid := baseSevenZip.ListSolid
+	wrappedSevenZip.ListSolid = func(ctx context.Context, ra io.ReaderAt, size int64) ([]container.Entry, error) {
+		if archiveTestRole(ctx) == "worker" {
+			workerSolidReopens.Add(1)
+		}
+		return origListSolid(ctx, ra, size)
+	}
+	convReg := container.NewFormatRegistry()
+	if err := convReg.Register(cbz.Format()); err != nil {
+		t.Fatalf("register cbz: %v", err)
+	}
+	if err := convReg.Register(rar.Format()); err != nil {
+		t.Fatalf("register rar: %v", err)
+	}
+	if err := convReg.Register(wrappedSevenZip); err != nil {
+		t.Fatalf("register wrapped sevenzip: %v", err)
+	}
+
+	baseOpen := makeCountingOpener(&openHandles, func(_ []byte) {})
+	opener, err := NewArchiveOpener(ArchiveOpenerOptions{
+		Formats:      convReg,
+		Limiter:      limiter,
+		ExtractCache: cache,
+		OpenFile: func(ctx context.Context, rawPath []byte) (PageReadAtCloser, error) {
+			role := archiveTestRole(ctx)
+			if role == "worker" {
+				if workerOpenFiles.Add(1) == 1 {
+					stats := limiter.Stats()
+					usage := cache.Budget().Usage()
+					stateMu.Lock()
+					sawActive = stats.Active
+					sawPinned = usage.PinnedCount
+					sawHandles = openHandles.Load()
+					stateMu.Unlock()
+					workerAtGate <- struct{}{}
+					select {
+					case <-releaseWorker:
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				}
+				return baseOpen(ctx, rawPath)
+			}
+			f, openErr := baseOpen(ctx, rawPath)
+			if openErr != nil {
+				return nil, openErr
+			}
+			if role == "caller2" {
+				return &closeHookPageFile{
+					PageReadAtCloser: f,
+					onClose: func() {
+						// On a warm solid cache hit, close #2 occurs in openSolidMember
+						// immediately before acquireSolidLease; Done() is next called
+						// only inside runBoundedConversion's wait select after joining.
+						if caller2Closes.Add(1) == 2 {
+							ctx2.arm()
+						}
+					},
+				}, nil
+			}
+			return f, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewArchiveOpener: %v", err)
+	}
+
+	tx := dynamicPageReadTx{
+		selectFn: func(ctx context.Context, _ string) (*storage.AuthorizedAssetFile, error) {
+			if archiveTestRole(ctx) == "caller2" {
+				return file2, nil
+			}
+			return file1, nil
+		},
+	}
+
+	svc, err := NewPageService(tx, PageServiceOptions{
 		ArchiveOpener:       opener,
 		ConvertWorkers:      1,
 		ConvertMaxQueueSize: 1,
-		ConvertWaitTimeout:  200 * time.Millisecond,
-		ConvertFunc: func(ctx context.Context, snap *storage.AuthorizedAssetFile, pageNum int, _ string, _ int64) ([]byte, int, int, error) {
-			calls.Add(1)
-			stats := limiter.Stats()
-			usage := cache.Budget().Usage()
-			mu.Lock()
-			sawFileID = snap.AssetID
-			sawActive = stats.Active
-			sawPinned = usage.PinnedCount
-			mu.Unlock()
-			started <- pageNum
-			select {
-			case <-release:
-				return pngOut, 4, 6, nil
-			case <-ctx.Done():
-				return nil, 0, 0, ctx.Err()
-			}
-		},
+		ConvertWaitTimeout:  2 * time.Second,
 	})
 	if err != nil {
 		t.Fatalf("NewPageService: %v", err)
 	}
 
 	// Conversion fails closed with ErrServiceBusy before Start.
-	if _, err := svc.OpenVolumePage(context.Background(), testPagePrincipal(), file.VolumeID, 1, app.PageReadOptions{Convert: "png"}); !errors.Is(err, app.ErrServiceBusy) {
+	if _, err := svc.OpenVolumePage(context.Background(), testPagePrincipal(), origFile.VolumeID, 1, app.PageReadOptions{Convert: "png"}); !errors.Is(err, app.ErrServiceBusy) {
 		t.Fatalf("convert before Start = %v, want ErrServiceBusy", err)
 	}
 
-	if err := svc.Start(t.Context()); err != nil {
+	if err := svc.Start(withArchiveTestRole(t.Context(), "worker")); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
 	defer svc.Stop()
 
-	cancelCtx, cancel := context.WithCancel(context.Background())
+	cancelCtx, cancel := context.WithCancel(withArchiveTestRole(context.Background(), "caller1"))
 	err1Ch := make(chan error, 1)
-	res2Ch := make(chan struct {
-		data []byte
-		err  error
-	}, 1)
+	type convOutcome struct {
+		assetID   string
+		converted bool
+		width     *int
+		height    *int
+		data      []byte
+		err       error
+	}
+	res2Ch := make(chan convOutcome, 1)
 
 	go func() {
-		_, err := svc.OpenVolumePage(cancelCtx, testPagePrincipal(), file.VolumeID, 1, app.PageReadOptions{Convert: "png"})
+		_, err := svc.OpenVolumePage(cancelCtx, testPagePrincipal(), origFile.VolumeID, 1, app.PageReadOptions{Convert: "png"})
 		err1Ch <- err
 	}()
-	if got := recvOpenerBounded(t, started, "worker started page 1"); got != 1 {
-		t.Fatalf("expected worker to start page 1, got %d", got)
+	recvOpenerBounded(t, workerAtGate, "real conversion worker reached reopen gate")
+
+	stateMu.Lock()
+	gotActive, gotPinned, gotHandles := sawActive, sawPinned, sawHandles
+	stateMu.Unlock()
+	if gotActive != 0 || gotPinned != 0 || gotHandles != 0 {
+		t.Errorf("expected permit, pin, and handle released before worker reopen, got active=%d pinned=%d handles=%d", gotActive, gotPinned, gotHandles)
 	}
 
-	// Mutate caller's AssetID after worker started; snapshot must be isolated.
-	origID := file.AssetID
-	file.AssetID = "mutated-after-enqueue"
-
-	mu.Lock()
-	gotID, gotActive, gotPinned := sawFileID, sawActive, sawPinned
-	mu.Unlock()
-	if gotID != origID {
-		t.Errorf("worker saw mutated AssetID %q, want snapshot %q", gotID, origID)
-	}
-	if gotActive != 0 || gotPinned != 0 {
-		t.Errorf("expected stream/pin released before worker wait, got active=%d pinned=%d", gotActive, gotPinned)
-	}
-
-	// Restore AssetID so caller 2 joins the exact same conversion key.
-	file.AssetID = origID
 	go func() {
-		s, err := svc.OpenVolumePage(context.Background(), testPagePrincipal(), file.VolumeID, 1, app.PageReadOptions{Convert: "png"})
+		s, err := svc.OpenVolumePage(ctx2, testPagePrincipal(), origFile.VolumeID, 1, app.PageReadOptions{Convert: "png"})
 		if err != nil {
-			res2Ch <- struct {
-				data []byte
-				err  error
-			}{err: err}
+			res2Ch <- convOutcome{err: err}
 			return
 		}
 		b, rerr := io.ReadAll(s.Body)
 		cerr := s.Body.Close()
-		res2Ch <- struct {
-			data []byte
-			err  error
-		}{data: b, err: errors.Join(rerr, cerr)}
+		res2Ch <- convOutcome{
+			assetID:   s.AssetID,
+			converted: s.Converted,
+			width:     s.Width,
+			height:    s.Height,
+			data:      b,
+			err:       errors.Join(rerr, cerr),
+		}
 	}()
 
-	time.Sleep(25 * time.Millisecond)
+	// Deterministically wait until caller 2 has joined runBoundedConversion's wait select.
+	recvOpenerBounded(t, ctx2.joined, "caller 2 joined shared conversion wait")
+	if stats := limiter.Stats(); stats.Active != 0 {
+		t.Fatalf("expected 0 active permits while callers wait on conversion, got %d", stats.Active)
+	}
+	if usage := cache.Budget().Usage(); usage.PinnedCount != 0 {
+		t.Fatalf("expected 0 pinned cache entries while callers wait on conversion, got %d", usage.PinnedCount)
+	}
+
 	cancel()
 	if err := recvOpenerBounded(t, err1Ch, "caller 1 cancel"); !errors.Is(err, context.Canceled) {
 		t.Fatalf("caller 1 err = %v, want context.Canceled", err)
 	}
-	close(release)
-	r2 := recvOpenerBounded(t, res2Ch, "caller 2 conversion")
-	if r2.err != nil || !bytes.Equal(r2.data, pngOut) {
-		t.Fatalf("caller 2 = (len=%d err=%v), want exact pngOut", len(r2.data), r2.err)
-	}
-	if calls.Load() != 1 {
-		t.Fatalf("expected 1 shared conversion call, got %d", calls.Load())
-	}
 
-	// Warm conversion reuse.
-	cached, err := svc.OpenVolumePage(context.Background(), testPagePrincipal(), file.VolumeID, 1, app.PageReadOptions{Convert: "png"})
+	// Mutate/reuse caller 1's entire AuthorizedAssetFile in place immediately after
+	// cancellation and before releasing the worker to prove snapshot isolation.
+	retiredAt := time.Date(2026, 12, 27, 1, 2, 3, 0, time.UTC)
+	missingSince := time.Date(2026, 12, 27, 4, 5, 6, 0, time.UTC)
+	file1.AssetID = "mutated-after-cancel"
+	file1.VolumeID = "vol-mutated"
+	file1.RootState = string(domain.LibraryRootStateOffline)
+	file1.Format = domain.MediaFormatCBZ
+	file1.DigestKind = domain.DigestKindXXH3128Full
+	file1.Digest = "deadbeef"
+	file1.FileSize = 1
+	for i := range file1.RootPathBytes {
+		file1.RootPathBytes[i] = 'X'
+	}
+	for i := range file1.RelPathBytes {
+		file1.RelPathBytes[i] = 'Y'
+	}
+	file1.SuppressedPages = []int{0}
+	file1.RetiredAt = &retiredAt
+	file1.MissingSince = &missingSince
+
+	close(releaseWorker)
+
+	r2 := recvOpenerBounded(t, res2Ch, "caller 2 conversion")
+	if r2.err != nil {
+		t.Fatalf("caller 2 conversion err = %v", r2.err)
+	}
+	if !r2.converted || r2.assetID != origAssetID {
+		t.Fatalf("caller 2 meta = (converted=%v assetID=%q), want (true, %q)", r2.converted, r2.assetID, origAssetID)
+	}
+	img2, err := png.Decode(bytes.NewReader(r2.data))
+	if err != nil {
+		t.Fatalf("decode caller 2 PNG: %v", err)
+	}
+	if img2.Bounds().Dx() != 4 || img2.Bounds().Dy() != 6 || r2.width == nil || r2.height == nil || *r2.width != 4 || *r2.height != 6 {
+		t.Fatalf("caller 2 PNG dims = %dx%d (meta=%v x %v), want 4x6", img2.Bounds().Dx(), img2.Bounds().Dy(), r2.width, r2.height)
+	}
+	if got := workerSolidReopens.Load(); got != 1 {
+		t.Fatalf("expected 1 shared real worker OpenMember reopen, got %d", got)
+	}
+	workerOpensAfterConv := workerOpenFiles.Load()
+
+	// Restore file1 fields (still distinct from worker snapshot test above) and verify warm conversion hit.
+	file1 = cloneAuthorizedAssetFile(origFile)
+	if !bytes.Equal(origRoot, file1.RootPathBytes) || !bytes.Equal(origRel, file1.RelPathBytes) {
+		t.Fatalf("origFile unexpectedly mutated")
+	}
+	cached, err := svc.OpenVolumePage(context.Background(), testPagePrincipal(), origFile.VolumeID, 1, app.PageReadOptions{Convert: "png"})
 	if err != nil {
 		t.Fatalf("cached conversion: %v", err)
 	}
-	_ = cached.Body.Close()
-	if calls.Load() != 1 {
-		t.Fatalf("expected cached conversion hit (still 1 call), got %d", calls.Load())
+	cachedBytes, readErr := io.ReadAll(cached.Body)
+	closeErr := cached.Body.Close()
+	if readErr != nil || closeErr != nil || !bytes.Equal(cachedBytes, r2.data) {
+		t.Fatalf("cached conversion mismatch: read=%v close=%v equal=%v", readErr, closeErr, bytes.Equal(cachedBytes, r2.data))
 	}
+	if got := workerSolidReopens.Load(); got != 1 {
+		t.Fatalf("expected cached conversion hit (still 1 worker reopen), got %d", got)
+	}
+	if got := workerOpenFiles.Load(); got != workerOpensAfterConv {
+		t.Fatalf("expected no additional worker file opens on warm conversion hit, got %d want %d", got, workerOpensAfterConv)
+	}
+
+	// Stale equal-stat/equal-partial source replacement after initial sniff and before worker reopen.
+	front := bytes.Repeat([]byte("F"), 5000)
+	bmpA := makeTestBMPBytes(t, color.RGBA{R: 220, G: 20, B: 20, A: 255})
+	bmpB := makeTestBMPBytes(t, color.RGBA{R: 20, G: 200, B: 40, A: 255})
+	end := bytes.Repeat([]byte("E"), 5000)
+	dataA := buildStoredRAR4(front, bmpA, end)
+	dataB := buildStoredRAR4(front, bmpB, end)
+	if len(dataA) != len(dataB) {
+		t.Fatalf("expected equal archive lengths: %d != %d", len(dataA), len(dataB))
+	}
+	stalePath := writeFixtureFile(t, root, "stale-worker.cbr", dataA)
+	fixedTime := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	if err := os.Chtimes(stalePath, fixedTime, fixedTime); err != nil {
+		t.Fatalf("Chtimes stale A: %v", err)
+	}
+	staleFile := makeAuthorizedAssetFile(t, "ast-stale-worker", root, "stale-worker.cbr", domain.MediaFormatCBR, domain.DigestKindXXH364Partial, nil)
+
+	var staleWorkerReopens atomic.Int64
+	staleWorkerGate := make(chan struct{}, 1)
+	releaseStaleWorker := make(chan struct{})
+	staleOpener, err := NewArchiveOpener(ArchiveOpenerOptions{
+		Formats:      newTestAllFormatsRegistry(t),
+		Limiter:      limiter,
+		ExtractCache: cache,
+		OpenFile: func(ctx context.Context, rawPath []byte) (PageReadAtCloser, error) {
+			if archiveTestRole(ctx) == "worker" && staleWorkerReopens.Add(1) == 1 {
+				staleWorkerGate <- struct{}{}
+				select {
+				case <-releaseStaleWorker:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+			return baseOpen(ctx, rawPath)
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewArchiveOpener stale: %v", err)
+	}
+	staleSvc, err := NewPageService(stubPageReadTx{file: staleFile}, PageServiceOptions{
+		ArchiveOpener:       staleOpener,
+		ConvertWorkers:      1,
+		ConvertMaxQueueSize: 1,
+		ConvertWaitTimeout:  2 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewPageService stale: %v", err)
+	}
+	if err := staleSvc.Start(withArchiveTestRole(t.Context(), "worker")); err != nil {
+		t.Fatalf("staleSvc.Start: %v", err)
+	}
+	defer staleSvc.Stop()
+
+	staleErrCh := make(chan error, 1)
+	go func() {
+		_, err := staleSvc.OpenVolumePage(withArchiveTestRole(context.Background(), "caller1"), testPagePrincipal(), staleFile.VolumeID, 1, app.PageReadOptions{Convert: "png"})
+		staleErrCh <- err
+	}()
+	recvOpenerBounded(t, staleWorkerGate, "stale worker reached reopen gate")
+
+	rf, err := os.OpenFile(stalePath, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatalf("open stale archive for replacement: %v", err)
+	}
+	if _, err := rf.WriteAt(dataB, 0); err != nil {
+		_ = rf.Close()
+		t.Fatalf("WriteAt stale B: %v", err)
+	}
+	if err := rf.Close(); err != nil {
+		t.Fatalf("close stale B: %v", err)
+	}
+	if err := os.Chtimes(stalePath, fixedTime, fixedTime); err != nil {
+		t.Fatalf("Chtimes stale B: %v", err)
+	}
+	close(releaseStaleWorker)
+
+	if err := recvOpenerBounded(t, staleErrCh, "stale worker result"); !errors.Is(err, app.ErrNotFound) || !errors.Is(err, ErrArchiveStale) || !errors.Is(err, extractcache.ErrStaleSource) {
+		t.Fatalf("stale worker reopen err = %v, want ErrNotFound+ErrArchiveStale+ErrStaleSource", err)
+	}
+
+	// Follow-up conversion against the replaced archive succeeds with B's green pixels (nothing stale cached).
+	freshB, err := staleSvc.OpenVolumePage(context.Background(), testPagePrincipal(), staleFile.VolumeID, 1, app.PageReadOptions{Convert: "png"})
+	if err != nil {
+		t.Fatalf("fresh B conversion: %v", err)
+	}
+	pngB, readErr := io.ReadAll(freshB.Body)
+	closeErr = freshB.Body.Close()
+	if readErr != nil || closeErr != nil {
+		t.Fatalf("fresh B read/close: %v / %v", readErr, closeErr)
+	}
+	imgB, err := png.Decode(bytes.NewReader(pngB))
+	if err != nil {
+		t.Fatalf("decode fresh B png: %v", err)
+	}
+	if r, g, _, _ := imgB.At(0, 0).RGBA(); g <= r {
+		t.Fatalf("expected green pixel from replaced archive B, got r=%d g=%d", r, g)
+	}
+	if got := staleWorkerReopens.Load(); got != 2 {
+		t.Fatalf("expected 2 worker reopens (1 stale + 1 fresh), got %d", got)
+	}
+	staleSvc.Stop()
 
 	// Timeout returns ErrServiceBusy while raw reads still succeed (even on capacity-1 limiter).
 	copyArchiveFixture(t, filepath.Join("testdata", "archive-pages", "direct-images.cbr"), root, "timeout.cbr")
 	timeoutFile := makeAuthorizedAssetFile(t, "ast-timeout", root, "timeout.cbr", domain.MediaFormatCBR, domain.DigestKindXXH364Partial, nil)
 	release2 := make(chan struct{})
-	var secondPhase atomic.Bool
+	timeoutGate := make(chan struct{}, 1)
+	var timeoutWorkerCalls atomic.Int64
+	timeoutOpener, err := NewArchiveOpener(ArchiveOpenerOptions{
+		Formats:      newTestAllFormatsRegistry(t),
+		Limiter:      limiter,
+		ExtractCache: cache,
+		OpenFile: func(ctx context.Context, rawPath []byte) (PageReadAtCloser, error) {
+			if archiveTestRole(ctx) == "worker" {
+				timeoutWorkerCalls.Add(1)
+				timeoutGate <- struct{}{}
+				select {
+				case <-release2:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+			return baseOpen(ctx, rawPath)
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewArchiveOpener timeout: %v", err)
+	}
 	timeoutSvc, err := NewPageService(stubPageReadTx{file: timeoutFile}, PageServiceOptions{
-		ArchiveOpener:       opener,
+		ArchiveOpener:       timeoutOpener,
 		ConvertWorkers:      1,
 		ConvertMaxQueueSize: 1,
 		ConvertWaitTimeout:  150 * time.Millisecond,
-		ConvertFunc: func(ctx context.Context, _ *storage.AuthorizedAssetFile, pageNum int, _ string, _ int64) ([]byte, int, int, error) {
-			secondPhase.Store(true)
-			started <- pageNum
-			select {
-			case <-release2:
-				return pngOut, 4, 6, nil
-			case <-ctx.Done():
-				return nil, 0, 0, ctx.Err()
-			}
-		},
 	})
 	if err != nil {
 		t.Fatalf("NewPageService timeout: %v", err)
 	}
-	if err := timeoutSvc.Start(t.Context()); err != nil {
+	if err := timeoutSvc.Start(withArchiveTestRole(t.Context(), "worker")); err != nil {
 		t.Fatalf("timeoutSvc.Start: %v", err)
 	}
 	defer timeoutSvc.Stop()
@@ -1111,11 +1344,10 @@ func TestArchivePageService_ConversionReleaseBeforeWaitSnapshotReuseAndTimeout(t
 		_, err := timeoutSvc.OpenVolumePage(context.Background(), testPagePrincipal(), timeoutFile.VolumeID, 1, app.PageReadOptions{Convert: "png"})
 		timeoutCh <- err
 	}()
-	if got := recvOpenerBounded(t, started, "worker started timeout page 1"); got != 1 {
-		t.Fatalf("expected worker to start page 1, got %d", got)
-	}
+	recvOpenerBounded(t, timeoutGate, "timeout worker reached reopen gate")
+
 	// Raw page read on solid-images.cb7 succeeds while timeoutSvc's conversion worker is busy.
-	rawWhileBusy, err := svc.OpenVolumePage(context.Background(), testPagePrincipal(), file.VolumeID, 2, app.PageReadOptions{})
+	rawWhileBusy, err := svc.OpenVolumePage(context.Background(), testPagePrincipal(), origFile.VolumeID, 2, app.PageReadOptions{})
 	if err != nil {
 		t.Fatalf("raw read while conversion busy: %v", err)
 	}
@@ -1129,11 +1361,662 @@ func TestArchivePageService_ConversionReleaseBeforeWaitSnapshotReuseAndTimeout(t
 	}
 	close(release2)
 	timeoutSvc.Stop()
-	if !secondPhase.Load() {
-		t.Fatalf("expected timeout worker to execute")
+	if timeoutWorkerCalls.Load() != 1 {
+		t.Fatalf("expected 1 timeout worker reopen, got %d", timeoutWorkerCalls.Load())
 	}
 
-	assertNoLeakedResources(t, limiter, cache, openHandles)
+	assertNoLeakedResources(t, limiter, cache, &openHandles)
+}
+
+type archiveTestRoleKey struct{}
+
+func withArchiveTestRole(ctx context.Context, role string) context.Context {
+	return context.WithValue(ctx, archiveTestRoleKey{}, role)
+}
+
+func archiveTestRole(ctx context.Context) string {
+	role, _ := ctx.Value(archiveTestRoleKey{}).(string)
+	return role
+}
+
+type dynamicPageReadTx struct {
+	selectFn func(ctx context.Context, volumeID string) (*storage.AuthorizedAssetFile, error)
+}
+
+func (d dynamicPageReadTx) WithRepeatableReadTx(ctx context.Context, fn func(storage.ReadTx) error) error {
+	file, err := d.selectFn(ctx, "")
+	return fn(stubPageReadTxHandle{file: file, err: err})
+}
+
+type closeHookPageFile struct {
+	PageReadAtCloser
+	once    sync.Once
+	onClose func()
+}
+
+func (c *closeHookPageFile) Stat() (os.FileInfo, error) {
+	if s, ok := c.PageReadAtCloser.(pageStatReadAtCloser); ok {
+		return s.Stat()
+	}
+	return nil, os.ErrInvalid
+}
+
+func (c *closeHookPageFile) Close() error {
+	err := c.PageReadAtCloser.Close()
+	c.once.Do(c.onClose)
+	return err
+}
+
+func newFaultingRARRegistry(t *testing.T, onOpen func(openSeq int, index int, realRC io.ReadCloser) io.ReadCloser) *container.FormatRegistry {
+	t.Helper()
+	var openSeq atomic.Int64
+	base := rar.Format()
+	wrapped := base
+	wrapped.Open = func(ra io.ReaderAt, size int64) (container.ContainerReader, error) {
+		cr, err := base.Open(ra, size)
+		if err != nil {
+			return nil, err
+		}
+		return &faultingContainerReader{
+			ContainerReader: cr,
+			onOpen: func(index int, realRC io.ReadCloser) io.ReadCloser {
+				seq := int(openSeq.Add(1))
+				if onOpen != nil {
+					return onOpen(seq, index, realRC)
+				}
+				return realRC
+			},
+		}, nil
+	}
+	reg := container.NewFormatRegistry()
+	if err := reg.Register(cbz.Format()); err != nil {
+		t.Fatalf("register cbz: %v", err)
+	}
+	if err := reg.Register(wrapped); err != nil {
+		t.Fatalf("register wrapped rar: %v", err)
+	}
+	return reg
+}
+
+type faultingContainerReader struct {
+	container.ContainerReader
+	onOpen func(index int, realRC io.ReadCloser) io.ReadCloser
+}
+
+func (f *faultingContainerReader) Open(index int) (io.ReadCloser, error) {
+	rc, err := f.ContainerReader.Open(index)
+	if err != nil {
+		return nil, err
+	}
+	return f.onOpen(index, rc), nil
+}
+
+type faultingMemberReadCloser struct {
+	rc              io.ReadCloser
+	overridePayload []byte
+	overrideOff     int
+	maxChunk        int
+	failAfterBytes  int64 // -1 disables read fault/panic
+	panicVal        any
+	readErr         error
+	closeErr        error
+	bytesRead       atomic.Int64
+	faulted         atomic.Bool
+}
+
+func (f *faultingMemberReadCloser) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if f.maxChunk > 0 && len(p) > f.maxChunk {
+		p = p[:f.maxChunk]
+	}
+	if f.failAfterBytes >= 0 {
+		cur := f.bytesRead.Load()
+		if cur >= f.failAfterBytes {
+			f.faulted.Store(true)
+			if f.panicVal != nil {
+				panic(f.panicVal)
+			}
+			return 0, f.readErr
+		}
+		rem := f.failAfterBytes - cur
+		if int64(len(p)) > rem {
+			p = p[:rem]
+		}
+	}
+	if f.overridePayload != nil {
+		if f.overrideOff >= len(f.overridePayload) {
+			return 0, io.EOF
+		}
+		n := copy(p, f.overridePayload[f.overrideOff:])
+		f.overrideOff += n
+		f.bytesRead.Add(int64(n))
+		return n, nil
+	}
+	n, err := f.rc.Read(p)
+	if n > 0 {
+		f.bytesRead.Add(int64(n))
+	}
+	return n, err
+}
+
+func (f *faultingMemberReadCloser) Close() error {
+	err := f.rc.Close()
+	if f.closeErr != nil {
+		return errors.Join(err, f.closeErr)
+	}
+	return err
+}
+
+func TestArchivePageService_PanicCleanupAndConcurrentBodyClose(t *testing.T) {
+	root := t.TempDir()
+	fullPath := copyArchiveFixture(t, filepath.Join("testdata", "archive-pages", "direct-images.cbr"), root, "direct.cbr")
+	rawArchive, err := os.ReadFile(fullPath)
+	if err != nil {
+		t.Fatalf("read direct-images.cbr: %v", err)
+	}
+	_, gtPages, _, _, _, gtPayloads := readFixtureGroundTruth(t, rar.Format(), rawArchive)
+	file := makeAuthorizedAssetFile(t, "ast-panic-close", root, "direct.cbr", domain.MediaFormatCBR, domain.DigestKindXXH364Partial, nil)
+
+	t.Run("panic-initial-sniff-releases-permit-and-handle", func(t *testing.T) {
+		var openHandles atomic.Int64
+		limiter := newTestLimiter(t, container.DecoderLimiterConfig{Capacity: 1})
+		reg := newFaultingRARRegistry(t, func(seq int, _ int, realRC io.ReadCloser) io.ReadCloser {
+			if seq == 1 {
+				return &faultingMemberReadCloser{
+					rc:             realRC,
+					failAfterBytes: 0,
+					panicVal:       "injected-initial-read-panic",
+				}
+			}
+			return realRC
+		})
+		opener, err := NewArchiveOpener(ArchiveOpenerOptions{
+			Formats:  reg,
+			Limiter:  limiter,
+			OpenFile: makeCountingOpener(&openHandles, nil),
+		})
+		if err != nil {
+			t.Fatalf("NewArchiveOpener: %v", err)
+		}
+		svc, err := NewPageService(stubPageReadTx{file: file}, PageServiceOptions{ArchiveOpener: opener})
+		if err != nil {
+			t.Fatalf("NewPageService: %v", err)
+		}
+
+		var recovered any
+		func() {
+			defer func() { recovered = recover() }()
+			_, _ = svc.OpenVolumePage(context.Background(), testPagePrincipal(), file.VolumeID, 1, app.PageReadOptions{})
+		}()
+		if recovered != "injected-initial-read-panic" {
+			t.Fatalf("recovered = %v, want injected-initial-read-panic", recovered)
+		}
+		assertNoLeakedResources(t, limiter, nil, &openHandles)
+
+		// Healthy follow-up succeeds on the same capacity-1 limiter.
+		follow, err := svc.OpenVolumePage(context.Background(), testPagePrincipal(), file.VolumeID, 1, app.PageReadOptions{})
+		if err != nil {
+			t.Fatalf("follow-up open: %v", err)
+		}
+		got, readErr := io.ReadAll(follow.Body)
+		closeErr := follow.Body.Close()
+		if readErr != nil || closeErr != nil || !bytes.Equal(got, gtPayloads[gtPages[0].Index]) {
+			t.Fatalf("follow-up mismatch: read=%v close=%v equal=%v", readErr, closeErr, bytes.Equal(got, gtPayloads[gtPages[0].Index]))
+		}
+		assertNoLeakedResources(t, limiter, nil, &openHandles)
+	})
+
+	t.Run("panic-worker-reopen-releases-permit-and-handle", func(t *testing.T) {
+		var openHandles atomic.Int64
+		limiter := newTestLimiter(t, container.DecoderLimiterConfig{Capacity: 1})
+		reg := newFaultingRARRegistry(t, func(seq int, _ int, realRC io.ReadCloser) io.ReadCloser {
+			if seq == 2 {
+				return &faultingMemberReadCloser{
+					rc:             realRC,
+					failAfterBytes: 0,
+					panicVal:       "injected-worker-read-panic",
+				}
+			}
+			return realRC
+		})
+		opener, err := NewArchiveOpener(ArchiveOpenerOptions{
+			Formats:  reg,
+			Limiter:  limiter,
+			OpenFile: makeCountingOpener(&openHandles, nil),
+		})
+		if err != nil {
+			t.Fatalf("NewArchiveOpener: %v", err)
+		}
+		svc, err := NewPageService(stubPageReadTx{file: file}, PageServiceOptions{
+			ArchiveOpener:  opener,
+			ConvertWorkers: 1,
+		})
+		if err != nil {
+			t.Fatalf("NewPageService: %v", err)
+		}
+		if err := svc.Start(t.Context()); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer svc.Stop()
+
+		_, err = svc.OpenVolumePage(context.Background(), testPagePrincipal(), file.VolumeID, 1, app.PageReadOptions{Convert: "png"})
+		if err == nil || !strings.Contains(err.Error(), "panicked") {
+			t.Fatalf("worker panic err = %v, want panic error", err)
+		}
+		assertNoLeakedResources(t, limiter, nil, &openHandles)
+
+		// Healthy raw and converted follow-ups succeed (panicked conversion was not cached).
+		rawFollow, err := svc.OpenVolumePage(context.Background(), testPagePrincipal(), file.VolumeID, 1, app.PageReadOptions{})
+		if err != nil {
+			t.Fatalf("raw follow-up: %v", err)
+		}
+		rawBytes, readErr := io.ReadAll(rawFollow.Body)
+		closeErr := rawFollow.Body.Close()
+		if readErr != nil || closeErr != nil || !bytes.Equal(rawBytes, gtPayloads[gtPages[0].Index]) {
+			t.Fatalf("raw follow-up mismatch: read=%v close=%v equal=%v", readErr, closeErr, bytes.Equal(rawBytes, gtPayloads[gtPages[0].Index]))
+		}
+
+		convFollow, err := svc.OpenVolumePage(context.Background(), testPagePrincipal(), file.VolumeID, 1, app.PageReadOptions{Convert: "png"})
+		if err != nil {
+			t.Fatalf("conv follow-up: %v", err)
+		}
+		pngBytes, readErr := io.ReadAll(convFollow.Body)
+		closeErr = convFollow.Body.Close()
+		if readErr != nil || closeErr != nil {
+			t.Fatalf("conv follow-up read/close: %v / %v", readErr, closeErr)
+		}
+		if _, err := png.Decode(bytes.NewReader(pngBytes)); err != nil {
+			t.Fatalf("decode follow-up png: %v", err)
+		}
+		assertNoLeakedResources(t, limiter, nil, &openHandles)
+	})
+
+	for _, tc := range []struct {
+		name     string
+		closeErr error
+	}{
+		{"concurrent-close-nil", nil},
+		{"concurrent-close-error", errors.New("injected close failure")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var openHandles atomic.Int64
+			limiter := newTestLimiter(t, container.DecoderLimiterConfig{Capacity: 1})
+			var inject atomic.Bool
+			inject.Store(tc.closeErr != nil)
+			reg := newFaultingRARRegistry(t, func(_ int, _ int, realRC io.ReadCloser) io.ReadCloser {
+				if inject.Swap(false) {
+					return &faultingMemberReadCloser{
+						rc:             realRC,
+						failAfterBytes: -1,
+						closeErr:       tc.closeErr,
+					}
+				}
+				return realRC
+			})
+			opener, err := NewArchiveOpener(ArchiveOpenerOptions{
+				Formats:  reg,
+				Limiter:  limiter,
+				OpenFile: makeCountingOpener(&openHandles, nil),
+			})
+			if err != nil {
+				t.Fatalf("NewArchiveOpener: %v", err)
+			}
+			svc, err := NewPageService(stubPageReadTx{file: file}, PageServiceOptions{ArchiveOpener: opener})
+			if err != nil {
+				t.Fatalf("NewPageService: %v", err)
+			}
+
+			s, err := svc.OpenVolumePage(context.Background(), testPagePrincipal(), file.VolumeID, 1, app.PageReadOptions{})
+			if err != nil {
+				t.Fatalf("OpenVolumePage: %v", err)
+			}
+
+			const goroutines = 8
+			start := make(chan struct{})
+			errs := make([]error, goroutines)
+			var wg sync.WaitGroup
+			for i := range goroutines {
+				wg.Add(1)
+				go func(idx int) {
+					defer wg.Done()
+					<-start
+					errs[idx] = s.Body.Close()
+				}(i)
+			}
+			close(start)
+			wg.Wait()
+
+			repeated := s.Body.Close()
+			for i, got := range append(errs, repeated) {
+				if tc.closeErr == nil {
+					if got != nil {
+						t.Errorf("close[%d] = %v, want nil", i, got)
+					}
+				} else if !errors.Is(got, tc.closeErr) {
+					t.Errorf("close[%d] = %v, want %v", i, got, tc.closeErr)
+				}
+			}
+			assertNoLeakedResources(t, limiter, nil, &openHandles)
+
+			follow, err := svc.OpenVolumePage(context.Background(), testPagePrincipal(), file.VolumeID, 1, app.PageReadOptions{})
+			if err != nil {
+				t.Fatalf("follow-up open: %v", err)
+			}
+			_ = follow.Body.Close()
+			assertNoLeakedResources(t, limiter, nil, &openHandles)
+		})
+	}
+}
+
+func TestArchivePageService_MemberReadErrorPreservation(t *testing.T) {
+	root := t.TempDir()
+	fullPath := copyArchiveFixture(t, filepath.Join("testdata", "archive-pages", "direct-images.cbr"), root, "direct.cbr")
+	rawArchive, err := os.ReadFile(fullPath)
+	if err != nil {
+		t.Fatalf("read direct-images.cbr: %v", err)
+	}
+	_, gtPages, _, _, _, gtPayloads := readFixtureGroundTruth(t, rar.Format(), rawArchive)
+	jpgPayload := gtPayloads[gtPages[0].Index]
+	if len(jpgPayload) < 128 {
+		t.Fatalf("expected direct-images.cbr page 1 >= 128 bytes, got %d", len(jpgPayload))
+	}
+	file := makeAuthorizedAssetFile(t, "ast-read-err", root, "direct.cbr", domain.MediaFormatCBR, domain.DigestKindXXH364Partial, nil)
+
+	faults := []struct {
+		name      string
+		injected  error
+		wantApp   error
+		forbidApp error
+	}{
+		{
+			name:      "corrupt",
+			injected:  container.ErrCorrupt,
+			wantApp:   app.ErrNotFound,
+			forbidApp: app.ErrUnsupportedMediaType,
+		},
+		{
+			name:      "canceled",
+			injected:  context.Canceled,
+			wantApp:   context.Canceled,
+			forbidApp: app.ErrNotFound,
+		},
+	}
+
+	assertFault := func(t *testing.T, got error, injected, wantApp, forbidApp error) {
+		t.Helper()
+		if !errors.Is(got, wantApp) {
+			t.Fatalf("err = %v, want app sentinel %v", got, wantApp)
+		}
+		if !errors.Is(got, injected) {
+			t.Fatalf("err = %v, lost injected sentinel %v", got, injected)
+		}
+		if forbidApp != nil && errors.Is(got, forbidApp) {
+			t.Fatalf("err = %v, must not match %v", got, forbidApp)
+		}
+		if errors.Is(got, app.ErrUnsupportedMediaType) {
+			t.Fatalf("err = %v, must not be reclassified as ErrUnsupportedMediaType", got)
+		}
+	}
+
+	for _, flt := range faults {
+		t.Run("sniff-before-304/"+flt.name, func(t *testing.T) {
+			var openHandles atomic.Int64
+			limiter := newTestLimiter(t, container.DecoderLimiterConfig{Capacity: 1})
+			var faultReader *faultingMemberReadCloser
+			reg := newFaultingRARRegistry(t, func(seq int, _ int, realRC io.ReadCloser) io.ReadCloser {
+				if seq == 1 {
+					faultReader = &faultingMemberReadCloser{
+						rc:             realRC,
+						failAfterBytes: 0,
+						readErr:        flt.injected,
+					}
+					return faultReader
+				}
+				return realRC
+			})
+			opener, err := NewArchiveOpener(ArchiveOpenerOptions{
+				Formats:  reg,
+				Limiter:  limiter,
+				OpenFile: makeCountingOpener(&openHandles, nil),
+			})
+			if err != nil {
+				t.Fatalf("NewArchiveOpener: %v", err)
+			}
+			svc, err := NewPageService(stubPageReadTx{file: file}, PageServiceOptions{ArchiveOpener: opener})
+			if err != nil {
+				t.Fatalf("NewPageService: %v", err)
+			}
+
+			_, err = svc.OpenVolumePage(context.Background(), testPagePrincipal(), file.VolumeID, 1, app.PageReadOptions{
+				IfNoneMatch: "*",
+			})
+			assertFault(t, err, flt.injected, flt.wantApp, flt.forbidApp)
+			if faultReader == nil || !faultReader.faulted.Load() {
+				t.Fatalf("expected sniff-phase read fault to trigger")
+			}
+			assertNoLeakedResources(t, limiter, nil, &openHandles)
+
+			follow, err := svc.OpenVolumePage(context.Background(), testPagePrincipal(), file.VolumeID, 1, app.PageReadOptions{})
+			if err != nil {
+				t.Fatalf("follow-up open: %v", err)
+			}
+			got, _ := io.ReadAll(follow.Body)
+			_ = follow.Body.Close()
+			if !bytes.Equal(got, jpgPayload) {
+				t.Fatalf("follow-up bytes mismatch")
+			}
+			assertNoLeakedResources(t, limiter, nil, &openHandles)
+		})
+
+		t.Run("dimension-probe-before-304/"+flt.name, func(t *testing.T) {
+			var openHandles atomic.Int64
+			limiter := newTestLimiter(t, container.DecoderLimiterConfig{Capacity: 1})
+			var faultReader *faultingMemberReadCloser
+			reg := newFaultingRARRegistry(t, func(seq int, _ int, realRC io.ReadCloser) io.ReadCloser {
+				if seq == 1 {
+					// 12 matches initialSniffBytes so SniffReaderBounded succeeds as JPEG
+					// and probePageDimensionsReplay encounters the read fault.
+					faultReader = &faultingMemberReadCloser{
+						rc:             realRC,
+						failAfterBytes: 12,
+						readErr:        flt.injected,
+					}
+					return faultReader
+				}
+				return realRC
+			})
+			opener, err := NewArchiveOpener(ArchiveOpenerOptions{
+				Formats:  reg,
+				Limiter:  limiter,
+				OpenFile: makeCountingOpener(&openHandles, nil),
+			})
+			if err != nil {
+				t.Fatalf("NewArchiveOpener: %v", err)
+			}
+			svc, err := NewPageService(stubPageReadTx{file: file}, PageServiceOptions{ArchiveOpener: opener})
+			if err != nil {
+				t.Fatalf("NewPageService: %v", err)
+			}
+
+			_, err = svc.OpenVolumePage(context.Background(), testPagePrincipal(), file.VolumeID, 1, app.PageReadOptions{
+				IfNoneMatch: "*",
+			})
+			assertFault(t, err, flt.injected, flt.wantApp, flt.forbidApp)
+			if faultReader == nil || !faultReader.faulted.Load() || faultReader.bytesRead.Load() != 12 {
+				t.Fatalf("expected dimension-probe fault at 12 bytes, reader=%+v", faultReader)
+			}
+			assertNoLeakedResources(t, limiter, nil, &openHandles)
+
+			follow, err := svc.OpenVolumePage(context.Background(), testPagePrincipal(), file.VolumeID, 1, app.PageReadOptions{})
+			if err != nil {
+				t.Fatalf("follow-up open: %v", err)
+			}
+			_ = follow.Body.Close()
+			assertNoLeakedResources(t, limiter, nil, &openHandles)
+		})
+
+		t.Run("convert-worker-header/"+flt.name, func(t *testing.T) {
+			var openHandles atomic.Int64
+			limiter := newTestLimiter(t, container.DecoderLimiterConfig{Capacity: 1})
+			var faultReader *faultingMemberReadCloser
+			reg := newFaultingRARRegistry(t, func(seq int, _ int, realRC io.ReadCloser) io.ReadCloser {
+				if seq == 2 {
+					faultReader = &faultingMemberReadCloser{
+						rc:             realRC,
+						failAfterBytes: 0,
+						readErr:        flt.injected,
+					}
+					return faultReader
+				}
+				return realRC
+			})
+			opener, err := NewArchiveOpener(ArchiveOpenerOptions{
+				Formats:  reg,
+				Limiter:  limiter,
+				OpenFile: makeCountingOpener(&openHandles, nil),
+			})
+			if err != nil {
+				t.Fatalf("NewArchiveOpener: %v", err)
+			}
+			svc, err := NewPageService(stubPageReadTx{file: file}, PageServiceOptions{
+				ArchiveOpener:  opener,
+				ConvertWorkers: 1,
+			})
+			if err != nil {
+				t.Fatalf("NewPageService: %v", err)
+			}
+			if err := svc.Start(t.Context()); err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			defer svc.Stop()
+
+			_, err = svc.OpenVolumePage(context.Background(), testPagePrincipal(), file.VolumeID, 1, app.PageReadOptions{Convert: "png"})
+			assertFault(t, err, flt.injected, flt.wantApp, flt.forbidApp)
+			if faultReader == nil || !faultReader.faulted.Load() {
+				t.Fatalf("expected worker header-read fault to trigger")
+			}
+			assertNoLeakedResources(t, limiter, nil, &openHandles)
+
+			follow, err := svc.OpenVolumePage(context.Background(), testPagePrincipal(), file.VolumeID, 1, app.PageReadOptions{Convert: "png"})
+			if err != nil {
+				t.Fatalf("follow-up conversion: %v", err)
+			}
+			_ = follow.Body.Close()
+			assertNoLeakedResources(t, limiter, nil, &openHandles)
+		})
+
+		t.Run("convert-worker-decode/"+flt.name, func(t *testing.T) {
+			var openHandles atomic.Int64
+			limiter := newTestLimiter(t, container.DecoderLimiterConfig{Capacity: 1})
+			var faultReader *faultingMemberReadCloser
+			failAt := int64(len(jpgPayload) - 8)
+			reg := newFaultingRARRegistry(t, func(seq int, _ int, realRC io.ReadCloser) io.ReadCloser {
+				if seq == 2 {
+					// maxChunk=1 prevents jpeg.DecodeConfig's bufio.Reader from reading
+					// the entire tiny fixture before decodePageImage starts.
+					faultReader = &faultingMemberReadCloser{
+						rc:             realRC,
+						maxChunk:       1,
+						failAfterBytes: failAt,
+						readErr:        flt.injected,
+					}
+					return faultReader
+				}
+				return realRC
+			})
+			opener, err := NewArchiveOpener(ArchiveOpenerOptions{
+				Formats:  reg,
+				Limiter:  limiter,
+				OpenFile: makeCountingOpener(&openHandles, nil),
+			})
+			if err != nil {
+				t.Fatalf("NewArchiveOpener: %v", err)
+			}
+			svc, err := NewPageService(stubPageReadTx{file: file}, PageServiceOptions{
+				ArchiveOpener:  opener,
+				ConvertWorkers: 1,
+			})
+			if err != nil {
+				t.Fatalf("NewPageService: %v", err)
+			}
+			if err := svc.Start(t.Context()); err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			defer svc.Stop()
+
+			_, err = svc.OpenVolumePage(context.Background(), testPagePrincipal(), file.VolumeID, 1, app.PageReadOptions{Convert: "png"})
+			assertFault(t, err, flt.injected, flt.wantApp, flt.forbidApp)
+			if faultReader == nil || !faultReader.faulted.Load() || faultReader.bytesRead.Load() != failAt {
+				t.Fatalf("expected worker decode-phase fault at %d bytes, reader=%+v", failAt, faultReader)
+			}
+			assertNoLeakedResources(t, limiter, nil, &openHandles)
+
+			follow, err := svc.OpenVolumePage(context.Background(), testPagePrincipal(), file.VolumeID, 1, app.PageReadOptions{Convert: "png"})
+			if err != nil {
+				t.Fatalf("follow-up conversion: %v", err)
+			}
+			_ = follow.Body.Close()
+			assertNoLeakedResources(t, limiter, nil, &openHandles)
+		})
+	}
+
+	t.Run("truncated-eof-preserves-nullable-dims-and-unsupported-media", func(t *testing.T) {
+		var openHandles atomic.Int64
+		limiter := newTestLimiter(t, container.DecoderLimiterConfig{Capacity: 1})
+		truncated := slices.Clone(jpgPayload[:24])
+		reg := newFaultingRARRegistry(t, func(_ int, _ int, realRC io.ReadCloser) io.ReadCloser {
+			return &faultingMemberReadCloser{
+				rc:              realRC,
+				overridePayload: truncated,
+				failAfterBytes:  -1,
+			}
+		})
+		opener, err := NewArchiveOpener(ArchiveOpenerOptions{
+			Formats:  reg,
+			Limiter:  limiter,
+			OpenFile: makeCountingOpener(&openHandles, nil),
+		})
+		if err != nil {
+			t.Fatalf("NewArchiveOpener: %v", err)
+		}
+		svc, err := NewPageService(stubPageReadTx{file: file}, PageServiceOptions{
+			ArchiveOpener:  opener,
+			ConvertWorkers: 1,
+		})
+		if err != nil {
+			t.Fatalf("NewPageService: %v", err)
+		}
+		if err := svc.Start(t.Context()); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer svc.Stop()
+
+		raw, err := svc.OpenVolumePage(context.Background(), testPagePrincipal(), file.VolumeID, 1, app.PageReadOptions{})
+		if err != nil {
+			t.Fatalf("raw truncated open: %v", err)
+		}
+		body, readErr := io.ReadAll(raw.Body)
+		closeErr := raw.Body.Close()
+		if readErr != nil || closeErr != nil {
+			t.Fatalf("truncated read/close: %v / %v", readErr, closeErr)
+		}
+		if raw.MediaType != "image/jpeg" || raw.Width != nil || raw.Height != nil || !bytes.Equal(body, truncated) {
+			t.Fatalf("truncated meta/bytes = (type=%q w=%v h=%v len=%d), want image/jpeg nil nil len=%d", raw.MediaType, raw.Width, raw.Height, len(body), len(truncated))
+		}
+		reval, err := svc.OpenVolumePage(context.Background(), testPagePrincipal(), file.VolumeID, 1, app.PageReadOptions{
+			IfNoneMatch: raw.ETag,
+		})
+		if err != nil || !reval.NotModified || reval.Body != nil {
+			t.Fatalf("truncated conditional reval = (%+v, %v), want 304", reval, err)
+		}
+		_, err = svc.OpenVolumePage(context.Background(), testPagePrincipal(), file.VolumeID, 1, app.PageReadOptions{Convert: "png"})
+		if !errors.Is(err, app.ErrUnsupportedMediaType) || errors.Is(err, container.ErrCorrupt) {
+			t.Fatalf("truncated convert err = %v, want ErrUnsupportedMediaType without ErrCorrupt", err)
+		}
+		assertNoLeakedResources(t, limiter, nil, &openHandles)
+	})
 }
 
 func TestArchivePageService_ErrorsSaturationAndClosedCache(t *testing.T) {

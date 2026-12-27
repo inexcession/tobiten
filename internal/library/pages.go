@@ -837,10 +837,24 @@ func (s *PageService) buildArchivePageStream(
 	ifNoneMatch string,
 	stream *ArchiveMemberStream,
 ) (*app.PageStream, error) {
+	closeStream := true
+	defer func() {
+		if closeStream {
+			_ = stream.Close()
+		}
+	}()
+
 	preflightBudget := tobitenimage.EffectivePreflightBytes(s.maxPreflightBytes)
-	sp, sniffErr := sniffAndProbePage(stream, selected.Entry, preflightBudget, true)
+	tracker := &archiveReadErrTracker{r: stream}
+	sp, sniffErr := sniffAndProbePage(tracker, selected.Entry, preflightBudget, true)
+	if readErr := tracker.Err(); readErr != nil {
+		closeErr := stream.Close()
+		closeStream = false
+		return nil, errors.Join(classifyArchiveReadError(ctx, pageNumber, readErr), closeErr)
+	}
 	if sniffErr != nil {
 		closeErr := stream.Close()
+		closeStream = false
 		return nil, errors.Join(classifyArchiveReadError(ctx, pageNumber, sniffErr), closeErr)
 	}
 
@@ -848,21 +862,27 @@ func (s *PageService) buildArchivePageStream(
 	if needsConversion {
 		if !canDecodePageCodec(sp.codec) {
 			closeErr := stream.Close()
+			closeStream = false
 			return nil, errors.Join(fmt.Errorf("%w: cannot convert %s to png", app.ErrUnsupportedMediaType, sp.codec), closeErr)
 		}
 		if err := validateConvertibleHeader(sp, s.maxPixels); err != nil {
 			closeErr := stream.Close()
+			closeStream = false
 			return nil, errors.Join(err, closeErr)
 		}
 	}
 
 	if err := ctx.Err(); err != nil {
-		return nil, errors.Join(err, stream.Close())
+		closeErr := stream.Close()
+		closeStream = false
+		return nil, errors.Join(err, closeErr)
 	}
 
 	etag := computeArchivePageETag(file.AssetID, expectedRev, extractKey, selected.Ordinal, convert)
 	if etagMatchesIfNoneMatch(ifNoneMatch, etag) {
-		if closeErr := stream.Close(); closeErr != nil {
+		closeErr := stream.Close()
+		closeStream = false
+		if closeErr != nil {
 			return nil, classifyArchiveOpenerError(closeErr)
 		}
 		return &app.PageStream{
@@ -876,60 +896,15 @@ func (s *PageService) buildArchivePageStream(
 
 	if needsConversion {
 		// Release the direct decoder permit or extraction cache pin before awaiting bounded conversion.
-		if closeErr := stream.Close(); closeErr != nil {
+		closeErr := stream.Close()
+		closeStream = false
+		if closeErr != nil {
 			return nil, classifyArchiveOpenerError(closeErr)
 		}
-
-		// Snapshot caller-owned inputs before enqueueing so worker execution is isolated from caller mutation.
-		fileSnap := cloneAuthorizedAssetFile(file)
-		revSnap := expectedRev
-		ordinal := selected.Ordinal
-		srcCodec := sp.codec
-		key := pageConvertKey{
-			assetID:         fileSnap.AssetID,
-			digestKind:      domain.DigestKindXXH3128Full,
-			digest:          string(extractKey),
-			fileSize:        revSnap.Size,
-			containerFormat: revSnap.ContainerFormat,
-			sourceDigest:    revSnap.ExtractRevision.Digest.String(),
-			pageNumber:      pageNumber,
-			ordinal:         ordinal,
-			targetFormat:    convert,
-		}
-		res, convErr := s.runBoundedConversion(ctx, key, func(workerCtx context.Context) (pageConvertResult, error) {
-			var (
-				pngBytes []byte
-				w, h     int
-				err      error
-			)
-			if s.convertFunc != nil {
-				pngBytes, w, h, err = s.convertFunc(workerCtx, cloneAuthorizedAssetFile(fileSnap), pageNumber, srcCodec, preflightBudget)
-			} else {
-				pngBytes, w, h, err = s.convertArchivePage(workerCtx, fileSnap, revSnap, ordinal, srcCodec, preflightBudget)
-			}
-			if err != nil {
-				return pageConvertResult{}, err
-			}
-			return pageConvertResult{data: pngBytes, width: w, height: h}, nil
-		})
-		if convErr != nil {
-			return nil, convErr
-		}
-		w, h := res.width, res.height
-		return &app.PageStream{
-			AssetID:    fileSnap.AssetID,
-			PageNumber: pageNumber,
-			FileName:   selected.Entry.Name,
-			MediaType:  tobitenimage.CodecPNG.ContentType(),
-			Width:      &w,
-			Height:     &h,
-			SizeBytes:  int64(len(res.data)),
-			ETag:       etag,
-			Converted:  true,
-			Body:       io.NopCloser(bytes.NewReader(res.data)),
-		}, nil
+		return s.buildConvertedArchivePageStream(ctx, file, selected, pageNumber, expectedRev, extractKey, convert, sp.codec, etag, preflightBudget)
 	}
 
+	closeStream = false
 	return &app.PageStream{
 		AssetID:    file.AssetID,
 		PageNumber: pageNumber,
@@ -940,10 +915,62 @@ func (s *PageService) buildArchivePageStream(
 		SizeBytes:  selected.Entry.Size,
 		ETag:       etag,
 		Converted:  false,
-		Body: &pageStreamBody{
-			r:  sp.replay,
-			rc: stream,
+		Body: &archivePageStreamBody{
+			r:      sp.replay,
+			stream: stream,
 		},
+	}, nil
+}
+
+func (s *PageService) buildConvertedArchivePageStream(
+	ctx context.Context,
+	file *storage.AuthorizedAssetFile,
+	selected ArchivePage,
+	pageNumber int,
+	expectedRev ArchiveRevision,
+	extractKey extractcache.Key,
+	convert string,
+	srcCodec string,
+	etag string,
+	preflightBudget int64,
+) (*app.PageStream, error) {
+	// Snapshot caller-owned inputs before enqueueing so worker execution is isolated from caller mutation.
+	fileSnap := cloneAuthorizedAssetFile(file)
+	revSnap := expectedRev
+	ordinal := selected.Ordinal
+	key := pageConvertKey{
+		assetID:         fileSnap.AssetID,
+		digestKind:      domain.DigestKindXXH3128Full,
+		digest:          string(extractKey),
+		fileSize:        revSnap.Size,
+		containerFormat: revSnap.ContainerFormat,
+		sourceDigest:    revSnap.ExtractRevision.Digest.String(),
+		pageNumber:      pageNumber,
+		ordinal:         ordinal,
+		targetFormat:    convert,
+	}
+	res, convErr := s.runBoundedConversion(ctx, key, func(workerCtx context.Context) (pageConvertResult, error) {
+		pngBytes, w, h, err := s.convertArchivePage(workerCtx, fileSnap, revSnap, pageNumber, ordinal, srcCodec, preflightBudget)
+		if err != nil {
+			return pageConvertResult{}, err
+		}
+		return pageConvertResult{data: pngBytes, width: w, height: h}, nil
+	})
+	if convErr != nil {
+		return nil, convErr
+	}
+	w, h := res.width, res.height
+	return &app.PageStream{
+		AssetID:    fileSnap.AssetID,
+		PageNumber: pageNumber,
+		FileName:   selected.Entry.Name,
+		MediaType:  tobitenimage.CodecPNG.ContentType(),
+		Width:      &w,
+		Height:     &h,
+		SizeBytes:  int64(len(res.data)),
+		ETag:       etag,
+		Converted:  true,
+		Body:       io.NopCloser(bytes.NewReader(res.data)),
 	}, nil
 }
 
@@ -951,6 +978,7 @@ func (s *PageService) convertArchivePage(
 	ctx context.Context,
 	file *storage.AuthorizedAssetFile,
 	expectedRev ArchiveRevision,
+	pageNumber int,
 	ordinal int,
 	srcCodec string,
 	preflightLimit int64,
@@ -963,8 +991,21 @@ func (s *PageService) convertArchivePage(
 	if err != nil {
 		return nil, 0, 0, classifyArchiveOpenerError(err)
 	}
-	pngBytes, w, h, convErr := s.convertPageToPNG(ctx, stream, srcCodec, preflightLimit)
+	closeStream := true
+	defer func() {
+		if closeStream {
+			_ = stream.Close()
+		}
+	}()
+
+	tracker := &archiveReadErrTracker{r: stream}
+	pngBytes, w, h, convErr := s.convertPageToPNG(ctx, tracker, srcCodec, preflightLimit)
 	closeErr := stream.Close()
+	closeStream = false
+
+	if readErr := tracker.Err(); readErr != nil {
+		return nil, 0, 0, errors.Join(classifyArchiveReadError(ctx, pageNumber, readErr), closeErr)
+	}
 	if convErr != nil {
 		return nil, 0, 0, errors.Join(convErr, closeErr)
 	}
@@ -1322,6 +1363,50 @@ func (b *pageStreamBody) Close() error {
 		b.f = nil
 	}
 	return firstErr
+}
+
+// archivePageStreamBody wraps an immutable replay reader and a concurrency-safe
+// ArchiveMemberStream without mutating struct fields during Close.
+type archivePageStreamBody struct {
+	r      io.Reader
+	stream *ArchiveMemberStream
+}
+
+func (b *archivePageStreamBody) Read(p []byte) (int, error) {
+	return b.r.Read(p)
+}
+
+func (b *archivePageStreamBody) Close() error {
+	if b == nil || b.stream == nil {
+		return nil
+	}
+	return b.stream.Close()
+}
+
+// archiveReadErrTracker records the first non-EOF error returned directly by
+// an admitted member reader before image helpers can format or reclassify it.
+type archiveReadErrTracker struct {
+	r   io.Reader
+	mu  sync.Mutex
+	err error
+}
+
+func (t *archiveReadErrTracker) Read(p []byte) (int, error) {
+	n, err := t.r.Read(p)
+	if err != nil && !errors.Is(err, io.EOF) {
+		t.mu.Lock()
+		if t.err == nil {
+			t.err = err
+		}
+		t.mu.Unlock()
+	}
+	return n, err
+}
+
+func (t *archiveReadErrTracker) Err() error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.err
 }
 
 type pagePreflightReader struct {
