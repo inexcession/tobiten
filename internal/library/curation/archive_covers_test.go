@@ -1443,36 +1443,45 @@ func TestArchiveCover_EqualPartialDistinctFullRevisionNeverCollide(t *testing.T)
 		t.Fatalf("Start: %v", err)
 	}
 	t.Cleanup(svc.Stop)
+	var releaseRedOnce sync.Once
+	releaseRedFn := func() { releaseRedOnce.Do(func() { close(releaseRed) }) }
+	t.Cleanup(releaseRedFn)
 
 	// Gated cold execution: red holds one worker; green must NOT join red's cold task.
 	gateEnabled.Store(true)
-	redDone := make(chan struct {
+	type coverRes struct {
 		r   *app.CoverRendition
 		err error
-	}, 1)
+	}
+	redDone := make(chan coverRes, 1)
 	go func() {
 		r, err := svc.GetCover(context.Background(), archiveCoverPrincipal(), domain.ItemTypeVolume, "vol-red")
-		redDone <- struct {
-			r   *app.CoverRendition
-			err error
-		}{r, err}
+		redDone <- coverRes{r, err}
 	}()
 	select {
 	case <-gateActive:
+	case res := <-redDone:
+		releaseRedFn()
+		t.Fatalf("red cover finished early before render gate: err=%v", res.err)
 	case <-time.After(testArchiveCoverTimeout):
-		close(releaseRed)
+		releaseRedFn()
 		t.Fatal("timed out waiting for red cover render gate")
 	}
 
 	greenRendition, err := svc.GetCover(context.Background(), archiveCoverPrincipal(), domain.ItemTypeVolume, "vol-green")
 	if err != nil {
-		close(releaseRed)
+		releaseRedFn()
 		t.Fatalf("GetCover(green) while red in flight failed: %v", err)
 	}
 	assertJPEGCenterColor(t, greenRendition, false)
 
-	close(releaseRed)
-	redRes := <-redDone
+	releaseRedFn()
+	var redRes coverRes
+	select {
+	case redRes = <-redDone:
+	case <-time.After(testArchiveCoverTimeout):
+		t.Fatal("timed out waiting for red cover result")
+	}
 	if redRes.err != nil {
 		t.Fatalf("GetCover(red) failed: %v", redRes.err)
 	}
@@ -1583,10 +1592,12 @@ func TestArchiveCover_SameRevisionCoalescesAndRevalidatesWaitingCallers(t *testi
 				bOpenTries  atomic.Int64
 				bCloses     atomic.Int64
 				openHandles atomic.Int64
+				bWaitCtx    = newCoverWaitSignalContext(context.Background())
 			)
 			gateEntered := make(chan struct{}, 1)
 			releaseGate := make(chan struct{})
-			bInspected := make(chan struct{}, 1)
+			var releaseOnce sync.Once
+			release := func() { releaseOnce.Do(func() { close(releaseGate) }) }
 
 			baseRAR := rar.Format()
 			wrappedRAR := baseRAR
@@ -1623,10 +1634,7 @@ func TestArchiveCover_SameRevisionCoalescesAndRevalidatesWaitingCallers(t *testi
 			}
 			baseOpen := newCountingArchiveOpenerFunc(&openHandles, func(rawPath []byte) {
 				if string(rawPath) == pathB && bCloses.Add(1) == 1 {
-					select {
-					case bInspected <- struct{}{}:
-					default:
-					}
+					bWaitCtx.arm()
 				}
 			})
 			opener, err := library.NewArchiveOpener(library.ArchiveOpenerOptions{
@@ -1669,6 +1677,7 @@ func TestArchiveCover_SameRevisionCoalescesAndRevalidatesWaitingCallers(t *testi
 				t.Fatalf("Start: %v", err)
 			}
 			t.Cleanup(svc.Stop)
+			t.Cleanup(release)
 
 			type coverRes struct {
 				r   *app.CoverRendition
@@ -1681,49 +1690,67 @@ func TestArchiveCover_SameRevisionCoalescesAndRevalidatesWaitingCallers(t *testi
 			}()
 			select {
 			case <-gateEntered:
+			case res := <-resA:
+				release()
+				t.Fatalf("caller A finished early before render gate: err=%v", res.err)
 			case <-time.After(testArchiveCoverTimeout):
-				close(releaseGate)
+				release()
 				t.Fatal("timed out waiting for caller A render gate")
 			}
 
 			resB := make(chan coverRes, 1)
 			go func() {
-				r, err := svc.GetCover(context.Background(), archiveCoverPrincipal(), domain.ItemTypeVolume, "vol-b")
+				r, err := svc.GetCover(bWaitCtx, archiveCoverPrincipal(), domain.ItemTypeVolume, "vol-b")
 				resB <- coverRes{r, err}
 			}()
+			// Wait until caller B has completed initial inspection and entered
+			// waitForTask on caller A's in-flight shared cover task.
 			select {
-			case <-bInspected:
+			case <-bWaitCtx.joined:
+			case res := <-resB:
+				release()
+				t.Fatalf("caller B finished before entering shared cover wait: err=%v", res.err)
 			case <-time.After(testArchiveCoverTimeout):
-				close(releaseGate)
-				t.Fatal("timed out waiting for caller B initial inspection")
+				release()
+				t.Fatal("timed out waiting for caller B to join shared cover task")
 			}
 
 			switch tc.mutateMode {
 			case "replace":
 				if err := os.WriteFile(pathB, greenBytes, 0o600); err != nil {
-					close(releaseGate)
+					release()
 					t.Fatalf("replace b.cbr: %v", err)
 				}
 				if err := os.Chtimes(pathB, infoB.ModTime(), infoB.ModTime()); err != nil {
-					close(releaseGate)
+					release()
 					t.Fatalf("restore mtime b.cbr: %v", err)
 				}
 			case "delete":
 				if err := os.Remove(pathB); err != nil {
-					close(releaseGate)
+					release()
 					t.Fatalf("remove b.cbr: %v", err)
 				}
 			}
 
-			close(releaseGate)
+			release()
 
-			gotA := <-resA
+			var gotA coverRes
+			select {
+			case gotA = <-resA:
+			case <-time.After(testArchiveCoverTimeout):
+				t.Fatal("timed out waiting for caller A result")
+			}
 			if gotA.err != nil {
 				t.Fatalf("caller A failed: %v", gotA.err)
 			}
 			assertJPEGCenterColor(t, gotA.r, true)
 
-			gotB := <-resB
+			var gotB coverRes
+			select {
+			case gotB = <-resB:
+			case <-time.After(testArchiveCoverTimeout):
+				t.Fatal("timed out waiting for caller B result")
+			}
 			var unavail *curation.CoverUnavailableError
 			if !errors.Is(gotB.err, app.ErrNotFound) || !errors.As(gotB.err, &unavail) || unavail.Reason != tc.wantReason {
 				t.Fatalf("caller B = (%v, %v), want ErrNotFound(%s)", gotB.r, gotB.err, tc.wantReason)
@@ -1746,6 +1773,213 @@ func TestArchiveCover_SameRevisionCoalescesAndRevalidatesWaitingCallers(t *testi
 			assertJPEGCenterColor(t, restoredB, true)
 			if got := memberOpens.Load(); got != 1 {
 				t.Fatalf("expected warm hit after restoring b.cbr, memberOpens=%d", got)
+			}
+			assertLimiterIdle(t, limiter, &openHandles)
+		})
+	}
+}
+
+type closeGatedCoverFile struct {
+	library.PageReadAtCloser
+	ctx     context.Context
+	entered chan struct{}
+	release <-chan struct{}
+	once    sync.Once
+	err     error
+}
+
+func (f *closeGatedCoverFile) Close() error {
+	f.once.Do(func() {
+		if f.entered != nil {
+			select {
+			case f.entered <- struct{}{}:
+			default:
+			}
+		}
+		if f.release != nil {
+			<-f.release
+		} else if f.ctx != nil {
+			<-f.ctx.Done()
+		}
+		f.err = f.PageReadAtCloser.Close()
+	})
+	return f.err
+}
+
+func TestArchiveCover_ValidationDeadlineAndCancelEnforcedAfterInspect(t *testing.T) {
+	cases := []struct {
+		name       string
+		warm       bool
+		cancelMode bool
+		gateOpenNo int64
+	}{
+		{name: "warm_initial_deadline", warm: true, cancelMode: false, gateOpenNo: 1},
+		{name: "warm_initial_canceled", warm: true, cancelMode: true, gateOpenNo: 1},
+		{name: "cold_final_deadline", warm: false, cancelMode: false, gateOpenNo: 3},
+		{name: "cold_final_canceled", warm: false, cancelMode: true, gateOpenNo: 3},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			makeEqualPartialRedGreenCBRs(t, root)
+			file := makeArchiveAuthorizedFile(t, "ast-dl", "vol-dl", root, "red.cbr", domain.MediaFormatCBR, 0, nil)
+			file.PageCount = 1
+
+			var (
+				openCount   atomic.Int64
+				openHandles atomic.Int64
+				gateArmed   atomic.Bool
+			)
+			closeEntered := make(chan struct{}, 1)
+			closeRelease := make(chan struct{})
+			var releaseOnce sync.Once
+			release := func() { releaseOnce.Do(func() { close(closeRelease) }) }
+
+			baseOpen := newCountingArchiveOpenerFunc(&openHandles, nil)
+			reg := newAllArchiveTestRegistry(t)
+			limiter, err := container.NewDecoderLimiter(container.DecoderLimiterConfig{
+				Capacity:    2,
+				MaxWaiters:  4,
+				WaitTimeout: testArchiveCoverTimeout,
+			})
+			if err != nil {
+				t.Fatalf("NewDecoderLimiter: %v", err)
+			}
+			opener, err := library.NewArchiveOpener(library.ArchiveOpenerOptions{
+				Formats: reg,
+				Limiter: limiter,
+				OpenFile: func(ctx context.Context, rawPath []byte) (library.PageReadAtCloser, error) {
+					f, err := baseOpen(ctx, rawPath)
+					if err != nil {
+						return nil, err
+					}
+					if !gateArmed.Load() {
+						return f, nil
+					}
+					if openCount.Add(1) == tc.gateOpenNo {
+						var rel <-chan struct{}
+						if tc.cancelMode {
+							rel = closeRelease
+						}
+						return &closeGatedCoverFile{
+							PageReadAtCloser: f,
+							ctx:              ctx,
+							entered:          closeEntered,
+							release:          rel,
+						}, nil
+					}
+					return f, nil
+				},
+			})
+			if err != nil {
+				t.Fatalf("NewArchiveOpener: %v", err)
+			}
+			meta, err := opener.Inspect(context.Background(), &file)
+			if err != nil {
+				t.Fatalf("opener.Inspect: %v", err)
+			}
+			revKey, ok := meta.Provenance.Revision.ExtractKey()
+			if !ok {
+				t.Fatal("missing full revision key")
+			}
+
+			coverCache, err := tobitenimage.NewCoverCache(t.TempDir())
+			if err != nil {
+				t.Fatalf("NewCoverCache: %v", err)
+			}
+			waitTimeout := testArchiveCoverTimeout
+			if !tc.cancelMode {
+				waitTimeout = 100 * time.Millisecond
+			}
+			svc, err := curation.NewCoverService(curation.CoverServiceOptions{
+				ReadTx:        stubCoverReadTx{filesByVol: map[string][]storage.AuthorizedAssetFile{"vol-dl": {file}}},
+				Cache:         coverCache,
+				Pipelines:     newArchiveCoverPipelineRegistry(t),
+				Formats:       reg,
+				ArchiveOpener: opener,
+				Workers:       1,
+				WaitTimeout:   waitTimeout,
+			})
+			if err != nil {
+				t.Fatalf("NewCoverService: %v", err)
+			}
+			if err := svc.Start(t.Context()); err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			t.Cleanup(svc.Stop)
+			t.Cleanup(release)
+
+			if tc.warm {
+				// Seed the revision-specific cover cache before arming the gate.
+				warmR, err := svc.GetCover(context.Background(), archiveCoverPrincipal(), domain.ItemTypeVolume, "vol-dl")
+				if err != nil {
+					t.Fatalf("seed warm GetCover: %v", err)
+				}
+				assertJPEGCenterColor(t, warmR, true)
+			}
+
+			ctx := context.Background()
+			var cancel context.CancelFunc
+			if tc.cancelMode {
+				ctx, cancel = context.WithCancel(ctx)
+				defer cancel()
+			}
+
+			gateArmed.Store(true)
+			type coverRes struct {
+				r   *app.CoverRendition
+				err error
+			}
+			done := make(chan coverRes, 1)
+			go func() {
+				r, err := svc.GetCover(ctx, archiveCoverPrincipal(), domain.ItemTypeVolume, "vol-dl")
+				done <- coverRes{r, err}
+			}()
+
+			select {
+			case <-closeEntered:
+			case res := <-done:
+				release()
+				t.Fatalf("GetCover finished early before gated Close: r=%v err=%v", res.r, res.err)
+			case <-time.After(testArchiveCoverTimeout):
+				release()
+				t.Fatal("timed out waiting for gated Inspect Close")
+			}
+
+			if tc.cancelMode {
+				cancel()
+				<-ctx.Done()
+				release()
+			}
+
+			var got coverRes
+			select {
+			case got = <-done:
+			case <-time.After(testArchiveCoverTimeout):
+				release()
+				t.Fatal("timed out waiting for GetCover result")
+			}
+			if got.r != nil {
+				t.Fatalf("expected nil rendition, got %+v", got.r)
+			}
+			if tc.cancelMode {
+				if !errors.Is(got.err, context.Canceled) {
+					t.Fatalf("GetCover canceled err = %v, want context.Canceled", got.err)
+				}
+			} else {
+				if !errors.Is(got.err, app.ErrServiceBusy) || !errors.Is(got.err, curation.ErrCoverWaitTimeout) {
+					t.Fatalf("GetCover expired err = %v, want ErrServiceBusy+ErrCoverWaitTimeout", got.err)
+				}
+			}
+
+			// Background/seeded revisioned cover remains valid and resources are released.
+			key, err := tobitenimage.ArchiveRevisionCoverKey(file.Digest, string(revKey), 0, tobitenimage.DefaultCoverOptions()).Normalize()
+			if err != nil {
+				t.Fatalf("ArchiveRevisionCoverKey: %v", err)
+			}
+			if _, err := coverCache.Get(context.Background(), key); err != nil {
+				t.Fatalf("expected valid revisioned cover cache entry: %v", err)
 			}
 			assertLimiterIdle(t, limiter, &openHandles)
 		})

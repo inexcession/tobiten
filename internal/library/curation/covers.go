@@ -562,12 +562,9 @@ func (s *CoverService) getOrGenerateCover(
 		return image.CoverEntry{}, err
 	}
 
-	cached, err := s.cache.Get(ctx, spec.key)
-	if err == nil {
-		return cached, nil
-	}
-	if !errors.Is(err, image.ErrCacheMiss) {
-		return image.CoverEntry{}, err
+	cached, hit, err := s.lookupWarmCover(ctx, deadline, waitTimeout, spec, false)
+	if err != nil || hit {
+		return cached, err
 	}
 
 	specMemoKey := coverFailureMemoKey{
@@ -578,12 +575,9 @@ func (s *CoverService) getOrGenerateCover(
 	for attempt := range 2 {
 		allowForeignJoin := attempt == 0
 		if attempt > 0 {
-			cached, cacheErr := s.cache.Get(ctx, spec.key)
-			if cacheErr == nil {
-				return s.revalidateCoverResult(ctx, deadline, waitTimeout, spec, cached)
-			}
-			if !errors.Is(cacheErr, image.ErrCacheMiss) {
-				return image.CoverEntry{}, cacheErr
+			cached, hit, err := s.lookupWarmCover(ctx, deadline, waitTimeout, spec, true)
+			if err != nil || hit {
+				return cached, err
 			}
 		}
 
@@ -613,6 +607,32 @@ func (s *CoverService) getOrGenerateCover(
 		Key:     spec.key,
 		Timeout: waitTimeout,
 	}
+}
+
+func (s *CoverService) lookupWarmCover(
+	ctx context.Context,
+	deadline time.Time,
+	waitTimeout time.Duration,
+	spec archiveCoverSpec,
+	revalidate bool,
+) (image.CoverEntry, bool, error) {
+	cached, err := s.cache.Get(ctx, spec.key)
+	if err != nil {
+		if errors.Is(err, image.ErrCacheMiss) {
+			return image.CoverEntry{}, false, nil
+		}
+		return image.CoverEntry{}, false, err
+	}
+	if revalidate {
+		entry, err := s.revalidateCoverResult(ctx, deadline, waitTimeout, spec, cached)
+		return entry, err == nil, err
+	}
+	if spec.verifiedArchive {
+		if err := checkCallerDeadline(ctx, deadline, waitTimeout, spec.key); err != nil {
+			return image.CoverEntry{}, false, err
+		}
+	}
+	return cached, true, nil
 }
 
 func (s *CoverService) prepareVerifiedCoverSpec(
@@ -649,8 +669,24 @@ func (s *CoverService) revalidateCoverResult(
 		if err := s.revalidateArchiveCoverCaller(ctx, deadline, waitTimeout, spec); err != nil {
 			return image.CoverEntry{}, err
 		}
+		if err := checkCallerDeadline(ctx, deadline, waitTimeout, spec.key); err != nil {
+			return image.CoverEntry{}, err
+		}
 	}
 	return entry, nil
+}
+
+func checkCallerDeadline(ctx context.Context, deadline time.Time, totalWait time.Duration, key image.CoverKey) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if time.Until(deadline) <= 0 {
+		return &CoverWaitTimeoutError{
+			Key:     key,
+			Timeout: totalWait,
+		}
+	}
+	return nil
 }
 
 func (s *CoverService) ensurePoolOpen() error {
@@ -1115,20 +1151,17 @@ func (s *CoverService) inspectArchiveCoverBounded(
 	spec archiveCoverSpec,
 	op string,
 ) (*library.ArchiveMetadata, error) {
-	if err := ctx.Err(); err != nil {
+	if err := checkCallerDeadline(ctx, deadline, totalWait, spec.key); err != nil {
 		return nil, err
-	}
-	if time.Until(deadline) <= 0 {
-		return nil, &CoverWaitTimeoutError{
-			Key:     spec.key,
-			Timeout: totalWait,
-		}
 	}
 	inspectCtx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 
 	meta, err := s.archiveOpener.Inspect(inspectCtx, cloneAuthorizedAssetFile(spec.fileSnapshot))
 	if err == nil {
+		if deadlineErr := checkCallerDeadline(ctx, deadline, totalWait, spec.key); deadlineErr != nil {
+			return nil, deadlineErr
+		}
 		return meta, nil
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
