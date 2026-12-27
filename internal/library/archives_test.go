@@ -60,6 +60,48 @@ func waitOpenerSignal(t *testing.T, ch <-chan struct{}, desc string) {
 	}
 }
 
+func waitOpenerSignalOrDone[T any](t *testing.T, sig <-chan struct{}, done <-chan T, desc string) {
+	t.Helper()
+	timer := time.NewTimer(testOpenerWaitTimeout)
+	defer timer.Stop()
+	select {
+	case <-sig:
+	case res := <-done:
+		t.Fatalf("goroutine exited early while waiting for %s: %+v", desc, res)
+	case <-timer.C:
+		t.Fatalf("timed out waiting for %s", desc)
+	}
+}
+
+// waitSignalContext closes joined the first time Done is called after arm is
+// invoked. extractcache.Pool.Acquire only calls ctx.Err before joinOrEnqueue,
+// so arming after the caller's initial source handle closes makes joined fire
+// inside Pool.wait strictly after the caller has joined the shared pool task.
+type waitSignalContext struct {
+	context.Context
+	armed  atomic.Bool
+	once   sync.Once
+	joined chan struct{}
+}
+
+func newWaitSignalContext(parent context.Context) *waitSignalContext {
+	return &waitSignalContext{
+		Context: parent,
+		joined:  make(chan struct{}),
+	}
+}
+
+func (c *waitSignalContext) arm() {
+	c.armed.Store(true)
+}
+
+func (c *waitSignalContext) Done() <-chan struct{} {
+	if c.armed.Load() {
+		c.once.Do(func() { close(c.joined) })
+	}
+	return c.Context.Done()
+}
+
 func recvOpenerBounded[T any](t *testing.T, ch <-chan T, desc string) T {
 	t.Helper()
 	timer := time.NewTimer(testOpenerWaitTimeout)
@@ -1621,7 +1663,7 @@ func TestArchiveOpenerSharedColdExtractionWarmHitAndCallerValidation(t *testing.
 			limiter := newTestLimiter(t, container.DecoderLimiterConfig{Capacity: 2, MaxWaiters: 4, WaitTimeout: testOpenerWaitTimeout})
 			cache := newTestExtractCache(t, 8<<20, 2)
 			var openHandles atomic.Int64
-			p2HandleClosed := make(chan struct{}, 2)
+			ctx2 := newWaitSignalContext(t.Context())
 			var p2Closes atomic.Int64
 			opener, err := NewArchiveOpener(ArchiveOpenerOptions{
 				Formats:      reg,
@@ -1643,7 +1685,7 @@ func TestArchiveOpenerSharedColdExtractionWarmHitAndCallerValidation(t *testing.
 						onClose: func() error {
 							cerr := f.Close()
 							if isP2 && p2Closes.Add(1) == 1 {
-								p2HandleClosed <- struct{}{}
+								ctx2.arm()
 							}
 							return cerr
 						},
@@ -1685,7 +1727,7 @@ func TestArchiveOpenerSharedColdExtractionWarmHitAndCallerValidation(t *testing.
 			}()
 			waitOpenerSignal(t, visitEntered, "shared cold extraction entry")
 			go func() {
-				s, e := opener.OpenMember(t.Context(), asset2, OpenMemberRequest{Ordinal: meta1.Pages[1].Ordinal})
+				s, e := opener.OpenMember(ctx2, asset2, OpenMemberRequest{Ordinal: meta1.Pages[1].Ordinal})
 				if e != nil {
 					ch2 <- callRes{err: e}
 					return
@@ -1694,10 +1736,10 @@ func TestArchiveOpenerSharedColdExtractionWarmHitAndCallerValidation(t *testing.
 				ce := s.Close()
 				ch2 <- callRes{data: b, err: errors.Join(re, ce)}
 			}()
-			waitOpenerSignal(t, p2HandleClosed, "caller 2 finished pre-acquire checks")
-			waitOpenerUntilOrDone(t, func() bool {
-				return limiter.Stats().Active == 1
-			}, ch2, "caller 2 released direct inspection permit and entered shared wait")
+			waitOpenerSignalOrDone(t, ctx2.joined, ch2, "caller 2 joined shared pool wait")
+			if st := limiter.Stats(); st.Active != 1 {
+				t.Fatalf("expected only visitor permit active while caller 2 waits, got active=%d", st.Active)
+			}
 
 			releaseOnce.Do(func() { close(releaseVisit) })
 			res1 := recvOpenerBounded(t, ch1, "caller 1 result")
@@ -1777,8 +1819,8 @@ func TestArchiveOpenerSharedColdExtractionWarmHitAndCallerValidation(t *testing.
 		limiter := newTestLimiter(t, container.DecoderLimiterConfig{Capacity: 2, MaxWaiters: 4, WaitTimeout: testOpenerWaitTimeout})
 		cache := newTestExtractCache(t, 8<<20, 2)
 		var openHandles atomic.Int64
-		p2HandleClosed := make(chan struct{}, 2)
-		p3HandleClosed := make(chan struct{}, 2)
+		ctx2 := newWaitSignalContext(t.Context())
+		ctx3 := newWaitSignalContext(t.Context())
 		var p2Closes, p3Closes atomic.Int64
 		opener, err := NewArchiveOpener(ArchiveOpenerOptions{
 			Formats:      reg,
@@ -1800,10 +1842,10 @@ func TestArchiveOpenerSharedColdExtractionWarmHitAndCallerValidation(t *testing.
 					onClose: func() error {
 						cerr := f.Close()
 						if pathStr == p2Path && p2Closes.Add(1) == 1 {
-							p2HandleClosed <- struct{}{}
+							ctx2.arm()
 						}
 						if pathStr == p3Path && p3Closes.Add(1) == 1 {
-							p3HandleClosed <- struct{}{}
+							ctx3.arm()
 						}
 						return cerr
 					},
@@ -1847,7 +1889,7 @@ func TestArchiveOpenerSharedColdExtractionWarmHitAndCallerValidation(t *testing.
 		waitOpenerSignal(t, visitEntered, "shared cold job entered")
 
 		go func() {
-			s, e := opener.OpenMember(t.Context(), asset2, OpenMemberRequest{Ordinal: targetOrd})
+			s, e := opener.OpenMember(ctx2, asset2, OpenMemberRequest{Ordinal: targetOrd})
 			if e != nil {
 				res2Ch <- callRes{err: e}
 				return
@@ -1857,7 +1899,7 @@ func TestArchiveOpenerSharedColdExtractionWarmHitAndCallerValidation(t *testing.
 			res2Ch <- callRes{data: b, err: errors.Join(re, ce)}
 		}()
 		go func() {
-			s, e := opener.OpenMember(t.Context(), asset3, OpenMemberRequest{Ordinal: targetOrd})
+			s, e := opener.OpenMember(ctx3, asset3, OpenMemberRequest{Ordinal: targetOrd})
 			if e == nil {
 				_, re := io.ReadAll(s)
 				e = errors.Join(re, s.Close())
@@ -1865,11 +1907,11 @@ func TestArchiveOpenerSharedColdExtractionWarmHitAndCallerValidation(t *testing.
 			err3Ch <- e
 		}()
 
-		waitOpenerSignal(t, p2HandleClosed, "caller 2 finished pre-acquire checks")
-		waitOpenerSignal(t, p3HandleClosed, "caller 3 finished pre-acquire checks")
-		waitOpenerUntilOrDone(t, func() bool {
-			return limiter.Stats().Active == 1
-		}, res2Ch, "callers 2 and 3 waiting on shared cold job")
+		waitOpenerSignalOrDone(t, ctx2.joined, res2Ch, "caller 2 joined shared pool wait")
+		waitOpenerSignalOrDone(t, ctx3.joined, err3Ch, "caller 3 joined shared pool wait")
+		if st := limiter.Stats(); st.Active != 1 {
+			t.Fatalf("expected only visitor permit active while callers 2 and 3 wait, got active=%d", st.Active)
+		}
 
 		// Cancel initiating caller 1 and immediately reuse/mutate its record.
 		cancel1()
@@ -1966,7 +2008,7 @@ func TestArchiveOpenerSharedColdExtractionWarmHitAndCallerValidation(t *testing.
 		limiter := newTestLimiter(t, container.DecoderLimiterConfig{Capacity: 2, MaxWaiters: 2, WaitTimeout: testOpenerWaitTimeout})
 		cache := newTestExtractCache(t, 8<<20, 2)
 		var openHandles atomic.Int64
-		p2HandleClosed := make(chan struct{}, 2)
+		ctx2 := newWaitSignalContext(t.Context())
 		var p2Closes atomic.Int64
 		opener, err := NewArchiveOpener(ArchiveOpenerOptions{
 			Formats:      reg,
@@ -1988,7 +2030,7 @@ func TestArchiveOpenerSharedColdExtractionWarmHitAndCallerValidation(t *testing.
 					onClose: func() error {
 						cerr := f.Close()
 						if isP2 && p2Closes.Add(1) == 1 {
-							p2HandleClosed <- struct{}{}
+							ctx2.arm()
 						}
 						return cerr
 					},
@@ -2019,17 +2061,17 @@ func TestArchiveOpenerSharedColdExtractionWarmHitAndCallerValidation(t *testing.
 		}()
 		waitOpenerSignal(t, visitEntered, "gated cold extraction")
 		go func() {
-			s, e := opener.OpenMember(t.Context(), asset2, OpenMemberRequest{Ordinal: meta.Pages[0].Ordinal})
+			s, e := opener.OpenMember(ctx2, asset2, OpenMemberRequest{Ordinal: meta.Pages[0].Ordinal})
 			if e == nil {
 				_, re := io.ReadAll(s)
 				e = errors.Join(re, s.Close())
 			}
 			err2Ch <- e
 		}()
-		waitOpenerSignal(t, p2HandleClosed, "caller 2 finished pre-acquire checks")
-		waitOpenerUntilOrDone(t, func() bool {
-			return limiter.Stats().Active == 1
-		}, err2Ch, "caller 2 waiting on shared cold job")
+		waitOpenerSignalOrDone(t, ctx2.joined, err2Ch, "caller 2 joined shared pool wait")
+		if st := limiter.Stats(); st.Active != 1 {
+			t.Fatalf("expected only visitor permit active while caller 2 waits, got active=%d", st.Active)
+		}
 
 		// Delete P2 while shared job is active; P1 remains valid.
 		if err := os.Remove(p2Path); err != nil {

@@ -62,8 +62,10 @@ const (
 )
 
 // ArchiveRevision captures the verified identity of one archive source state.
-// Direct archives without a recorded XXH3_128_FULL digest omit full-file
-// hashing; solid archives always populate ExtractRevision.
+// Direct and solid CBR/CB7 archives always populate ExtractRevision using the
+// bounded full-source revision path (reusing a verified XXH3_128_FULL digest
+// when recorded). Direct CBZ archives omit extra full-file hashing unless an
+// XXH3_128_FULL digest is already recorded.
 type ArchiveRevision struct {
 	Format             domain.MediaFormat
 	ContainerFormat    string
