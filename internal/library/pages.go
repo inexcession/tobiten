@@ -16,6 +16,7 @@ import (
 	"log/slog"
 	"os"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,6 +29,7 @@ import (
 	"github.com/inexcession/tobiten/internal/app"
 	"github.com/inexcession/tobiten/internal/container"
 	"github.com/inexcession/tobiten/internal/container/cbz"
+	"github.com/inexcession/tobiten/internal/container/extractcache"
 	"github.com/inexcession/tobiten/internal/domain"
 	tobitenimage "github.com/inexcession/tobiten/internal/image"
 	"github.com/inexcession/tobiten/internal/library/paths"
@@ -61,6 +63,7 @@ type pageStatReadAtCloser interface {
 // PageServiceOptions configures optional dependencies and bounded conversion limits for PageService.
 type PageServiceOptions struct {
 	Formats              *container.FormatRegistry
+	ArchiveOpener        *ArchiveOpener
 	OpenFile             func(ctx context.Context, rawPath []byte) (PageReadAtCloser, error)
 	MaxPixels            int64
 	MaxPreflightBytes    int64
@@ -77,7 +80,10 @@ type pageConvertKey struct {
 	digest          string
 	fileSize        int64
 	modTimeUnixNano int64
+	containerFormat string
+	sourceDigest    string
 	pageNumber      int
+	ordinal         int
 	targetFormat    string
 }
 
@@ -169,6 +175,7 @@ func (c *pageConvertCache) put(key pageConvertKey, res pageConvertResult) {
 type PageService struct {
 	readTx               storage.ReadTransactor
 	formats              *container.FormatRegistry
+	archiveOpener        *ArchiveOpener
 	openFile             func(ctx context.Context, rawPath []byte) (PageReadAtCloser, error)
 	maxPixels            int64
 	maxPreflightBytes    int64
@@ -250,6 +257,7 @@ func NewPageService(readTx storage.ReadTransactor, opts PageServiceOptions) (*Pa
 	svc := &PageService{
 		readTx:               readTx,
 		formats:              formats,
+		archiveOpener:        opts.ArchiveOpener,
 		openFile:             openFn,
 		maxPixels:            maxPixels,
 		maxPreflightBytes:    maxPreflight,
@@ -524,6 +532,9 @@ func (s *PageService) ListVolumePages(ctx context.Context, principal *domain.Pri
 	if err != nil {
 		return nil, err
 	}
+	if usesArchiveOpener(file.Format) {
+		return s.listArchiveVolumePages(ctx, file)
+	}
 
 	f, cr, _, err := s.openVerifiedArchive(ctx, file)
 	if err != nil {
@@ -584,6 +595,9 @@ func (s *PageService) OpenVolumePage(
 	file, err := s.selectAuthorizedAsset(ctx, principal, volumeID)
 	if err != nil {
 		return nil, err
+	}
+	if usesArchiveOpener(file.Format) {
+		return s.openArchiveVolumePage(ctx, file, pageNumber, convert, opts.IfNoneMatch)
 	}
 
 	f, cr, modTime, err := s.openVerifiedArchive(ctx, file)
@@ -755,6 +769,304 @@ func validateConvertibleHeader(sp sniffedPage, maxPixels int64) error {
 		return fmt.Errorf("%w: page dimensions %dx%d exceed limit", app.ErrUnsupportedMediaType, *sp.width, *sp.height)
 	}
 	return nil
+}
+
+func (s *PageService) listArchiveVolumePages(ctx context.Context, file *storage.AuthorizedAssetFile) ([]app.PageEntry, error) {
+	if s.archiveOpener == nil {
+		return nil, fmt.Errorf("%w: %w: archive opener not configured for %s", app.ErrNotFound, container.ErrUnsupported, file.Format)
+	}
+	meta, err := s.archiveOpener.Inspect(ctx, file)
+	if err != nil {
+		return nil, classifyArchiveOpenerError(err)
+	}
+	visible := visibleArchivePages(meta.Pages)
+	out := make([]app.PageEntry, len(visible))
+	for i, page := range visible {
+		out[i] = app.PageEntry{
+			Number:    i + 1,
+			FileName:  page.Entry.Name,
+			MediaType: pageMediaType(container.PageCodec(page.Entry.NameBytes)),
+			SizeBytes: page.Entry.Size,
+		}
+	}
+	return out, nil
+}
+
+func (s *PageService) openArchiveVolumePage(
+	ctx context.Context,
+	file *storage.AuthorizedAssetFile,
+	pageNumber int,
+	convert string,
+	ifNoneMatch string,
+) (*app.PageStream, error) {
+	if s.archiveOpener == nil {
+		return nil, fmt.Errorf("%w: %w: archive opener not configured for %s", app.ErrNotFound, container.ErrUnsupported, file.Format)
+	}
+	meta, err := s.archiveOpener.Inspect(ctx, file)
+	if err != nil {
+		return nil, classifyArchiveOpenerError(err)
+	}
+	visible := visibleArchivePages(meta.Pages)
+	if pageNumber > len(visible) {
+		return nil, app.ErrNotFound
+	}
+	selected := visible[pageNumber-1]
+	expectedRev := meta.Provenance.Revision
+	extractKey, ok := expectedRev.ExtractKey()
+	if !ok {
+		return nil, classifyArchiveOpenerError(staleError("archive full revision unavailable"))
+	}
+	stream, err := s.archiveOpener.OpenMember(ctx, file, OpenMemberRequest{
+		Ordinal:          selected.Ordinal,
+		ExpectedRevision: &expectedRev,
+	})
+	if err != nil {
+		return nil, classifyArchiveOpenerError(err)
+	}
+	return s.buildArchivePageStream(ctx, file, selected, pageNumber, expectedRev, extractKey, convert, ifNoneMatch, stream)
+}
+
+func (s *PageService) buildArchivePageStream(
+	ctx context.Context,
+	file *storage.AuthorizedAssetFile,
+	selected ArchivePage,
+	pageNumber int,
+	expectedRev ArchiveRevision,
+	extractKey extractcache.Key,
+	convert string,
+	ifNoneMatch string,
+	stream *ArchiveMemberStream,
+) (*app.PageStream, error) {
+	preflightBudget := tobitenimage.EffectivePreflightBytes(s.maxPreflightBytes)
+	sp, sniffErr := sniffAndProbePage(stream, selected.Entry, preflightBudget, true)
+	if sniffErr != nil {
+		closeErr := stream.Close()
+		return nil, errors.Join(classifyArchiveReadError(ctx, pageNumber, sniffErr), closeErr)
+	}
+
+	needsConversion := convert == string(tobitenimage.CodecPNG) && !strings.EqualFold(sp.codec, string(tobitenimage.CodecPNG))
+	if needsConversion {
+		if !canDecodePageCodec(sp.codec) {
+			closeErr := stream.Close()
+			return nil, errors.Join(fmt.Errorf("%w: cannot convert %s to png", app.ErrUnsupportedMediaType, sp.codec), closeErr)
+		}
+		if err := validateConvertibleHeader(sp, s.maxPixels); err != nil {
+			closeErr := stream.Close()
+			return nil, errors.Join(err, closeErr)
+		}
+	}
+
+	if err := ctx.Err(); err != nil {
+		return nil, errors.Join(err, stream.Close())
+	}
+
+	etag := computeArchivePageETag(file.AssetID, expectedRev, extractKey, selected.Ordinal, convert)
+	if etagMatchesIfNoneMatch(ifNoneMatch, etag) {
+		if closeErr := stream.Close(); closeErr != nil {
+			return nil, classifyArchiveOpenerError(closeErr)
+		}
+		return &app.PageStream{
+			AssetID:     file.AssetID,
+			PageNumber:  pageNumber,
+			FileName:    selected.Entry.Name,
+			ETag:        etag,
+			NotModified: true,
+		}, nil
+	}
+
+	if needsConversion {
+		// Release the direct decoder permit or extraction cache pin before awaiting bounded conversion.
+		if closeErr := stream.Close(); closeErr != nil {
+			return nil, classifyArchiveOpenerError(closeErr)
+		}
+
+		// Snapshot caller-owned inputs before enqueueing so worker execution is isolated from caller mutation.
+		fileSnap := cloneAuthorizedAssetFile(file)
+		revSnap := expectedRev
+		ordinal := selected.Ordinal
+		srcCodec := sp.codec
+		key := pageConvertKey{
+			assetID:         fileSnap.AssetID,
+			digestKind:      domain.DigestKindXXH3128Full,
+			digest:          string(extractKey),
+			fileSize:        revSnap.Size,
+			containerFormat: revSnap.ContainerFormat,
+			sourceDigest:    revSnap.ExtractRevision.Digest.String(),
+			pageNumber:      pageNumber,
+			ordinal:         ordinal,
+			targetFormat:    convert,
+		}
+		res, convErr := s.runBoundedConversion(ctx, key, func(workerCtx context.Context) (pageConvertResult, error) {
+			var (
+				pngBytes []byte
+				w, h     int
+				err      error
+			)
+			if s.convertFunc != nil {
+				pngBytes, w, h, err = s.convertFunc(workerCtx, cloneAuthorizedAssetFile(fileSnap), pageNumber, srcCodec, preflightBudget)
+			} else {
+				pngBytes, w, h, err = s.convertArchivePage(workerCtx, fileSnap, revSnap, ordinal, srcCodec, preflightBudget)
+			}
+			if err != nil {
+				return pageConvertResult{}, err
+			}
+			return pageConvertResult{data: pngBytes, width: w, height: h}, nil
+		})
+		if convErr != nil {
+			return nil, convErr
+		}
+		w, h := res.width, res.height
+		return &app.PageStream{
+			AssetID:    fileSnap.AssetID,
+			PageNumber: pageNumber,
+			FileName:   selected.Entry.Name,
+			MediaType:  tobitenimage.CodecPNG.ContentType(),
+			Width:      &w,
+			Height:     &h,
+			SizeBytes:  int64(len(res.data)),
+			ETag:       etag,
+			Converted:  true,
+			Body:       io.NopCloser(bytes.NewReader(res.data)),
+		}, nil
+	}
+
+	return &app.PageStream{
+		AssetID:    file.AssetID,
+		PageNumber: pageNumber,
+		FileName:   selected.Entry.Name,
+		MediaType:  sp.mediaType,
+		Width:      sp.width,
+		Height:     sp.height,
+		SizeBytes:  selected.Entry.Size,
+		ETag:       etag,
+		Converted:  false,
+		Body: &pageStreamBody{
+			r:  sp.replay,
+			rc: stream,
+		},
+	}, nil
+}
+
+func (s *PageService) convertArchivePage(
+	ctx context.Context,
+	file *storage.AuthorizedAssetFile,
+	expectedRev ArchiveRevision,
+	ordinal int,
+	srcCodec string,
+	preflightLimit int64,
+) ([]byte, int, int, error) {
+	revSnap := expectedRev
+	stream, err := s.archiveOpener.OpenMember(ctx, file, OpenMemberRequest{
+		Ordinal:          ordinal,
+		ExpectedRevision: &revSnap,
+	})
+	if err != nil {
+		return nil, 0, 0, classifyArchiveOpenerError(err)
+	}
+	pngBytes, w, h, convErr := s.convertPageToPNG(ctx, stream, srcCodec, preflightLimit)
+	closeErr := stream.Close()
+	if convErr != nil {
+		return nil, 0, 0, errors.Join(convErr, closeErr)
+	}
+	if closeErr != nil {
+		return nil, 0, 0, classifyArchiveOpenerError(closeErr)
+	}
+	return pngBytes, w, h, nil
+}
+
+func usesArchiveOpener(format domain.MediaFormat) bool {
+	return format == domain.MediaFormatCBR || format == domain.MediaFormatCB7
+}
+
+func visibleArchivePages(pages []ArchivePage) []ArchivePage {
+	out := make([]ArchivePage, 0, len(pages))
+	for _, p := range pages {
+		if !p.Suppressed {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func cloneAuthorizedAssetFile(file *storage.AuthorizedAssetFile) *storage.AuthorizedAssetFile {
+	if file == nil {
+		return nil
+	}
+	out := *file
+	out.RootPathBytes = slices.Clone(file.RootPathBytes)
+	out.RelPathBytes = slices.Clone(file.RelPathBytes)
+	out.SuppressedPages = slices.Clone(file.SuppressedPages)
+	if file.MissingSince != nil {
+		t := *file.MissingSince
+		out.MissingSince = &t
+	}
+	if file.RetiredAt != nil {
+		t := *file.RetiredAt
+		out.RetiredAt = &t
+	}
+	return &out
+}
+
+func classifyArchiveOpenerError(err error) error {
+	if err == nil {
+		return nil
+	}
+	switch {
+	case errors.Is(err, context.Canceled),
+		errors.Is(err, context.DeadlineExceeded):
+		return err
+	case errors.Is(err, app.ErrUnauthorized),
+		errors.Is(err, app.ErrForbidden),
+		errors.Is(err, app.ErrInvalidInput),
+		errors.Is(err, app.ErrUnsupportedMediaType),
+		errors.Is(err, app.ErrConflict),
+		errors.Is(err, app.ErrTooManyRequests),
+		errors.Is(err, app.ErrNotImplemented),
+		errors.Is(err, app.ErrServiceBusy),
+		errors.Is(err, app.ErrNotFound):
+		return err
+	case errors.Is(err, container.ErrDecoderBusy),
+		errors.Is(err, extractcache.ErrQueueFull),
+		errors.Is(err, extractcache.ErrWaitTimeout),
+		errors.Is(err, extractcache.ErrCapacity),
+		errors.Is(err, extractcache.ErrShutdown),
+		errors.Is(err, extractcache.ErrNotRunning):
+		return fmt.Errorf("%w: %w", app.ErrServiceBusy, err)
+	case errors.Is(err, ErrArchiveStale),
+		errors.Is(err, extractcache.ErrStaleSource),
+		errors.Is(err, ErrArchivePageSuppressed),
+		errors.Is(err, ErrArchiveFormatMismatch),
+		errors.Is(err, container.ErrCorrupt),
+		errors.Is(err, container.ErrUnknownFormat),
+		errors.Is(err, container.ErrEncrypted),
+		errors.Is(err, container.ErrUnsupported),
+		errors.Is(err, container.ErrEntryNotFound),
+		errors.Is(err, container.ErrExtractionLimit),
+		errors.Is(err, extractcache.ErrExtractionLimit),
+		errors.Is(err, extractcache.ErrInvalidMemberIndex),
+		errors.Is(err, extractcache.ErrInvalidRevision),
+		errors.Is(err, extractcache.ErrCacheMiss),
+		errors.Is(err, os.ErrNotExist):
+		return fmt.Errorf("%w: %w", app.ErrNotFound, err)
+	default:
+		return err
+	}
+}
+
+func classifyArchiveReadError(ctx context.Context, pageNumber int, err error) error {
+	if ctx != nil && ctx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+		return err
+	}
+	classified := classifyArchiveOpenerError(err)
+	if errors.Is(classified, app.ErrServiceBusy) ||
+		errors.Is(classified, app.ErrNotFound) ||
+		errors.Is(classified, app.ErrInvalidInput) ||
+		errors.Is(classified, app.ErrUnsupportedMediaType) ||
+		errors.Is(classified, context.Canceled) ||
+		errors.Is(classified, context.DeadlineExceeded) {
+		return classified
+	}
+	return fmt.Errorf("%w: read page %d: %w", app.ErrNotFound, pageNumber, err)
 }
 
 func (s *PageService) convertVolumePageFromDisk(
@@ -1179,6 +1491,19 @@ func computeFileETag(file *storage.AuthorizedAssetFile, size int64, modTime time
 	// Emit a weak validator (RFC 9110 §8.8.1) because openVerifiedFile does not verify
 	// a full-file content digest on every download request.
 	return fmt.Sprintf(`W/"%x"`, h.Sum(nil))
+}
+
+func computeArchivePageETag(assetID string, rev ArchiveRevision, extractKey extractcache.Key, ordinal int, convert string) string {
+	h := sha256.New()
+	writePageETagField(h, "archive-page")
+	writePageETagField(h, assetID)
+	writePageETagField(h, rev.ContainerFormat)
+	writePageETagField(h, string(extractKey))
+	writePageETagField(h, strconv.FormatInt(rev.ExtractRevision.Size, 10))
+	writePageETagField(h, rev.ExtractRevision.Digest.String())
+	writePageETagField(h, strconv.Itoa(ordinal))
+	writePageETagField(h, convert)
+	return fmt.Sprintf(`"%x"`, h.Sum(nil))
 }
 
 func computePageETag(file *storage.AuthorizedAssetFile, pageNumber int, convert string, modTime time.Time) string {
