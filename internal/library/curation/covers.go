@@ -296,15 +296,19 @@ func (m *coverFailureMemo) put(key coverFailureMemoKey, reason string, err error
 }
 
 type archiveCoverSpec struct {
-	key           image.CoverKey
-	assetID       string
-	format        domain.MediaFormat
-	joinedPath    []byte
-	fileSize      int64
-	pageIdx       int
-	suppressedSet map[int]bool
-	rendition     image.RenderOptions
-	fileSnapshot  *storage.AuthorizedAssetFile
+	key             image.CoverKey
+	assetID         string
+	format          domain.MediaFormat
+	joinedPath      []byte
+	fileSize        int64
+	pageIdx         int
+	suppressedSet   map[int]bool
+	rendition       image.RenderOptions
+	fileSnapshot    *storage.AuthorizedAssetFile
+	verifiedArchive bool
+	expectedRev     *library.ArchiveRevision
+	selectedOrdinal int
+	sourceCodec     image.Codec
 }
 
 var _ app.CurationService = (*CoverService)(nil)
@@ -551,16 +555,11 @@ func (s *CoverService) getOrGenerateCover(
 		waitTimeout = s.waitTimeout
 	}
 
-	spec, err := prepareArchiveCoverSpec(src, image.DefaultCoverOptions())
+	deadline := time.Now().Add(waitTimeout)
+
+	spec, err := s.prepareVerifiedCoverSpec(ctx, src, deadline, waitTimeout)
 	if err != nil {
 		return image.CoverEntry{}, err
-	}
-	if usesArchiveOpener(spec.format) && s.archiveOpener == nil {
-		return image.CoverEntry{}, &CoverUnavailableError{
-			AssetID: spec.assetID,
-			Reason:  "corrupt_or_unsupported_archive",
-			Err:     container.ErrUnsupported,
-		}
 	}
 
 	cached, err := s.cache.Get(ctx, spec.key)
@@ -576,13 +575,12 @@ func (s *CoverService) getOrGenerateCover(
 		path:     string(spec.joinedPath),
 		coverKey: spec.key,
 	}
-	deadline := time.Now().Add(waitTimeout)
 	for attempt := range 2 {
 		allowForeignJoin := attempt == 0
 		if attempt > 0 {
 			cached, cacheErr := s.cache.Get(ctx, spec.key)
 			if cacheErr == nil {
-				return cached, nil
+				return s.revalidateCoverResult(ctx, deadline, waitTimeout, spec, cached)
 			}
 			if !errors.Is(cacheErr, image.ErrCacheMiss) {
 				return image.CoverEntry{}, cacheErr
@@ -604,7 +602,10 @@ func (s *CoverService) getOrGenerateCover(
 		}
 
 		entry, err := waitForTask(ctx, spec.key, task, remaining)
-		if err == nil || !allowForeignJoin || task.memoKey == specMemoKey || !isCandidateUnavailableError(err) {
+		if err == nil {
+			return s.revalidateCoverResult(ctx, deadline, waitTimeout, spec, entry)
+		}
+		if !allowForeignJoin || task.memoKey == specMemoKey || !isCandidateUnavailableError(err) {
 			return entry, err
 		}
 	}
@@ -612,6 +613,44 @@ func (s *CoverService) getOrGenerateCover(
 		Key:     spec.key,
 		Timeout: waitTimeout,
 	}
+}
+
+func (s *CoverService) prepareVerifiedCoverSpec(
+	ctx context.Context,
+	src coverAssetSource,
+	deadline time.Time,
+	waitTimeout time.Duration,
+) (archiveCoverSpec, error) {
+	spec, err := prepareArchiveCoverSpec(src, image.DefaultCoverOptions())
+	if err != nil {
+		return archiveCoverSpec{}, err
+	}
+	if !usesArchiveOpener(spec.format) {
+		return spec, nil
+	}
+	if s.archiveOpener == nil {
+		return archiveCoverSpec{}, &CoverUnavailableError{
+			AssetID: spec.assetID,
+			Reason:  "corrupt_or_unsupported_archive",
+			Err:     container.ErrUnsupported,
+		}
+	}
+	return s.prepareVerifiedArchiveCoverSpec(ctx, deadline, waitTimeout, spec)
+}
+
+func (s *CoverService) revalidateCoverResult(
+	ctx context.Context,
+	deadline time.Time,
+	waitTimeout time.Duration,
+	spec archiveCoverSpec,
+	entry image.CoverEntry,
+) (image.CoverEntry, error) {
+	if spec.verifiedArchive {
+		if err := s.revalidateArchiveCoverCaller(ctx, deadline, waitTimeout, spec); err != nil {
+			return image.CoverEntry{}, err
+		}
+	}
+	return entry, nil
 }
 
 func (s *CoverService) ensurePoolOpen() error {
@@ -1009,6 +1048,101 @@ func (s *CoverService) generateArchiveCover(genCtx context.Context, spec archive
 	return entry, nil
 }
 
+func (s *CoverService) prepareVerifiedArchiveCoverSpec(
+	ctx context.Context,
+	deadline time.Time,
+	totalWait time.Duration,
+	spec archiveCoverSpec,
+) (archiveCoverSpec, error) {
+	meta, err := s.inspectArchiveCoverBounded(ctx, deadline, totalWait, spec, "inspect archive")
+	if err != nil {
+		return archiveCoverSpec{}, err
+	}
+	if spec.pageIdx < 0 || spec.pageIdx >= len(meta.Pages) || meta.Pages[spec.pageIdx].Suppressed || spec.suppressedSet[spec.pageIdx] {
+		return archiveCoverSpec{}, &CoverUnavailableError{AssetID: spec.assetID, Reason: "no_displayable_page"}
+	}
+	expectedRev := meta.Provenance.Revision
+	extractKey, ok := expectedRev.ExtractKey()
+	if !ok {
+		return archiveCoverSpec{}, &CoverUnavailableError{
+			AssetID: spec.assetID,
+			Reason:  "source_changed",
+			Err:     library.ErrArchiveStale,
+		}
+	}
+	revKey, err := image.ArchiveRevisionCoverKey(spec.key.Digest, string(extractKey), spec.pageIdx, spec.rendition).Normalize()
+	if err != nil {
+		return archiveCoverSpec{}, err
+	}
+	selected := meta.Pages[spec.pageIdx]
+	spec.key = revKey
+	spec.verifiedArchive = true
+	spec.expectedRev = &expectedRev
+	spec.selectedOrdinal = selected.Ordinal
+	spec.sourceCodec = image.NormalizeCodec(container.PageCodec(selected.Entry.NameBytes))
+	return spec, nil
+}
+
+func (s *CoverService) revalidateArchiveCoverCaller(
+	ctx context.Context,
+	deadline time.Time,
+	totalWait time.Duration,
+	spec archiveCoverSpec,
+) error {
+	meta, err := s.inspectArchiveCoverBounded(ctx, deadline, totalWait, spec, "revalidate archive")
+	if err != nil {
+		return err
+	}
+	if spec.pageIdx < 0 || spec.pageIdx >= len(meta.Pages) || meta.Pages[spec.pageIdx].Suppressed || spec.suppressedSet[spec.pageIdx] {
+		return &CoverUnavailableError{AssetID: spec.assetID, Reason: "no_displayable_page"}
+	}
+	curRev := meta.Provenance.Revision
+	curExtractKey, ok := curRev.ExtractKey()
+	if !ok || spec.expectedRev == nil || !curRev.Matches(*spec.expectedRev) || string(curExtractKey) != spec.key.ArchiveRevisionKey || meta.Pages[spec.pageIdx].Ordinal != spec.selectedOrdinal {
+		return &CoverUnavailableError{
+			AssetID: spec.assetID,
+			Reason:  "source_changed",
+			Err:     library.ErrArchiveStale,
+		}
+	}
+	return nil
+}
+
+func (s *CoverService) inspectArchiveCoverBounded(
+	ctx context.Context,
+	deadline time.Time,
+	totalWait time.Duration,
+	spec archiveCoverSpec,
+	op string,
+) (*library.ArchiveMetadata, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if time.Until(deadline) <= 0 {
+		return nil, &CoverWaitTimeoutError{
+			Key:     spec.key,
+			Timeout: totalWait,
+		}
+	}
+	inspectCtx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+
+	meta, err := s.archiveOpener.Inspect(inspectCtx, cloneAuthorizedAssetFile(spec.fileSnapshot))
+	if err == nil {
+		return meta, nil
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
+	}
+	if errors.Is(err, context.DeadlineExceeded) && inspectCtx.Err() == context.DeadlineExceeded {
+		return nil, &CoverWaitTimeoutError{
+			Key:     spec.key,
+			Timeout: totalWait,
+		}
+	}
+	return nil, classifyArchiveOpenerCoverError(ctx, spec.assetID, op, err)
+}
+
 func (s *CoverService) generateArchiveOpenerCover(genCtx context.Context, spec archiveCoverSpec) (image.CoverEntry, error) {
 	if s.archiveOpener == nil {
 		return image.CoverEntry{}, &CoverUnavailableError{
@@ -1017,24 +1151,16 @@ func (s *CoverService) generateArchiveOpenerCover(genCtx context.Context, spec a
 			Err:     container.ErrUnsupported,
 		}
 	}
-	meta, err := s.archiveOpener.Inspect(genCtx, cloneAuthorizedAssetFile(spec.fileSnapshot))
-	if err != nil {
-		return image.CoverEntry{}, classifyArchiveOpenerCoverError(genCtx, spec.assetID, "inspect archive", err)
-	}
-	if spec.pageIdx < 0 || spec.pageIdx >= len(meta.Pages) || meta.Pages[spec.pageIdx].Suppressed || spec.suppressedSet[spec.pageIdx] {
-		return image.CoverEntry{}, &CoverUnavailableError{AssetID: spec.assetID, Reason: "no_displayable_page"}
-	}
-	expectedRev := meta.Provenance.Revision
-	if _, ok := expectedRev.ExtractKey(); !ok {
+	if !spec.verifiedArchive || spec.expectedRev == nil {
 		return image.CoverEntry{}, &CoverUnavailableError{
 			AssetID: spec.assetID,
 			Reason:  "source_changed",
 			Err:     library.ErrArchiveStale,
 		}
 	}
-	selected := meta.Pages[spec.pageIdx]
+	expectedRev := *spec.expectedRev
 	stream, err := s.archiveOpener.OpenMember(genCtx, cloneAuthorizedAssetFile(spec.fileSnapshot), library.OpenMemberRequest{
-		Ordinal:          selected.Ordinal,
+		Ordinal:          spec.selectedOrdinal,
 		ExpectedRevision: &expectedRev,
 	})
 	if err != nil {
@@ -1049,8 +1175,8 @@ func (s *CoverService) generateArchiveOpenerCover(genCtx context.Context, spec a
 	}()
 
 	renderOpts := spec.rendition
-	if codec := image.NormalizeCodec(container.PageCodec(selected.Entry.NameBytes)); codec != "" {
-		renderOpts.SourceCodec = codec
+	if spec.sourceCodec != "" {
+		renderOpts.SourceCodec = spec.sourceCodec
 	}
 	tracker := &archiveCoverReadErrTracker{r: stream}
 	limitedRC := &limitedCoverPageReader{
@@ -1705,6 +1831,9 @@ func computeCoverETag(targetKind domain.ItemType, targetID, volumeID, assetID st
 	writeETagField(h, assetID)
 	writeETagField(h, string(entry.Key.SourceKind))
 	writeETagField(h, entry.Key.Digest)
+	if entry.Key.ArchiveRevisionKey != "" {
+		writeETagField(h, "archive_rev:"+entry.Key.ArchiveRevisionKey)
+	}
 	writeETagField(h, strconv.Itoa(entry.Key.PageIndex))
 	writeETagField(h, string(entry.Key.Rendition.OutputFormat))
 	writeETagField(h, strconv.Itoa(entry.Key.Rendition.MaxWidth))

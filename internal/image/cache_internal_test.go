@@ -947,3 +947,42 @@ func mustNormalize(t *testing.T, k CoverKey) CoverKey {
 	}
 	return norm
 }
+
+func TestCoverCache_ParseEntryFilename_LegacyAndRevisioned(t *testing.T) {
+	const (
+		digest = "0123456789abcdef"
+		rev    = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	)
+	opts := DefaultCoverOptions()
+	legacy := mustNormalize(t, ArchiveCoverKey(digest, 2, opts))
+	legacyName := entryFilename(legacy)
+	if got, ok := parseEntryFilename(legacyName); !ok || got != legacy {
+		t.Fatalf("parseEntryFilename(%q) = (%+v, %v), want (%+v, true)", legacyName, got, ok, legacy)
+	}
+
+	revisioned := mustNormalize(t, ArchiveRevisionCoverKey(digest, rev, 2, opts))
+	revName := entryFilename(revisioned)
+	if got, ok := parseEntryFilename(revName); !ok || got != revisioned {
+		t.Fatalf("parseEntryFilename(%q) = (%+v, %v), want (%+v, true)", revName, got, ok, revisioned)
+	}
+
+	imgKey := mustNormalize(t, CoverImageKey(digest, opts))
+	imgName := entryFilename(imgKey)
+	if got, ok := parseEntryFilename(imgName); !ok || got != imgKey {
+		t.Fatalf("parseEntryFilename(%q) = (%+v, %v), want (%+v, true)", imgName, got, ok, imgKey)
+	}
+
+	badNames := []string{
+		"xxh3_64_partial-" + digest + "-" + rev + "-p2-w400-h0-q85-jpeg.jpg",                   // missing r prefix
+		"xxh3_64_partial-" + digest + "-r" + strings.ToUpper(rev) + "-p2-w400-h0-q85-jpeg.jpg", // uppercase rev hex
+		"xxh3_64_partial-" + digest + "-r" + rev[:63] + "-p2-w400-h0-q85-jpeg.jpg",             // too short
+		"xxh3_64_partial-" + digest + "-r" + rev + "0-p2-w400-h0-q85-jpeg.jpg",                 // too long
+		"image_xxh3_128_full-" + digest + "-r" + rev + "-pna-w400-h0-q85-jpeg.jpg",             // rev on standalone image
+		"xxh3_64_partial-" + digest + "-r" + rev + "-extra-p2-w400-h0-q85-jpeg.jpg",            // extra hyphen segment
+	}
+	for _, name := range badNames {
+		if got, ok := parseEntryFilename(name); ok {
+			t.Errorf("parseEntryFilename(%q) unexpectedly parsed as %+v", name, got)
+		}
+	}
+}

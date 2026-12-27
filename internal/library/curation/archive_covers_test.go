@@ -3,7 +3,9 @@ package curation_test
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
+	"hash/crc32"
 	"image/color"
 	"image/jpeg"
 	"io"
@@ -826,14 +828,25 @@ func TestArchiveCover_WaitTimeoutContinuesAndCancelReleases(t *testing.T) {
 
 	// Release the visitor so background generation completes and populates both caches.
 	close(release)
+	meta, err := opener.Inspect(context.Background(), &file)
+	if err != nil {
+		svc.Stop()
+		t.Fatalf("opener.Inspect(solid.cb7): %v", err)
+	}
+	revKey, ok := meta.Provenance.Revision.ExtractKey()
+	if !ok {
+		svc.Stop()
+		t.Fatal("expected full extract revision key for solid.cb7")
+	}
 	waitForCondition(t, "background cover generation to populate cover cache", func() bool {
-		key, keyErr := tobitenimage.ArchiveCoverKey(file.Digest, 0, tobitenimage.DefaultCoverOptions()).Normalize()
+		key, keyErr := tobitenimage.ArchiveRevisionCoverKey(file.Digest, string(revKey), 0, tobitenimage.DefaultCoverOptions()).Normalize()
 		if keyErr != nil {
 			return false
 		}
 		_, getErr := coverCache.Get(context.Background(), key)
 		return getErr == nil
 	})
+	assertCoverCacheMiss(t, coverCache, file, "")
 
 	// Follow-up caller receives the cached JPEG cover without a second traversal.
 	r, err := svc.GetCover(context.Background(), archiveCoverPrincipal(), domain.ItemTypeVolume, "vol-timeout")
@@ -1012,14 +1025,23 @@ func newFaultableCBRCoverHarness(
 	return svc, coverCache, limiter, &openHandles
 }
 
-func assertCoverCacheMiss(t *testing.T, cache *tobitenimage.CoverCache, file storage.AuthorizedAssetFile) {
+func assertCoverCacheMiss(t *testing.T, cache *tobitenimage.CoverCache, file storage.AuthorizedAssetFile, revKey string) {
 	t.Helper()
-	key, err := tobitenimage.ArchiveCoverKey(file.Digest, file.CoverPageIndex, tobitenimage.DefaultCoverOptions()).Normalize()
+	legacyKey, err := tobitenimage.ArchiveCoverKey(file.Digest, file.CoverPageIndex, tobitenimage.DefaultCoverOptions()).Normalize()
 	if err != nil {
 		t.Fatalf("ArchiveCoverKey: %v", err)
 	}
-	if _, err := cache.Get(context.Background(), key); !errors.Is(err, tobitenimage.ErrCacheMiss) {
-		t.Fatalf("expected cover cache miss for %s, got err=%v", file.AssetID, err)
+	if _, err := cache.Get(context.Background(), legacyKey); !errors.Is(err, tobitenimage.ErrCacheMiss) {
+		t.Fatalf("expected legacy cover cache miss for %s, got err=%v", file.AssetID, err)
+	}
+	if revKey != "" {
+		revisionedKey, err := tobitenimage.ArchiveRevisionCoverKey(file.Digest, revKey, file.CoverPageIndex, tobitenimage.DefaultCoverOptions()).Normalize()
+		if err != nil {
+			t.Fatalf("ArchiveRevisionCoverKey: %v", err)
+		}
+		if _, err := cache.Get(context.Background(), revisionedKey); !errors.Is(err, tobitenimage.ErrCacheMiss) {
+			t.Fatalf("expected revisioned cover cache miss for %s, got err=%v", file.AssetID, err)
+		}
 	}
 }
 
@@ -1063,7 +1085,7 @@ func TestArchiveCover_RenderPanicCleanupAndHealthyFollowUp(t *testing.T) {
 			if !errors.Is(err, app.ErrNotFound) || !errors.As(err, &unavail) || unavail.Reason != "worker_panic" {
 				t.Fatalf("GetCover panic = %v, want ErrNotFound(worker_panic)", err)
 			}
-			assertCoverCacheMiss(t, coverCache, file)
+			assertCoverCacheMiss(t, coverCache, file, "")
 			assertLimiterIdle(t, limiter, openHandles)
 
 			// Clear fault: capacity-one healthy follow-up on the same asset succeeds immediately.
@@ -1193,7 +1215,7 @@ func TestArchiveCover_MemberReadErrorsAndCloseErrorPreservation(t *testing.T) {
 					t.Fatalf("GetCover fault = %v, expected errors.Is(_, %v)", err, want)
 				}
 			}
-			assertCoverCacheMiss(t, coverCache, faultFile)
+			assertCoverCacheMiss(t, coverCache, faultFile, "")
 			assertLimiterIdle(t, limiter, openHandles)
 
 			inject.Store(false)
@@ -1207,6 +1229,525 @@ func TestArchiveCover_MemberReadErrorsAndCloseErrorPreservation(t *testing.T) {
 			}
 			assertValidJPEGCover(t, r)
 			assertLimiterIdle(t, limiter, openHandles)
+		})
+	}
+}
+
+func buildStoredRAR4ForCoverTest(front, mid, end []byte) []byte {
+	var buf bytes.Buffer
+	buf.Write([]byte{'R', 'a', 'r', '!', 0x1a, 0x07, 0x00})
+
+	mainHdr := make([]byte, 13)
+	mainHdr[2] = 0x73
+	binary.LittleEndian.PutUint16(mainHdr[5:7], uint16(len(mainHdr)))
+	binary.LittleEndian.PutUint16(mainHdr[0:2], uint16(crc32.ChecksumIEEE(mainHdr[2:])))
+	buf.Write(mainHdr)
+
+	writeFile := func(name string, data []byte) {
+		hdr := make([]byte, 32+len(name))
+		hdr[2] = 0x74
+		binary.LittleEndian.PutUint16(hdr[3:5], 0x8000)
+		binary.LittleEndian.PutUint16(hdr[5:7], uint16(len(hdr)))
+		binary.LittleEndian.PutUint32(hdr[7:11], uint32(len(data)))
+		binary.LittleEndian.PutUint32(hdr[11:15], uint32(len(data)))
+		hdr[15] = 0x03
+		binary.LittleEndian.PutUint32(hdr[16:20], crc32.ChecksumIEEE(data))
+		hdr[24] = 20
+		hdr[25] = 0x30
+		binary.LittleEndian.PutUint16(hdr[26:28], uint16(len(name)))
+		binary.LittleEndian.PutUint32(hdr[28:32], 0o100644)
+		copy(hdr[32:], name)
+		binary.LittleEndian.PutUint16(hdr[0:2], uint16(crc32.ChecksumIEEE(hdr[2:])))
+		buf.Write(hdr)
+		buf.Write(data)
+	}
+	writeFile("front.bin", front)
+	writeFile("001.png", mid)
+	writeFile("end.bin", end)
+
+	endHdr := []byte{0, 0, 0x7b, 0x00, 0x40, 0x07, 0x00}
+	binary.LittleEndian.PutUint16(endHdr[0:2], uint16(crc32.ChecksumIEEE(endHdr[2:])))
+	buf.Write(endHdr)
+	return buf.Bytes()
+}
+
+func makeEqualSizeCoverPNGs(t *testing.T, w, h int, c1, c2 color.RGBA) ([]byte, []byte) {
+	t.Helper()
+	b1 := makeSolidPNG(t, w, h, c1)
+	b2 := makeSolidPNG(t, w, h, c2)
+	if len(b1) < len(b2) {
+		b1 = append(b1, bytes.Repeat([]byte{0}, len(b2)-len(b1))...)
+	} else if len(b2) < len(b1) {
+		b2 = append(b2, bytes.Repeat([]byte{0}, len(b1)-len(b2))...)
+	}
+	return b1, b2
+}
+
+func assertJPEGCenterColor(t *testing.T, r *app.CoverRendition, wantRed bool) {
+	t.Helper()
+	assertValidJPEGCover(t, r)
+	img, err := jpeg.Decode(bytes.NewReader(r.Data))
+	if err != nil {
+		t.Fatalf("jpeg.Decode: %v", err)
+	}
+	b := img.Bounds()
+	rv, gv, _, _ := img.At(b.Min.X+b.Dx()/2, b.Min.Y+b.Dy()/2).RGBA()
+	if wantRed && (rv < 40000 || gv > 15000) {
+		t.Fatalf("expected red cover pixels, got R=%d G=%d", rv, gv)
+	}
+	if !wantRed && (gv < 40000 || rv > 15000) {
+		t.Fatalf("expected green cover pixels, got R=%d G=%d", rv, gv)
+	}
+}
+
+func makeEqualPartialRedGreenCBRs(t *testing.T, root string) (redPath string, redBytes, greenBytes []byte) {
+	t.Helper()
+	front := bytes.Repeat([]byte{0x41}, 5000)
+	end := bytes.Repeat([]byte{0x5a}, 5000)
+	redPNG, greenPNG := makeEqualSizeCoverPNGs(t, 32, 32, color.RGBA{235, 16, 16, 255}, color.RGBA{16, 220, 32, 255})
+	redBytes = buildStoredRAR4ForCoverTest(front, redPNG, end)
+	greenBytes = buildStoredRAR4ForCoverTest(front, greenPNG, end)
+	if len(redBytes) != len(greenBytes) {
+		t.Fatalf("fixture sizes differ: red=%d green=%d", len(redBytes), len(greenBytes))
+	}
+	redPath = filepath.Join(root, "red.cbr")
+	greenPath := filepath.Join(root, "green.cbr")
+	if err := os.WriteFile(redPath, redBytes, 0o600); err != nil {
+		t.Fatalf("write red.cbr: %v", err)
+	}
+	if err := os.WriteFile(greenPath, greenBytes, 0o600); err != nil {
+		t.Fatalf("write green.cbr: %v", err)
+	}
+	return redPath, redBytes, greenBytes
+}
+
+func TestArchiveCover_EqualPartialDistinctFullRevisionNeverCollide(t *testing.T) {
+	root := t.TempDir()
+	redPath, _, greenBytes := makeEqualPartialRedGreenCBRs(t, root)
+	redFile := makeArchiveAuthorizedFile(t, "ast-red", "vol-red", root, "red.cbr", domain.MediaFormatCBR, 0, nil)
+	redFile.PageCount = 1
+	greenFile := makeArchiveAuthorizedFile(t, "ast-green", "vol-green", root, "green.cbr", domain.MediaFormatCBR, 0, nil)
+	greenFile.PageCount = 1
+	if redFile.Digest != greenFile.Digest {
+		t.Fatalf("expected identical partial digests, got red=%s green=%s", redFile.Digest, greenFile.Digest)
+	}
+
+	movedPath := filepath.Join(root, "green-moved.cbr")
+	if err := os.WriteFile(movedPath, greenBytes, 0o600); err != nil {
+		t.Fatalf("write green-moved.cbr: %v", err)
+	}
+	movedFile := makeArchiveAuthorizedFile(t, "ast-green-moved", "vol-green-moved", root, "green-moved.cbr", domain.MediaFormatCBR, 0, nil)
+	movedFile.PageCount = 1
+
+	var memberOpens atomic.Int64
+	gateActive := make(chan struct{}, 2)
+	releaseRed := make(chan struct{})
+	var gateEnabled atomic.Bool
+	baseRAR := rar.Format()
+	wrappedRAR := baseRAR
+	wrappedRAR.Open = func(ra io.ReaderAt, size int64) (container.ContainerReader, error) {
+		cr, err := baseRAR.Open(ra, size)
+		if err != nil {
+			return nil, err
+		}
+		return &faultInjectingContainerReader{
+			ContainerReader: cr,
+			wrapOpen: func(rc io.ReadCloser) io.ReadCloser {
+				openIdx := memberOpens.Add(1)
+				if gateEnabled.Load() && openIdx == 1 {
+					return &scriptedMemberReader{
+						rc: &gateOnFirstReadCloser{
+							rc:      rc,
+							entered: gateActive,
+							release: releaseRed,
+						},
+						afterBytes: -1,
+					}
+				}
+				return rc
+			},
+		}, nil
+	}
+	reg := container.NewFormatRegistry()
+	for _, f := range []container.Format{cbz.Format(), wrappedRAR, sevenzip.Format()} {
+		if err := reg.Register(f); err != nil {
+			t.Fatalf("register format %q: %v", f.Name, err)
+		}
+	}
+	limiter, err := container.NewDecoderLimiter(container.DecoderLimiterConfig{
+		Capacity:    2,
+		MaxWaiters:  4,
+		WaitTimeout: testArchiveCoverTimeout,
+	})
+	if err != nil {
+		t.Fatalf("NewDecoderLimiter: %v", err)
+	}
+	var openHandles atomic.Int64
+	opener, err := library.NewArchiveOpener(library.ArchiveOpenerOptions{
+		Formats:  reg,
+		Limiter:  limiter,
+		OpenFile: newCountingArchiveOpenerFunc(&openHandles, nil),
+	})
+	if err != nil {
+		t.Fatalf("NewArchiveOpener: %v", err)
+	}
+
+	redMeta, err := opener.Inspect(context.Background(), &redFile)
+	if err != nil {
+		t.Fatalf("Inspect(red): %v", err)
+	}
+	greenMeta, err := opener.Inspect(context.Background(), &greenFile)
+	if err != nil {
+		t.Fatalf("Inspect(green): %v", err)
+	}
+	redRevKey, ok := redMeta.Provenance.Revision.ExtractKey()
+	if !ok {
+		t.Fatal("missing red full revision key")
+	}
+	greenRevKey, ok := greenMeta.Provenance.Revision.ExtractKey()
+	if !ok {
+		t.Fatal("missing green full revision key")
+	}
+	if redRevKey == greenRevKey {
+		t.Fatalf("expected distinct full revision keys, both=%s", redRevKey)
+	}
+
+	coverCache, err := tobitenimage.NewCoverCache(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewCoverCache: %v", err)
+	}
+	// Seed a legacy partial-only entry: CBR must never reuse it.
+	if _, err := coverCache.Put(context.Background(), tobitenimage.ArchiveCoverKey(redFile.Digest, 0, tobitenimage.DefaultCoverOptions()), []byte("legacy-partial-poison")); err != nil {
+		t.Fatalf("seed legacy entry: %v", err)
+	}
+
+	svc, err := curation.NewCoverService(curation.CoverServiceOptions{
+		ReadTx: stubCoverReadTx{
+			filesByVol: map[string][]storage.AuthorizedAssetFile{
+				"vol-red":         {redFile},
+				"vol-green":       {greenFile},
+				"vol-green-moved": {movedFile},
+			},
+		},
+		Cache:         coverCache,
+		Pipelines:     newArchiveCoverPipelineRegistry(t),
+		Formats:       reg,
+		ArchiveOpener: opener,
+		Workers:       2,
+		WaitTimeout:   testArchiveCoverTimeout,
+	})
+	if err != nil {
+		t.Fatalf("NewCoverService: %v", err)
+	}
+	if err := svc.Start(t.Context()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(svc.Stop)
+
+	// Gated cold execution: red holds one worker; green must NOT join red's cold task.
+	gateEnabled.Store(true)
+	redDone := make(chan struct {
+		r   *app.CoverRendition
+		err error
+	}, 1)
+	go func() {
+		r, err := svc.GetCover(context.Background(), archiveCoverPrincipal(), domain.ItemTypeVolume, "vol-red")
+		redDone <- struct {
+			r   *app.CoverRendition
+			err error
+		}{r, err}
+	}()
+	select {
+	case <-gateActive:
+	case <-time.After(testArchiveCoverTimeout):
+		close(releaseRed)
+		t.Fatal("timed out waiting for red cover render gate")
+	}
+
+	greenRendition, err := svc.GetCover(context.Background(), archiveCoverPrincipal(), domain.ItemTypeVolume, "vol-green")
+	if err != nil {
+		close(releaseRed)
+		t.Fatalf("GetCover(green) while red in flight failed: %v", err)
+	}
+	assertJPEGCenterColor(t, greenRendition, false)
+
+	close(releaseRed)
+	redRes := <-redDone
+	if redRes.err != nil {
+		t.Fatalf("GetCover(red) failed: %v", redRes.err)
+	}
+	assertJPEGCenterColor(t, redRes.r, true)
+	if redRes.r.ETag == greenRendition.ETag {
+		t.Fatalf("red and green ETags collided: %s", redRes.r.ETag)
+	}
+	if got := memberOpens.Load(); got != 2 {
+		t.Fatalf("expected 2 distinct member opens (red+green), got %d", got)
+	}
+
+	// Moved identical green content hits the warm revisioned cover without re-rendering.
+	movedRendition, err := svc.GetCover(context.Background(), archiveCoverPrincipal(), domain.ItemTypeVolume, "vol-green-moved")
+	if err != nil {
+		t.Fatalf("GetCover(green-moved) failed: %v", err)
+	}
+	assertJPEGCenterColor(t, movedRendition, false)
+	if got := memberOpens.Load(); got != 2 {
+		t.Fatalf("expected warm hit for moved identical content, memberOpens=%d", got)
+	}
+
+	// Equal-stat, equal-partial in-place replacement of red.cbr with green.cbr bytes
+	// must return green pixels and a new ETag immediately.
+	redInfo, err := os.Stat(redPath)
+	if err != nil {
+		t.Fatalf("stat red.cbr: %v", err)
+	}
+	if err := os.WriteFile(redPath, greenBytes, 0o600); err != nil {
+		t.Fatalf("replace red.cbr: %v", err)
+	}
+	if err := os.Chtimes(redPath, redInfo.ModTime(), redInfo.ModTime()); err != nil {
+		t.Fatalf("restore mtime: %v", err)
+	}
+	replacedRendition, err := svc.GetCover(context.Background(), archiveCoverPrincipal(), domain.ItemTypeVolume, "vol-red")
+	if err != nil {
+		t.Fatalf("GetCover(replaced red) failed: %v", err)
+	}
+	assertJPEGCenterColor(t, replacedRendition, false)
+	if replacedRendition.ETag == redRes.r.ETag {
+		t.Fatalf("replaced cover reused stale red ETag %s", replacedRendition.ETag)
+	}
+
+	// Source-family Invalidate removes the legacy entry plus both red and green revision variants.
+	removed, err := coverCache.Invalidate(context.Background(), tobitenimage.ArchiveSource(redFile.Digest))
+	if err != nil || removed != 3 {
+		t.Fatalf("Invalidate(partial family) = (%d, %v), want (3, nil)", removed, err)
+	}
+	assertCoverCacheMiss(t, coverCache, redFile, string(redRevKey))
+	assertCoverCacheMiss(t, coverCache, greenFile, string(greenRevKey))
+	assertLimiterIdle(t, limiter, &openHandles)
+}
+
+type gateOnFirstReadCloser struct {
+	rc      io.ReadCloser
+	once    sync.Once
+	entered chan struct{}
+	release <-chan struct{}
+}
+
+func (g *gateOnFirstReadCloser) Read(p []byte) (int, error) {
+	g.once.Do(func() {
+		select {
+		case g.entered <- struct{}{}:
+		default:
+		}
+		<-g.release
+	})
+	return g.rc.Read(p)
+}
+
+func (g *gateOnFirstReadCloser) Close() error {
+	return g.rc.Close()
+}
+
+func TestArchiveCover_SameRevisionCoalescesAndRevalidatesWaitingCallers(t *testing.T) {
+	cases := []struct {
+		name       string
+		mutateMode string
+		wantReason string
+	}{
+		{name: "equal_stat_replaced_waiting_caller", mutateMode: "replace", wantReason: "source_changed"},
+		{name: "missing_waiting_caller", mutateMode: "delete", wantReason: "file_missing"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			_, redBytes, greenBytes := makeEqualPartialRedGreenCBRs(t, root)
+			pathA := filepath.Join(root, "a.cbr")
+			pathB := filepath.Join(root, "b.cbr")
+			if err := os.WriteFile(pathA, redBytes, 0o600); err != nil {
+				t.Fatalf("write a.cbr: %v", err)
+			}
+			if err := os.WriteFile(pathB, redBytes, 0o600); err != nil {
+				t.Fatalf("write b.cbr: %v", err)
+			}
+			infoB, err := os.Stat(pathB)
+			if err != nil {
+				t.Fatalf("stat b.cbr: %v", err)
+			}
+			fileA := makeArchiveAuthorizedFile(t, "ast-a", "vol-a", root, "a.cbr", domain.MediaFormatCBR, 0, nil)
+			fileA.PageCount = 1
+			fileB := makeArchiveAuthorizedFile(t, "ast-b", "vol-b", root, "b.cbr", domain.MediaFormatCBR, 0, nil)
+			fileB.PageCount = 1
+
+			var (
+				memberOpens atomic.Int64
+				bOpenTries  atomic.Int64
+				bCloses     atomic.Int64
+				openHandles atomic.Int64
+			)
+			gateEntered := make(chan struct{}, 1)
+			releaseGate := make(chan struct{})
+			bInspected := make(chan struct{}, 1)
+
+			baseRAR := rar.Format()
+			wrappedRAR := baseRAR
+			wrappedRAR.Open = func(ra io.ReaderAt, size int64) (container.ContainerReader, error) {
+				cr, err := baseRAR.Open(ra, size)
+				if err != nil {
+					return nil, err
+				}
+				return &faultInjectingContainerReader{
+					ContainerReader: cr,
+					wrapOpen: func(rc io.ReadCloser) io.ReadCloser {
+						memberOpens.Add(1)
+						return &gateOnFirstReadCloser{
+							rc:      rc,
+							entered: gateEntered,
+							release: releaseGate,
+						}
+					},
+				}, nil
+			}
+			reg := container.NewFormatRegistry()
+			for _, f := range []container.Format{cbz.Format(), wrappedRAR, sevenzip.Format()} {
+				if err := reg.Register(f); err != nil {
+					t.Fatalf("register format %q: %v", f.Name, err)
+				}
+			}
+			limiter, err := container.NewDecoderLimiter(container.DecoderLimiterConfig{
+				Capacity:    2,
+				MaxWaiters:  4,
+				WaitTimeout: testArchiveCoverTimeout,
+			})
+			if err != nil {
+				t.Fatalf("NewDecoderLimiter: %v", err)
+			}
+			baseOpen := newCountingArchiveOpenerFunc(&openHandles, func(rawPath []byte) {
+				if string(rawPath) == pathB && bCloses.Add(1) == 1 {
+					select {
+					case bInspected <- struct{}{}:
+					default:
+					}
+				}
+			})
+			opener, err := library.NewArchiveOpener(library.ArchiveOpenerOptions{
+				Formats: reg,
+				Limiter: limiter,
+				OpenFile: func(ctx context.Context, rawPath []byte) (library.PageReadAtCloser, error) {
+					if string(rawPath) == pathB {
+						bOpenTries.Add(1)
+					}
+					return baseOpen(ctx, rawPath)
+				},
+			})
+			if err != nil {
+				t.Fatalf("NewArchiveOpener: %v", err)
+			}
+			coverCache, err := tobitenimage.NewCoverCache(t.TempDir())
+			if err != nil {
+				t.Fatalf("NewCoverCache: %v", err)
+			}
+			// Workers: 1 keeps the sole worker blocked on caller A's gated render
+			// so caller B's identical revision key joins A before releaseGate opens.
+			svc, err := curation.NewCoverService(curation.CoverServiceOptions{
+				ReadTx: stubCoverReadTx{
+					filesByVol: map[string][]storage.AuthorizedAssetFile{
+						"vol-a": {fileA},
+						"vol-b": {fileB},
+					},
+				},
+				Cache:         coverCache,
+				Pipelines:     newArchiveCoverPipelineRegistry(t),
+				Formats:       reg,
+				ArchiveOpener: opener,
+				Workers:       1,
+				WaitTimeout:   testArchiveCoverTimeout,
+			})
+			if err != nil {
+				t.Fatalf("NewCoverService: %v", err)
+			}
+			if err := svc.Start(t.Context()); err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			t.Cleanup(svc.Stop)
+
+			type coverRes struct {
+				r   *app.CoverRendition
+				err error
+			}
+			resA := make(chan coverRes, 1)
+			go func() {
+				r, err := svc.GetCover(context.Background(), archiveCoverPrincipal(), domain.ItemTypeVolume, "vol-a")
+				resA <- coverRes{r, err}
+			}()
+			select {
+			case <-gateEntered:
+			case <-time.After(testArchiveCoverTimeout):
+				close(releaseGate)
+				t.Fatal("timed out waiting for caller A render gate")
+			}
+
+			resB := make(chan coverRes, 1)
+			go func() {
+				r, err := svc.GetCover(context.Background(), archiveCoverPrincipal(), domain.ItemTypeVolume, "vol-b")
+				resB <- coverRes{r, err}
+			}()
+			select {
+			case <-bInspected:
+			case <-time.After(testArchiveCoverTimeout):
+				close(releaseGate)
+				t.Fatal("timed out waiting for caller B initial inspection")
+			}
+
+			switch tc.mutateMode {
+			case "replace":
+				if err := os.WriteFile(pathB, greenBytes, 0o600); err != nil {
+					close(releaseGate)
+					t.Fatalf("replace b.cbr: %v", err)
+				}
+				if err := os.Chtimes(pathB, infoB.ModTime(), infoB.ModTime()); err != nil {
+					close(releaseGate)
+					t.Fatalf("restore mtime b.cbr: %v", err)
+				}
+			case "delete":
+				if err := os.Remove(pathB); err != nil {
+					close(releaseGate)
+					t.Fatalf("remove b.cbr: %v", err)
+				}
+			}
+
+			close(releaseGate)
+
+			gotA := <-resA
+			if gotA.err != nil {
+				t.Fatalf("caller A failed: %v", gotA.err)
+			}
+			assertJPEGCenterColor(t, gotA.r, true)
+
+			gotB := <-resB
+			var unavail *curation.CoverUnavailableError
+			if !errors.Is(gotB.err, app.ErrNotFound) || !errors.As(gotB.err, &unavail) || unavail.Reason != tc.wantReason {
+				t.Fatalf("caller B = (%v, %v), want ErrNotFound(%s)", gotB.r, gotB.err, tc.wantReason)
+			}
+			if got := memberOpens.Load(); got != 1 {
+				t.Fatalf("expected 1 coalesced render across vol-a and vol-b, got %d", got)
+			}
+			if got := bOpenTries.Load(); got < 2 {
+				t.Fatalf("expected caller B revalidation inspect (>=2 open attempts), got %d", got)
+			}
+
+			// Restoring b.cbr to redBytes returns a warm cache hit with zero additional render.
+			if err := os.WriteFile(pathB, redBytes, 0o600); err != nil {
+				t.Fatalf("restore b.cbr: %v", err)
+			}
+			restoredB, err := svc.GetCover(context.Background(), archiveCoverPrincipal(), domain.ItemTypeVolume, "vol-b")
+			if err != nil {
+				t.Fatalf("restored caller B failed: %v", err)
+			}
+			assertJPEGCenterColor(t, restoredB, true)
+			if got := memberOpens.Load(); got != 1 {
+				t.Fatalf("expected warm hit after restoring b.cbr, memberOpens=%d", got)
+			}
+			assertLimiterIdle(t, limiter, &openHandles)
 		})
 	}
 }

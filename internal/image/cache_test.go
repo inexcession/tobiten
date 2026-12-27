@@ -1053,3 +1053,143 @@ func makeTestPNGBytes(t *testing.T, w, h int, c color.RGBA) []byte {
 	}
 	return buf.Bytes()
 }
+
+func TestCoverCache_ArchiveRevisionKeyRoundtripValidationAndFamilyIsolation(t *testing.T) {
+	ctx := context.Background()
+	cache, err := tobitenimage.NewCoverCache(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewCoverCache: %v", err)
+	}
+
+	const (
+		partialDigest = "0123456789abcdef"
+		newPartial    = "fedcba9876543210"
+		revA          = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		revB          = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	)
+	opts := tobitenimage.DefaultCoverOptions()
+	legacyP0 := tobitenimage.ArchiveCoverKey(partialDigest, 0, opts)
+	revAP0 := tobitenimage.ArchiveRevisionCoverKey(partialDigest, revA, 0, opts)
+	revBP0 := tobitenimage.ArchiveRevisionCoverKey(partialDigest, revB, 0, opts)
+	revAP1 := tobitenimage.ArchiveRevisionCoverKey(partialDigest, revA, 1, opts)
+	standalone := tobitenimage.CoverImageKey(partialDigest, opts)
+
+	entries := []struct {
+		key  tobitenimage.CoverKey
+		data []byte
+	}{
+		{legacyP0, []byte("legacy-p0")},
+		{revAP0, []byte("revA-p0")},
+		{revBP0, []byte("revB-p0")},
+		{revAP1, []byte("revA-p1")},
+		{standalone, []byte("standalone-image")},
+	}
+	var paths []string
+	for _, e := range entries {
+		written, err := cache.Put(ctx, e.key, e.data)
+		if err != nil {
+			t.Fatalf("Put(%+v): %v", e.key, err)
+		}
+		if gotShard := filepath.Join(filepath.Base(filepath.Dir(filepath.Dir(written.Path))), filepath.Base(filepath.Dir(written.Path))); gotShard != filepath.Join("01", "23") {
+			t.Fatalf("shard for %+v = %q, want 01/23", e.key, gotShard)
+		}
+		paths = append(paths, written.Path)
+	}
+	seenPaths := make(map[string]bool, len(paths))
+	for _, p := range paths {
+		if seenPaths[p] {
+			t.Fatalf("duplicate cache path %q", p)
+		}
+		seenPaths[p] = true
+	}
+
+	// Each key reads strictly its own bytes.
+	for _, e := range entries {
+		got, err := cache.Get(ctx, e.key)
+		if err != nil {
+			t.Fatalf("Get(%+v): %v", e.key, err)
+		}
+		if !bytes.Equal(got.Data, e.data) {
+			t.Fatalf("Get(%+v) = %q, want %q", e.key, got.Data, e.data)
+		}
+		if got.Key.ArchiveRevisionKey != e.key.ArchiveRevisionKey {
+			t.Fatalf("Get(%+v) returned ArchiveRevisionKey=%q, want %q", e.key, got.Key.ArchiveRevisionKey, e.key.ArchiveRevisionKey)
+		}
+	}
+
+	// Invalid ArchiveRevisionKey values are rejected.
+	invalidKeys := []tobitenimage.CoverKey{
+		tobitenimage.ArchiveRevisionCoverKey(partialDigest, "short", 0, opts),
+		tobitenimage.ArchiveRevisionCoverKey(partialDigest, revA+"0", 0, opts),
+		tobitenimage.ArchiveRevisionCoverKey(partialDigest, strings.ToUpper(revA), 0, opts),
+		tobitenimage.ArchiveRevisionCoverKey(partialDigest, "g"+revA[1:], 0, opts),
+		tobitenimage.ArchiveRevisionCoverKey(partialDigest, " "+revA[1:], 0, opts),
+		{SourceKind: tobitenimage.SourceKeyImageXXH3128Full, Digest: partialDigest, ArchiveRevisionKey: revA, PageIndex: tobitenimage.NoPageIndex, Rendition: opts},
+	}
+	for i, k := range invalidKeys {
+		if _, err := k.Normalize(); !errors.Is(err, tobitenimage.ErrInvalidCacheKey) {
+			t.Errorf("invalid revision key %d (%+v): Normalize err = %v, want ErrInvalidCacheKey", i, k, err)
+		}
+		if _, err := cache.Get(ctx, k); !errors.Is(err, tobitenimage.ErrInvalidCacheKey) {
+			t.Errorf("invalid revision key %d: Get err = %v, want ErrInvalidCacheKey", i, err)
+		}
+		if _, err := cache.Put(ctx, k, []byte("x")); !errors.Is(err, tobitenimage.ErrInvalidCacheKey) {
+			t.Errorf("invalid revision key %d: Put err = %v, want ErrInvalidCacheKey", i, err)
+		}
+	}
+
+	// Legacy partial-only Rekey moves only the unrevisioned entry and never
+	// moves revisioned entries to a different source family.
+	moved, err := cache.Rekey(ctx, tobitenimage.ArchiveSource(partialDigest), tobitenimage.ArchiveSource(newPartial))
+	if err != nil || moved != 1 {
+		t.Fatalf("Rekey = (%d, %v), want (1, nil)", moved, err)
+	}
+	if _, err := cache.Get(ctx, tobitenimage.ArchiveCoverKey(newPartial, 0, opts)); err != nil {
+		t.Fatalf("expected legacy entry at new partial family: %v", err)
+	}
+	for _, k := range []tobitenimage.CoverKey{revAP0, revBP0, revAP1} {
+		if _, err := cache.Get(ctx, k); err != nil {
+			t.Fatalf("expected revisioned entry %+v to stay in old family: %v", k, err)
+		}
+		movedRev := k
+		movedRev.Digest = newPartial
+		if _, err := cache.Get(ctx, movedRev); !errors.Is(err, tobitenimage.ErrCacheMiss) {
+			t.Fatalf("revisioned entry unexpectedly moved to %+v: err=%v", movedRev, err)
+		}
+	}
+
+	// Re-seed legacy p0 to verify InvalidatePage clears both legacy and all revision variants for page 0.
+	if _, err := cache.Put(ctx, legacyP0, []byte("legacy-p0-reseeded")); err != nil {
+		t.Fatalf("re-seed Put(legacyP0): %v", err)
+	}
+	removed, err := cache.InvalidatePage(ctx, tobitenimage.ArchiveSource(partialDigest), 0)
+	if err != nil || removed != 3 {
+		t.Fatalf("InvalidatePage(0) = (%d, %v), want (3, nil)", removed, err)
+	}
+	for _, gone := range []tobitenimage.CoverKey{legacyP0, revAP0, revBP0} {
+		if _, err := cache.Get(ctx, gone); !errors.Is(err, tobitenimage.ErrCacheMiss) {
+			t.Fatalf("expected %+v removed after InvalidatePage(0), got err=%v", gone, err)
+		}
+	}
+	if _, err := cache.Get(ctx, revAP1); err != nil {
+		t.Fatalf("expected revAP1 retained after InvalidatePage(0): %v", err)
+	}
+	if _, err := cache.Get(ctx, standalone); err != nil {
+		t.Fatalf("expected standalone image retained after InvalidatePage(0): %v", err)
+	}
+
+	// Family Invalidate clears remaining revision variants while leaving standalone and rekeyed legacy intact.
+	removed, err = cache.Invalidate(ctx, tobitenimage.ArchiveSource(partialDigest))
+	if err != nil || removed != 1 {
+		t.Fatalf("Invalidate(partialDigest) = (%d, %v), want (1, nil)", removed, err)
+	}
+	if _, err := cache.Get(ctx, revAP1); !errors.Is(err, tobitenimage.ErrCacheMiss) {
+		t.Fatalf("expected revAP1 removed after family Invalidate, got err=%v", err)
+	}
+	if _, err := cache.Get(ctx, standalone); err != nil {
+		t.Fatalf("expected standalone image retained after family Invalidate: %v", err)
+	}
+	if _, err := cache.Get(ctx, tobitenimage.ArchiveCoverKey(newPartial, 0, opts)); err != nil {
+		t.Fatalf("expected rekeyed legacy entry retained after family Invalidate: %v", err)
+	}
+}

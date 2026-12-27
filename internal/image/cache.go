@@ -34,9 +34,11 @@ const (
 const NoPageIndex = -1
 
 const (
-	coverTempPrefix = ".tobiten-tmp-cover-"
-	tempFilePattern = coverTempPrefix + "*"
-	minDigestHexLen = 4
+	coverTempPrefix          = ".tobiten-tmp-cover-"
+	tempFilePattern          = coverTempPrefix + "*"
+	minDigestHexLen          = 4
+	archiveRevisionKeyHexLen = 64
+	archiveRevisionPrefix    = "r"
 )
 
 // Sentinel errors returned by CoverCache operations.
@@ -107,11 +109,18 @@ func (s CoverSource) shards() (string, string) {
 
 // CoverKey uniquely identifies a cached cover rendition on disk (ADR-0015 §2,
 // ADR-0018 S8).
+//
+// ArchiveRevisionKey is an optional opaque full-source archive revision key
+// (64 lowercase hexadecimal characters, matching extractcache.Revision.Key).
+// When set on archive-derived renditions, it distinguishes distinct archives
+// that share the same XXH3_64_PARTIAL source family while keeping shard
+// placement and family invalidation anchored to Digest.
 type CoverKey struct {
-	SourceKind SourceKeyKind
-	Digest     string
-	PageIndex  int
-	Rendition  RenderOptions
+	SourceKind         SourceKeyKind
+	Digest             string
+	ArchiveRevisionKey string
+	PageIndex          int
+	Rendition          RenderOptions
 }
 
 // ArchiveCoverKey constructs a CoverKey for an archive page rendition.
@@ -121,6 +130,18 @@ func ArchiveCoverKey(digest string, pageIndex int, rendition RenderOptions) Cove
 		Digest:     digest,
 		PageIndex:  pageIndex,
 		Rendition:  rendition,
+	}
+}
+
+// ArchiveRevisionCoverKey constructs a CoverKey for an archive page rendition
+// bound to a verified opaque full-source revision key (ADR-0015 §2).
+func ArchiveRevisionCoverKey(digest, archiveRevisionKey string, pageIndex int, rendition RenderOptions) CoverKey {
+	return CoverKey{
+		SourceKind:         SourceKeyArchiveXXH364Partial,
+		Digest:             digest,
+		ArchiveRevisionKey: archiveRevisionKey,
+		PageIndex:          pageIndex,
+		Rendition:          rendition,
 	}
 }
 
@@ -150,6 +171,11 @@ func (k CoverKey) Normalize() (CoverKey, error) {
 		return CoverKey{}, err
 	}
 
+	revKey, err := normalizeArchiveRevisionKey(src.Kind, k.ArchiveRevisionKey)
+	if err != nil {
+		return CoverKey{}, err
+	}
+
 	pageIndex, err := normalizePageIndex(src.Kind, k.PageIndex)
 	if err != nil {
 		return CoverKey{}, err
@@ -169,11 +195,31 @@ func (k CoverKey) Normalize() (CoverKey, error) {
 	rend.SourceCodec = ""
 
 	return CoverKey{
-		SourceKind: src.Kind,
-		Digest:     src.Digest,
-		PageIndex:  pageIndex,
-		Rendition:  rend,
+		SourceKind:         src.Kind,
+		Digest:             src.Digest,
+		ArchiveRevisionKey: revKey,
+		PageIndex:          pageIndex,
+		Rendition:          rend,
 	}, nil
+}
+
+func normalizeArchiveRevisionKey(kind SourceKeyKind, raw string) (string, error) {
+	if raw == "" {
+		return "", nil
+	}
+	if kind != SourceKeyArchiveXXH364Partial {
+		return "", fmt.Errorf("%w: archive revision key is not applicable to %s", ErrInvalidCacheKey, kind)
+	}
+	if len(raw) != archiveRevisionKeyHexLen {
+		return "", fmt.Errorf("%w: archive revision key must be %d lowercase hex characters", ErrInvalidCacheKey, archiveRevisionKeyHexLen)
+	}
+	for i := range len(raw) {
+		c := raw[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return "", fmt.Errorf("%w: archive revision key must be lowercase hexadecimal", ErrInvalidCacheKey)
+		}
+	}
+	return raw, nil
 }
 
 func normalizePageIndex(kind SourceKeyKind, page int) (int, error) {
@@ -328,6 +374,21 @@ func entryFilename(norm CoverKey) string {
 	if ext == "" {
 		ext = "." + string(codec)
 	}
+	if norm.ArchiveRevisionKey != "" {
+		return fmt.Sprintf(
+			"%s-%s-%s%s-%s-w%d-h%d-q%d-%s%s",
+			strings.ToLower(string(norm.SourceKind)),
+			norm.Digest,
+			archiveRevisionPrefix,
+			norm.ArchiveRevisionKey,
+			pagePart,
+			norm.Rendition.MaxWidth,
+			norm.Rendition.MaxHeight,
+			norm.Rendition.Quality,
+			string(codec),
+			ext,
+		)
+	}
 	return fmt.Sprintf(
 		"%s-%s-%s-w%d-h%d-q%d-%s%s",
 		strings.ToLower(string(norm.SourceKind)),
@@ -346,40 +407,54 @@ func parseEntryFilename(name string) (CoverKey, bool) {
 		return CoverKey{}, false
 	}
 	parts := strings.Split(name, "-")
-	if len(parts) != 7 {
+	var (
+		revKey string
+		idx    int
+	)
+	switch len(parts) {
+	case 7:
+		idx = 2
+	case 8:
+		if !strings.HasPrefix(parts[2], archiveRevisionPrefix) {
+			return CoverKey{}, false
+		}
+		revKey = strings.TrimPrefix(parts[2], archiveRevisionPrefix)
+		idx = 3
+	default:
 		return CoverKey{}, false
 	}
 
 	kind := NormalizeSourceKeyKind(parts[0])
 	digest := parts[1]
 
-	pageIndex, ok := parsePagePart(parts[2])
+	pageIndex, ok := parsePagePart(parts[idx])
 	if !ok {
 		return CoverKey{}, false
 	}
-	maxW, ok := parsePrefixedUint(parts[3], "w")
+	maxW, ok := parsePrefixedUint(parts[idx+1], "w")
 	if !ok {
 		return CoverKey{}, false
 	}
-	maxH, ok := parsePrefixedUint(parts[4], "h")
+	maxH, ok := parsePrefixedUint(parts[idx+2], "h")
 	if !ok {
 		return CoverKey{}, false
 	}
-	quality, ok := parsePrefixedUint(parts[5], "q")
+	quality, ok := parsePrefixedUint(parts[idx+3], "q")
 	if !ok {
 		return CoverKey{}, false
 	}
 
-	ext := filepath.Ext(parts[6])
+	ext := filepath.Ext(parts[idx+4])
 	if ext == "" {
 		return CoverKey{}, false
 	}
-	codecName := strings.TrimSuffix(parts[6], ext)
+	codecName := strings.TrimSuffix(parts[idx+4], ext)
 
 	candidate := CoverKey{
-		SourceKind: kind,
-		Digest:     digest,
-		PageIndex:  pageIndex,
+		SourceKind:         kind,
+		Digest:             digest,
+		ArchiveRevisionKey: revKey,
+		PageIndex:          pageIndex,
 		Rendition: RenderOptions{
 			MaxWidth:     maxW,
 			MaxHeight:    maxH,
@@ -712,7 +787,11 @@ func (c *CoverCache) rekeyLocked(ctx context.Context, from, to CoverSource) (int
 	fromDir := filepath.Join(c.rootDir, fromS1, fromS2)
 	toDir := filepath.Join(c.rootDir, toS1, toS2)
 
-	matched, err := c.matchingKeysInDir(fromDir, from, nil)
+	// Legacy partial-only Rekey must not move revisioned entries to another
+	// family without an explicit verified revision mapping (ADR-0015 §2).
+	matched, err := c.matchingKeysInDir(fromDir, from, func(k CoverKey) bool {
+		return k.ArchiveRevisionKey == ""
+	})
 	if err != nil {
 		return 0, err
 	}
