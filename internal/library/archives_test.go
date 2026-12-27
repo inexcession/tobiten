@@ -4,7 +4,9 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
+	"hash/crc32"
 	"io"
 	"io/fs"
 	"os"
@@ -15,6 +17,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf16"
 
 	"github.com/inexcession/tobiten/internal/app"
 	"github.com/inexcession/tobiten/internal/container"
@@ -692,8 +695,17 @@ func TestArchiveOpenerRealFixturesDirectAndSolidParity(t *testing.T) {
 				if !meta.Provenance.Revision.HasExtractRevision || meta.Provenance.ExtractCacheKey == "" {
 					t.Fatalf("solid archive missing extract revision/key: %+v", meta.Provenance)
 				}
-			} else if meta.Provenance.Revision.HasExtractRevision {
-				t.Fatalf("direct archive unexpectedly computed full extract revision")
+			} else {
+				if meta.Provenance.ExtractCacheKey != "" {
+					t.Fatalf("direct archive unexpectedly set extract cache key: %s", meta.Provenance.ExtractCacheKey)
+				}
+				if tc.format == domain.MediaFormatCBR || tc.format == domain.MediaFormatCB7 {
+					if !meta.Provenance.Revision.HasExtractRevision {
+						t.Fatalf("direct %s archive missing full source revision", tc.format)
+					}
+				} else if meta.Provenance.Revision.HasExtractRevision {
+					t.Fatalf("direct %s archive unexpectedly computed full extract revision", tc.format)
+				}
 			}
 
 			// Verify entry order, names, sizes, directories, and diagnostics.
@@ -1180,6 +1192,377 @@ func TestArchiveOpenerStaleFormatMismatchAndReplacement(t *testing.T) {
 	assertNoLeakedResources(t, limiter, cache, &openHandles)
 }
 
+func buildStoredRAR4(front, mid, end []byte) []byte {
+	var buf bytes.Buffer
+	buf.Write([]byte{'R', 'a', 'r', '!', 0x1a, 0x07, 0x00})
+
+	mainHdr := make([]byte, 13)
+	mainHdr[2] = 0x73
+	binary.LittleEndian.PutUint16(mainHdr[5:7], uint16(len(mainHdr)))
+	binary.LittleEndian.PutUint16(mainHdr[0:2], uint16(crc32.ChecksumIEEE(mainHdr[2:])))
+	buf.Write(mainHdr)
+
+	writeFile := func(name string, data []byte) {
+		hdr := make([]byte, 32+len(name))
+		hdr[2] = 0x74
+		binary.LittleEndian.PutUint16(hdr[3:5], 0x8000)
+		binary.LittleEndian.PutUint16(hdr[5:7], uint16(len(hdr)))
+		binary.LittleEndian.PutUint32(hdr[7:11], uint32(len(data)))
+		binary.LittleEndian.PutUint32(hdr[11:15], uint32(len(data)))
+		hdr[15] = 0x03
+		binary.LittleEndian.PutUint32(hdr[16:20], crc32.ChecksumIEEE(data))
+		hdr[24] = 20
+		hdr[25] = 0x30
+		binary.LittleEndian.PutUint16(hdr[26:28], uint16(len(name)))
+		binary.LittleEndian.PutUint32(hdr[28:32], 0o100644)
+		copy(hdr[32:], name)
+		binary.LittleEndian.PutUint16(hdr[0:2], uint16(crc32.ChecksumIEEE(hdr[2:])))
+		buf.Write(hdr)
+		buf.Write(data)
+	}
+	writeFile("front.bin", front)
+	writeFile("001.png", mid)
+	writeFile("end.bin", end)
+
+	endHdr := []byte{0, 0, 0x7b, 0x00, 0x40, 0x07, 0x00}
+	binary.LittleEndian.PutUint16(endHdr[0:2], uint16(crc32.ChecksumIEEE(endHdr[2:])))
+	buf.Write(endHdr)
+	return buf.Bytes()
+}
+
+func encodeSevenZipUint64(v uint64) []byte {
+	if v < 0x80 {
+		return []byte{byte(v)}
+	}
+	var out [9]byte
+	for n := 1; n <= 8; n++ {
+		if n == 8 || v < uint64(1)<<(7*(n+1)) {
+			if n == 8 {
+				out[0] = 0xff
+			} else {
+				out[0] = byte(0xff<<(8-n)) | byte(v>>(8*n))
+			}
+			for i := range n {
+				out[1+i] = byte(v >> (8 * i))
+			}
+			return out[:1+n]
+		}
+	}
+	return nil
+}
+
+func buildStoredCB7(front, mid, end []byte) []byte {
+	members := []struct {
+		name string
+		data []byte
+	}{
+		{"front.bin", front},
+		{"001.png", mid},
+		{"end.bin", end},
+	}
+	var packed bytes.Buffer
+	for _, m := range members {
+		packed.Write(m.data)
+	}
+
+	var names bytes.Buffer
+	for _, m := range members {
+		for _, u := range utf16.Encode([]rune(m.name + "\x00")) {
+			_ = binary.Write(&names, binary.LittleEndian, u)
+		}
+	}
+
+	var hdr bytes.Buffer
+	hdr.WriteByte(0x01) // kHeader
+	hdr.WriteByte(0x04) // kMainStreamsInfo
+	hdr.WriteByte(0x06) // kPackInfo
+	hdr.Write(encodeSevenZipUint64(0))
+	hdr.Write(encodeSevenZipUint64(uint64(len(members))))
+	hdr.WriteByte(0x09) // kSize
+	for _, m := range members {
+		hdr.Write(encodeSevenZipUint64(uint64(len(m.data))))
+	}
+	hdr.WriteByte(0x00) // kEnd PackInfo
+	hdr.WriteByte(0x07) // kUnpackInfo
+	hdr.WriteByte(0x0b) // kFolder
+	hdr.Write(encodeSevenZipUint64(uint64(len(members))))
+	hdr.WriteByte(0x00) // external=0
+	for range members {
+		hdr.Write(encodeSevenZipUint64(1)) // numCoders=1
+		hdr.WriteByte(0x01)                // idSize=1 (Copy)
+		hdr.WriteByte(0x00)                // Copy coder ID
+	}
+	hdr.WriteByte(0x0c) // kCodersUnpackSize
+	for _, m := range members {
+		hdr.Write(encodeSevenZipUint64(uint64(len(m.data))))
+	}
+	hdr.WriteByte(0x00) // kEnd UnpackInfo
+	hdr.WriteByte(0x00) // kEnd MainStreamsInfo
+	hdr.WriteByte(0x05) // kFilesInfo
+	hdr.Write(encodeSevenZipUint64(uint64(len(members))))
+	hdr.WriteByte(0x11) // kName
+	hdr.Write(encodeSevenZipUint64(uint64(1 + names.Len())))
+	hdr.WriteByte(0x00) // external=0
+	hdr.Write(names.Bytes())
+	hdr.WriteByte(0x00) // kEnd FilesInfo
+	hdr.WriteByte(0x00) // kEnd Header
+
+	nextHdr := hdr.Bytes()
+	var buf bytes.Buffer
+	buf.Write([]byte{'7', 'z', 0xbc, 0xaf, 0x27, 0x1c, 0x00, 0x04})
+	buf.Write(make([]byte, 4)) // start header CRC placeholder
+	var start [20]byte
+	binary.LittleEndian.PutUint64(start[0:8], uint64(packed.Len()))
+	binary.LittleEndian.PutUint64(start[8:16], uint64(len(nextHdr)))
+	binary.LittleEndian.PutUint32(start[16:20], crc32.ChecksumIEEE(nextHdr))
+	buf.Write(start[:])
+	buf.Write(packed.Bytes())
+	buf.Write(nextHdr)
+	out := buf.Bytes()
+	binary.LittleEndian.PutUint32(out[8:12], crc32.ChecksumIEEE(out[12:32]))
+	return out
+}
+
+func TestArchiveOpenerDirectCBRAndCB7FullRevisionAffinity(t *testing.T) {
+	front := bytes.Repeat([]byte("F"), 5000)
+	midA := bytes.Repeat([]byte("A"), 32)
+	midB := bytes.Repeat([]byte("B"), 32)
+	end := bytes.Repeat([]byte("E"), 5000)
+
+	cases := []struct {
+		name   string
+		rel    string
+		format domain.MediaFormat
+		base   container.Format
+		dataA  []byte
+		dataB  []byte
+	}{
+		{
+			name:   "direct-rar4-stored",
+			rel:    "direct.cbr",
+			format: domain.MediaFormatCBR,
+			base:   rar.Format(),
+			dataA:  buildStoredRAR4(front, midA, end),
+			dataB:  buildStoredRAR4(front, midB, end),
+		},
+		{
+			name:   "direct-cb7-stored",
+			rel:    "direct.cb7",
+			format: domain.MediaFormatCB7,
+			base:   sevenzip.Format(),
+			dataA:  buildStoredCB7(front, midA, end),
+			dataB:  buildStoredCB7(front, midB, end),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if len(tc.dataA) != len(tc.dataB) {
+				t.Fatalf("expected equal archive lengths: %d != %d", len(tc.dataA), len(tc.dataB))
+			}
+
+			var memberOpens atomic.Int64
+			reg := container.NewFormatRegistry()
+			if err := reg.Register(cbz.Format()); err != nil {
+				t.Fatalf("register cbz: %v", err)
+			}
+			if err := reg.Register(container.Format{
+				Name:  tc.base.Name,
+				Sniff: tc.base.Sniff,
+				Open: func(ra io.ReaderAt, size int64) (container.ContainerReader, error) {
+					r, err := tc.base.Open(ra, size)
+					if err != nil {
+						return nil, err
+					}
+					return &countingOpenReader{ContainerReader: r, opens: &memberOpens}, nil
+				},
+				ListSolid:  tc.base.ListSolid,
+				VisitSolid: tc.base.VisitSolid,
+			}); err != nil {
+				t.Fatalf("register %s: %v", tc.name, err)
+			}
+
+			limiter := newTestLimiter(t, container.DecoderLimiterConfig{Capacity: 1})
+			var openHandles atomic.Int64
+			opener, err := NewArchiveOpener(ArchiveOpenerOptions{
+				Formats:  reg,
+				Limiter:  limiter,
+				OpenFile: trackingOpener(&openHandles),
+			})
+			if err != nil {
+				t.Fatalf("NewArchiveOpener: %v", err)
+			}
+
+			dir := t.TempDir()
+			fullPath := writeFixtureFile(t, dir, tc.rel, tc.dataA)
+			stat1, err := os.Stat(fullPath)
+			if err != nil {
+				t.Fatalf("stat1: %v", err)
+			}
+			asset := makeAuthorizedAssetFile(t, tc.name, dir, tc.rel, tc.format, domain.DigestKindXXH364Partial, nil)
+
+			metaA, err := opener.Inspect(t.Context(), asset)
+			if err != nil {
+				t.Fatalf("Inspect A: %v", err)
+			}
+			if metaA.Provenance.SolidArchive || metaA.Provenance.DeliveryMode != ArchiveDeliveryDirect {
+				t.Fatalf("expected direct provenance, got %+v", metaA.Provenance)
+			}
+			if !metaA.Provenance.Revision.HasExtractRevision {
+				t.Fatalf("expected direct %s Inspect to record full source revision", tc.format)
+			}
+			if metaA.Provenance.ExtractCacheKey != "" {
+				t.Fatalf("expected empty ExtractCacheKey for direct %s", tc.format)
+			}
+			if len(metaA.Pages) != 1 {
+				t.Fatalf("expected 1 page (001.png), got %d", len(metaA.Pages))
+			}
+			pageOrd := metaA.Pages[0].Ordinal
+			revA := metaA.Provenance.Revision
+
+			// Pinned open before rewrite yields midA.
+			streamA, err := opener.OpenMember(t.Context(), asset, OpenMemberRequest{Ordinal: pageOrd, ExpectedRevision: &revA})
+			if err != nil {
+				t.Fatalf("OpenMember A: %v", err)
+			}
+			if got := mustReadAllStream(t, streamA); !bytes.Equal(got, midA) {
+				t.Fatalf("member A bytes = %q, want %q", got, midA)
+			}
+
+			// Partial-only ExpectedRevision (missing full revision) must fail stale before decode.
+			partialOnlyRev := revA
+			partialOnlyRev.HasExtractRevision = false
+			partialOnlyRev.ExtractRevision = extractcache.Revision{}
+			beforeOpens := memberOpens.Load()
+			if _, err := opener.OpenMember(t.Context(), asset, OpenMemberRequest{Ordinal: pageOrd, ExpectedRevision: &partialOnlyRev}); !errors.Is(err, ErrArchiveStale) {
+				t.Fatalf("partial-only ExpectedRevision err = %v, want ErrArchiveStale", err)
+			}
+			if memberOpens.Load() != beforeOpens {
+				t.Fatalf("expected 0 member opens for partial-only ExpectedRevision")
+			}
+
+			// Rewrite the same inode in place with midB bytes and restore original mtime.
+			f, err := os.OpenFile(fullPath, os.O_WRONLY, 0)
+			if err != nil {
+				t.Fatalf("open for in-place rewrite: %v", err)
+			}
+			if _, err := f.WriteAt(tc.dataB, 0); err != nil {
+				_ = f.Close()
+				t.Fatalf("write in place: %v", err)
+			}
+			if err := f.Close(); err != nil {
+				t.Fatalf("close rewrite: %v", err)
+			}
+			if err := os.Chtimes(fullPath, stat1.ModTime(), stat1.ModTime()); err != nil {
+				t.Fatalf("restore mtime: %v", err)
+			}
+			stat2, err := os.Stat(fullPath)
+			if err != nil {
+				t.Fatalf("stat2: %v", err)
+			}
+			if !os.SameFile(stat1, stat2) || stat1.Size() != stat2.Size() || stat1.Mode() != stat2.Mode() || !stat1.ModTime().Equal(stat2.ModTime()) {
+				t.Fatalf("expected identical inode/size/mode/mtime after in-place rewrite")
+			}
+			partialB, err := scanner.PartialFingerprint(bytes.NewReader(tc.dataB), int64(len(tc.dataB)))
+			if err != nil {
+				t.Fatalf("PartialFingerprint B: %v", err)
+			}
+			if partialB != asset.Digest {
+				t.Fatalf("expected identical partial fingerprint: %s != %s", partialB, asset.Digest)
+			}
+
+			// Stale pinned open must fail before member decoding.
+			beforeStaleOpens := memberOpens.Load()
+			if _, err := opener.OpenMember(t.Context(), asset, OpenMemberRequest{Ordinal: pageOrd, ExpectedRevision: &revA}); !errors.Is(err, ErrArchiveStale) || !errors.Is(err, extractcache.ErrStaleSource) {
+				t.Fatalf("stale in-place rewrite err = %v, want ErrArchiveStale/ErrStaleSource", err)
+			}
+			if memberOpens.Load() != beforeStaleOpens {
+				t.Fatalf("expected 0 member decodes on stale direct %s rewrite, got %d", tc.format, memberOpens.Load()-beforeStaleOpens)
+			}
+
+			// Healthy follow-up with fresh Inspect returns midB and a distinct full revision.
+			metaB, err := opener.Inspect(t.Context(), asset)
+			if err != nil {
+				t.Fatalf("Inspect B: %v", err)
+			}
+			if metaB.Provenance.Revision.Matches(revA) || metaB.Provenance.Revision.ExtractRevision == revA.ExtractRevision {
+				t.Fatalf("expected updated full revision after in-place rewrite")
+			}
+			revB := metaB.Provenance.Revision
+			streamB, err := opener.OpenMember(t.Context(), asset, OpenMemberRequest{Ordinal: pageOrd, ExpectedRevision: &revB})
+			if err != nil {
+				t.Fatalf("OpenMember B: %v", err)
+			}
+			if got := mustReadAllStream(t, streamB); !bytes.Equal(got, midB) {
+				t.Fatalf("member B bytes = %q, want %q", got, midB)
+			}
+
+			// Recorded XXH3_128_FULL reuses verified digest without repeating a full hash.
+			// Use 80 KiB front/end padding so the middle region is outside both the
+			// 4 KiB partial head and the 64 KiB ZIP EOCD probe window.
+			bigFront := bytes.Repeat([]byte("F"), 80*1024)
+			bigEnd := bytes.Repeat([]byte("E"), 80*1024)
+			var bigData []byte
+			if tc.format == domain.MediaFormatCBR {
+				bigData = buildStoredRAR4(bigFront, midA, bigEnd)
+			} else {
+				bigData = buildStoredCB7(bigFront, midA, bigEnd)
+			}
+			bigRel := "big-" + tc.rel
+			writeFixtureFile(t, dir, bigRel, bigData)
+			fullAsset := makeAuthorizedAssetFile(t, tc.name+"-full", dir, bigRel, tc.format, domain.DigestKindXXH3128Full, nil)
+			midStart := int64(16 * 1024)
+			midEnd := int64(len(bigData)) - 72*1024
+			var midReadBytes atomic.Int64
+			singleHashOpener, err := NewArchiveOpener(ArchiveOpenerOptions{
+				Formats: reg,
+				Limiter: limiter,
+				OpenFile: func(ctx context.Context, rawPath []byte) (PageReadAtCloser, error) {
+					fh, openErr := paths.OpenRaw(rawPath)
+					if openErr != nil {
+						return nil, openErr
+					}
+					openHandles.Add(1)
+					th := &trackingHandle{
+						PageReadAtCloser: fh,
+						openCount:        &openHandles,
+						onReadAt: func(p []byte, off int64) (int, error) {
+							n, re := fh.ReadAt(p, off)
+							if n > 0 {
+								lo := max(off, midStart)
+								hi := min(off+int64(n), midEnd)
+								if hi > lo {
+									midReadBytes.Add(hi - lo)
+								}
+							}
+							return n, re
+						},
+					}
+					return &statTrackingHandle{trackingHandle: th, stat: fh}, nil
+				},
+			})
+			if err != nil {
+				t.Fatalf("NewArchiveOpener singleHash: %v", err)
+			}
+			metaFull, err := singleHashOpener.Inspect(t.Context(), fullAsset)
+			if err != nil {
+				t.Fatalf("Inspect fullAsset: %v", err)
+			}
+			if !metaFull.Provenance.Revision.HasExtractRevision || metaFull.Provenance.Revision.ExtractRevision.Digest.String() != fullAsset.Digest {
+				t.Fatalf("full digest revision mismatch")
+			}
+			midSpan := midEnd - midStart
+			// Allow up to one 4 KiB buffered header read by rardecode.List at the
+			// middle member offset; a repeated full hash would read >= 2*midSpan.
+			if got := midReadBytes.Load(); got < midSpan || got > midSpan+4096 {
+				t.Fatalf("middle region read %d bytes, want [%d, %d] (one full hash pass)", got, midSpan, midSpan+4096)
+			}
+
+			assertNoLeakedResources(t, limiter, nil, &openHandles)
+		})
+	}
+}
+
 func TestArchiveOpenerSharedColdExtractionWarmHitAndCallerValidation(t *testing.T) {
 	solidFixtures := []struct {
 		name   string
@@ -1223,19 +1606,6 @@ func TestArchiveOpenerSharedColdExtractionWarmHitAndCallerValidation(t *testing.
 				t.Fatalf("register %s: %v", fx.name, err)
 			}
 
-			limiter := newTestLimiter(t, container.DecoderLimiterConfig{Capacity: 1, MaxWaiters: 4, WaitTimeout: testOpenerWaitTimeout})
-			cache := newTestExtractCache(t, 8<<20, 2)
-			var openHandles atomic.Int64
-			opener, err := NewArchiveOpener(ArchiveOpenerOptions{
-				Formats:      reg,
-				Limiter:      limiter,
-				ExtractCache: cache,
-				OpenFile:     trackingOpener(&openHandles),
-			})
-			if err != nil {
-				t.Fatalf("NewArchiveOpener: %v", err)
-			}
-
 			dir := t.TempDir()
 			data, err := os.ReadFile(fx.rel)
 			if err != nil {
@@ -1244,8 +1614,46 @@ func TestArchiveOpenerSharedColdExtractionWarmHitAndCallerValidation(t *testing.
 			_, _, _, _, _, payloads := readFixtureGroundTruth(t, fx.base, data)
 
 			writeFixtureFile(t, dir, "p1"+filepath.Ext(fx.rel), data)
-			writeFixtureFile(t, dir, "p2"+filepath.Ext(fx.rel), data)
+			p2Path := writeFixtureFile(t, dir, "p2"+filepath.Ext(fx.rel), data)
 			writeFixtureFile(t, dir, "p3"+filepath.Ext(fx.rel), data)
+
+			// Use capacity 2 so caller 2 finishes InspectDirect + ListSolid while caller 1 holds VisitSolid.
+			limiter := newTestLimiter(t, container.DecoderLimiterConfig{Capacity: 2, MaxWaiters: 4, WaitTimeout: testOpenerWaitTimeout})
+			cache := newTestExtractCache(t, 8<<20, 2)
+			var openHandles atomic.Int64
+			p2HandleClosed := make(chan struct{}, 2)
+			var p2Closes atomic.Int64
+			opener, err := NewArchiveOpener(ArchiveOpenerOptions{
+				Formats:      reg,
+				Limiter:      limiter,
+				ExtractCache: cache,
+				OpenFile: func(ctx context.Context, rawPath []byte) (PageReadAtCloser, error) {
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
+					f, openErr := paths.OpenRaw(rawPath)
+					if openErr != nil {
+						return nil, openErr
+					}
+					openHandles.Add(1)
+					isP2 := string(rawPath) == p2Path
+					th := &trackingHandle{
+						PageReadAtCloser: f,
+						openCount:        &openHandles,
+						onClose: func() error {
+							cerr := f.Close()
+							if isP2 && p2Closes.Add(1) == 1 {
+								p2HandleClosed <- struct{}{}
+							}
+							return cerr
+						},
+					}
+					return &statTrackingHandle{trackingHandle: th, stat: f}, nil
+				},
+			})
+			if err != nil {
+				t.Fatalf("NewArchiveOpener: %v", err)
+			}
 
 			asset1 := makeAuthorizedAssetFile(t, "a1", dir, "p1"+filepath.Ext(fx.rel), fx.format, domain.DigestKindXXH364Partial, nil)
 			asset2 := makeAuthorizedAssetFile(t, "a2", dir, "p2"+filepath.Ext(fx.rel), fx.format, domain.DigestKindXXH364Partial, nil)
@@ -1286,8 +1694,10 @@ func TestArchiveOpenerSharedColdExtractionWarmHitAndCallerValidation(t *testing.
 				ce := s.Close()
 				ch2 <- callRes{data: b, err: errors.Join(re, ce)}
 			}()
-			// Give caller 2 a brief moment to join the shared in-flight job.
-			time.Sleep(30 * time.Millisecond)
+			waitOpenerSignal(t, p2HandleClosed, "caller 2 finished pre-acquire checks")
+			waitOpenerUntilOrDone(t, func() bool {
+				return limiter.Stats().Active == 1
+			}, ch2, "caller 2 released direct inspection permit and entered shared wait")
 
 			releaseOnce.Do(func() { close(releaseVisit) })
 			res1 := recvOpenerBounded(t, ch1, "caller 1 result")
@@ -1320,8 +1730,202 @@ func TestArchiveOpenerSharedColdExtractionWarmHitAndCallerValidation(t *testing.
 		})
 	}
 
+	// Cancelling the initiating caller while caller 2 is joined and immediately
+	// mutating/reusing caller 1's AuthorizedAssetFile must not corrupt the shared job.
+	t.Run("caller-cancel-and-input-reuse", func(t *testing.T) {
+		var visitCount atomic.Int64
+		visitEntered := make(chan struct{}, 2)
+		releaseVisit := make(chan struct{})
+		var releaseOnce sync.Once
+		t.Cleanup(func() { releaseOnce.Do(func() { close(releaseVisit) }) })
+
+		base := sevenzip.Format()
+		reg := container.NewFormatRegistry()
+		if err := reg.Register(container.Format{
+			Name:      base.Name,
+			Sniff:     base.Sniff,
+			Open:      base.Open,
+			ListSolid: base.ListSolid,
+			VisitSolid: func(ctx context.Context, ra io.ReaderAt, size, maxBytes int64, visit container.MemberVisitor) error {
+				visitCount.Add(1)
+				select {
+				case visitEntered <- struct{}{}:
+				default:
+				}
+				select {
+				case <-releaseVisit:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+				return base.VisitSolid(ctx, ra, size, maxBytes, visit)
+			},
+		}); err != nil {
+			t.Fatalf("register cb7: %v", err)
+		}
+
+		dir := t.TempDir()
+		data, err := os.ReadFile(filepath.Join("..", "container", "sevenzip", "testdata", "solid-deflate.cb7"))
+		if err != nil {
+			t.Fatalf("read solid-deflate.cb7: %v", err)
+		}
+		_, _, _, _, _, payloads := readFixtureGroundTruth(t, base, data)
+		writeFixtureFile(t, dir, "p1.cb7", data)
+		p2Path := writeFixtureFile(t, dir, "p2.cb7", data)
+		p3Path := writeFixtureFile(t, dir, "p3.cb7", data)
+		writeFixtureFile(t, dir, "p4.cb7", data)
+
+		limiter := newTestLimiter(t, container.DecoderLimiterConfig{Capacity: 2, MaxWaiters: 4, WaitTimeout: testOpenerWaitTimeout})
+		cache := newTestExtractCache(t, 8<<20, 2)
+		var openHandles atomic.Int64
+		p2HandleClosed := make(chan struct{}, 2)
+		p3HandleClosed := make(chan struct{}, 2)
+		var p2Closes, p3Closes atomic.Int64
+		opener, err := NewArchiveOpener(ArchiveOpenerOptions{
+			Formats:      reg,
+			Limiter:      limiter,
+			ExtractCache: cache,
+			OpenFile: func(ctx context.Context, rawPath []byte) (PageReadAtCloser, error) {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				f, openErr := paths.OpenRaw(rawPath)
+				if openErr != nil {
+					return nil, openErr
+				}
+				openHandles.Add(1)
+				pathStr := string(rawPath)
+				th := &trackingHandle{
+					PageReadAtCloser: f,
+					openCount:        &openHandles,
+					onClose: func() error {
+						cerr := f.Close()
+						if pathStr == p2Path && p2Closes.Add(1) == 1 {
+							p2HandleClosed <- struct{}{}
+						}
+						if pathStr == p3Path && p3Closes.Add(1) == 1 {
+							p3HandleClosed <- struct{}{}
+						}
+						return cerr
+					},
+				}
+				return &statTrackingHandle{trackingHandle: th, stat: f}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewArchiveOpener: %v", err)
+		}
+
+		asset1 := makeAuthorizedAssetFile(t, "k1", dir, "p1.cb7", domain.MediaFormatCB7, domain.DigestKindXXH364Partial, nil)
+		asset2 := makeAuthorizedAssetFile(t, "k2", dir, "p2.cb7", domain.MediaFormatCB7, domain.DigestKindXXH364Partial, nil)
+		asset3 := makeAuthorizedAssetFile(t, "k3", dir, "p3.cb7", domain.MediaFormatCB7, domain.DigestKindXXH364Partial, nil)
+		asset4 := makeAuthorizedAssetFile(t, "k4", dir, "p4.cb7", domain.MediaFormatCB7, domain.DigestKindXXH364Partial, nil)
+
+		meta, err := opener.Inspect(t.Context(), asset1)
+		if err != nil {
+			t.Fatalf("Inspect: %v", err)
+		}
+		targetOrd := meta.Pages[0].Ordinal
+
+		type callRes struct {
+			data []byte
+			err  error
+		}
+		ctx1, cancel1 := context.WithCancel(t.Context())
+		defer cancel1()
+		err1Ch := make(chan error, 1)
+		res2Ch := make(chan callRes, 1)
+		err3Ch := make(chan error, 1)
+
+		go func() {
+			s, e := opener.OpenMember(ctx1, asset1, OpenMemberRequest{Ordinal: targetOrd})
+			if e == nil {
+				_, re := io.ReadAll(s)
+				e = errors.Join(re, s.Close())
+			}
+			err1Ch <- e
+		}()
+		waitOpenerSignal(t, visitEntered, "shared cold job entered")
+
+		go func() {
+			s, e := opener.OpenMember(t.Context(), asset2, OpenMemberRequest{Ordinal: targetOrd})
+			if e != nil {
+				res2Ch <- callRes{err: e}
+				return
+			}
+			b, re := io.ReadAll(s)
+			ce := s.Close()
+			res2Ch <- callRes{data: b, err: errors.Join(re, ce)}
+		}()
+		go func() {
+			s, e := opener.OpenMember(t.Context(), asset3, OpenMemberRequest{Ordinal: targetOrd})
+			if e == nil {
+				_, re := io.ReadAll(s)
+				e = errors.Join(re, s.Close())
+			}
+			err3Ch <- e
+		}()
+
+		waitOpenerSignal(t, p2HandleClosed, "caller 2 finished pre-acquire checks")
+		waitOpenerSignal(t, p3HandleClosed, "caller 3 finished pre-acquire checks")
+		waitOpenerUntilOrDone(t, func() bool {
+			return limiter.Stats().Active == 1
+		}, res2Ch, "callers 2 and 3 waiting on shared cold job")
+
+		// Cancel initiating caller 1 and immediately reuse/mutate its record.
+		cancel1()
+		if e1 := recvOpenerBounded(t, err1Ch, "caller 1 cancel"); !errors.Is(e1, context.Canceled) {
+			t.Fatalf("caller 1 err = %v, want context.Canceled", e1)
+		}
+		now := time.Now()
+		asset1.FileSize = 999999
+		asset1.Format = domain.MediaFormatCBZ
+		asset1.DigestKind = domain.DigestKindXXH3128Full
+		asset1.Digest = strings.Repeat("f", 32)
+		asset1.RootState = string(domain.LibraryRootStateOffline)
+		asset1.RootPathBytes[0] ^= 0xff
+		asset1.RelPathBytes[0] ^= 0xff
+		asset1.RetiredAt = &now
+		asset1.MissingSince = &now
+		asset1.SuppressedPages = []int{0, 1, 2}
+
+		// Delete caller 3's file while the shared job is still gated.
+		if err := os.Remove(p3Path); err != nil {
+			t.Fatalf("remove p3: %v", err)
+		}
+
+		releaseOnce.Do(func() { close(releaseVisit) })
+
+		res2 := recvOpenerBounded(t, res2Ch, "caller 2 result")
+		if res2.err != nil {
+			t.Fatalf("caller 2 failed after caller 1 cancel and input reuse: %v", res2.err)
+		}
+		if !bytes.Equal(res2.data, payloads[targetOrd]) {
+			t.Fatalf("caller 2 payload mismatch")
+		}
+		e3 := recvOpenerBounded(t, err3Ch, "caller 3 stale result")
+		if !errors.Is(e3, ErrArchiveStale) || !errors.Is(e3, extractcache.ErrStaleSource) || !errors.Is(e3, os.ErrNotExist) {
+			t.Fatalf("caller 3 err = %v, want ErrArchiveStale/ErrStaleSource/ErrNotExist", e3)
+		}
+		if got := visitCount.Load(); got != 1 {
+			t.Fatalf("VisitSolid count = %d, want 1", got)
+		}
+
+		// Independent warm hit by caller 4 reuses cached extraction with zero extra visits.
+		s4, err := opener.OpenMember(t.Context(), asset4, OpenMemberRequest{Ordinal: targetOrd})
+		if err != nil {
+			t.Fatalf("warm hit caller 4: %v", err)
+		}
+		if got := mustReadAllStream(t, s4); !bytes.Equal(got, payloads[targetOrd]) {
+			t.Fatalf("caller 4 warm payload mismatch")
+		}
+		if got := visitCount.Load(); got != 1 {
+			t.Fatalf("expected warm hit without re-extraction, visits=%d", got)
+		}
+		assertNoLeakedResources(t, limiter, cache, &openHandles)
+	})
+
 	// Caller-specific revalidation on shared cold job (delete P2 while gated)
-	// and on warm hit (delete P2 between initial open and ValidateSource).
+	// and on warm hit (delete P3 between initial open and ValidateSource).
 	t.Run("caller-specific-revalidation", func(t *testing.T) {
 		visitEntered := make(chan struct{}, 2)
 		releaseVisit := make(chan struct{})
@@ -1351,19 +1955,6 @@ func TestArchiveOpenerSharedColdExtractionWarmHitAndCallerValidation(t *testing.
 			t.Fatalf("register cb7: %v", err)
 		}
 
-		limiter := newTestLimiter(t, container.DecoderLimiterConfig{Capacity: 1, MaxWaiters: 2, WaitTimeout: testOpenerWaitTimeout})
-		cache := newTestExtractCache(t, 8<<20, 2)
-		var openHandles atomic.Int64
-		opener, err := NewArchiveOpener(ArchiveOpenerOptions{
-			Formats:      reg,
-			Limiter:      limiter,
-			ExtractCache: cache,
-			OpenFile:     trackingOpener(&openHandles),
-		})
-		if err != nil {
-			t.Fatalf("NewArchiveOpener: %v", err)
-		}
-
 		dir := t.TempDir()
 		data, err := os.ReadFile(filepath.Join("..", "container", "sevenzip", "testdata", "solid-deflate.cb7"))
 		if err != nil {
@@ -1371,6 +1962,44 @@ func TestArchiveOpenerSharedColdExtractionWarmHitAndCallerValidation(t *testing.
 		}
 		writeFixtureFile(t, dir, "p1.cb7", data)
 		p2Path := writeFixtureFile(t, dir, "p2.cb7", data)
+
+		limiter := newTestLimiter(t, container.DecoderLimiterConfig{Capacity: 2, MaxWaiters: 2, WaitTimeout: testOpenerWaitTimeout})
+		cache := newTestExtractCache(t, 8<<20, 2)
+		var openHandles atomic.Int64
+		p2HandleClosed := make(chan struct{}, 2)
+		var p2Closes atomic.Int64
+		opener, err := NewArchiveOpener(ArchiveOpenerOptions{
+			Formats:      reg,
+			Limiter:      limiter,
+			ExtractCache: cache,
+			OpenFile: func(ctx context.Context, rawPath []byte) (PageReadAtCloser, error) {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				f, openErr := paths.OpenRaw(rawPath)
+				if openErr != nil {
+					return nil, openErr
+				}
+				openHandles.Add(1)
+				isP2 := string(rawPath) == p2Path
+				th := &trackingHandle{
+					PageReadAtCloser: f,
+					openCount:        &openHandles,
+					onClose: func() error {
+						cerr := f.Close()
+						if isP2 && p2Closes.Add(1) == 1 {
+							p2HandleClosed <- struct{}{}
+						}
+						return cerr
+					},
+				}
+				return &statTrackingHandle{trackingHandle: th, stat: f}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewArchiveOpener: %v", err)
+		}
+
 		asset1 := makeAuthorizedAssetFile(t, "c1", dir, "p1.cb7", domain.MediaFormatCB7, domain.DigestKindXXH364Partial, nil)
 		asset2 := makeAuthorizedAssetFile(t, "c2", dir, "p2.cb7", domain.MediaFormatCB7, domain.DigestKindXXH364Partial, nil)
 
@@ -1397,7 +2026,10 @@ func TestArchiveOpenerSharedColdExtractionWarmHitAndCallerValidation(t *testing.
 			}
 			err2Ch <- e
 		}()
-		time.Sleep(30 * time.Millisecond)
+		waitOpenerSignal(t, p2HandleClosed, "caller 2 finished pre-acquire checks")
+		waitOpenerUntilOrDone(t, func() bool {
+			return limiter.Stats().Active == 1
+		}, err2Ch, "caller 2 waiting on shared cold job")
 
 		// Delete P2 while shared job is active; P1 remains valid.
 		if err := os.Remove(p2Path); err != nil {

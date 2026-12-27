@@ -366,7 +366,7 @@ func (o *ArchiveOpener) Inspect(ctx context.Context, file *storage.AuthorizedAss
 
 	dm, err := o.limiter.InspectDirect(ctx, src.format, src.cra(ctx), src.size)
 	if err == nil {
-		return o.finishDirectInspect(src, file, dm)
+		return o.finishDirectInspect(ctx, src, file, dm)
 	}
 	if errors.Is(err, container.ErrExtractionRequired) {
 		return o.finishSolidInspect(ctx, src, file)
@@ -375,10 +375,16 @@ func (o *ArchiveOpener) Inspect(ctx context.Context, file *storage.AuthorizedAss
 }
 
 func (o *ArchiveOpener) finishDirectInspect(
+	ctx context.Context,
 	src *verifiedSource,
 	file *storage.AuthorizedAssetFile,
 	dm container.DirectMetadata,
 ) (*ArchiveMetadata, error) {
+	if requiresFullRevision(src.format.Name) {
+		if err := o.ensureExtractRevision(ctx, src); err != nil {
+			return nil, closeWithError(err, src.handle)
+		}
+	}
 	if err := verifySourceStatUnchanged(src.handle, src.hasStat, src.info); err != nil {
 		return nil, closeWithError(err, src.handle)
 	}
@@ -483,16 +489,24 @@ func (o *ArchiveOpener) openDirectMember(
 	req OpenMemberRequest,
 	dm container.DirectMetadata,
 ) (*ArchiveMemberStream, error) {
+	if req.ExpectedRevision != nil && req.ExpectedRevision.Solid {
+		return nil, closeWithError(staleError("archive changed from solid to direct"), src.handle)
+	}
+	entry, err := validateMemberSelection(dm.Entries, dm.Pages, file.SuppressedPages, req.Ordinal)
+	if err != nil {
+		return nil, closeWithError(err, src.handle)
+	}
+	if requiresFullRevision(src.format.Name) {
+		if err := o.ensureExtractRevision(ctx, src); err != nil {
+			return nil, closeWithError(err, src.handle)
+		}
+	}
 	if err := verifySourceStatUnchanged(src.handle, src.hasStat, src.info); err != nil {
 		return nil, closeWithError(err, src.handle)
 	}
 	rev := src.revision(false)
 	if req.ExpectedRevision != nil && !rev.Matches(*req.ExpectedRevision) {
 		return nil, closeWithError(staleError("archive revision mismatch"), src.handle)
-	}
-	entry, err := validateMemberSelection(dm.Entries, dm.Pages, file.SuppressedPages, req.Ordinal)
-	if err != nil {
-		return nil, closeWithError(err, src.handle)
 	}
 	rc, err := o.limiter.OpenMember(ctx, src.format, src.handle, src.size, req.Ordinal)
 	if err != nil {
@@ -570,7 +584,10 @@ func (o *ArchiveOpener) acquireSolidLease(
 	waitTimeout time.Duration,
 ) (*extractcache.Lease, error) {
 	spec := solidSourceSpec{
-		file:          file,
+		fileSize:      file.FileSize,
+		format:        file.Format,
+		digestKind:    file.DigestKind,
+		digest:        file.Digest,
 		joinedPath:    slices.Clone(joinedPath),
 		containerFmt:  containerFmt,
 		partialDigest: rev.PartialDigest,
@@ -594,7 +611,10 @@ func (o *ArchiveOpener) acquireSolidLease(
 }
 
 type solidSourceSpec struct {
-	file          *storage.AuthorizedAssetFile
+	fileSize      int64
+	format        domain.MediaFormat
+	digestKind    domain.DigestKind
+	digest        string
 	joinedPath    []byte
 	containerFmt  container.Format
 	partialDigest string
@@ -602,12 +622,21 @@ type solidSourceSpec struct {
 	expectedInfo  os.FileInfo
 }
 
+func (s solidSourceSpec) assetSnapshot() *storage.AuthorizedAssetFile {
+	return &storage.AuthorizedAssetFile{
+		FileSize:   s.fileSize,
+		Format:     s.format,
+		DigestKind: s.digestKind,
+		Digest:     s.digest,
+	}
+}
+
 func (o *ArchiveOpener) makeSolidSourceOpener(spec solidSourceSpec) extractcache.SourceOpener {
 	return func(jobCtx context.Context) (extractcache.SourceHandle, int64, error) {
 		if err := jobCtx.Err(); err != nil {
 			return nil, 0, err
 		}
-		src, err := o.openVerifiedSource(jobCtx, spec.file, spec.joinedPath)
+		src, err := o.openVerifiedSource(jobCtx, spec.assetSnapshot(), spec.joinedPath)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -635,7 +664,7 @@ func (o *ArchiveOpener) makeSolidSourceValidator(spec solidSourceSpec) extractca
 				retErr = errors.Join(retErr, cerr)
 			}
 		}()
-		openSize, err := checkHandleStat(h, spec.file.FileSize, spec.expectedInfo)
+		openSize, err := checkHandleStat(h, spec.fileSize, spec.expectedInfo)
 		if err != nil {
 			return wrapValidationError(vCtx, err)
 		}
@@ -656,10 +685,10 @@ func (o *ArchiveOpener) validateColdSourceHandle(
 	handle extractcache.SourceHandle,
 	size int64,
 ) error {
-	if size != spec.file.FileSize || rev != spec.extractRev {
+	if size != spec.fileSize || rev != spec.extractRev {
 		return staleError("source revision mismatch during validation")
 	}
-	if _, err := checkHandleStat(handle, spec.file.FileSize, spec.expectedInfo); err != nil {
+	if _, err := checkHandleStat(handle, spec.fileSize, spec.expectedInfo); err != nil {
 		return wrapValidationError(ctx, err)
 	}
 	cra := &openerContextReaderAt{ctx: ctx, ra: handle}
@@ -674,7 +703,7 @@ func (o *ArchiveOpener) validateColdSourceHandle(
 	if err != nil {
 		return wrapValidationError(ctx, normalizeContextReadErr(ctx, cra, err))
 	}
-	if err := verifyContainerFormatMatch(spec.file.Format, sniffed.Name); err != nil {
+	if err := verifyContainerFormatMatch(spec.format, sniffed.Name); err != nil {
 		return wrapValidationError(ctx, err)
 	}
 	return nil
@@ -1107,6 +1136,15 @@ func mediaFormatForContainerName(name string) (domain.MediaFormat, bool) {
 func mediaFormatOrEmpty(name string) domain.MediaFormat {
 	mf, _ := mediaFormatForContainerName(name)
 	return mf
+}
+
+func requiresFullRevision(containerName string) bool {
+	switch mediaFormatOrEmpty(containerName) {
+	case domain.MediaFormatCBR, domain.MediaFormatCB7:
+		return true
+	default:
+		return false
+	}
 }
 
 func buildProvenance(
