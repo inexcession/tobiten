@@ -175,6 +175,10 @@ type WalkOptions struct {
 	// When nil, a default registry with cbz.Format() is created.
 	Formats *container.FormatRegistry
 
+	// DecoderLimiter optionally bounds concurrent CBR and CB7 decoder use
+	// during archive inspection without holding permits across unrelated I/O.
+	DecoderLimiter *container.DecoderLimiter
+
 	// OnEntry, when non-nil, is called sequentially from a single goroutine as each
 	// result is produced. Returning a non-nil error cancels the walk, marks the
 	// result incomplete, and returns that error. When nil, WalkRoot collects all
@@ -212,6 +216,7 @@ type walkRuntime struct {
 	root               []byte
 	workers            int
 	formats            *container.FormatRegistry
+	limiter            *container.DecoderLimiter
 	eligibleSuffixes   [][]byte
 	readDir            func([]byte) ([]os.DirEntry, error)
 	stat               func([]byte) (os.FileInfo, error)
@@ -370,6 +375,7 @@ func newWalkRuntime(rootBytes []byte, opts WalkOptions) (*walkRuntime, error) {
 		root:             trimTrailingSlashes(rootBytes),
 		workers:          workers,
 		formats:          formats,
+		limiter:          opts.DecoderLimiter,
 		eligibleSuffixes: eligibleSuffixesForRegistry(formats),
 		readDir:          readDirFn,
 		stat:             statFn,
@@ -803,28 +809,17 @@ func (rt *walkRuntime) inspectArchiveContent(
 		return skippedEntry(task.relPath, SkipReasonCorruptArchive, fmt.Errorf("%w: %q", container.ErrUnknownFormat, matched.Name)), false
 	}
 
+	if rt.limiter != nil && (mediaFormat == domain.MediaFormatCBR || mediaFormat == domain.MediaFormatCB7) {
+		return rt.inspectAdmittedArchive(ctx, task, f, size, mtime, digest, matched, mediaFormat)
+	}
+
 	cr, err := matched.Open(f, size)
 	if err != nil {
 		if isContextAbortErr(ctx, err) {
 			return WalkEntry{}, true
 		}
 		if errors.Is(err, container.ErrExtractionRequired) {
-			solid, cancelled, solidErr := inspectSolidArchive(ctx, f, size, matched, mediaFormat, maxSolidScanMetadataBytes)
-			if cancelled {
-				return WalkEntry{}, true
-			}
-			if solidErr != nil {
-				return skippedEntry(task.relPath, classifyOpenArchiveError(solidErr), solidErr), false
-			}
-			solid.RelPath = task.relPath
-			solid.Size = size
-			solid.Mtime = mtime
-			solid.DigestKind = domain.DigestKindXXH364Partial
-			solid.Digest = digest
-			return WalkEntry{
-				Kind:      EntryInspected,
-				Inspected: solid,
-			}, false
+			return rt.inspectSolidEntry(ctx, task, f, size, mtime, digest, matched, mediaFormat)
 		}
 		return skippedEntry(task.relPath, classifyOpenArchiveError(err), err), false
 	}
@@ -833,6 +828,131 @@ func (rt *walkRuntime) inspectArchiveContent(
 	}()
 
 	return inspectDirectArchive(task, size, mtime, digest, mediaFormat, cr), false
+}
+
+func (rt *walkRuntime) inspectAdmittedArchive(
+	ctx context.Context,
+	task inspectTask,
+	f ReadAtCloser,
+	size int64,
+	mtime time.Time,
+	digest string,
+	matched container.Format,
+	mediaFormat domain.MediaFormat,
+) (WalkEntry, bool) {
+	dm, err := rt.limiter.InspectDirect(ctx, matched, f, size)
+	if err != nil {
+		if isContextAbortErr(ctx, err) {
+			return WalkEntry{}, true
+		}
+		if errors.Is(err, container.ErrExtractionRequired) {
+			return rt.inspectSolidEntry(ctx, task, f, size, mtime, digest, matched, mediaFormat)
+		}
+		return skippedEntry(task.relPath, classifyOpenArchiveError(err), err), false
+	}
+
+	var (
+		metaPtr *comicinfo.Metadata
+		ciDiags []comicinfo.Diagnostic
+		ciErr   error
+	)
+	if dm.HasComicInfo {
+		meta, diags, cancelled, readErr, parseErr := rt.readAdmittedComicInfo(ctx, matched, f, size, dm.ComicInfo.Index)
+		if cancelled {
+			return WalkEntry{}, true
+		}
+		if readErr != nil {
+			return skippedEntry(task.relPath, classifyOpenArchiveError(readErr), readErr), false
+		}
+		if parseErr != nil {
+			ciErr = parseErr
+		} else {
+			metaPtr = &meta
+			ciDiags = diags
+		}
+	}
+
+	coverIdx, suppressed := selectPagesAndCover(dm.Pages, metaPtr)
+	if metaPtr != nil {
+		metaPtr.Pages = nil
+	}
+	return WalkEntry{
+		Kind: EntryInspected,
+		Inspected: &InspectedFile{
+			RelPath:              task.relPath,
+			Size:                 size,
+			Mtime:                mtime,
+			Format:               mediaFormat,
+			DigestKind:           domain.DigestKindXXH364Partial,
+			Digest:               digest,
+			PageCount:            len(dm.Pages),
+			CoverPageIndex:       coverIdx,
+			SuppressedPages:      suppressed,
+			ImageCodecs:          slices.Clone(dm.Diagnostics.ImageCodecs),
+			ArchiveInvalidUTF8:   dm.Diagnostics.InvalidUTF8Path,
+			ComicInfo:            metaPtr,
+			ComicInfoDiagnostics: ciDiags,
+			ComicInfoErr:         ciErr,
+		},
+	}, false
+}
+
+func (rt *walkRuntime) readAdmittedComicInfo(
+	ctx context.Context,
+	matched container.Format,
+	f ReadAtCloser,
+	size int64,
+	index int,
+) (comicinfo.Metadata, []comicinfo.Diagnostic, bool, error, error) {
+	rc, err := rt.limiter.OpenMember(ctx, matched, f, size, index)
+	if err != nil {
+		if isContextAbortErr(ctx, err) {
+			return comicinfo.Metadata{}, nil, true, nil, nil
+		}
+		return comicinfo.Metadata{}, nil, false, err, nil
+	}
+	defer func() { _ = rc.Close() }()
+
+	raw, readErr := io.ReadAll(io.LimitReader(rc, maxComicInfoBytes+1))
+	if readErr != nil {
+		if isContextAbortErr(ctx, readErr) {
+			return comicinfo.Metadata{}, nil, true, nil, nil
+		}
+		return comicinfo.Metadata{}, nil, false, readErr, nil
+	}
+	if len(raw) > maxComicInfoBytes {
+		return comicinfo.Metadata{}, nil, false, nil, fmt.Errorf("comicinfo: XML exceeds %d bytes", maxComicInfoBytes)
+	}
+	meta, diags, parseErr := comicinfo.Parse(bytes.NewReader(raw), comicinfo.Lenient)
+	return meta, diags, false, nil, parseErr
+}
+
+func (rt *walkRuntime) inspectSolidEntry(
+	ctx context.Context,
+	task inspectTask,
+	f ReadAtCloser,
+	size int64,
+	mtime time.Time,
+	digest string,
+	matched container.Format,
+	mediaFormat domain.MediaFormat,
+) (WalkEntry, bool) {
+	solid, cancelled, solidErr := inspectSolidArchiveWithLimiter(ctx, f, size, matched, mediaFormat, maxSolidScanMetadataBytes, rt.limiter)
+	if cancelled {
+		return WalkEntry{}, true
+	}
+	if solidErr != nil {
+		return skippedEntry(task.relPath, classifyOpenArchiveError(solidErr), solidErr), false
+	}
+	solid.RelPath = task.relPath
+	solid.Size = size
+	solid.Mtime = mtime
+	solid.DigestKind = domain.DigestKindXXH364Partial
+	solid.Digest = digest
+	return WalkEntry{
+		Kind:      EntryInspected,
+		Inspected: solid,
+	}, false
 }
 
 func inspectDirectArchive(

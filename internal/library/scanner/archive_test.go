@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/inexcession/tobiten/internal/container"
 	"github.com/inexcession/tobiten/internal/domain"
 	"github.com/inexcession/tobiten/internal/library/scanner"
 	"github.com/inexcession/tobiten/internal/storage"
@@ -50,14 +51,14 @@ func TestArchiveScan_PersistSolidAndDirectFormats(t *testing.T) {
 	lib, libRoots := seedLibrary(t, transactor, "Archive Matrix", domain.DefaultResolverChain(), []byte(rootDir))
 	rootID := libRoots[0].ID
 
-	// Default scanner module must keep production registration CBZ-only.
+	// Scanner module reports the formats registered on its FormatRegistry.
 	sc := mustScanner(t, transactor, scanner.Options{})
 	mod, err := scanner.NewModule(sc, scanner.ModuleOptions{Formats: reg})
 	if err != nil {
 		t.Fatalf("NewModule: %v", err)
 	}
-	if fmts := mod.ContainerFormats(); len(fmts) != 1 || fmts[0].Name != "cbz" {
-		t.Fatalf("Module.ContainerFormats() = %+v, want [cbz] only", fmts)
+	if fmts := mod.ContainerFormats(); len(fmts) != 3 {
+		t.Fatalf("Module.ContainerFormats() = %+v, want 3 formats", fmts)
 	}
 
 	snap := snapshotTree(t, rootDir)
@@ -251,6 +252,47 @@ func TestArchiveScan_ModifyRenameReviveAndOfflineSafety(t *testing.T) {
 	}
 	if a := mustGetAsset(ctx, t, transactor, origCB7.ID); a.MissingSince != nil || a.RetiredAt != nil {
 		t.Fatalf("offline scan falsely marked CB7 missing/retired: %+v", a)
+	}
+}
+
+func TestArchiveScan_DecoderLimiterAdmission(t *testing.T) {
+	t.Parallel()
+	rootDir := t.TempDir()
+	reg := newArchiveTestRegistry(t)
+	for _, spec := range append(nonSolidComicSpecs(), solidComicSpecs()...) {
+		writeDiskFile(t, filepath.Join(rootDir, spec.file), readScannerFixture(t, spec.file))
+	}
+
+	limiter, err := container.NewDecoderLimiter(container.DecoderLimiterConfig{
+		Capacity:    1,
+		MaxWaiters:  8,
+		WaitTimeout: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewDecoderLimiter: %v", err)
+	}
+
+	res, err := scanner.WalkRoot(context.Background(), []byte(rootDir), scanner.WalkOptions{
+		Workers:        4,
+		Formats:        reg,
+		DecoderLimiter: limiter,
+	})
+	if err != nil {
+		t.Fatalf("WalkRoot: %v", err)
+	}
+	if !res.Complete || res.InspectedCount != 4 || res.SkippedCount != 0 {
+		t.Fatalf("WalkRoot = (complete=%v inspected=%d skipped=%d), want complete with 4 inspected",
+			res.Complete, res.InspectedCount, res.SkippedCount)
+	}
+	st := limiter.Stats()
+	if st.Active != 0 || st.Retained != 0 || st.Waiting != 0 {
+		t.Fatalf("limiter not idle after scan: %+v", st)
+	}
+	if st.PeakActive > 1 {
+		t.Fatalf("PeakActive = %d, want <= 1", st.PeakActive)
+	}
+	if st.TotalGrants == 0 {
+		t.Fatalf("expected admitted CBR/CB7 operations, got TotalGrants=0")
 	}
 }
 

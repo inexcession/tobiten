@@ -18,12 +18,15 @@ import (
 
 // Predefined compiled defaults.
 const (
-	DefaultHost                 = "0.0.0.0"
-	DefaultPort                 = 8080
-	DefaultBaseURL              = "http://localhost:8080"
-	DefaultDataDir              = "./data"
-	DefaultThumbCacheMaxMB      = 2048
-	DefaultExtractCacheMaxMB    = 4096
+	DefaultHost              = "0.0.0.0"
+	DefaultPort              = 8080
+	DefaultBaseURL           = "http://localhost:8080"
+	DefaultDataDir           = "./data"
+	DefaultThumbCacheMaxMB   = 2048
+	DefaultExtractCacheMaxMB = 4096
+	// DefaultExtractWorkers is the default bounded worker count for solid extraction.
+	// The daemon clamps effective extraction workers to at most 2 to match fixed
+	// decoder admission capacity.
 	DefaultExtractWorkers       = 2
 	DefaultExtractWaitTimeout   = 5 * time.Second
 	DefaultThumbnailWaitTimeout = 5 * time.Second

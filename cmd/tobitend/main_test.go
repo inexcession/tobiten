@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -546,8 +547,13 @@ func TestBuildRegistry(t *testing.T) {
 			t.Fatalf("JobKinds() = %+v, want [SCAN/RESTART]", kinds)
 		}
 		fmts := reg.ContainerFormats()
-		if len(fmts) != 1 || fmts[0].Name != cbz.FormatName {
-			t.Fatalf("ContainerFormats() = %+v, want [%s]", fmts, cbz.FormatName)
+		if len(fmts) != 3 {
+			t.Fatalf("ContainerFormats() = %+v, want [cb7 cbr cbz]", fmts)
+		}
+		gotFmtNames := []string{fmts[0].Name, fmts[1].Name, fmts[2].Name}
+		slices.Sort(gotFmtNames)
+		if !slices.Equal(gotFmtNames, []string{"cb7", "cbr", cbz.FormatName}) {
+			t.Fatalf("ContainerFormats() = %v, want [cb7 cbr cbz]", gotFmtNames)
 		}
 
 		disabledReg := BuildRegistryWithDeps(&config.Config{

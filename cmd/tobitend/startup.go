@@ -20,6 +20,9 @@ import (
 	"github.com/inexcession/tobiten/internal/config"
 	"github.com/inexcession/tobiten/internal/container"
 	"github.com/inexcession/tobiten/internal/container/cbz"
+	"github.com/inexcession/tobiten/internal/container/extractcache"
+	"github.com/inexcession/tobiten/internal/container/rar"
+	"github.com/inexcession/tobiten/internal/container/sevenzip"
 	"github.com/inexcession/tobiten/internal/domain"
 	"github.com/inexcession/tobiten/internal/events"
 	tobitenimage "github.com/inexcession/tobiten/internal/image"
@@ -342,6 +345,10 @@ type daemonServices struct {
 	reading          *library.ReadingService
 	cover            *curation.CoverService
 	coverCache       *tobitenimage.CoverCache
+	archiveFormats   *container.FormatRegistry
+	decoderLimiter   *container.DecoderLimiter
+	extractCache     *extractcache.Service
+	archiveOpener    *library.ArchiveOpener
 	sessions         storage.SessionRepository
 	reservedPaths    [][]byte
 	triggerScan      func(ctx context.Context, libraryID string, opts scanner.TriggerScanOptions) (string, error)
@@ -367,6 +374,32 @@ func (ds *daemonServices) grace() time.Duration {
 	return effectiveShutdownGrace(ds.shutdownGrace, ds.shutdownGraceSet)
 }
 
+func (ds *daemonServices) startExtractCache(ctx context.Context) error {
+	if ds.extractCache == nil {
+		return nil
+	}
+	res, err := ds.extractCache.Reconcile(ctx)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		// Reconcile marks inventoryIncomplete when store scanning or cleanup fails,
+		// so cold extraction stays fail-closed while direct/CBZ serving continues.
+		slog.Warn("extraction cache reconciliation incomplete; cold solid extraction disabled until reconciled",
+			logging.Err(err),
+		)
+	} else if res.RemovedStages > 0 || res.RemovedInvalid > 0 {
+		slog.Info("cleaned interrupted extraction cache entries",
+			slog.Int("removed_stages", res.RemovedStages),
+			slog.Int("removed_invalid", res.RemovedInvalid),
+		)
+	}
+	if err := ds.extractCache.Start(ctx); err != nil {
+		return fmt.Errorf("starting extraction cache service: %w", err)
+	}
+	return nil
+}
+
 func (ds *daemonServices) startBackground(ctx context.Context) error {
 	if ds == nil {
 		return nil
@@ -387,8 +420,14 @@ func (ds *daemonServices) startBackground(ctx context.Context) error {
 		ds.reaperDone = done
 		go runSessionReaper(reapCtx, done, ds.sessions, defaultSessionReapInterval, slog.Default())
 	}
+	if err := ds.startExtractCache(ctx); err != nil {
+		return err
+	}
 	if ds.pages != nil {
 		if err := ds.pages.Start(ctx); err != nil {
+			if ds.extractCache != nil {
+				_ = ds.extractCache.Close()
+			}
 			return fmt.Errorf("starting page conversion service: %w", err)
 		}
 	}
@@ -396,6 +435,9 @@ func (ds *daemonServices) startBackground(ctx context.Context) error {
 		if err := ds.cover.Start(ctx); err != nil {
 			if ds.pages != nil {
 				ds.pages.Stop()
+			}
+			if ds.extractCache != nil {
+				_ = ds.extractCache.Close()
 			}
 			return err
 		}
@@ -480,6 +522,9 @@ func (ds *daemonServices) stopBackground() {
 	}
 	if ds.pages != nil {
 		stopWithGrace("page conversion service", grace, ds.pages.Stop)
+	}
+	if ds.extractCache != nil {
+		stopWithGrace("extraction cache", grace, func() { _ = ds.extractCache.Close() })
 	}
 }
 
@@ -824,9 +869,12 @@ func (d daemonDependencies) runDaemonJobs(
 		}
 	}
 
+	archiveRT := daemonArchiveRuntimeFromContext(ctx)
 	reg := d.registry(cfg, services, RegistryDeps{
 		Scanner:        sc,
 		ScannerWorkers: scannerWorkers,
+		ArchiveFormats: archiveRT.formats,
+		DecoderLimiter: archiveRT.limiter,
 		Relocator:      relocator,
 	})
 	runner, delivery, dispatcher, progressHub, err := buildDaemonJobComponents(cancel, pool, parsed.defaultPoolSize)
@@ -933,42 +981,52 @@ func (d daemonDependencies) newDaemonServices(
 	if err != nil {
 		return nil, err
 	}
+	reserved, err := resolveDaemonReservedPaths(cfg)
+	if err != nil {
+		return nil, err
+	}
+	archiveRT, err := newDaemonArchiveRuntime(cfg, filepath.Join(reserved.cache, "extract"))
+	if err != nil {
+		return nil, err
+	}
+	closeArchiveOnErr := true
+	defer func() {
+		if closeArchiveOnErr && archiveRT.extractCache != nil {
+			_ = archiveRT.extractCache.Close()
+		}
+	}()
 	eventRepo := postgres.NewEventRepository(pool)
 	jobRepo := postgres.NewJobRepository(pool)
 	jobService := jobs.NewService(jobRepo, jobs.ServiceOptions{})
 	transactor := postgres.NewTransactor(pool)
-	libraryService, metadataService, pageService, readingService, err := newDaemonCatalogueServices(transactor, jobService)
+	libraryService, metadataService, pageService, readingService, err := newDaemonCatalogueServices(transactor, jobService, archiveRT)
 	if err != nil {
 		return nil, err
 	}
-	var defaultLibraryMode domain.LibraryMode
-	if cfg != nil && strings.TrimSpace(cfg.LibraryMode) != "" {
-		parsedMode, err := domain.ParseLibraryMode(cfg.LibraryMode)
-		if err != nil {
-			return nil, fmt.Errorf("parsing default library mode: %w", err)
-		}
-		defaultLibraryMode = parsedMode
+	defaultLibraryMode, err := parseDefaultLibraryMode(cfg)
+	if err != nil {
+		return nil, err
 	}
 	eventService := events.NewStreamService(eventRepo, jobRepo, events.StreamOptions{
 		Users:    userRepo,
 		Sessions: sessionRepo,
 	})
 	ds := &daemonServices{
-		jobs:     jobService,
-		events:   eventService,
-		metadata: metadataService,
-		pages:    pageService,
-		reading:  readingService,
-		sessions: sessionRepo,
+		jobs:           jobService,
+		events:         eventService,
+		metadata:       metadataService,
+		pages:          pageService,
+		reading:        readingService,
+		archiveFormats: archiveRT.formats,
+		decoderLimiter: archiveRT.limiter,
+		extractCache:   archiveRT.extractCache,
+		archiveOpener:  archiveRT.opener,
+		sessions:       sessionRepo,
 		triggerScan: func(ctx context.Context, libraryID string, opts scanner.TriggerScanOptions) (string, error) {
 			return scanner.TriggerScan(ctx, jobService, libraryID, opts)
 		},
 	}
-	reserved, err := resolveDaemonReservedPaths(cfg)
-	if err != nil {
-		return nil, err
-	}
-	coverService, coverCache, err := d.newDaemonCoverService(transactor, cfg, reserved.covers)
+	coverService, coverCache, err := d.newDaemonCoverService(transactor, cfg, reserved.covers, archiveRT)
 	if err != nil {
 		return nil, err
 	}
@@ -1003,6 +1061,7 @@ func (d daemonDependencies) newDaemonServices(
 		SystemDiagnostics: defaultSystemDiagnosticsService(cfg),
 	})
 	ds.app = services
+	closeArchiveOnErr = false
 	return ds, nil
 }
 
@@ -1015,12 +1074,153 @@ func withDaemonReservedPaths(ctx context.Context, reserved [][]byte) context.Con
 	return context.WithValue(ctx, daemonReservedPathsContextKey{}, reserved)
 }
 
+func parseDefaultLibraryMode(cfg *config.Config) (domain.LibraryMode, error) {
+	if cfg == nil || strings.TrimSpace(cfg.LibraryMode) == "" {
+		return "", nil
+	}
+	parsedMode, err := domain.ParseLibraryMode(cfg.LibraryMode)
+	if err != nil {
+		return "", fmt.Errorf("parsing default library mode: %w", err)
+	}
+	return parsedMode, nil
+}
+
 func daemonReservedPathsFromContext(ctx context.Context) ([][]byte, bool) {
 	if ctx == nil {
 		return nil, false
 	}
 	reserved, ok := ctx.Value(daemonReservedPathsContextKey{}).([][]byte)
 	return reserved, ok
+}
+
+// Fixed daemon-wide decoder admission bounds (M2-T1.8, 2026-12-29 decision).
+// CB7 accounting allows 64 MiB metadata + 256 MiB declared folder state; with
+// potential old/new dictionary doubling overlap (2*256 MiB + 64 MiB = 576 MiB
+// per permit), Capacity=3 bounds the accounted CB7 envelope at 1,728 MiB
+// before other process costs. RAR enforces the 256 MiB dictionary cap,
+// 128 MiB RAR4 PPMd reset model cap, and 4 MiB RAR5/7 filter block cap.
+// Capacity is strictly fixed and never scales with ExtractWorkers; effective
+// extraction workers are clamped to min(configured, maxDaemonExtractWorkers)
+// so default 2 extraction workers leave 1 permit outside extraction when only
+// those workers are active (shared FIFO, no reserved priority lane).
+const (
+	defaultDaemonDecoderCapacity   = 3
+	defaultDaemonDecoderMaxWaiters = 32
+	maxDaemonExtractWorkers        = 2
+)
+
+func effectiveDaemonExtractWorkers(cfg *config.Config, logger *slog.Logger) int {
+	workers := config.DefaultExtractWorkers
+	if cfg != nil && cfg.ExtractWorkers > 0 {
+		workers = cfg.ExtractWorkers
+	}
+	if workers > maxDaemonExtractWorkers {
+		if logger != nil {
+			logger.Warn("clamping configured extract workers to daemon maximum",
+				slog.Int("configured_extract_workers", workers),
+				slog.Int("effective_extract_workers", maxDaemonExtractWorkers),
+			)
+		}
+		return maxDaemonExtractWorkers
+	}
+	return workers
+}
+
+type daemonArchiveRuntime struct {
+	formats      *container.FormatRegistry
+	limiter      *container.DecoderLimiter
+	extractCache *extractcache.Service
+	opener       *library.ArchiveOpener
+}
+
+type daemonArchiveRuntimeContextKey struct{}
+
+func withDaemonArchiveRuntime(ctx context.Context, formats *container.FormatRegistry, limiter *container.DecoderLimiter) context.Context {
+	if formats == nil && limiter == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, daemonArchiveRuntimeContextKey{}, daemonArchiveRuntime{
+		formats: formats,
+		limiter: limiter,
+	})
+}
+
+func daemonArchiveRuntimeFromContext(ctx context.Context) daemonArchiveRuntime {
+	if ctx == nil {
+		return daemonArchiveRuntime{}
+	}
+	rt, _ := ctx.Value(daemonArchiveRuntimeContextKey{}).(daemonArchiveRuntime)
+	return rt
+}
+
+func newDaemonArchiveFormats() (*container.FormatRegistry, error) {
+	reg := container.NewFormatRegistry()
+	for _, f := range []container.Format{cbz.Format(), rar.Format(), sevenzip.Format()} {
+		if err := reg.Register(f); err != nil {
+			return nil, fmt.Errorf("registering %s container format: %w", f.Name, err)
+		}
+	}
+	return reg, nil
+}
+
+func newDaemonArchiveRuntime(cfg *config.Config, extractDir string) (daemonArchiveRuntime, error) {
+	formats, err := newDaemonArchiveFormats()
+	if err != nil {
+		return daemonArchiveRuntime{}, err
+	}
+	waitTimeout := config.DefaultExtractWaitTimeout
+	if cfg != nil && cfg.ExtractWaitTimeout > 0 {
+		waitTimeout = cfg.ExtractWaitTimeout
+	}
+	limiter, err := container.NewDecoderLimiter(container.DecoderLimiterConfig{
+		Capacity:    defaultDaemonDecoderCapacity,
+		MaxWaiters:  defaultDaemonDecoderMaxWaiters,
+		WaitTimeout: waitTimeout,
+	})
+	if err != nil {
+		return daemonArchiveRuntime{}, fmt.Errorf("initializing decoder limiter: %w", err)
+	}
+
+	var maxBytes int64
+	switch {
+	case cfg == nil || (cfg.CacheDir == "" && cfg.ExtractCacheMaxMB == 0 && cfg.ExtractWorkers == 0 && cfg.ExtractWaitTimeout == 0):
+		maxBytes, err = extractcache.MBToBytes(config.DefaultExtractCacheMaxMB)
+	default:
+		maxBytes, err = extractcache.MBToBytes(cfg.ExtractCacheMaxMB)
+	}
+	if err != nil {
+		return daemonArchiveRuntime{}, fmt.Errorf("computing extraction cache budget: %w", err)
+	}
+	extractWorkers := effectiveDaemonExtractWorkers(cfg, slog.Default())
+	queueSize, err := extractcache.DefaultQueueCapacity(extractWorkers)
+	if err != nil {
+		return daemonArchiveRuntime{}, fmt.Errorf("computing extraction queue capacity: %w", err)
+	}
+	extractCache, err := extractcache.NewService(extractcache.Options{
+		RootDir:     extractDir,
+		MaxBytes:    maxBytes,
+		Workers:     extractWorkers,
+		QueueSize:   queueSize,
+		WaitTimeout: waitTimeout,
+	})
+	if err != nil {
+		return daemonArchiveRuntime{}, fmt.Errorf("initializing extraction cache: %w", err)
+	}
+	opener, err := library.NewArchiveOpener(library.ArchiveOpenerOptions{
+		Formats:      formats,
+		Limiter:      limiter,
+		ExtractCache: extractCache,
+	})
+	if err != nil {
+		_ = extractCache.Close()
+		return daemonArchiveRuntime{}, fmt.Errorf("initializing archive opener: %w", err)
+	}
+	return daemonArchiveRuntime{
+		formats:      formats,
+		limiter:      limiter,
+		extractCache: extractCache,
+		opener:       opener,
+	}, nil
 }
 
 type daemonReservedPaths struct {
@@ -1095,7 +1295,11 @@ func newDaemonKomgaSessionService(
 	})
 }
 
-func newDaemonCatalogueServices(transactor *postgres.Transactor, jobService *jobs.Service) (*library.Service, *library.MetadataService, *library.PageService, *library.ReadingService, error) {
+func newDaemonCatalogueServices(
+	transactor *postgres.Transactor,
+	jobService *jobs.Service,
+	archiveRT daemonArchiveRuntime,
+) (*library.Service, *library.MetadataService, *library.PageService, *library.ReadingService, error) {
 	libraryService, err := library.NewService(transactor, library.ServiceOptions{
 		ScanTrigger: jobService,
 	})
@@ -1106,7 +1310,7 @@ func newDaemonCatalogueServices(transactor *postgres.Transactor, jobService *job
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}
-	pageService, err := newDaemonPageService(transactor)
+	pageService, err := newDaemonPageService(transactor, archiveRT)
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}
@@ -1117,17 +1321,27 @@ func newDaemonCatalogueServices(transactor *postgres.Transactor, jobService *job
 	return libraryService, metadataService, pageService, readingService, nil
 }
 
-func newDaemonPageService(tx storage.ReadTransactor) (*library.PageService, error) {
-	pageFormats := container.NewFormatRegistry()
-	if err := pageFormats.Register(cbz.Format()); err != nil {
-		return nil, fmt.Errorf("registering cbz container format for pages: %w", err)
+func newDaemonPageService(tx storage.ReadTransactor, archiveRT daemonArchiveRuntime) (*library.PageService, error) {
+	pageFormats := archiveRT.formats
+	if pageFormats == nil {
+		var err error
+		pageFormats, err = newDaemonArchiveFormats()
+		if err != nil {
+			return nil, err
+		}
 	}
 	return library.NewPageService(tx, library.PageServiceOptions{
-		Formats: pageFormats,
+		Formats:       pageFormats,
+		ArchiveOpener: archiveRT.opener,
 	})
 }
 
-func (d daemonDependencies) newDaemonCoverService(tx storage.ReadTransactor, cfg *config.Config, coversDir string) (*curation.CoverService, *tobitenimage.CoverCache, error) {
+func (d daemonDependencies) newDaemonCoverService(
+	tx storage.ReadTransactor,
+	cfg *config.Config,
+	coversDir string,
+	archiveRT daemonArchiveRuntime,
+) (*curation.CoverService, *tobitenimage.CoverCache, error) {
 	waitTimeout := config.DefaultThumbnailWaitTimeout
 	if cfg != nil && cfg.ThumbnailWaitTimeout > 0 {
 		waitTimeout = cfg.ThumbnailWaitTimeout
@@ -1145,17 +1359,21 @@ func (d daemonDependencies) newDaemonCoverService(tx storage.ReadTransactor, cfg
 		}
 	}
 
-	formats := container.NewFormatRegistry()
-	if err := formats.Register(cbz.Format()); err != nil {
-		return nil, nil, fmt.Errorf("registering cbz container format: %w", err)
+	formats := archiveRT.formats
+	if formats == nil {
+		formats, err = newDaemonArchiveFormats()
+		if err != nil {
+			return nil, nil, err
+		}
 	}
 
 	coverSvc, err := curation.NewCoverService(curation.CoverServiceOptions{
-		ReadTx:      tx,
-		Cache:       coverCache,
-		Pipelines:   imgReg,
-		Formats:     formats,
-		WaitTimeout: waitTimeout,
+		ReadTx:        tx,
+		Cache:         coverCache,
+		Pipelines:     imgReg,
+		Formats:       formats,
+		ArchiveOpener: archiveRT.opener,
+		WaitTimeout:   waitTimeout,
 	})
 	if err != nil {
 		return nil, nil, err
@@ -1213,7 +1431,9 @@ func (d daemonDependencies) runDaemon(ctx context.Context, cfg *config.Config, s
 		return err
 	}
 	defer ds.stopBackground()
-	workers, err := d.startJobs(withDaemonReservedPaths(ctx, ds.reservedPaths), cancel, store.pool, cfg, ds.app)
+	jobsCtx := withDaemonReservedPaths(ctx, ds.reservedPaths)
+	jobsCtx = withDaemonArchiveRuntime(jobsCtx, ds.archiveFormats, ds.decoderLimiter)
+	workers, err := d.startJobs(jobsCtx, cancel, store.pool, cfg, ds.app)
 	if err != nil {
 		return err
 	}

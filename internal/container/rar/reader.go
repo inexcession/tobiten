@@ -260,6 +260,9 @@ func classify(err error) error {
 		errors.Is(err, rardecode.ErrUnknownEncryptMethod),
 		errors.Is(err, rardecode.ErrCorruptEncryptData):
 		return fmt.Errorf("%w: %v", container.ErrEncrypted, err)
+	case errors.Is(err, rardecode.ErrPPMModelTooLarge),
+		errors.Is(err, rardecode.ErrFilterBlockTooLarge):
+		return fmt.Errorf("%w: %w", container.ErrExtractionLimit, err)
 	case errors.Is(err, rardecode.ErrDictionaryTooLarge),
 		errors.Is(err, rardecode.ErrUnsupportedDecoder),
 		errors.Is(err, rardecode.ErrUnknownDecoder),

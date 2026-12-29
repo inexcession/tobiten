@@ -3962,3 +3962,54 @@ func TestKomgaPostListConditionBudgets(t *testing.T) {
 		})
 	}
 }
+
+func TestKomgaStandaloneDisplayTitle_StripsArchiveSuffixes(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		file string
+		want string
+	}{
+		{"cbz", "One-Shot.cbz", "One-Shot"},
+		{"cbr", "One-Shot.CBR", "One-Shot"},
+		{"rar", "One-Shot.rar", "One-Shot"},
+		{"cb7", "One-Shot.cb7", "One-Shot"},
+		{"7z", "One-Shot.7Z", "One-Shot"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lib := &fakeLibraryService{
+				libraries: []app.Library{{ID: "lib-1", Name: "Main"}},
+				volumes: []app.Volume{
+					{
+						ID:                "vol-1",
+						LibraryID:         "lib-1",
+						SelectedAssetName: tc.file,
+						PageCount:         5,
+					},
+				},
+			}
+			mod := komga.NewModule(&app.Services{Library: lib}, komga.Options{})
+			handler := mod.RouteMounts()[0].Handler
+			reader := domain.NewPrincipal(
+				domain.User{ID: "u-1", Username: "reader"},
+				[]domain.Role{domain.BuiltInRoles()[1]},
+				domain.CredentialKindPassword,
+				"c-1",
+				nil,
+			)
+			req := httptest.NewRequest(http.MethodGet, "/komga/api/v1/series/vol-1", nil)
+			req = req.WithContext(domain.ContextWithPrincipal(req.Context(), reader))
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+			}
+			var dto komga.SeriesDto
+			if err := json.Unmarshal(rec.Body.Bytes(), &dto); err != nil {
+				t.Fatalf("unmarshal: %v", err)
+			}
+			if dto.Name != tc.want {
+				t.Fatalf("Name = %q, want %q", dto.Name, tc.want)
+			}
+		})
+	}
+}

@@ -66,6 +66,9 @@ type Options struct {
 	// ReadDir optionally overrides directory reads during pre-check and root
 	// walks when ScanOptions.ReadDir is nil.
 	ReadDir func(rawDir []byte) ([]os.DirEntry, error)
+	// DecoderLimiter optionally bounds concurrent CBR and CB7 decoder use
+	// when ScanOptions.DecoderLimiter is nil.
+	DecoderLimiter *container.DecoderLimiter
 }
 
 // ScanOptions configures a single library scan pass.
@@ -77,6 +80,10 @@ type ScanOptions struct {
 	// Formats selects the ContainerReader registry used to inspect archives.
 	// When nil, WalkRoot uses a default CBZ registry.
 	Formats *container.FormatRegistry
+
+	// DecoderLimiter optionally bounds concurrent CBR and CB7 decoder use.
+	// When nil, Scanner's configured DecoderLimiter is used.
+	DecoderLimiter *container.DecoderLimiter
 
 	// OpenDir optionally overrides opening a directory for incremental pre-check reads.
 	OpenDir func(rawDir []byte) (DirStream, error)
@@ -189,6 +196,7 @@ type Scanner struct {
 	logger  *slog.Logger
 	open    func(ctx context.Context, rawPath []byte) (ReadAtCloser, error)
 	readDir func(rawDir []byte) ([]os.DirEntry, error)
+	limiter *container.DecoderLimiter
 }
 
 // NewScanner constructs a Scanner backed by tx.
@@ -216,6 +224,7 @@ func NewScanner(tx storage.Transactor, opts Options) (*Scanner, error) {
 		logger:  opts.Logger,
 		open:    opts.Open,
 		readDir: opts.ReadDir,
+		limiter: opts.DecoderLimiter,
 	}, nil
 }
 
@@ -591,16 +600,21 @@ func (s *Scanner) scanOneRoot(
 			return checkScanCancel(checkCtx, opts.CheckCancel)
 		}
 	}
+	limiter := opts.DecoderLimiter
+	if limiter == nil {
+		limiter = s.limiter
+	}
 	walkOpts := WalkOptions{
-		Workers:     opts.Workers,
-		Known:       knownForWalk,
-		KnownPaths:  knownPaths,
-		Formats:     opts.Formats,
-		OnEntry:     state.handleEntry,
-		CheckCancel: walkCheckCancel,
-		ReadDir:     readDirFn,
-		Stat:        opts.Stat,
-		Open:        openFn,
+		Workers:        opts.Workers,
+		Known:          knownForWalk,
+		KnownPaths:     knownPaths,
+		Formats:        opts.Formats,
+		DecoderLimiter: limiter,
+		OnEntry:        state.handleEntry,
+		CheckCancel:    walkCheckCancel,
+		ReadDir:        readDirFn,
+		Stat:           opts.Stat,
+		Open:           openFn,
 	}
 	walkRes, walkErr := WalkRoot(ctx, root.Path.Bytes, walkOpts)
 	state.result.Err = walkErr

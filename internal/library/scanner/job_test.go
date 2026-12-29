@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -97,8 +98,14 @@ func TestScanModuleMetadataAndTriggerDedupe(t *testing.T) {
 	if kinds := mod.JobKinds(); len(kinds) != 1 || kinds[0].Name() != string(domain.JobKindScan) || kinds[0].ResumePolicy() != domain.JobResumeRestart {
 		t.Fatalf("JobKinds() = %+v, want [SCAN/RESTART]", kinds)
 	}
-	if fmts := mod.ContainerFormats(); len(fmts) != 1 || fmts[0].Name != cbz.FormatName {
-		t.Fatalf("ContainerFormats() = %+v, want [%s]", fmts, cbz.FormatName)
+	if fmts := mod.ContainerFormats(); len(fmts) != 3 {
+		t.Fatalf("ContainerFormats() = %+v, want [cb7, cbr, cbz]", fmts)
+	} else {
+		gotNames := []string{fmts[0].Name, fmts[1].Name, fmts[2].Name}
+		slices.Sort(gotNames)
+		if !slices.Equal(gotNames, []string{"cb7", "cbr", cbz.FormatName}) {
+			t.Fatalf("ContainerFormats() = %v, want [cb7 cbr cbz]", gotNames)
+		}
 	}
 
 	jobRepo := postgres.NewJobRepository(db.Pool)

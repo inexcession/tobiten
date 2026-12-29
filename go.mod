@@ -34,4 +34,7 @@ require (
 	golang.org/x/sync v0.25.0 // indirect
 )
 
-replace github.com/bodgit/sevenzip => ./third_party/sevenzip
+replace (
+	github.com/bodgit/sevenzip => ./third_party/sevenzip
+	github.com/nwaples/rardecode/v2 => ./third_party/rardecode
+)

@@ -15,6 +15,7 @@ import (
 	"github.com/inexcession/tobiten/internal/api/openapi"
 	"github.com/inexcession/tobiten/internal/app"
 	"github.com/inexcession/tobiten/internal/config"
+	"github.com/inexcession/tobiten/internal/container"
 	tobitenimage "github.com/inexcession/tobiten/internal/image"
 	"github.com/inexcession/tobiten/internal/image/purego"
 	"github.com/inexcession/tobiten/internal/library/roots"
@@ -63,6 +64,8 @@ func setupLogging(cfg *config.Config) error {
 type RegistryDeps struct {
 	Scanner        *scanner.Scanner
 	ScannerWorkers int
+	ArchiveFormats *container.FormatRegistry
+	DecoderLimiter *container.DecoderLimiter
 	Relocator      *roots.Relocator
 }
 
@@ -117,7 +120,9 @@ func BuildRegistryWithDeps(cfg *config.Config, services *app.Services, deps Regi
 	_ = reg.Register(komga.NewModule(services, komga.Options{Authenticators: komgaAuths}))
 	if deps.Scanner != nil {
 		mod, err := scanner.NewModule(deps.Scanner, scanner.ModuleOptions{
-			Workers: deps.ScannerWorkers,
+			Workers:        deps.ScannerWorkers,
+			Formats:        deps.ArchiveFormats,
+			DecoderLimiter: deps.DecoderLimiter,
 		})
 		if err != nil {
 			slog.Error("failed to initialize scanner module", logging.Err(err))

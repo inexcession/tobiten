@@ -13,6 +13,8 @@ import (
 	"github.com/inexcession/tobiten/internal/app"
 	"github.com/inexcession/tobiten/internal/container"
 	"github.com/inexcession/tobiten/internal/container/cbz"
+	"github.com/inexcession/tobiten/internal/container/rar"
+	"github.com/inexcession/tobiten/internal/container/sevenzip"
 	"github.com/inexcession/tobiten/internal/domain"
 	"github.com/inexcession/tobiten/internal/jobs"
 	"github.com/inexcession/tobiten/internal/module"
@@ -179,8 +181,11 @@ type ModuleOptions struct {
 	Workers int
 
 	// Formats selects the container format registry used during scans.
-	// When nil, a default registry with cbz.Format() is created.
+	// When nil, a default registry with cbz, cbr, and cb7 formats is created.
 	Formats *container.FormatRegistry
+
+	// DecoderLimiter optionally bounds concurrent CBR and CB7 decoder use.
+	DecoderLimiter *container.DecoderLimiter
 
 	// CancelCheckInterval sets the minimum interval between database cancellation
 	// probes during a scan. Zero selects DefaultCancelCheckInterval.
@@ -188,11 +193,12 @@ type ModuleOptions struct {
 }
 
 // Module wires the library Scanner as a compiled-in module declaring the durable SCAN
-// job kind, its CBZ container format, and its worker execution handler (ADR-0017, ADR-0018).
+// job kind, its container formats, and its worker execution handler (ADR-0017, ADR-0018).
 type Module struct {
 	scanner             *Scanner
 	workers             int
 	formats             *container.FormatRegistry
+	limiter             *container.DecoderLimiter
 	cancelCheckInterval time.Duration
 }
 
@@ -217,14 +223,17 @@ func NewModule(sc *Scanner, opts ModuleOptions) (*Module, error) {
 	formats := opts.Formats
 	if formats == nil {
 		formats = container.NewFormatRegistry()
-		if err := formats.Register(cbz.Format()); err != nil {
-			return nil, fmt.Errorf("scanner: register cbz format: %w", err)
+		for _, f := range []container.Format{cbz.Format(), rar.Format(), sevenzip.Format()} {
+			if err := formats.Register(f); err != nil {
+				return nil, fmt.Errorf("scanner: register %s format: %w", f.Name, err)
+			}
 		}
 	}
 	return &Module{
 		scanner:             sc,
 		workers:             opts.Workers,
 		formats:             formats,
+		limiter:             opts.DecoderLimiter,
 		cancelCheckInterval: opts.CancelCheckInterval,
 	}, nil
 }
@@ -248,7 +257,10 @@ func (m *Module) JobKinds() []module.JobKind {
 
 // ContainerFormats returns the container formats handled by the scanner module (ADR-0018 S8).
 func (m *Module) ContainerFormats() []container.Format {
-	return []container.Format{cbz.Format()}
+	if m == nil || m.formats == nil {
+		return nil
+	}
+	return m.formats.Formats()
 }
 
 // RegisterJobs attaches the SCAN execution handler to r.
@@ -287,8 +299,9 @@ func (m *Module) handleScanJob(ctx context.Context, exec *jobs.Execution) error 
 	}
 
 	res, err := m.scanner.ScanLibrary(ctx, payload.LibraryID, ScanOptions{
-		Workers: m.workers,
-		Formats: m.formats,
+		Workers:        m.workers,
+		Formats:        m.formats,
+		DecoderLimiter: m.limiter,
 		OnProgress: func(scannedCount int64, currentPath string) {
 			exec.ReportProgress(ctx, scannedCount, currentPath)
 		},

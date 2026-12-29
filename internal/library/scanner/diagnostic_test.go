@@ -100,14 +100,14 @@ func TestArchiveDiagnostics_ScanRescanReplaceMoveRestoreEvents(t *testing.T) {
 	lib, libRoots := seedLibrary(t, transactor, "Diag Matrix", domain.DefaultResolverChain(), []byte(rootDir))
 	rootID := libRoots[0].ID
 
-	// Default scanner module stays CBZ-only.
+	// Scanner module reports the formats registered on its FormatRegistry.
 	sc := mustScanner(t, transactor, scanner.Options{})
 	mod, err := scanner.NewModule(sc, scanner.ModuleOptions{Formats: reg})
 	if err != nil {
 		t.Fatalf("NewModule: %v", err)
 	}
-	if fmts := mod.ContainerFormats(); len(fmts) != 1 || fmts[0].Name != "cbz" {
-		t.Fatalf("Module.ContainerFormats() = %+v, want [cbz]", fmts)
+	if fmts := mod.ContainerFormats(); len(fmts) != 3 {
+		t.Fatalf("Module.ContainerFormats() = %+v, want 3 formats", fmts)
 	}
 
 	// 1. Initial scan indexes solid mixed JXL/AVIF, single-codec RAR4, and ordinary CBZ without modifying files.

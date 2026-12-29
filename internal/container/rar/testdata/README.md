@@ -31,6 +31,16 @@ Fixtures:
   Unix symlink `link.png -> /etc/passwd`.
 - `empty-only.cbr` (79 bytes): RAR5 `-m0 -s-` archive containing only a
   directory `dir` and zero-byte file `empty`.
+- `ppmd-valid-control.rar` (12,186 bytes, SHA-256
+  `7005b3c6e169ae559f0183c5f0640fdd201b329cf61838c1ca45725949fe0e06`):
+  RAR4 (`RAR 1.5(v29) -m5 -md=128k`) positive control containing a real 25 MiB
+  PPMd-compressed member `LibarchiveAddingTest.html` (20,111 bytes, CRC32
+  `5E05A663`, SHA-256
+  `ee16390e87152d7dec632ae2b37566da6135966e46b5166e6f40a1c827fa61ad`, matches
+  RAR 7.23/7.12 oracle). Sourced from `https://github.com/libarchive/libarchive`
+  commit `2d3a853910193791ca11e71784542603e17f4924`, file
+  `libarchive/test/test_read_format_rar_compress_best.rar.uu`, redistributed
+  under BSD 2-Clause (see `ppmd-valid-control.LICENSE`).
 
 Reproduction (run from an empty temporary directory; `OUT` is an absolute path
 to this directory):

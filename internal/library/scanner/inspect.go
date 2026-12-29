@@ -122,15 +122,35 @@ func inspectSolidArchive(
 	mediaFormat domain.MediaFormat,
 	maxMetadataBytes int64,
 ) (inspected *InspectedFile, cancelled bool, err error) {
+	return inspectSolidArchiveWithLimiter(ctx, ra, size, format, mediaFormat, maxMetadataBytes, nil)
+}
+
+func inspectSolidArchiveWithLimiter(
+	ctx context.Context,
+	ra io.ReaderAt,
+	size int64,
+	format container.Format,
+	mediaFormat domain.MediaFormat,
+	maxMetadataBytes int64,
+	limiter *container.DecoderLimiter,
+) (inspected *InspectedFile, cancelled bool, err error) {
 	if format.ListSolid == nil || format.VisitSolid == nil {
 		return nil, false, container.ErrExtractionRequired
 	}
-	entries, err := format.ListSolid(ctx, ra, size)
-	if err != nil {
-		if isContextAbortErr(ctx, err) {
+	var (
+		entries []container.Entry
+		listErr error
+	)
+	if limiter != nil {
+		entries, listErr = limiter.ListSolid(ctx, format, ra, size)
+	} else {
+		entries, listErr = format.ListSolid(ctx, ra, size)
+	}
+	if listErr != nil {
+		if isContextAbortErr(ctx, listErr) {
 			return nil, true, nil
 		}
-		return nil, false, err
+		return nil, false, listErr
 	}
 	for i, e := range entries {
 		if e.Index != i {
@@ -171,7 +191,13 @@ func inspectSolidArchive(
 		return nil, false, err
 	}
 
-	rawXML, cancelled, err := readSolidComicInfo(ctx, ra, size, format.VisitSolid, visitMaxBytes, entries, ciPos)
+	visitFn := format.VisitSolid
+	if limiter != nil {
+		visitFn = func(visitCtx context.Context, visitRA io.ReaderAt, visitSize, maxBytes int64, memberVisit container.MemberVisitor) error {
+			return limiter.VisitSolid(visitCtx, format, visitRA, visitSize, maxBytes, memberVisit)
+		}
+	}
+	rawXML, cancelled, err := readSolidComicInfo(ctx, ra, size, visitFn, visitMaxBytes, entries, ciPos)
 	if cancelled {
 		return nil, true, nil
 	}
