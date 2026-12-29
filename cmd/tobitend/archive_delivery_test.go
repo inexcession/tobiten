@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"image/jpeg"
 	"io"
 	"log/slog"
@@ -24,10 +25,12 @@ import (
 	"github.com/inexcession/tobiten/internal/app"
 	"github.com/inexcession/tobiten/internal/bootstrap"
 	"github.com/inexcession/tobiten/internal/config"
+	"github.com/inexcession/tobiten/internal/container"
 	"github.com/inexcession/tobiten/internal/domain"
 	"github.com/inexcession/tobiten/internal/library/scanner"
 	"github.com/inexcession/tobiten/internal/storage/postgres"
 	"github.com/inexcession/tobiten/internal/testdb"
+	"github.com/nwaples/rardecode/v2"
 )
 
 func TestDaemonArchiveDelivery_EndToEndFormatsKomgaCoversDownloadAndAuth(t *testing.T) {
@@ -508,16 +511,257 @@ func TestDaemonArchiveDelivery_OverLimitRAR4PPMdNoPublishNoLeak(t *testing.T) {
 	}
 	volID := vols.Items[0].ID
 
-	if _, err := ds.app.Pages.OpenVolumePage(ctx, admin, volID, 1, app.PageReadOptions{}); err == nil {
-		t.Fatal("expected over-limit RAR4 PPMd page read to fail")
+	if stream, err := ds.app.Pages.OpenVolumePage(ctx, admin, volID, 1, app.PageReadOptions{}); stream != nil || !errors.Is(err, container.ErrExtractionLimit) || !errors.Is(err, rardecode.ErrPPMModelTooLarge) {
+		if stream != nil {
+			_ = stream.Body.Close()
+		}
+		t.Fatalf("over-limit RAR4 PPMd page = (stream=%v, err=%v), want nil + ErrExtractionLimit + ErrPPMModelTooLarge", stream != nil, err)
 	}
-	if _, err := ds.app.Curation.GetCover(ctx, admin, domain.ItemTypeVolume, volID); err == nil {
-		t.Fatal("expected over-limit RAR4 PPMd cover render to fail")
+	if cover, err := ds.app.Curation.GetCover(ctx, admin, domain.ItemTypeVolume, volID); cover != nil || !errors.Is(err, container.ErrExtractionLimit) || !errors.Is(err, rardecode.ErrPPMModelTooLarge) {
+		t.Fatalf("over-limit RAR4 PPMd cover = (cover=%v, err=%v), want nil + ErrExtractionLimit + ErrPPMModelTooLarge", cover != nil, err)
 	}
 	if usage := ds.extractCache.Budget().Usage(); usage.CommittedBytes != 0 || usage.ReservedBytes != 0 {
 		t.Fatalf("expected zero published/reserved extraction cache bytes, got %+v", usage)
 	}
 	if st := ds.decoderLimiter.Stats(); st.Active != 0 || st.Retained != 0 || st.Waiting != 0 {
 		t.Fatalf("decoder limiter not idle after over-limit PPMd refusal: %+v", st)
+	}
+}
+
+func TestDaemonArchiveDelivery_SaturatedRuntimeStaleAndSuppressed(t *testing.T) {
+	db := testdb.NewMigrated(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	baseDir := t.TempDir()
+	libDir := filepath.Join(baseDir, "library")
+	if err := os.MkdirAll(libDir, 0o755); err != nil {
+		t.Fatalf("mkdir library: %v", err)
+	}
+	directRAR, err := os.ReadFile(filepath.Join("..", "..", "internal", "library", "testdata", "archive-pages", "rar4-direct-images.cbr"))
+	if err != nil {
+		t.Fatalf("read rar4-direct-images.cbr: %v", err)
+	}
+	directCBZ := buildDiagnosticPlainCBZ(t)
+	solidCBR, err := os.ReadFile(filepath.Join("..", "..", "internal", "library", "testdata", "archive-pages", "rar4-solid-images.cbr"))
+	if err != nil {
+		t.Fatalf("read rar4-solid-images.cbr: %v", err)
+	}
+	suppressedCBR, err := os.ReadFile(filepath.Join("..", "..", "internal", "library", "scanner", "testdata", "solid-comic.cbr"))
+	if err != nil {
+		t.Fatalf("read solid-comic.cbr: %v", err)
+	}
+	stalePath := filepath.Join(libDir, "DirectRAR4.cbr")
+	if err := os.WriteFile(stalePath, directRAR, 0o600); err != nil {
+		t.Fatalf("write DirectRAR4.cbr: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(libDir, "SolidRAR4.cbr"), solidCBR, 0o600); err != nil {
+		t.Fatalf("write SolidRAR4.cbr: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(libDir, "SuppressedComic.cbr"), suppressedCBR, 0o600); err != nil {
+		t.Fatalf("write SuppressedComic.cbr: %v", err)
+	}
+
+	cfg, err := config.Load(nil, config.WithoutEnvFile(), config.WithEnviron([]string{
+		"TOBITEN_STORAGE_MODE=postgres",
+		"TOBITEN_DATABASE_URL=" + db.URL,
+		"TOBITEN_DATA_DIR=" + filepath.Join(baseDir, "data"),
+		"TOBITEN_COVERS_DIR=" + filepath.Join(baseDir, "covers"),
+		"TOBITEN_CACHE_DIR=" + filepath.Join(baseDir, "cache"),
+		"TOBITEN_EXTRACT_WAIT_TIMEOUT=50ms",
+		"TOBITEN_BASE_URL=http://localhost:8080",
+		"TOBITEN_LOG_FORMAT=json",
+	}))
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	userRepo := postgres.NewUserRepository(db.Pool)
+	discardLogger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	setup, err := bootstrap.NewSetup(ctx, userRepo, discardLogger, "http://localhost:8080/api/v1/auth/setup")
+	if err != nil {
+		t.Fatalf("bootstrap.NewSetup: %v", err)
+	}
+	t.Cleanup(setup.Close)
+	deps := defaultDaemonDependencies()
+	ds, err := deps.newDaemonServices(db.Pool, cfg, setup, userRepo)
+	if err != nil {
+		t.Fatalf("newDaemonServices: %v", err)
+	}
+	if err := ds.startBackground(ctx); err != nil {
+		t.Fatalf("startBackground: %v", err)
+	}
+	defer ds.stopBackground()
+
+	adminUser := createTestUserWithPassword(ctx, t, userRepo, "sat-admin", "admin-pass-123", domain.RoleAdminID)
+	restrictedUser := createTestUserWithPassword(ctx, t, userRepo, "sat-restricted", "reader-pass-123", domain.RoleRestrictedReaderID)
+	admin := domain.NewPrincipal(adminUser, []domain.Role{domain.BuiltInRoles()[0]}, domain.CredentialKindPassword, "cred-sat-admin", nil)
+	var restrictedRole domain.Role
+	for _, role := range domain.BuiltInRoles() {
+		if role.ID == domain.RoleRestrictedReaderID {
+			restrictedRole = role
+			break
+		}
+	}
+	if restrictedRole.ID == "" {
+		t.Fatal("missing built-in restricted reader role")
+	}
+	restricted := domain.NewPrincipal(restrictedUser, []domain.Role{restrictedRole}, domain.CredentialKindPassword, "cred-sat-restricted", nil)
+
+	lib, err := ds.app.LibraryConfig.CreateLibrary(ctx, admin, app.CreateLibraryRequest{
+		Name:  "Saturated Lib",
+		Mode:  domain.LibraryModeVirtual,
+		Roots: [][]byte{[]byte(libDir)},
+	})
+	if err != nil {
+		t.Fatalf("CreateLibrary: %v", err)
+	}
+	sc, err := scanner.NewScanner(postgres.NewTransactor(db.Pool), scanner.Options{DecoderLimiter: ds.decoderLimiter})
+	if err != nil {
+		t.Fatalf("NewScanner: %v", err)
+	}
+	if res, err := sc.ScanLibrary(ctx, lib.Library.ID, scanner.ScanOptions{Workers: 2, Formats: ds.archiveFormats, DecoderLimiter: ds.decoderLimiter}); err != nil || res.IndexedCount != 3 {
+		t.Fatalf("ScanLibrary = (%+v, %v), want 3 indexed", res, err)
+	}
+	vols, err := ds.app.Library.ListVolumes(ctx, admin, app.VolumeFilter{LibraryIDs: []string{lib.Library.ID}})
+	if err != nil || len(vols.Items) != 3 {
+		t.Fatalf("ListVolumes = (%+v, %v), want 3 volumes", vols, err)
+	}
+	volByName := make(map[string]app.Volume, 3)
+	for _, v := range vols.Items {
+		volByName[v.SelectedAssetName] = v
+	}
+	directVol := volByName["DirectRAR4.cbr"]
+	solidVol := volByName["SolidRAR4.cbr"]
+	suppressedVol := volByName["SuppressedComic.cbr"]
+
+	// Hold all 3 shared permits on the daemon's production DecoderLimiter.
+	cbrFmt, err := ds.archiveFormats.Sniff(bytes.NewReader(directRAR), int64(len(directRAR)))
+	if err != nil {
+		t.Fatalf("sniff cbr: %v", err)
+	}
+	held := make([]io.ReadCloser, 0, 3)
+	for i := range 3 {
+		rc, err := ds.decoderLimiter.OpenMember(ctx, cbrFmt, bytes.NewReader(directRAR), int64(len(directRAR)), 0)
+		if err != nil {
+			for _, h := range held {
+				_ = h.Close()
+			}
+			t.Fatalf("OpenMember(%d): %v", i, err)
+		}
+		held = append(held, rc)
+	}
+
+	// Under full saturation: page, cover, and scanner must return typed busy errors with no content.
+	if s, err := ds.app.Pages.OpenVolumePage(ctx, admin, directVol.ID, 1, app.PageReadOptions{}); s != nil || !errors.Is(err, app.ErrServiceBusy) || !errors.Is(err, container.ErrDecoderBusy) {
+		if s != nil {
+			_ = s.Body.Close()
+		}
+		t.Fatalf("saturated page = (stream=%v, err=%v), want nil + ErrServiceBusy + ErrDecoderBusy", s != nil, err)
+	}
+	if cov, err := ds.app.Curation.GetCover(ctx, admin, domain.ItemTypeVolume, solidVol.ID); cov != nil || !errors.Is(err, container.ErrDecoderBusy) {
+		t.Fatalf("saturated cover = (cov=%v, err=%v), want nil + ErrDecoderBusy", cov != nil, err)
+	}
+	cancelCtx, cancelReq := context.WithCancel(ctx)
+	cancelReq()
+	if s, err := ds.app.Pages.OpenVolumePage(cancelCtx, admin, directVol.ID, 1, app.PageReadOptions{}); s != nil || !errors.Is(err, context.Canceled) {
+		if s != nil {
+			_ = s.Body.Close()
+		}
+		t.Fatalf("canceled page = (stream=%v, err=%v), want nil + context.Canceled", s != nil, err)
+	}
+	unseenPath := filepath.Join(libDir, "Unseen.cbr")
+	if err := os.WriteFile(unseenPath, directRAR, 0o600); err != nil {
+		t.Fatalf("write Unseen.cbr: %v", err)
+	}
+	if _, scanErr := sc.ScanLibrary(ctx, lib.Library.ID, scanner.ScanOptions{Workers: 2, Formats: ds.archiveFormats, DecoderLimiter: ds.decoderLimiter}); !errors.Is(scanErr, container.ErrDecoderBusy) {
+		t.Fatalf("saturated ScanLibrary err = %v, want ErrDecoderBusy", scanErr)
+	}
+	_ = os.Remove(unseenPath)
+
+	// Restricted principal still gets denied without opening/waiting on permits.
+	if s, err := ds.app.Pages.OpenVolumePage(ctx, restricted, directVol.ID, 1, app.PageReadOptions{}); s != nil || !errors.Is(err, app.ErrNotFound) {
+		if s != nil {
+			_ = s.Body.Close()
+		}
+		t.Fatalf("restricted page = (stream=%v, err=%v), want nil + ErrNotFound", s != nil, err)
+	}
+
+	// Release all 3 permits: page, cover, and scanner must all recover cleanly.
+	for _, h := range held {
+		if cerr := h.Close(); cerr != nil {
+			t.Fatalf("close held permit: %v", cerr)
+		}
+	}
+	recoveredPage, err := ds.app.Pages.OpenVolumePage(ctx, admin, directVol.ID, 1, app.PageReadOptions{})
+	if err != nil {
+		t.Fatalf("recovered OpenVolumePage failed: %v", err)
+	}
+	if _, rerr := io.Copy(io.Discard, recoveredPage.Body); rerr != nil {
+		_ = recoveredPage.Body.Close()
+		t.Fatalf("read recovered page: %v", rerr)
+	}
+	if cerr := recoveredPage.Body.Close(); cerr != nil {
+		t.Fatalf("close recovered page: %v", cerr)
+	}
+	recoveredCover, err := ds.app.Curation.GetCover(ctx, admin, domain.ItemTypeVolume, solidVol.ID)
+	if err != nil || len(recoveredCover.Data) == 0 {
+		t.Fatalf("recovered GetCover = (len=%d, err=%v), want non-empty", len(recoveredCover.Data), err)
+	}
+
+	// Mutate DirectRAR4.cbr on disk to verify stale authorized source returns no stale bytes or 304.
+	if err := os.WriteFile(stalePath, directCBZ, 0o600); err != nil {
+		t.Fatalf("overwrite stalePath: %v", err)
+	}
+	if s, err := ds.app.Pages.OpenVolumePage(ctx, admin, directVol.ID, 1, app.PageReadOptions{}); s != nil || err == nil {
+		if s != nil {
+			_ = s.Body.Close()
+		}
+		t.Fatalf("stale source page = (stream=%v, err=%v), want nil + error", s != nil, err)
+	}
+	reg := BuildRegistryWithDeps(cfg, ds.app, RegistryDeps{
+		Scanner:        sc,
+		ArchiveFormats: ds.archiveFormats,
+		DecoderLimiter: ds.decoderLimiter,
+	})
+	srv, err := api.NewServerContext(ctx, api.ServerOptions{Config: cfg, Logger: discardLogger, Registry: reg})
+	if err != nil {
+		t.Fatalf("api.NewServerContext: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+	// Pre-fetch ETag of valid SolidRAR4.cbr page 1, verify stale ETag cannot return 304 after mutation.
+	solidETagReq := httptest.NewRequest(http.MethodGet, "/komga/api/v1/books/"+solidVol.ID+"/pages/1", nil)
+	solidETagReq.SetBasicAuth(adminUser.Username, "admin-pass-123")
+	solidETagRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(solidETagRec, solidETagReq)
+	if solidETagRec.Code != http.StatusOK || solidETagRec.Header().Get("ETag") == "" {
+		t.Fatalf("solid page 1 = (%d, ETag=%q), want 200 with ETag", solidETagRec.Code, solidETagRec.Header().Get("ETag"))
+	}
+	if err := os.WriteFile(filepath.Join(libDir, "SolidRAR4.cbr"), directCBZ, 0o600); err != nil {
+		t.Fatalf("mutate SolidRAR4.cbr: %v", err)
+	}
+	staleETagReq := httptest.NewRequest(http.MethodGet, "/komga/api/v1/books/"+solidVol.ID+"/pages/1", nil)
+	staleETagReq.SetBasicAuth(adminUser.Username, "admin-pass-123")
+	staleETagReq.Header.Set("If-None-Match", solidETagRec.Header().Get("ETag"))
+	staleETagRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(staleETagRec, staleETagReq)
+	if staleETagRec.Code == http.StatusOK || staleETagRec.Code == http.StatusNotModified {
+		t.Fatalf("stale ETag request returned %d (body=%q), must not serve stale bytes or 304", staleETagRec.Code, staleETagRec.Body.String())
+	}
+	// Verify suppressed page exclusion on solid-comic.cbr (page 0 is Deleted in ComicInfo.xml).
+	manifest, err := ds.app.Pages.ListVolumePages(ctx, admin, suppressedVol.ID)
+	if err != nil {
+		t.Fatalf("ListVolumePages(SuppressedComic.cbr): %v", err)
+	}
+	if len(manifest) != 5 {
+		t.Fatalf("SuppressedComic.cbr visible page count = %d, want 5 (1 deleted excluded)", len(manifest))
+	}
+	if s, err := ds.app.Pages.OpenVolumePage(ctx, admin, suppressedVol.ID, 6, app.PageReadOptions{}); s != nil || !errors.Is(err, app.ErrNotFound) {
+		if s != nil {
+			_ = s.Body.Close()
+		}
+		t.Fatalf("suppressed overflow page = (stream=%v, err=%v), want nil + ErrNotFound", s != nil, err)
+	}
+	if st := ds.decoderLimiter.Stats(); st.Active != 0 || st.Retained != 0 || st.Waiting != 0 {
+		t.Fatalf("decoder limiter not idle after contention/stale suite: %+v", st)
 	}
 }

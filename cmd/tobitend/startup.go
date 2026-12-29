@@ -400,10 +400,15 @@ func (ds *daemonServices) startExtractCache(ctx context.Context) error {
 	return nil
 }
 
-func (ds *daemonServices) startBackground(ctx context.Context) error {
+func (ds *daemonServices) startBackground(ctx context.Context) (err error) {
 	if ds == nil {
 		return nil
 	}
+	defer func() {
+		if err != nil {
+			ds.stopBackground()
+		}
+	}()
 	if ds.coverCache != nil {
 		removed, err := ds.coverCache.CleanupTemp(ctx)
 		if err != nil {
@@ -425,20 +430,11 @@ func (ds *daemonServices) startBackground(ctx context.Context) error {
 	}
 	if ds.pages != nil {
 		if err := ds.pages.Start(ctx); err != nil {
-			if ds.extractCache != nil {
-				_ = ds.extractCache.Close()
-			}
 			return fmt.Errorf("starting page conversion service: %w", err)
 		}
 	}
 	if ds.cover != nil {
 		if err := ds.cover.Start(ctx); err != nil {
-			if ds.pages != nil {
-				ds.pages.Stop()
-			}
-			if ds.extractCache != nil {
-				_ = ds.extractCache.Close()
-			}
 			return err
 		}
 	}

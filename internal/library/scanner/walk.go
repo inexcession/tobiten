@@ -721,6 +721,10 @@ func (rt *walkRuntime) runWorker(
 			if cancelled {
 				return
 			}
+			if entry.Skipped != nil && errors.Is(entry.Skipped.Err, container.ErrDecoderBusy) {
+				cancel(fmt.Errorf("scanner: decoder admission for %q: %w", task.relPath.Display, entry.Skipped.Err))
+				return
+			}
 			if err := emitEntry(walkCtx, resultsCh, entry); err != nil {
 				return
 			}

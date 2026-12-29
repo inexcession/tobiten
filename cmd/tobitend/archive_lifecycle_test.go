@@ -3,13 +3,18 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"image/jpeg"
 	"io"
 	"log/slog"
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,8 +22,16 @@ import (
 	"github.com/inexcession/tobiten/internal/bootstrap"
 	"github.com/inexcession/tobiten/internal/config"
 	"github.com/inexcession/tobiten/internal/container"
+	"github.com/inexcession/tobiten/internal/container/cbz"
 	"github.com/inexcession/tobiten/internal/container/extractcache"
+	"github.com/inexcession/tobiten/internal/container/rar"
+	"github.com/inexcession/tobiten/internal/container/sevenzip"
 	"github.com/inexcession/tobiten/internal/domain"
+	tobitenimage "github.com/inexcession/tobiten/internal/image"
+	"github.com/inexcession/tobiten/internal/image/purego"
+	"github.com/inexcession/tobiten/internal/library"
+	"github.com/inexcession/tobiten/internal/library/curation"
+	"github.com/inexcession/tobiten/internal/library/roots"
 	"github.com/inexcession/tobiten/internal/library/scanner"
 	"github.com/inexcession/tobiten/internal/storage/postgres"
 	"github.com/inexcession/tobiten/internal/testdb"
@@ -388,5 +401,345 @@ func TestDaemonArchiveRuntime_FixedCapacityWorkerClampAndSaturation(t *testing.T
 	}
 	if st := rt.limiter.Stats(); st.Active != 0 || st.Retained != 0 || st.Waiting != 0 {
 		t.Fatalf("limiter not idle after release: %+v", st)
+	}
+}
+
+func TestDaemonArchiveStartupFailure_ClosesExtractStoreAndReaper(t *testing.T) {
+	t.Run("canceled_before_extract_startup", func(t *testing.T) {
+		root := t.TempDir()
+		rt, err := newDaemonArchiveRuntime(&config.Config{ExtractCacheMaxMB: 64}, filepath.Join(root, "extract"))
+		if err != nil {
+			t.Fatalf("newDaemonArchiveRuntime: %v", err)
+		}
+		defer func() { _ = rt.extractCache.Close() }()
+
+		coverCache, err := tobitenimage.NewCoverCache(filepath.Join(root, "covers"))
+		if err != nil {
+			t.Fatalf("NewCoverCache: %v", err)
+		}
+		ds := daemonServices{
+			extractCache: rt.extractCache,
+			coverCache:   coverCache,
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		if err := ds.startBackground(ctx); !errors.Is(err, context.Canceled) {
+			t.Fatalf("startBackground err = %v, want context.Canceled", err)
+		}
+		if _, err := rt.extractCache.Store().Reconcile(context.Background()); err == nil {
+			t.Fatal("startup failure left owned extraction store open")
+		}
+	})
+
+	t.Run("extract_start_failure_closes_store_and_stops_reaper", func(t *testing.T) {
+		root := t.TempDir()
+		rt, err := newDaemonArchiveRuntime(&config.Config{ExtractCacheMaxMB: 64}, filepath.Join(root, "extract"))
+		if err != nil {
+			t.Fatalf("newDaemonArchiveRuntime: %v", err)
+		}
+		defer func() { _ = rt.extractCache.Close() }()
+
+		// Pre-start extract cache so startExtractCache fails with ErrAlreadyRunning
+		// after coverCache.CleanupTemp succeeds and the reaper has been spawned.
+		if err := rt.extractCache.Start(context.Background()); err != nil {
+			t.Fatalf("pre-start extractCache: %v", err)
+		}
+		coverCache, err := tobitenimage.NewCoverCache(filepath.Join(root, "covers"))
+		if err != nil {
+			t.Fatalf("NewCoverCache: %v", err)
+		}
+		reaperCtx, reaperCancel := context.WithCancel(context.Background())
+		reaperDone := make(chan struct{})
+		go func() {
+			<-reaperCtx.Done()
+			close(reaperDone)
+		}()
+		ds := daemonServices{
+			extractCache: rt.extractCache,
+			coverCache:   coverCache,
+			reaperStop:   reaperCancel,
+			reaperDone:   reaperDone,
+		}
+		if err := ds.startBackground(context.Background()); err == nil {
+			t.Fatal("expected startBackground error when extractCache is closed")
+		}
+		select {
+		case <-reaperDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("reaper goroutine was not stopped on startup failure")
+		}
+		if _, err := rt.extractCache.Store().Reconcile(context.Background()); err == nil {
+			t.Fatal("expected extraction store to remain closed after startup failure")
+		}
+	})
+}
+
+// poolWaitSignalContext closes joined the first time Done is called strictly
+// from extractcache.(*Pool).wait after arm() is invoked.
+type poolWaitSignalContext struct {
+	context.Context
+	armed  atomic.Bool
+	once   sync.Once
+	joined chan struct{}
+}
+
+func newPoolWaitSignalContext(parent context.Context) *poolWaitSignalContext {
+	return &poolWaitSignalContext{
+		Context: parent,
+		joined:  make(chan struct{}),
+	}
+}
+
+func (c *poolWaitSignalContext) Done() <-chan struct{} {
+	if c.armed.Load() {
+		pc, _, _, ok := runtime.Caller(1)
+		if ok && runtime.FuncForPC(pc).Name() == "github.com/inexcession/tobiten/internal/container/extractcache.(*Pool).wait" {
+			c.once.Do(func() { close(c.joined) })
+		}
+	}
+	return c.Context.Done()
+}
+
+func TestDaemonArchiveJoined_SharedColdPageAndCoverWithPoolWait(t *testing.T) {
+	db := testdb.NewMigrated(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	baseDir := t.TempDir()
+	libDir := filepath.Join(baseDir, "library")
+	if err := os.MkdirAll(libDir, 0o755); err != nil {
+		t.Fatalf("mkdir library: %v", err)
+	}
+	solidData, err := os.ReadFile(filepath.Join("..", "..", "internal", "library", "testdata", "archive-pages", "rar4-solid-images.cbr"))
+	if err != nil {
+		t.Fatalf("read rar4-solid-images.cbr: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(libDir, "shared-solid.cbr"), solidData, 0o600); err != nil {
+		t.Fatalf("write shared-solid.cbr: %v", err)
+	}
+
+	var visits atomic.Int64
+	visitEntered := make(chan struct{})
+	var enteredOnce sync.Once
+	releaseVisit := make(chan struct{})
+	var releaseOnce sync.Once
+	unblockVisit := func() { releaseOnce.Do(func() { close(releaseVisit) }) }
+	defer unblockVisit()
+
+	gatedVisitor := func(vCtx context.Context, ra io.ReaderAt, size, maxBytes int64, visit container.MemberVisitor) error {
+		visits.Add(1)
+		enteredOnce.Do(func() { close(visitEntered) })
+		select {
+		case <-releaseVisit:
+		case <-vCtx.Done():
+			return vCtx.Err()
+		}
+		return rar.VisitSolid(vCtx, ra, size, maxBytes, visit)
+	}
+
+	gatedRAR := rar.Format()
+	gatedRAR.VisitSolid = gatedVisitor
+	formats := container.NewFormatRegistry()
+	for _, f := range []container.Format{cbz.Format(), gatedRAR, sevenzip.Format()} {
+		if err := formats.Register(f); err != nil {
+			t.Fatalf("register %s: %v", f.Name, err)
+		}
+	}
+	limiter, err := container.NewDecoderLimiter(container.DecoderLimiterConfig{
+		Capacity:    defaultDaemonDecoderCapacity,
+		MaxWaiters:  defaultDaemonDecoderMaxWaiters,
+		WaitTimeout: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewDecoderLimiter: %v", err)
+	}
+
+	extractCache, err := extractcache.NewService(extractcache.Options{
+		RootDir:     filepath.Join(baseDir, "cache", "extract"),
+		MaxBytes:    64 << 20,
+		Workers:     2,
+		QueueSize:   4,
+		WaitTimeout: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("extractcache.NewService: %v", err)
+	}
+	if _, err := extractCache.Reconcile(ctx); err != nil {
+		_ = extractCache.Close()
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if err := extractCache.Start(ctx); err != nil {
+		_ = extractCache.Close()
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = extractCache.Close() }()
+
+	opener, err := library.NewArchiveOpener(library.ArchiveOpenerOptions{
+		Formats:      formats,
+		Limiter:      limiter,
+		ExtractCache: extractCache,
+	})
+	if err != nil {
+		t.Fatalf("NewArchiveOpener: %v", err)
+	}
+	tx := postgres.NewTransactor(db.Pool)
+	pageSvc, err := library.NewPageService(tx, library.PageServiceOptions{
+		Formats:       formats,
+		ArchiveOpener: opener,
+	})
+	if err != nil {
+		t.Fatalf("NewPageService: %v", err)
+	}
+	coverCache, err := tobitenimage.NewCoverCache(filepath.Join(baseDir, "covers"))
+	if err != nil {
+		t.Fatalf("NewCoverCache: %v", err)
+	}
+	imgReg := tobitenimage.NewRegistry()
+	pipe, err := purego.New(purego.Options{})
+	if err != nil {
+		t.Fatalf("purego.New: %v", err)
+	}
+	if err := imgReg.Register(pipe); err != nil {
+		t.Fatalf("register purego image pipeline: %v", err)
+	}
+	coverSvc, err := curation.NewCoverService(curation.CoverServiceOptions{
+		ReadTx:        tx,
+		Cache:         coverCache,
+		Pipelines:     imgReg,
+		Formats:       formats,
+		ArchiveOpener: opener,
+		WaitTimeout:   5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewCoverService: %v", err)
+	}
+	if err := coverSvc.Start(ctx); err != nil {
+		t.Fatalf("coverSvc.Start: %v", err)
+	}
+	defer coverSvc.Stop()
+
+	userRepo := postgres.NewUserRepository(db.Pool)
+	adminUser := createTestUserWithPassword(ctx, t, userRepo, "shared-cold-admin", "admin-pass-123", domain.RoleAdminID)
+	admin := domain.NewPrincipal(adminUser, []domain.Role{domain.BuiltInRoles()[0]}, domain.CredentialKindPassword, "cred-shared-cold", nil)
+	libCfg, err := roots.NewConfigService(tx, roots.ConfigServiceOptions{})
+	if err != nil {
+		t.Fatalf("NewConfigService: %v", err)
+	}
+	lib, err := libCfg.CreateLibrary(ctx, admin, app.CreateLibraryRequest{
+		Name:  "Shared Cold Lib",
+		Mode:  domain.LibraryModeVirtual,
+		Roots: [][]byte{[]byte(libDir)},
+	})
+	if err != nil {
+		t.Fatalf("CreateLibrary: %v", err)
+	}
+	sc, err := scanner.NewScanner(tx, scanner.Options{DecoderLimiter: limiter})
+	if err != nil {
+		t.Fatalf("NewScanner: %v", err)
+	}
+	if res, err := sc.ScanLibrary(ctx, lib.Library.ID, scanner.ScanOptions{Workers: 1, Formats: formats, DecoderLimiter: limiter}); err != nil || res.IndexedCount != 1 {
+		t.Fatalf("ScanLibrary = (%+v, %v), want 1 indexed", res, err)
+	}
+	libSvc, err := library.NewService(tx, library.ServiceOptions{})
+	if err != nil {
+		t.Fatalf("library.NewService: %v", err)
+	}
+	vols, err := libSvc.ListVolumes(ctx, admin, app.VolumeFilter{LibraryIDs: []string{lib.Library.ID}})
+	if err != nil || len(vols.Items) != 1 {
+		t.Fatalf("ListVolumes = (%+v, %v), want 1 volume", vols, err)
+	}
+	volID := vols.Items[0].ID
+
+	// Caller 1: CoverService triggers cold extraction and blocks inside gatedVisitor.
+	coverDone := make(chan struct {
+		res *app.CoverRendition
+		err error
+	}, 1)
+	go func() {
+		r, e := coverSvc.GetCover(ctx, admin, domain.ItemTypeVolume, volID)
+		coverDone <- struct {
+			res *app.CoverRendition
+			err error
+		}{res: r, err: e}
+	}()
+	select {
+	case <-visitEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for cold solid visitor to enter")
+	}
+
+	// Caller 2: PageService joins the same in-flight cold extraction strictly inside Pool.wait.
+	sigCtx := newPoolWaitSignalContext(ctx)
+	sigCtx.armed.Store(true)
+	pageDone := make(chan struct {
+		data []byte
+		err  error
+	}, 1)
+	go func() {
+		s, e := pageSvc.OpenVolumePage(sigCtx, admin, volID, 1, app.PageReadOptions{})
+		if e != nil {
+			pageDone <- struct {
+				data []byte
+				err  error
+			}{err: e}
+			return
+		}
+		b, re := io.ReadAll(s.Body)
+		ce := s.Body.Close()
+		pageDone <- struct {
+			data []byte
+			err  error
+		}{data: b, err: errors.Join(re, ce)}
+	}()
+
+	select {
+	case <-sigCtx.joined:
+	case <-time.After(5 * time.Second):
+		unblockVisit()
+		t.Fatal("timed out waiting for page caller to enter extractcache.(*Pool).wait")
+	}
+
+	// Release the single gated extraction while both callers are attached.
+	unblockVisit()
+
+	coverOut := <-coverDone
+	if coverOut.err != nil {
+		t.Fatalf("cover GetCover failed: %v", coverOut.err)
+	}
+	if _, decErr := jpeg.Decode(bytes.NewReader(coverOut.res.Data)); decErr != nil {
+		t.Fatalf("cover JPEG decode failed: %v", decErr)
+	}
+	pageOut := <-pageDone
+	if pageOut.err != nil {
+		t.Fatalf("page OpenVolumePage failed: %v", pageOut.err)
+	}
+	sum := sha256.Sum256(pageOut.data)
+	const wantJPG = "e514232511df1a4f4221a75c27523518c3c62a2fe6470fa56e430364428eecd1"
+	if hex.EncodeToString(sum[:]) != wantJPG {
+		t.Fatalf("page 1 sha256 = %s, want %s", hex.EncodeToString(sum[:]), wantJPG)
+	}
+	if gotVisits := visits.Load(); gotVisits != 1 {
+		t.Fatalf("expected exactly 1 cold solid traversal shared by cover+page, got %d", gotVisits)
+	}
+	if usage := extractCache.Budget().Usage(); usage.EntryCount != 1 || usage.CommittedBytes <= 0 || usage.ReservedBytes != 0 {
+		t.Fatalf("unexpected extraction cache usage after shared cold miss: %+v", usage)
+	}
+
+	// Warm reuse must perform zero additional traversals.
+	warmStream, err := pageSvc.OpenVolumePage(ctx, admin, volID, 1, app.PageReadOptions{})
+	if err != nil {
+		t.Fatalf("warm OpenVolumePage: %v", err)
+	}
+	warmBytes, rerr := io.ReadAll(warmStream.Body)
+	cerr := warmStream.Body.Close()
+	if rerr != nil || cerr != nil || !bytes.Equal(warmBytes, pageOut.data) {
+		t.Fatalf("warm page mismatch: rerr=%v cerr=%v", rerr, cerr)
+	}
+	if gotVisits := visits.Load(); gotVisits != 1 {
+		t.Fatalf("warm read triggered extra traversal: %d", gotVisits)
+	}
+	if st := limiter.Stats(); st.Active != 0 || st.Retained != 0 || st.Waiting != 0 {
+		t.Fatalf("limiter not idle after shared cold/warm test: %+v", st)
 	}
 }
