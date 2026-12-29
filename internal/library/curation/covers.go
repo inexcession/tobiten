@@ -1158,14 +1158,11 @@ func (s *CoverService) inspectArchiveCoverBounded(
 	defer cancel()
 
 	meta, err := s.archiveOpener.Inspect(inspectCtx, cloneAuthorizedAssetFile(spec.fileSnapshot))
-	if err == nil {
-		if deadlineErr := checkCallerDeadline(ctx, deadline, totalWait, spec.key); deadlineErr != nil {
-			return nil, deadlineErr
-		}
-		return meta, nil
+	if deadlineErr := checkCallerDeadline(ctx, deadline, totalWait, spec.key); deadlineErr != nil {
+		return nil, deadlineErr
 	}
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return nil, ctxErr
+	if err == nil {
+		return meta, nil
 	}
 	if errors.Is(err, context.DeadlineExceeded) && inspectCtx.Err() == context.DeadlineExceeded {
 		return nil, &CoverWaitTimeoutError{

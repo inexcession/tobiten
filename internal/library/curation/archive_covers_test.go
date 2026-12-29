@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -870,9 +871,10 @@ func TestArchiveCover_WaitTimeoutContinuesAndCancelReleases(t *testing.T) {
 // fire inside Pool.wait strictly after joining the shared cold extraction.
 type coverWaitSignalContext struct {
 	context.Context
-	armed  atomic.Bool
-	once   sync.Once
-	joined chan struct{}
+	armed          atomic.Bool
+	once           sync.Once
+	joined         chan struct{}
+	expectedCaller string
 }
 
 func newCoverWaitSignalContext(parent context.Context) *coverWaitSignalContext {
@@ -888,6 +890,12 @@ func (c *coverWaitSignalContext) arm() {
 
 func (c *coverWaitSignalContext) Done() <-chan struct{} {
 	if c.armed.Load() {
+		if c.expectedCaller != "" {
+			pc, _, _, ok := runtime.Caller(1)
+			if !ok || runtime.FuncForPC(pc).Name() != c.expectedCaller {
+				return c.Context.Done()
+			}
+		}
 		c.once.Do(func() { close(c.joined) })
 	}
 	return c.Context.Done()
@@ -1594,6 +1602,8 @@ func TestArchiveCover_SameRevisionCoalescesAndRevalidatesWaitingCallers(t *testi
 				openHandles atomic.Int64
 				bWaitCtx    = newCoverWaitSignalContext(context.Background())
 			)
+			// Ignore Done calls from derived inspection context cleanup.
+			bWaitCtx.expectedCaller = "github.com/inexcession/tobiten/internal/library/curation.waitForTask"
 			gateEntered := make(chan struct{}, 1)
 			releaseGate := make(chan struct{})
 			var releaseOnce sync.Once
@@ -1781,11 +1791,12 @@ func TestArchiveCover_SameRevisionCoalescesAndRevalidatesWaitingCallers(t *testi
 
 type closeGatedCoverFile struct {
 	library.PageReadAtCloser
-	ctx     context.Context
-	entered chan struct{}
-	release <-chan struct{}
-	once    sync.Once
-	err     error
+	ctx      context.Context
+	entered  chan struct{}
+	release  <-chan struct{}
+	once     sync.Once
+	err      error
+	closeErr error
 }
 
 func (f *closeGatedCoverFile) Close() error {
@@ -1801,7 +1812,7 @@ func (f *closeGatedCoverFile) Close() error {
 		} else if f.ctx != nil {
 			<-f.ctx.Done()
 		}
-		f.err = f.PageReadAtCloser.Close()
+		f.err = errors.Join(f.PageReadAtCloser.Close(), f.closeErr)
 	})
 	return f.err
 }
@@ -1812,11 +1823,14 @@ func TestArchiveCover_ValidationDeadlineAndCancelEnforcedAfterInspect(t *testing
 		warm       bool
 		cancelMode bool
 		gateOpenNo int64
+		closeErr   error
 	}{
 		{name: "warm_initial_deadline", warm: true, cancelMode: false, gateOpenNo: 1},
 		{name: "warm_initial_canceled", warm: true, cancelMode: true, gateOpenNo: 1},
 		{name: "cold_final_deadline", warm: false, cancelMode: false, gateOpenNo: 3},
 		{name: "cold_final_canceled", warm: false, cancelMode: true, gateOpenNo: 3},
+		{name: "warm_initial_deadline_close_error", warm: true, gateOpenNo: 1, closeErr: io.ErrUnexpectedEOF},
+		{name: "cold_final_deadline_close_error", warm: false, gateOpenNo: 3, closeErr: io.ErrUnexpectedEOF},
 	}
 
 	for _, tc := range cases {
@@ -1867,6 +1881,7 @@ func TestArchiveCover_ValidationDeadlineAndCancelEnforcedAfterInspect(t *testing
 							ctx:              ctx,
 							entered:          closeEntered,
 							release:          rel,
+							closeErr:         tc.closeErr,
 						}, nil
 					}
 					return f, nil
