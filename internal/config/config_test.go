@@ -138,6 +138,28 @@ func TestPrecedence_TableDriven(t *testing.T) {
 			getVal:      func(c *Config) any { return c.ExtractWaitTimeout },
 		},
 		{
+			envKey:      "TOBITEN_PDF_WORKERS",
+			flagName:    "pdf-workers",
+			defaultVal:  2,
+			envFileVal:  "1",
+			envVal:      "2",
+			flagVal:     "1",
+			expectedEnv: 2,
+			expectedFlg: 1,
+			getVal:      func(c *Config) any { return c.PDFWorkers },
+		},
+		{
+			envKey:      "TOBITEN_PDF_WAIT_TIMEOUT",
+			flagName:    "pdf-wait-timeout",
+			defaultVal:  5 * time.Second,
+			envFileVal:  "3s",
+			envVal:      "6s",
+			flagVal:     "11s",
+			expectedEnv: 6 * time.Second,
+			expectedFlg: 11 * time.Second,
+			getVal:      func(c *Config) any { return c.PDFWaitTimeout },
+		},
+		{
 			envKey:      "TOBITEN_THUMBNAIL_WAIT_TIMEOUT",
 			flagName:    "thumbnail-wait-timeout",
 			defaultVal:  5 * time.Second,
@@ -469,6 +491,8 @@ func TestBlankValuesUnset(t *testing.T) {
 			"TOBITEN_EXTRACT_CACHE_MAX_MB",
 			"TOBITEN_EXTRACT_WORKERS",
 			"TOBITEN_EXTRACT_WAIT_TIMEOUT",
+			"TOBITEN_PDF_WORKERS",
+			"TOBITEN_PDF_WAIT_TIMEOUT",
 			"TOBITEN_THUMBNAIL_WAIT_TIMEOUT",
 			"TOBITEN_LOG_LEVEL",
 			"TOBITEN_LOG_FORMAT",
@@ -545,9 +569,9 @@ func TestDocumentedKeysCoverage(t *testing.T) {
 		}
 	}
 
-	// Verify exact counts (25 daemon keys + 1 CLI key = 26 total)
-	if len(daemonKeys) != 25 {
-		t.Errorf("DaemonEnvKeys() length = %d, want 25", len(daemonKeys))
+	// Verify exact counts (27 daemon keys + 1 CLI key = 28 total)
+	if len(daemonKeys) != 27 {
+		t.Errorf("DaemonEnvKeys() length = %d, want 27", len(daemonKeys))
 	}
 	if len(cliKeys) != 1 || cliKeys[0] != "TOBITEN_API_KEY" {
 		t.Errorf("CLIEnvKeys() = %v, want [TOBITEN_API_KEY]", cliKeys)
@@ -933,6 +957,65 @@ func TestOtherValidation(t *testing.T) {
 		}
 		if cfg.ThumbCacheMaxMB != DefaultThumbCacheMaxMB {
 			t.Errorf("ThumbCacheMaxMB = %d, want %d", cfg.ThumbCacheMaxMB, DefaultThumbCacheMaxMB)
+		}
+		if cfg.ThumbnailWaitTimeout != DefaultThumbnailWaitTimeout {
+			t.Errorf("ThumbnailWaitTimeout = %s, want %s", cfg.ThumbnailWaitTimeout, DefaultThumbnailWaitTimeout)
+		}
+		if cfg.PDFWorkers != DefaultPDFWorkers {
+			t.Errorf("PDFWorkers = %d, want %d", cfg.PDFWorkers, DefaultPDFWorkers)
+		}
+		if cfg.PDFWaitTimeout != DefaultPDFWaitTimeout {
+			t.Errorf("PDFWaitTimeout = %s, want %s", cfg.PDFWaitTimeout, DefaultPDFWaitTimeout)
+		}
+	})
+
+	t.Run("invalid pdf workers and wait timeout values", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			args []string
+			env  []string
+			want error
+		}{
+			{name: "zero pdf workers flag", args: []string{"--pdf-workers=0"}, want: ErrInvalidPDFWorkers},
+			{name: "negative pdf workers flag", args: []string{"--pdf-workers=-1"}, want: ErrInvalidPDFWorkers},
+			{name: "three pdf workers flag", args: []string{"--pdf-workers=3"}, want: ErrInvalidPDFWorkers},
+			{name: "zero pdf workers env", env: []string{"TOBITEN_PDF_WORKERS=0"}, want: ErrInvalidPDFWorkers},
+			{name: "negative pdf workers env", env: []string{"TOBITEN_PDF_WORKERS=-2"}, want: ErrInvalidPDFWorkers},
+			{name: "three pdf workers env", env: []string{"TOBITEN_PDF_WORKERS=3"}, want: ErrInvalidPDFWorkers},
+			{name: "zero pdf wait flag", args: []string{"--pdf-wait-timeout=0s"}, want: ErrInvalidPDFWaitTimeout},
+			{name: "negative pdf wait flag", args: []string{"--pdf-wait-timeout=-1s"}, want: ErrInvalidPDFWaitTimeout},
+			{name: "zero pdf wait env", env: []string{"TOBITEN_PDF_WAIT_TIMEOUT=0s"}, want: ErrInvalidPDFWaitTimeout},
+			{name: "negative pdf wait env", env: []string{"TOBITEN_PDF_WAIT_TIMEOUT=-500ms"}, want: ErrInvalidPDFWaitTimeout},
+			{name: "malformed pdf wait env", env: []string{"TOBITEN_PDF_WAIT_TIMEOUT=not-a-duration"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := Load(tc.args, WithEnviron(tc.env), WithoutEnvFile())
+				if err == nil {
+					t.Fatalf("expected error for %s, got nil", tc.name)
+				}
+				if tc.want != nil && !errors.Is(err, tc.want) {
+					t.Errorf("error = %v, want %v", err, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("pdf settings remain independent from extract and thumbnail settings", func(t *testing.T) {
+		cfg, err := Load(nil, WithEnviron([]string{
+			"TOBITEN_PDF_WORKERS=1",
+			"TOBITEN_PDF_WAIT_TIMEOUT=7s",
+		}), WithoutEnvFile())
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if cfg.PDFWorkers != 1 || cfg.PDFWaitTimeout != 7*time.Second {
+			t.Errorf("got pdf=(%d,%s), want (1,7s)", cfg.PDFWorkers, cfg.PDFWaitTimeout)
+		}
+		if cfg.ExtractWorkers != DefaultExtractWorkers {
+			t.Errorf("ExtractWorkers = %d, want %d", cfg.ExtractWorkers, DefaultExtractWorkers)
+		}
+		if cfg.ExtractWaitTimeout != DefaultExtractWaitTimeout {
+			t.Errorf("ExtractWaitTimeout = %s, want %s", cfg.ExtractWaitTimeout, DefaultExtractWaitTimeout)
 		}
 		if cfg.ThumbnailWaitTimeout != DefaultThumbnailWaitTimeout {
 			t.Errorf("ThumbnailWaitTimeout = %s, want %s", cfg.ThumbnailWaitTimeout, DefaultThumbnailWaitTimeout)
@@ -1923,6 +2006,8 @@ func TestSystemSettings_AcceptedAliases_ResolutionAndReporting(t *testing.T) {
 			{envKey: "TOBITEN_EXTRACT_CACHE_MAX_MB", dbVal: "512", envVal: "1024", wantDBVal: 512, wantEnvVal: 1024},
 			{envKey: "TOBITEN_EXTRACT_WORKERS", dbVal: "3", envVal: "5", wantDBVal: 3, wantEnvVal: 5},
 			{envKey: "TOBITEN_EXTRACT_WAIT_TIMEOUT", dbVal: "4s", envVal: "11s", wantDBVal: "4s", wantEnvVal: "11s"},
+			{envKey: "TOBITEN_PDF_WORKERS", dbVal: "1", envVal: "2", wantDBVal: 1, wantEnvVal: 2},
+			{envKey: "TOBITEN_PDF_WAIT_TIMEOUT", dbVal: "4s", envVal: "10s", wantDBVal: "4s", wantEnvVal: "10s"},
 			{envKey: "TOBITEN_THUMBNAIL_WAIT_TIMEOUT", dbVal: "3s", envVal: "8s", wantDBVal: "3s", wantEnvVal: "8s"},
 			{envKey: "TOBITEN_ADMIN_USER", dbVal: "db_admin", envVal: "env_admin", wantDBVal: "db_admin", wantEnvVal: "env_admin"},
 			{envKey: "TOBITEN_ADMIN_PASS", dbVal: "db_pass", envVal: "env_pass", wantDBVal: "", wantEnvVal: "[REDACTED]", isSecret: true},

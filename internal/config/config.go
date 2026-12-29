@@ -29,6 +29,8 @@ const (
 	// decoder admission capacity.
 	DefaultExtractWorkers       = 2
 	DefaultExtractWaitTimeout   = 5 * time.Second
+	DefaultPDFWorkers           = 2
+	DefaultPDFWaitTimeout       = 5 * time.Second
 	DefaultThumbnailWaitTimeout = 5 * time.Second
 	DefaultLogLevel             = "info"
 	DefaultLogFormat            = "json"
@@ -38,7 +40,7 @@ const (
 	DefaultScannerWorkers       = 0
 )
 
-// daemonEnvKeys contains all 25 TOBITEN_* environment variables recognized by tobitend (I-7).
+// daemonEnvKeys contains all 27 TOBITEN_* environment variables recognized by tobitend (I-7).
 var daemonEnvKeys = []string{
 	"TOBITEN_HOST",
 	"TOBITEN_PORT",
@@ -50,6 +52,8 @@ var daemonEnvKeys = []string{
 	"TOBITEN_EXTRACT_CACHE_MAX_MB",
 	"TOBITEN_EXTRACT_WORKERS",
 	"TOBITEN_EXTRACT_WAIT_TIMEOUT",
+	"TOBITEN_PDF_WORKERS",
+	"TOBITEN_PDF_WAIT_TIMEOUT",
 	"TOBITEN_THUMBNAIL_WAIT_TIMEOUT",
 	"TOBITEN_ADMIN_USER",
 	"TOBITEN_ADMIN_PASS",
@@ -96,6 +100,8 @@ var (
 	ErrInvalidFlag                 = errors.New("invalid CLI flag")
 	ErrInvalidExtractWorkers       = errors.New("invalid extract workers: must be a positive integer")
 	ErrInvalidExtractWaitTimeout   = errors.New("invalid extract wait timeout: must be a positive duration")
+	ErrInvalidPDFWorkers           = errors.New("invalid pdf workers: must be 1 or 2")
+	ErrInvalidPDFWaitTimeout       = errors.New("invalid pdf wait timeout: must be a positive duration")
 	ErrInvalidThumbnailWaitTimeout = errors.New("invalid thumbnail wait timeout: must be a positive duration")
 )
 
@@ -142,6 +148,8 @@ type Config struct {
 	ExtractCacheMaxMB    int           `json:"extract_cache_max_mb"`
 	ExtractWorkers       int           `json:"extract_workers"`
 	ExtractWaitTimeout   time.Duration `json:"extract_wait_timeout"`
+	PDFWorkers           int           `json:"pdf_workers"`
+	PDFWaitTimeout       time.Duration `json:"pdf_wait_timeout"`
 	ThumbnailWaitTimeout time.Duration `json:"thumbnail_wait_timeout"`
 
 	// First-Run Admin Bootstrap & Security (ADR-0006, ADR-0014)
@@ -271,76 +279,7 @@ func (c *Config) EffectiveSettings() map[string]EffectiveSetting {
 	}
 
 	for _, envKey := range daemonEnvKeys {
-		var val any
-		isSecret := false
-		switch envKey {
-		case "TOBITEN_HOST":
-			val = c.Host
-		case "TOBITEN_PORT":
-			val = c.Port
-		case "TOBITEN_BASE_URL":
-			val = c.BaseURL
-		case "TOBITEN_DATA_DIR":
-			val = c.DataDir
-		case "TOBITEN_COVERS_DIR":
-			val = c.CoversDir
-		case "TOBITEN_CACHE_DIR":
-			val = c.CacheDir
-		case "TOBITEN_THUMB_CACHE_MAX_MB":
-			val = c.ThumbCacheMaxMB
-		case "TOBITEN_EXTRACT_CACHE_MAX_MB":
-			val = c.ExtractCacheMaxMB
-		case "TOBITEN_EXTRACT_WORKERS":
-			val = c.ExtractWorkers
-		case "TOBITEN_EXTRACT_WAIT_TIMEOUT":
-			val = c.ExtractWaitTimeout.String()
-		case "TOBITEN_THUMBNAIL_WAIT_TIMEOUT":
-			val = c.ThumbnailWaitTimeout.String()
-		case "TOBITEN_ADMIN_USER":
-			val = c.AdminUser
-		case "TOBITEN_ADMIN_PASS":
-			isSecret = true
-			if c.AdminPass != "" {
-				val = "[REDACTED]"
-			} else {
-				val = ""
-			}
-		case "TOBITEN_SECRET_KEY":
-			isSecret = true
-			if c.SecretKey != "" {
-				val = "[REDACTED]"
-			} else {
-				val = ""
-			}
-		case "TOBITEN_TRUSTED_PROXIES":
-			val = c.TrustedProxies
-		case "TOBITEN_OIDC_DEFAULT_ROLE":
-			val = c.OIDCDefaultRole
-		case "TOBITEN_OIDC_DEFAULT_LABELS":
-			val = c.OIDCDefaultLabels
-		case "TOBITEN_LOG_LEVEL":
-			val = c.LogLevel
-		case "TOBITEN_LOG_FORMAT":
-			val = c.LogFormat
-		case "TOBITEN_STORAGE_MODE":
-			val = c.StorageMode
-		case "TOBITEN_DATABASE_URL":
-			isSecret = true
-			if c.DatabaseURL != "" {
-				val = "[REDACTED]"
-			} else {
-				val = ""
-			}
-		case "TOBITEN_PG_BIN":
-			val = c.PgBin
-		case "TOBITEN_LIBRARY_MODE":
-			val = c.LibraryMode
-		case "TOBITEN_SCANNER_WORKERS":
-			val = c.ScannerWorkers
-		case "TOBITEN_INTAKE_MODE":
-			val = c.IntakeMode
-		}
-
+		val, isSecret := c.effectiveSettingValue(envKey)
 		m[envKey] = EffectiveSetting{
 			Key:       envKey,
 			Value:     val,
@@ -364,6 +303,83 @@ func (c *Config) EffectiveSettings() map[string]EffectiveSetting {
 	}
 
 	return m
+}
+
+func (c *Config) effectiveSettingValue(envKey string) (any, bool) {
+	var val any
+	isSecret := false
+	switch envKey {
+	case "TOBITEN_HOST":
+		val = c.Host
+	case "TOBITEN_PORT":
+		val = c.Port
+	case "TOBITEN_BASE_URL":
+		val = c.BaseURL
+	case "TOBITEN_DATA_DIR":
+		val = c.DataDir
+	case "TOBITEN_COVERS_DIR":
+		val = c.CoversDir
+	case "TOBITEN_CACHE_DIR":
+		val = c.CacheDir
+	case "TOBITEN_THUMB_CACHE_MAX_MB":
+		val = c.ThumbCacheMaxMB
+	case "TOBITEN_EXTRACT_CACHE_MAX_MB":
+		val = c.ExtractCacheMaxMB
+	case "TOBITEN_EXTRACT_WORKERS":
+		val = c.ExtractWorkers
+	case "TOBITEN_EXTRACT_WAIT_TIMEOUT":
+		val = c.ExtractWaitTimeout.String()
+	case "TOBITEN_PDF_WORKERS":
+		val = c.PDFWorkers
+	case "TOBITEN_PDF_WAIT_TIMEOUT":
+		val = c.PDFWaitTimeout.String()
+	case "TOBITEN_THUMBNAIL_WAIT_TIMEOUT":
+		val = c.ThumbnailWaitTimeout.String()
+	case "TOBITEN_ADMIN_USER":
+		val = c.AdminUser
+	case "TOBITEN_ADMIN_PASS":
+		isSecret = true
+		if c.AdminPass != "" {
+			val = "[REDACTED]"
+		} else {
+			val = ""
+		}
+	case "TOBITEN_SECRET_KEY":
+		isSecret = true
+		if c.SecretKey != "" {
+			val = "[REDACTED]"
+		} else {
+			val = ""
+		}
+	case "TOBITEN_TRUSTED_PROXIES":
+		val = c.TrustedProxies
+	case "TOBITEN_OIDC_DEFAULT_ROLE":
+		val = c.OIDCDefaultRole
+	case "TOBITEN_OIDC_DEFAULT_LABELS":
+		val = c.OIDCDefaultLabels
+	case "TOBITEN_LOG_LEVEL":
+		val = c.LogLevel
+	case "TOBITEN_LOG_FORMAT":
+		val = c.LogFormat
+	case "TOBITEN_STORAGE_MODE":
+		val = c.StorageMode
+	case "TOBITEN_DATABASE_URL":
+		isSecret = true
+		if c.DatabaseURL != "" {
+			val = "[REDACTED]"
+		} else {
+			val = ""
+		}
+	case "TOBITEN_PG_BIN":
+		val = c.PgBin
+	case "TOBITEN_LIBRARY_MODE":
+		val = c.LibraryMode
+	case "TOBITEN_SCANNER_WORKERS":
+		val = c.ScannerWorkers
+	case "TOBITEN_INTAKE_MODE":
+		val = c.IntakeMode
+	}
+	return val, isSecret
 }
 
 // EffectiveConfig returns the complete effective configuration report (ADR-0014 §2).
@@ -526,6 +542,28 @@ var systemSettingAppliers = []settingApplier{
 				return fmt.Errorf("invalid duration value for TOBITEN_EXTRACT_WAIT_TIMEOUT in system_settings: %q", val)
 			}
 			c.ExtractWaitTimeout = d
+			return nil
+		},
+	},
+	{
+		envKey: "TOBITEN_PDF_WORKERS",
+		apply: func(c *Config, val string) error {
+			n, err := strconv.Atoi(strings.TrimSpace(val))
+			if err != nil {
+				return fmt.Errorf("invalid integer value for TOBITEN_PDF_WORKERS in system_settings: %q", val)
+			}
+			c.PDFWorkers = n
+			return nil
+		},
+	},
+	{
+		envKey: "TOBITEN_PDF_WAIT_TIMEOUT",
+		apply: func(c *Config, val string) error {
+			d, err := time.ParseDuration(strings.TrimSpace(val))
+			if err != nil {
+				return fmt.Errorf("invalid duration value for TOBITEN_PDF_WAIT_TIMEOUT in system_settings: %q", val)
+			}
+			c.PDFWaitTimeout = d
 			return nil
 		},
 	},
@@ -767,6 +805,12 @@ func (c *Config) Validate() error {
 	if c.ExtractWaitTimeout <= 0 {
 		return fmt.Errorf("%w: %s", ErrInvalidExtractWaitTimeout, c.ExtractWaitTimeout)
 	}
+	if c.PDFWorkers < 1 || c.PDFWorkers > 2 {
+		return fmt.Errorf("%w: %d", ErrInvalidPDFWorkers, c.PDFWorkers)
+	}
+	if c.PDFWaitTimeout <= 0 {
+		return fmt.Errorf("%w: %s", ErrInvalidPDFWaitTimeout, c.PDFWaitTimeout)
+	}
 	if c.ThumbnailWaitTimeout <= 0 {
 		return fmt.Errorf("%w: %s", ErrInvalidThumbnailWaitTimeout, c.ThumbnailWaitTimeout)
 	}
@@ -874,6 +918,8 @@ type flagValues struct {
 	extractCacheMaxMB    int
 	extractWorkers       int
 	extractWaitTimeout   time.Duration
+	pdfWorkers           int
+	pdfWaitTimeout       time.Duration
 	thumbnailWaitTimeout time.Duration
 	adminUser            string
 	trustedProxies       string
@@ -902,6 +948,8 @@ func registerFlags(fs *flag.FlagSet, fv *flagValues) {
 	fs.IntVar(&fv.extractCacheMaxMB, "extract-cache-max-mb", 0, "max disk budget for extracted pages in MB")
 	fs.IntVar(&fv.extractWorkers, "extract-workers", 0, "solid archive extraction worker concurrency")
 	fs.DurationVar(&fv.extractWaitTimeout, "extract-wait-timeout", 0, "maximum wait duration for shared solid archive extraction")
+	fs.IntVar(&fv.pdfWorkers, "pdf-workers", 0, "PDF inspection and render worker concurrency (1 or 2)")
+	fs.DurationVar(&fv.pdfWaitTimeout, "pdf-wait-timeout", 0, "maximum wait duration for shared PDF inspection or rendering")
 	fs.DurationVar(&fv.thumbnailWaitTimeout, "thumbnail-wait-timeout", 0, "maximum wait duration for on-demand thumbnail generation")
 	fs.StringVar(&fv.adminUser, "admin-user", "", "first-run admin bootstrap username")
 	fs.StringVar(&fv.trustedProxies, "trusted-proxies", "", "trusted reverse-proxy CIDRs")
@@ -1103,6 +1151,14 @@ func resolveNetworkAndStorage(cfg *Config, in *loadInputs) error {
 		return err
 	}
 	cfg.ExtractWaitTimeout, err = in.duration("extract-wait-timeout", in.fv.extractWaitTimeout, "TOBITEN_EXTRACT_WAIT_TIMEOUT", DefaultExtractWaitTimeout, cfg.sources)
+	if err != nil {
+		return err
+	}
+	cfg.PDFWorkers, err = in.integer("pdf-workers", in.fv.pdfWorkers, "TOBITEN_PDF_WORKERS", DefaultPDFWorkers, cfg.sources)
+	if err != nil {
+		return err
+	}
+	cfg.PDFWaitTimeout, err = in.duration("pdf-wait-timeout", in.fv.pdfWaitTimeout, "TOBITEN_PDF_WAIT_TIMEOUT", DefaultPDFWaitTimeout, cfg.sources)
 	if err != nil {
 		return err
 	}
@@ -1357,6 +1413,8 @@ var envKeyAliases = map[string][]string{
 	"TOBITEN_EXTRACT_CACHE_MAX_MB":   {"cache.extract_max_mb", "extract_cache_max_mb"},
 	"TOBITEN_EXTRACT_WORKERS":        {"extract.workers", "extract_workers"},
 	"TOBITEN_EXTRACT_WAIT_TIMEOUT":   {"extract.wait_timeout", "extract_wait_timeout"},
+	"TOBITEN_PDF_WORKERS":            {"pdf.workers", "pdf_workers"},
+	"TOBITEN_PDF_WAIT_TIMEOUT":       {"pdf.wait_timeout", "pdf_wait_timeout"},
 	"TOBITEN_THUMBNAIL_WAIT_TIMEOUT": {"thumbnail.wait_timeout", "thumbnail_wait_timeout"},
 	"TOBITEN_ADMIN_USER":             {"admin.user", "admin_user"},
 	"TOBITEN_ADMIN_PASS":             {"admin.pass", "admin_pass"},
