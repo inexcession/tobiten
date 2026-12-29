@@ -89,7 +89,13 @@ func BuildRegistryWithDeps(cfg *config.Config, services *app.Services, deps Regi
 
 	// Register compiled-in modules
 	_ = reg.Register(api.NewSystemModule())
-	_ = reg.Register(openapi.NewModule(services))
+	openapiMod := openapi.NewModule(services)
+	if cfg != nil && cfg.BaseURL != "" {
+		if ub, err := api.NewURLBuilder(cfg.BaseURL); err == nil {
+			openapiMod.SetURLBuilder(ub)
+		}
+	}
+	_ = reg.Register(openapiMod)
 	var auths []module.Authenticator
 	if services != nil {
 		if authenticator, ok := services.BasicAuth.(module.Authenticator); ok {

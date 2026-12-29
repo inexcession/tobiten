@@ -33,6 +33,7 @@ type Services struct {
 	LibraryConfig     LibraryConfigService
 	Metadata          MetadataService
 	Pages             PageService
+	EPUB              EPUBService
 	Reading           ReadingService
 	Curation          CurationService
 	Admin             AdminService

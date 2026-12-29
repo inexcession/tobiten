@@ -18,6 +18,7 @@ func NewStubServices() *Services {
 		Library:  NewStubLibraryService(),
 		Metadata: NewStubMetadataService(),
 		Pages:    NewStubPageService(),
+		EPUB:     NewStubEPUBService(),
 		Reading:  NewStubReadingService(),
 		Curation: NewStubCurationService(),
 		Admin:    NewStubAdminService(),
@@ -768,4 +769,22 @@ func (s *StubMetadataService) UpdateVolumeMetadata(_ context.Context, _ *domain.
 		return nil, ErrNotFound
 	}
 	return &snap, nil
+}
+
+// StubEPUBService implements EPUBService for testing and bootstrap composition.
+type StubEPUBService struct{}
+
+// NewStubEPUBService returns a StubEPUBService that reports ErrNotImplemented.
+func NewStubEPUBService() *StubEPUBService { return &StubEPUBService{} }
+
+func (*StubEPUBService) GetPublication(context.Context, *domain.Principal, string) (*EPUBPublication, error) {
+	return nil, ErrNotImplemented
+}
+
+func (*StubEPUBService) OpenSpineItem(context.Context, *domain.Principal, string, int, EPUBReadOptions) (*EPUBResourceStream, error) {
+	return nil, ErrNotImplemented
+}
+
+func (*StubEPUBService) OpenResource(context.Context, *domain.Principal, string, string, string, EPUBReadOptions) (*EPUBResourceStream, error) {
+	return nil, ErrNotImplemented
 }

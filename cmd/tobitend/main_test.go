@@ -547,13 +547,13 @@ func TestBuildRegistry(t *testing.T) {
 			t.Fatalf("JobKinds() = %+v, want [SCAN/RESTART]", kinds)
 		}
 		fmts := reg.ContainerFormats()
-		if len(fmts) != 3 {
-			t.Fatalf("ContainerFormats() = %+v, want [cb7 cbr cbz]", fmts)
+		if len(fmts) != 4 {
+			t.Fatalf("ContainerFormats() = %+v, want [cb7 cbr cbz epub]", fmts)
 		}
-		gotFmtNames := []string{fmts[0].Name, fmts[1].Name, fmts[2].Name}
+		gotFmtNames := []string{fmts[0].Name, fmts[1].Name, fmts[2].Name, fmts[3].Name}
 		slices.Sort(gotFmtNames)
-		if !slices.Equal(gotFmtNames, []string{"cb7", "cbr", cbz.FormatName}) {
-			t.Fatalf("ContainerFormats() = %v, want [cb7 cbr cbz]", gotFmtNames)
+		if !slices.Equal(gotFmtNames, []string{"cb7", "cbr", cbz.FormatName, "epub"}) {
+			t.Fatalf("ContainerFormats() = %v, want [cb7 cbr cbz epub]", gotFmtNames)
 		}
 
 		disabledReg := BuildRegistryWithDeps(&config.Config{

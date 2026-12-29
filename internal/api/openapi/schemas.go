@@ -175,6 +175,7 @@ func componentSchemas() map[string]*Schema {
 	addLibrarySchemas(out)
 	addCatalogueSchemas(out)
 	addMetadataSchemas(out)
+	addEPUBSchemas(out)
 	return out
 }
 
@@ -571,4 +572,47 @@ func volumeLockKeyEnums() []string {
 		"credits.translator", "credits.writer",
 		"external_ids", "memberships", "number", "release_date", "summary", "title",
 	}
+}
+
+func addEPUBSchemas(out map[string]*Schema) {
+	strMap := &Schema{Type: "object", AdditionalProperties: strSchema()}
+	out["EPUBMetadata"] = objectSchema(map[string]*Schema{
+		"titles":       stringArraySchema(),
+		"identifiers":  strMap,
+		"languages":    stringArraySchema(),
+		"descriptions": stringArraySchema(),
+		"publishers":   stringArraySchema(),
+		"subjects":     stringArraySchema(),
+	}, "titles", "identifiers", "languages", "descriptions", "publishers", "subjects")
+	out["EPUBManifestItem"] = objectSchema(map[string]*Schema{
+		"id":         strSchema(),
+		"href":       strSchema(),
+		"path":       strSchema(),
+		"media_type": strSchema(),
+		"properties": stringArraySchema(),
+		"url":        strSchema(),
+	}, "id", "href", "path", "media_type", "properties", "url")
+	out["EPUBSpineItem"] = objectSchema(map[string]*Schema{
+		"index":      intSchema(),
+		"id":         strSchema(),
+		"idref":      strSchema(),
+		"linear":     boolSchema(),
+		"href":       strSchema(),
+		"path":       strSchema(),
+		"media_type": strSchema(),
+		"properties": stringArraySchema(),
+		"url":        strSchema(),
+	}, "index", "id", "idref", "linear", "href", "path", "media_type", "properties", "url")
+	out["EPUBPublication"] = objectSchema(map[string]*Schema{
+		"asset_id":                   strSchema(),
+		"volume_id":                  strSchema(),
+		"opf_path":                   strSchema(),
+		"version":                    strSchema(),
+		"language":                   strSchema(),
+		"dir":                        strSchema(),
+		"page_progression_direction": strSchema(),
+		"metadata":                   schemaRef("EPUBMetadata"),
+		"manifest":                   {Type: "array", Items: schemaRef("EPUBManifestItem")},
+		"spine":                      {Type: "array", Items: schemaRef("EPUBSpineItem")},
+	}, "asset_id", "volume_id", "opf_path", "version", "language", "dir", "page_progression_direction", "metadata", "manifest", "spine")
 }

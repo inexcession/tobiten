@@ -2,6 +2,7 @@ package openapi
 
 import (
 	"net/http"
+	"net/url"
 
 	"github.com/inexcession/tobiten/internal/api/middleware"
 	"github.com/inexcession/tobiten/internal/app"
@@ -9,10 +10,26 @@ import (
 	"github.com/inexcession/tobiten/internal/module"
 )
 
+// URLBuilder formats absolute links using the server's configured TOBITEN_BASE_URL
+// (ADR-0005, ADR-0020 §6). Implemented by *internal/api.URLBuilder.
+type URLBuilder interface {
+	URL(ref string) string
+	URLWithQuery(ref string, query url.Values) string
+}
+
 // Module implements the native REST API module under /api/v1 (ADR-0005, ADR-0018).
 type Module struct {
-	services *app.Services
-	router   http.Handler
+	services   *app.Services
+	urlBuilder URLBuilder
+	router     http.Handler
+}
+
+// SetURLBuilder attaches the configured URL builder used for generated absolute links.
+func (m *Module) SetURLBuilder(ub URLBuilder) {
+	if m == nil {
+		return
+	}
+	m.urlBuilder = ub
 }
 
 // NewModule constructs a new native REST API module wired with application services.

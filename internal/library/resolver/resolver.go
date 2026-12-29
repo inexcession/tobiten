@@ -17,6 +17,7 @@ import (
 
 	"github.com/inexcession/tobiten/internal/domain"
 	"github.com/inexcession/tobiten/internal/metadata/comicinfo"
+	"github.com/inexcession/tobiten/internal/metadata/sidecar"
 )
 
 // SeriesResolution describes the resolved primary series identity and display
@@ -154,6 +155,147 @@ func evaluateResolver(name domain.ResolverName, meta *comicinfo.Metadata, relByt
 	default:
 		return candidate{}
 	}
+}
+
+// SecondarySeriesCandidate describes a non-primary series or collection
+// membership extracted from sidecar metadata (e.g. OPF belongs-to-collection).
+type SecondarySeriesCandidate struct {
+	Series   SeriesResolution
+	Kind     domain.MembershipKind
+	Position *float64
+}
+
+// MetadataSeriesResolution constructs the canonical metadata series resolution
+// for title using the same normalization and key namespace as ComicInfo.
+func MetadataSeriesResolution(title string) *SeriesResolution {
+	trimmed := strings.TrimSpace(title)
+	if trimmed == "" {
+		return nil
+	}
+	normTitle := NormalizeSeriesTitle(trimmed)
+	if normTitle == "" {
+		return nil
+	}
+	return &SeriesResolution{
+		Key:             "title:run=none:" + normTitle,
+		Source:          domain.ResolverMetadata,
+		Title:           trimmed,
+		TitleSort:       BaselineTitleSort(trimmed),
+		NormalizedTitle: normTitle,
+	}
+}
+
+// ResolveSidecar executes chain over sidecar metadata (such as EPUB OPF
+// metadata) and relPath using the same chain semantics as Resolve.
+func ResolveSidecar(meta *sidecar.Metadata, relPath domain.PathIdentity, chain []domain.ResolverName) (Result, error) {
+	if err := domain.ValidateRelativePathBytes(relPath.Bytes); err != nil {
+		return Result{}, err
+	}
+	if err := domain.ValidateResolverChain(chain); err != nil {
+		return Result{}, err
+	}
+
+	candidates := make([]candidate, len(chain))
+	winnerIdx := -1
+	for i, name := range chain {
+		if name == domain.ResolverMetadata {
+			candidates[i] = resolveSidecarMetadata(meta)
+		} else {
+			candidates[i] = evaluateResolver(name, nil, relPath.Bytes)
+		}
+		if winnerIdx < 0 && candidates[i].series != nil {
+			winnerIdx = i
+		}
+	}
+
+	out := Result{
+		Standalone: winnerIdx < 0,
+		VolumeKind: domain.VolumeKindVolume,
+	}
+	startIdx := 0
+	if winnerIdx >= 0 {
+		out.Series = candidates[winnerIdx].series
+		startIdx = winnerIdx
+	}
+
+	for i := startIdx; i < len(candidates); i++ {
+		if candidates[i].number != nil {
+			num := *candidates[i].number
+			out.Number = &num
+			out.VolumeKind = candidates[i].volumeKind
+			out.NumberSource = chain[i]
+			break
+		}
+	}
+	return out, nil
+}
+
+// SecondarySeriesResolutions returns distinct secondary series memberships from
+// meta.Memberships (excluding primaryKey), preserving source order.
+func SecondarySeriesResolutions(meta *sidecar.Metadata, primaryKey string) []SecondarySeriesCandidate {
+	if meta == nil || len(meta.Memberships) <= 1 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(meta.Memberships))
+	if primaryKey != "" {
+		seen[primaryKey] = struct{}{}
+	}
+	var out []SecondarySeriesCandidate
+	for _, m := range meta.Memberships[1:] {
+		sr := MetadataSeriesResolution(m.SeriesTitle)
+		if sr == nil {
+			continue
+		}
+		if _, dup := seen[sr.Key]; dup {
+			continue
+		}
+		seen[sr.Key] = struct{}{}
+		kind := m.Kind
+		if !kind.IsValid() {
+			kind = domain.MembershipKindOther
+		}
+		var pos *float64
+		if m.Position != nil && !math.IsNaN(*m.Position) && !math.IsInf(*m.Position, 0) {
+			v := *m.Position
+			pos = &v
+		}
+		out = append(out, SecondarySeriesCandidate{
+			Series:   *sr,
+			Kind:     kind,
+			Position: pos,
+		})
+	}
+	return out
+}
+
+func resolveSidecarMetadata(meta *sidecar.Metadata) candidate {
+	if meta == nil {
+		return candidate{}
+	}
+	var cand candidate
+	for _, m := range meta.Memberships {
+		sr := MetadataSeriesResolution(m.SeriesTitle)
+		if sr == nil {
+			continue
+		}
+		cand.series = sr
+		if m.Position != nil && !math.IsNaN(*m.Position) && !math.IsInf(*m.Position, 0) {
+			v := *m.Position
+			cand.number = &v
+			cand.volumeKind = domain.VolumeKindVolume
+		}
+		break
+	}
+	if cand.series == nil {
+		cand.series = MetadataSeriesResolution(meta.Series.Title)
+	}
+	if cand.number == nil {
+		if num, ok := parseComicInfoNumber(meta.Volume.Number); ok {
+			cand.number = &num
+			cand.volumeKind = domain.VolumeKindVolume
+		}
+	}
+	return cand
 }
 
 func resolveMetadata(meta *comicinfo.Metadata) candidate {

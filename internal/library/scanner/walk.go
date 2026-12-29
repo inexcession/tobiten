@@ -16,9 +16,12 @@ import (
 
 	"github.com/inexcession/tobiten/internal/container"
 	"github.com/inexcession/tobiten/internal/container/cbz"
+	"github.com/inexcession/tobiten/internal/container/epub"
 	"github.com/inexcession/tobiten/internal/domain"
 	"github.com/inexcession/tobiten/internal/library/paths"
 	"github.com/inexcession/tobiten/internal/metadata/comicinfo"
+	"github.com/inexcession/tobiten/internal/metadata/opf"
+	"github.com/inexcession/tobiten/internal/metadata/sidecar"
 )
 
 // DefaultInspectionWorkers is the conservative default cap on concurrent file
@@ -117,6 +120,7 @@ type InspectedFile struct {
 	ComicInfo            *comicinfo.Metadata
 	ComicInfoDiagnostics []comicinfo.Diagnostic
 	ComicInfoErr         error
+	OPFMetadata          *sidecar.Metadata
 }
 
 // WalkEntry carries a single inspected, unchanged, or skipped outcome from WalkRoot.
@@ -967,6 +971,9 @@ func inspectDirectArchive(
 	mediaFormat domain.MediaFormat,
 	cr container.ContainerReader,
 ) WalkEntry {
+	if mediaFormat == domain.MediaFormatEPUB {
+		return inspectEPUBArchive(task, size, mtime, digest, cr)
+	}
 	pages := cr.Pages()
 	diag := cr.Diagnostics()
 
@@ -1009,6 +1016,42 @@ func inspectDirectArchive(
 			ComicInfo:            metaPtr,
 			ComicInfoDiagnostics: ciDiags,
 			ComicInfoErr:         ciErr,
+		},
+	}
+}
+
+func inspectEPUBArchive(
+	task inspectTask,
+	size int64,
+	mtime time.Time,
+	digest string,
+	cr container.ContainerReader,
+) WalkEntry {
+	er, ok := cr.(*epub.Reader)
+	if !ok {
+		return skippedEntry(task.relPath, SkipReasonCorruptArchive, fmt.Errorf("%w: unexpected reader for epub", container.ErrCorrupt))
+	}
+	pkg := er.Package()
+	meta := sidecar.FromOPF(opf.Package{
+		Version:          pkg.Version,
+		UniqueIdentifier: pkg.UniqueIdentifier,
+		Dir:              pkg.Dir,
+		Lang:             pkg.Lang,
+		Metadata:         pkg.Metadata,
+	})
+	diag := er.Diagnostics()
+	return WalkEntry{
+		Kind: EntryInspected,
+		Inspected: &InspectedFile{
+			RelPath:            task.relPath,
+			Size:               size,
+			Mtime:              mtime,
+			Format:             domain.MediaFormatEPUB,
+			DigestKind:         domain.DigestKindXXH364Partial,
+			Digest:             digest,
+			PageCount:          0,
+			ArchiveInvalidUTF8: diag.InvalidUTF8Path,
+			OPFMetadata:        &meta,
 		},
 	}
 }

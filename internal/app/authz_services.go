@@ -38,6 +38,9 @@ func NewAuthorizingServices(next *Services) *Services {
 	if next.Pages != nil {
 		out.Pages = NewAuthorizingPageService(next.Pages)
 	}
+	if next.EPUB != nil {
+		out.EPUB = NewAuthorizingEPUBService(next.EPUB)
+	}
 	if next.Reading != nil {
 		out.Reading = NewAuthorizingReadingService(next.Reading)
 	}
@@ -626,4 +629,40 @@ func (s *authorizingMetadataService) UpdateVolumeMetadata(ctx context.Context, p
 		return nil, ErrNotImplemented
 	}
 	return s.next.UpdateVolumeMetadata(ctx, principal, volumeID, req)
+}
+
+type authorizingEPUBService struct {
+	next EPUBService
+}
+
+// NewAuthorizingEPUBService wraps next with PermissionLibraryRead checks on every EPUBService method.
+func NewAuthorizingEPUBService(next EPUBService) EPUBService {
+	return &authorizingEPUBService{next: next}
+}
+
+func (s *authorizingEPUBService) GetPublication(ctx context.Context, principal *domain.Principal, volumeID string) (*EPUBPublication, error) {
+	return AuthorizeValue(principal, domain.PermissionLibraryRead, func() (*EPUBPublication, error) {
+		if s.next == nil {
+			return nil, ErrServiceBusy
+		}
+		return s.next.GetPublication(ctx, principal, volumeID)
+	})
+}
+
+func (s *authorizingEPUBService) OpenSpineItem(ctx context.Context, principal *domain.Principal, volumeID string, index int, opts EPUBReadOptions) (*EPUBResourceStream, error) {
+	return AuthorizeValue(principal, domain.PermissionLibraryRead, func() (*EPUBResourceStream, error) {
+		if s.next == nil {
+			return nil, ErrServiceBusy
+		}
+		return s.next.OpenSpineItem(ctx, principal, volumeID, index, opts)
+	})
+}
+
+func (s *authorizingEPUBService) OpenResource(ctx context.Context, principal *domain.Principal, volumeID, basePath, ref string, opts EPUBReadOptions) (*EPUBResourceStream, error) {
+	return AuthorizeValue(principal, domain.PermissionLibraryRead, func() (*EPUBResourceStream, error) {
+		if s.next == nil {
+			return nil, ErrServiceBusy
+		}
+		return s.next.OpenResource(ctx, principal, volumeID, basePath, ref, opts)
+	})
 }

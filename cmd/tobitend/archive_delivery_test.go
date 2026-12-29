@@ -408,8 +408,8 @@ func TestDaemonArchiveDelivery_EndToEndFormatsKomgaCoversDownloadAndAuth(t *test
 		names[i] = f.Name
 	}
 	slices.Sort(names)
-	if !slices.Equal(names, []string{"cb7", "cbr", "cbz"}) {
-		t.Fatalf("registered container formats = %v, want [cb7 cbr cbz]", names)
+	if !slices.Equal(names, []string{"cb7", "cbr", "cbz", "epub"}) {
+		t.Fatalf("registered container formats = %v, want [cb7 cbr cbz epub]", names)
 	}
 }
 

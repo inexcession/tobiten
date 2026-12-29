@@ -1,6 +1,6 @@
 {
-  "explicit_count": 24,
-  "derived_head_count": 14,
+  "explicit_count": 27,
+  "derived_head_count": 17,
   "security_schemes": {
     "basicAuth": {
       "type": "http",
@@ -639,6 +639,91 @@
       },
       "response_headers": {
         "200": ["Cache-Control"]
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/volumes/{id}/epub",
+      "operation_id": "getVolumeEPUBPublication",
+      "public": false,
+      "all_current_permissions": false,
+      "required_permissions": ["library:read"],
+      "visibility_rule": "resource_visibility",
+      "csrf_for_cookie_mutations": false,
+      "parameters": [
+        { "name": "id", "in": "path", "required": true }
+      ],
+      "statuses": ["200", "400", "401", "403", "404", "415", "503"],
+      "response_media_types": {
+        "200": ["application/json"],
+        "400": ["application/json"],
+        "401": ["application/json"],
+        "403": ["application/json"],
+        "404": ["application/json"],
+        "415": ["application/json"],
+        "503": ["application/json"]
+      },
+      "response_headers": {
+        "200": ["Cache-Control"]
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/volumes/{id}/epub/spine/{index}",
+      "operation_id": "getVolumeEPUBSpineItem",
+      "public": false,
+      "all_current_permissions": false,
+      "required_permissions": ["library:read"],
+      "visibility_rule": "resource_visibility",
+      "csrf_for_cookie_mutations": false,
+      "parameters": [
+        { "name": "id", "in": "path", "required": true },
+        { "name": "index", "in": "path", "required": true },
+        { "name": "If-None-Match", "in": "header", "required": false }
+      ],
+      "statuses": ["200", "304", "400", "401", "403", "404", "415", "503"],
+      "response_media_types": {
+        "200": ["application/octet-stream"],
+        "400": ["application/json"],
+        "401": ["application/json"],
+        "403": ["application/json"],
+        "404": ["application/json"],
+        "415": ["application/json"],
+        "503": ["application/json"]
+      },
+      "response_headers": {
+        "200": ["Cache-Control", "Content-Security-Policy", "Cross-Origin-Resource-Policy", "ETag", "Referrer-Policy", "X-Content-Type-Options"],
+        "304": ["Cache-Control", "Content-Security-Policy", "Cross-Origin-Resource-Policy", "ETag", "Referrer-Policy", "X-Content-Type-Options"]
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/volumes/{id}/epub/resource",
+      "operation_id": "getVolumeEPUBResource",
+      "public": false,
+      "all_current_permissions": false,
+      "required_permissions": ["library:read"],
+      "visibility_rule": "resource_visibility",
+      "csrf_for_cookie_mutations": false,
+      "parameters": [
+        { "name": "id", "in": "path", "required": true },
+        { "name": "path", "in": "query", "required": true },
+        { "name": "base", "in": "query", "required": false },
+        { "name": "If-None-Match", "in": "header", "required": false }
+      ],
+      "statuses": ["200", "304", "400", "401", "403", "404", "415", "503"],
+      "response_media_types": {
+        "200": ["application/octet-stream"],
+        "400": ["application/json"],
+        "401": ["application/json"],
+        "403": ["application/json"],
+        "404": ["application/json"],
+        "415": ["application/json"],
+        "503": ["application/json"]
+      },
+      "response_headers": {
+        "200": ["Cache-Control", "Content-Security-Policy", "Cross-Origin-Resource-Policy", "ETag", "Referrer-Policy", "X-Content-Type-Options"],
+        "304": ["Cache-Control", "Content-Security-Policy", "Cross-Origin-Resource-Policy", "ETag", "Referrer-Policy", "X-Content-Type-Options"]
       }
     },
     {

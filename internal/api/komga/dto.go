@@ -494,7 +494,7 @@ func isStandaloneVolume(v app.Volume) bool {
 }
 
 func trimArchiveSuffix(name string) string {
-	for _, suffix := range []string{".cbz", ".cbr", ".rar", ".cb7", ".7z"} {
+	for _, suffix := range []string{".cbz", ".cbr", ".rar", ".cb7", ".7z", ".epub"} {
 		if len(name) >= len(suffix) && strings.EqualFold(name[len(name)-len(suffix):], suffix) {
 			return name[:len(name)-len(suffix)]
 		}
@@ -646,11 +646,16 @@ func bookToDTO(v app.Volume, seriesTitle string) BookDto {
 
 	mediaStatus := "READY"
 	mediaType := formatMediaType(v.SelectedAssetFormat)
+	mediaProfile := "DIVINA"
+	if strings.EqualFold(strings.TrimSpace(v.SelectedAssetFormat), "EPUB") {
+		mediaProfile = "EPUB"
+	}
 	pagesCount := v.PageCount
 	sizeBytes := v.SelectedAssetFileSize
 	if v.IsMissing {
 		mediaStatus = "UNKNOWN"
 		mediaType = ""
+		mediaProfile = ""
 		pagesCount = 0
 		sizeBytes = 0
 	}
@@ -673,7 +678,7 @@ func bookToDTO(v app.Volume, seriesTitle string) BookDto {
 			MediaType:            mediaType,
 			PagesCount:           pagesCount,
 			Comment:              "",
-			MediaProfile:         "DIVINA",
+			MediaProfile:         mediaProfile,
 			EpubDivinaCompatible: false,
 		},
 		Metadata: BookMetadataDto{

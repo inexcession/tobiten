@@ -98,13 +98,13 @@ func TestScanModuleMetadataAndTriggerDedupe(t *testing.T) {
 	if kinds := mod.JobKinds(); len(kinds) != 1 || kinds[0].Name() != string(domain.JobKindScan) || kinds[0].ResumePolicy() != domain.JobResumeRestart {
 		t.Fatalf("JobKinds() = %+v, want [SCAN/RESTART]", kinds)
 	}
-	if fmts := mod.ContainerFormats(); len(fmts) != 3 {
-		t.Fatalf("ContainerFormats() = %+v, want [cb7, cbr, cbz]", fmts)
+	if fmts := mod.ContainerFormats(); len(fmts) != 4 {
+		t.Fatalf("ContainerFormats() = %+v, want [cb7, cbr, cbz, epub]", fmts)
 	} else {
-		gotNames := []string{fmts[0].Name, fmts[1].Name, fmts[2].Name}
+		gotNames := []string{fmts[0].Name, fmts[1].Name, fmts[2].Name, fmts[3].Name}
 		slices.Sort(gotNames)
-		if !slices.Equal(gotNames, []string{"cb7", "cbr", cbz.FormatName}) {
-			t.Fatalf("ContainerFormats() = %v, want [cb7 cbr cbz]", gotNames)
+		if !slices.Equal(gotNames, []string{"cb7", "cbr", cbz.FormatName, "epub"}) {
+			t.Fatalf("ContainerFormats() = %v, want [cb7 cbr cbz epub]", gotNames)
 		}
 	}
 

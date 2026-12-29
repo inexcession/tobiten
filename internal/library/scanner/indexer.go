@@ -15,6 +15,7 @@ import (
 	"github.com/inexcession/tobiten/internal/events"
 	"github.com/inexcession/tobiten/internal/library/resolver"
 	"github.com/inexcession/tobiten/internal/metadata/comicinfo"
+	"github.com/inexcession/tobiten/internal/metadata/sidecar"
 	"github.com/inexcession/tobiten/internal/storage"
 )
 
@@ -193,14 +194,14 @@ func (idx *Indexer) indexFileWithValidatedPath(
 		return nil, err
 	}
 
-	res, err := resolver.Resolve(in.Inspected.ComicInfo, relPath, lib.ResolverChain)
+	res, err := resolveInspectedFile(in.Inspected, relPath, lib.ResolverChain)
 	if err != nil {
 		return nil, err
 	}
 	res.Number = normalizeZeroFloatPtr(res.Number)
 
 	cw := tx.CatalogueWrites()
-	series, proposedSeries, seriesCreated, err := resolveOrCreateSeries(ctx, cw, lib.ID, res, in.Inspected.ComicInfo, now)
+	series, proposedSeries, seriesCreated, err := resolveOrCreateSeriesFromInspected(ctx, cw, lib.ID, res, in.Inspected, now)
 	if err != nil {
 		return nil, err
 	}
@@ -208,6 +209,13 @@ func (idx *Indexer) indexFileWithValidatedPath(
 	var seriesID string
 	if series != nil {
 		seriesID = series.ID
+	}
+	var secondaryMemberships []domain.SeriesMembership
+	if !res.Standalone && seriesID != "" && in.Inspected.OPFMetadata != nil {
+		secondaryMemberships, err = resolveSecondaryMemberships(ctx, cw, lib.ID, res.Series.Key, in.Inspected.OPFMetadata, now)
+		if err != nil {
+			return nil, err
+		}
 	}
 	// Serialize concurrent indexers on the same (series, kind, number) variant from
 	// zero-match volume lookup through membership creation so two workers do not create
@@ -231,7 +239,7 @@ func (idx *Indexer) indexFileWithValidatedPath(
 		}
 	}
 
-	if err := syncIndexedVolumeMemberships(ctx, tx, vol.ID, seriesID, res, volCreated); err != nil {
+	if err := syncIndexedVolumeMembershipsWithSecondary(ctx, tx, vol.ID, seriesID, res, secondaryMemberships, volCreated); err != nil {
 		return nil, err
 	}
 
@@ -240,10 +248,8 @@ func (idx *Indexer) indexFileWithValidatedPath(
 		return nil, err
 	}
 
-	if in.Inspected.ComicInfo != nil {
-		if err := comicinfo.ImportVolumeCreditsAndEntities(ctx, tx, vol.ID, *in.Inspected.ComicInfo); err != nil {
-			return nil, err
-		}
+	if err := importInspectedCreditsAndEntities(ctx, tx, vol.ID, in.Inspected); err != nil {
+		return nil, err
 	}
 
 	invalidEv, err := idx.appendIndexEvents(ctx, tx.Events(), lib.ID, asset)
@@ -334,7 +340,12 @@ func resolveOrCreateVolume(
 	targetVolumeID string,
 	now time.Time,
 ) (domain.Volume, bool, error) {
-	proposed := buildProposedVolume(libraryID, res, inspected, now)
+	var proposed domain.Volume
+	if inspected.OPFMetadata != nil {
+		proposed = buildProposedVolumeFromSidecar(libraryID, res, inspected, now)
+	} else {
+		proposed = buildProposedVolume(libraryID, res, inspected, now)
+	}
 	if strings.TrimSpace(targetVolumeID) != "" {
 		existing, err := cw.GetVolumeByIDForUpdate(ctx, targetVolumeID)
 		if err != nil {
@@ -383,6 +394,78 @@ func updateMatchedVolume(
 	return merged, false, nil
 }
 
+func resolveInspectedFile(inspected InspectedFile, relPath domain.PathIdentity, chain []domain.ResolverName) (resolver.Result, error) {
+	if inspected.OPFMetadata != nil {
+		return resolver.ResolveSidecar(inspected.OPFMetadata, relPath, chain)
+	}
+	return resolver.Resolve(inspected.ComicInfo, relPath, chain)
+}
+
+func resolveOrCreateSeriesFromInspected(
+	ctx context.Context,
+	cw storage.CatalogueWriteRepository,
+	libraryID string,
+	res resolver.Result,
+	inspected InspectedFile,
+	now time.Time,
+) (*domain.Series, domain.Series, bool, error) {
+	if res.Standalone || res.Series == nil {
+		return nil, domain.Series{}, false, nil
+	}
+	var proposed domain.Series
+	if inspected.OPFMetadata != nil {
+		proposed = buildProposedSeriesFromSidecar(libraryID, *res.Series, inspected.OPFMetadata, now)
+	} else {
+		proposed = buildProposedSeries(libraryID, *res.Series, inspected.ComicInfo, now)
+	}
+	series := proposed
+	created, err := cw.FindOrCreateSeriesByResolverKey(ctx, &series)
+	if err != nil {
+		return nil, domain.Series{}, false, err
+	}
+	return &series, proposed, created, nil
+}
+
+func resolveSecondaryMemberships(
+	ctx context.Context,
+	cw storage.CatalogueWriteRepository,
+	libraryID, primaryKey string,
+	meta *sidecar.Metadata,
+	now time.Time,
+) ([]domain.SeriesMembership, error) {
+	cands := resolver.SecondarySeriesResolutions(meta, primaryKey)
+	if len(cands) == 0 {
+		return nil, nil
+	}
+	// Resolve/create secondary series in canonical sorted resolver-key order to prevent deadlocks.
+	order := make([]int, len(cands))
+	for i := range cands {
+		order[i] = i
+	}
+	slices.SortFunc(order, func(a, b int) int {
+		return strings.Compare(cands[a].Series.Key, cands[b].Series.Key)
+	})
+	seriesIDs := make([]string, len(cands))
+	for _, i := range order {
+		s := buildProposedSeriesFromSidecar(libraryID, cands[i].Series, meta, now)
+		if _, err := cw.FindOrCreateSeriesByResolverKey(ctx, &s); err != nil {
+			return nil, err
+		}
+		seriesIDs[i] = s.ID
+	}
+	out := make([]domain.SeriesMembership, 0, len(cands))
+	for i, cand := range cands {
+		out = append(out, domain.SeriesMembership{
+			SeriesID:  seriesIDs[i],
+			IsPrimary: false,
+			Kind:      cand.Kind,
+			Position:  normalizeZeroFloatPtr(cand.Position),
+			Source:    domain.MembershipSourceMetadata,
+		})
+	}
+	return out, nil
+}
+
 func syncIndexedVolumeMemberships(
 	ctx context.Context,
 	tx storage.Tx,
@@ -390,23 +473,216 @@ func syncIndexedVolumeMemberships(
 	res resolver.Result,
 	volCreated bool,
 ) error {
-	if res.Standalone && volCreated {
+	return syncIndexedVolumeMembershipsWithSecondary(ctx, tx, volumeID, seriesID, res, nil, volCreated)
+}
+
+func syncIndexedVolumeMembershipsWithSecondary(
+	ctx context.Context,
+	tx storage.Tx,
+	volumeID, seriesID string,
+	res resolver.Result,
+	secondary []domain.SeriesMembership,
+	volCreated bool,
+) error {
+	if res.Standalone && volCreated && len(secondary) == 0 {
 		return nil
 	}
 	var desired []domain.SeriesMembership
+	seen := make(map[string]struct{}, 1+len(secondary))
 	if !res.Standalone && seriesID != "" {
-		desired = []domain.SeriesMembership{
-			{
-				VolumeID:  volumeID,
-				SeriesID:  seriesID,
-				IsPrimary: true,
-				Kind:      domain.MembershipKindSeries,
-				Position:  normalizeZeroFloatPtr(res.Number),
-				Source:    domain.MembershipSourceResolver,
-			},
+		seen[seriesID] = struct{}{}
+		desired = append(desired, domain.SeriesMembership{
+			VolumeID:  volumeID,
+			SeriesID:  seriesID,
+			IsPrimary: true,
+			Kind:      domain.MembershipKindSeries,
+			Position:  normalizeZeroFloatPtr(res.Number),
+			Source:    domain.MembershipSourceResolver,
+		})
+	}
+	for _, m := range secondary {
+		if _, dup := seen[m.SeriesID]; dup {
+			continue
 		}
+		seen[m.SeriesID] = struct{}{}
+		m.VolumeID = volumeID
+		desired = append(desired, m)
 	}
 	return tx.SeriesMemberships().SyncResolverMemberships(ctx, volumeID, desired)
+}
+
+func importInspectedCreditsAndEntities(ctx context.Context, tx storage.Tx, volumeID string, inspected InspectedFile) error {
+	if inspected.OPFMetadata != nil {
+		return importSidecarVolumeCredits(ctx, tx, volumeID, inspected.OPFMetadata.Volume.Credits)
+	}
+	if inspected.ComicInfo != nil {
+		return comicinfo.ImportVolumeCreditsAndEntities(ctx, tx, volumeID, *inspected.ComicInfo)
+	}
+	return nil
+}
+
+func importSidecarVolumeCredits(ctx context.Context, tx storage.Tx, volumeID string, credits []sidecar.Credit) error {
+	peopleRepo := tx.People()
+	creditRepo := tx.Credits()
+	if peopleRepo == nil || creditRepo == nil {
+		return errors.New("scanner: people and credit repositories are required")
+	}
+	if len(credits) == 0 {
+		return creditRepo.SyncVolumeCredits(ctx, volumeID, nil)
+	}
+
+	type pendingCredit struct {
+		role      domain.CreditRole
+		importKey string
+	}
+	firstDisplayName := make(map[string]string, len(credits))
+	pending := make([]pendingCredit, 0, len(credits))
+	for _, c := range credits {
+		role := c.Role
+		if role == "" {
+			continue
+		}
+		name := strings.TrimSpace(c.Name)
+		key := domain.NormalizeImportName(name)
+		if key == "" {
+			continue
+		}
+		if _, exists := firstDisplayName[key]; !exists {
+			firstDisplayName[key] = name
+		}
+		pending = append(pending, pendingCredit{role: role, importKey: key})
+	}
+	if len(pending) == 0 {
+		return creditRepo.SyncVolumeCredits(ctx, volumeID, nil)
+	}
+
+	keys := make([]string, 0, len(firstDisplayName))
+	for k := range firstDisplayName {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+
+	personIDs := make(map[string]string, len(keys))
+	for _, k := range keys {
+		person, err := peopleRepo.FindOrCreatePersonByName(ctx, firstDisplayName[k])
+		if err != nil {
+			return err
+		}
+		personIDs[k] = person.ID
+	}
+
+	type creditKey struct {
+		personID string
+		role     domain.CreditRole
+	}
+	seen := make(map[creditKey]struct{}, len(pending))
+	nextPos := make(map[domain.CreditRole]int)
+	desired := make([]domain.Credit, 0, len(pending))
+	for _, p := range pending {
+		pid := personIDs[p.importKey]
+		ck := creditKey{personID: pid, role: p.role}
+		if _, dup := seen[ck]; dup {
+			continue
+		}
+		seen[ck] = struct{}{}
+		pos := nextPos[p.role]
+		nextPos[p.role] = pos + 1
+		volID := volumeID
+		desired = append(desired, domain.Credit{
+			PersonID: pid,
+			VolumeID: &volID,
+			Role:     p.role,
+			Position: pos,
+		})
+	}
+	return creditRepo.SyncVolumeCredits(ctx, volumeID, desired)
+}
+
+func buildProposedSeriesFromSidecar(
+	libraryID string,
+	sr resolver.SeriesResolution,
+	meta *sidecar.Metadata,
+	now time.Time,
+) domain.Series {
+	key := sr.Key
+	s := domain.Series{
+		LibraryID:   libraryID,
+		ResolverKey: &key,
+		Title:       sr.Title,
+		TitleSort:   sr.TitleSort,
+		Status:      domain.SeriesStatusOngoing,
+		Genres:      []string{},
+		Tags:        []string{},
+		ExternalIDs: map[string]any{},
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}
+	if meta == nil {
+		return s
+	}
+	s.Language = optTrimmedStringPtr(firstNonEmptyStr(meta.Series.Language, meta.Volume.Language))
+	s.Publisher = optTrimmedStringPtr(firstNonEmptyStr(meta.Series.Publisher, meta.Volume.Publisher))
+	s.Imprint = optTrimmedStringPtr(firstNonEmptyStr(meta.Series.Imprint, meta.Volume.Imprint))
+	if len(meta.Series.Tags) > 0 {
+		s.Tags = cleanStringSlice(meta.Series.Tags)
+	} else if len(meta.Volume.Tags) > 0 {
+		s.Tags = cleanStringSlice(meta.Volume.Tags)
+	}
+	return s
+}
+
+func buildProposedVolumeFromSidecar(
+	libraryID string,
+	res resolver.Result,
+	inspected InspectedFile,
+	now time.Time,
+) domain.Volume {
+	kind := res.VolumeKind
+	if kind == "" {
+		kind = domain.VolumeKindVolume
+	}
+	v := domain.Volume{
+		LibraryID:   libraryID,
+		Kind:        kind,
+		Number:      normalizeZeroFloatPtr(res.Number),
+		PageCount:   inspected.PageCount,
+		ExternalIDs: map[string]any{},
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}
+	meta := inspected.OPFMetadata
+	if meta == nil {
+		return v
+	}
+	v.Title = optTrimmedStringPtr(meta.Volume.Title)
+	v.Summary = optTrimmedStringPtr(meta.Volume.Summary)
+	if meta.Volume.Year != nil && *meta.Volume.Year > 0 {
+		m := int32(1)
+		d := int32(1)
+		if meta.Volume.Month != nil && *meta.Volume.Month >= 1 && *meta.Volume.Month <= 12 {
+			m = *meta.Volume.Month
+		}
+		if meta.Volume.Day != nil && *meta.Volume.Day >= 1 && *meta.Volume.Day <= 31 {
+			d = *meta.Volume.Day
+		}
+		rd := time.Date(int(*meta.Volume.Year), time.Month(m), int(d), 0, 0, 0, 0, time.UTC)
+		v.ReleaseDate = &rd
+	}
+	for k, val := range meta.Volume.ExternalIDs {
+		if strings.TrimSpace(k) != "" && strings.TrimSpace(val) != "" {
+			v.ExternalIDs[k] = val
+		}
+	}
+	return v
+}
+
+func firstNonEmptyStr(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 func createIndexedAsset(

@@ -1424,15 +1424,27 @@ func refreshModifiedCatalogue(
 	inspected InspectedFile,
 	now time.Time,
 ) error {
-	res, err := resolver.Resolve(inspected.ComicInfo, relPath, lib.ResolverChain)
+	res, err := resolveInspectedFile(inspected, relPath, lib.ResolverChain)
 	if err != nil {
 		return err
 	}
 	res.Number = normalizeZeroFloatPtr(res.Number)
 
-	proposedVol := buildProposedVolume(lib.ID, res, inspected, now)
+	var proposedVol domain.Volume
+	if inspected.OPFMetadata != nil {
+		proposedVol = buildProposedVolumeFromSidecar(lib.ID, res, inspected, now)
+	} else {
+		proposedVol = buildProposedVolume(lib.ID, res, inspected, now)
+	}
 	if _, _, err := updateMatchedVolume(ctx, cw, vol, proposedVol, now); err != nil {
 		return err
+	}
+
+	if inspected.OPFMetadata != nil {
+		if err := reconcileModifiedEPUBSeriesAndMemberships(ctx, tx, cw, lib.ID, vol.ID, vol.LockedFields, res, inspected, now); err != nil {
+			return err
+		}
+		return importSidecarVolumeCredits(ctx, tx, vol.ID, inspected.OPFMetadata.Volume.Credits)
 	}
 
 	if err := reconcileModifiedSeriesAndMemberships(ctx, tx, cw, lib.ID, vol.ID, vol.LockedFields, res, inspected.ComicInfo, now); err != nil {
@@ -1444,6 +1456,67 @@ func refreshModifiedCatalogue(
 	}
 	if inspected.ComicInfoErr == nil {
 		return comicinfo.ImportVolumeCreditsAndEntities(ctx, tx, vol.ID, comicinfo.Metadata{})
+	}
+	return nil
+}
+
+func reconcileModifiedEPUBSeriesAndMemberships(
+	ctx context.Context,
+	tx storage.Tx,
+	cw storage.CatalogueWriteRepository,
+	libraryID, volumeID string,
+	volLocks domain.FieldLocks,
+	res resolver.Result,
+	inspected InspectedFile,
+	now time.Time,
+) error {
+	membershipRepo := tx.SeriesMemberships()
+	if membershipRepo == nil {
+		return errors.New("scanner: series membership repository is required")
+	}
+	existingMemberships, err := membershipRepo.ListMembershipsByVolume(ctx, volumeID)
+	if err != nil {
+		return err
+	}
+	var existingPrimary *domain.SeriesMembership
+	for i := range existingMemberships {
+		if existingMemberships[i].IsPrimary {
+			m := existingMemberships[i]
+			existingPrimary = &m
+			break
+		}
+	}
+
+	if volLocks.IsLocked("*") || volLocks.IsLocked("memberships") {
+		if existingPrimary == nil {
+			return nil
+		}
+		return reconcileImmutableModifyPrimary(ctx, tx, cw, libraryID, volumeID, *existingPrimary, res, nil, now)
+	}
+	if existingPrimary != nil && isImmutableModifyPrimary(*existingPrimary) {
+		return reconcileImmutableModifyPrimary(ctx, tx, cw, libraryID, volumeID, *existingPrimary, res, nil, now)
+	}
+
+	series, proposedSeries, seriesCreated, err := resolveOrCreateSeriesFromInspected(ctx, cw, libraryID, res, inspected, now)
+	if err != nil {
+		return err
+	}
+	var seriesID string
+	var secondary []domain.SeriesMembership
+	if series != nil {
+		seriesID = series.ID
+		secondary, err = resolveSecondaryMemberships(ctx, cw, libraryID, res.Series.Key, inspected.OPFMetadata, now)
+		if err != nil {
+			return err
+		}
+	}
+	if err := syncIndexedVolumeMembershipsWithSecondary(ctx, tx, volumeID, seriesID, res, secondary, false); err != nil {
+		return err
+	}
+	if !seriesCreated && series != nil {
+		if _, err := syncExistingSeries(ctx, cw, series.ID, proposedSeries, now); err != nil {
+			return err
+		}
 	}
 	return nil
 }

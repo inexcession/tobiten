@@ -532,6 +532,9 @@ func (s *PageService) ListVolumePages(ctx context.Context, principal *domain.Pri
 	if err != nil {
 		return nil, err
 	}
+	if file.Format == domain.MediaFormatEPUB {
+		return []app.PageEntry{}, nil
+	}
 	if usesArchiveOpener(file.Format) {
 		return s.listArchiveVolumePages(ctx, file)
 	}
@@ -595,6 +598,9 @@ func (s *PageService) OpenVolumePage(
 	file, err := s.selectAuthorizedAsset(ctx, principal, volumeID)
 	if err != nil {
 		return nil, err
+	}
+	if file.Format == domain.MediaFormatEPUB {
+		return nil, app.ErrNotFound
 	}
 	if usesArchiveOpener(file.Format) {
 		return s.openArchiveVolumePage(ctx, file, pageNumber, convert, opts.IfNoneMatch)

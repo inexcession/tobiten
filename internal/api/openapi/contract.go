@@ -337,6 +337,7 @@ func (m *Module) operations() []Operation {
 	ops := append(authOperations(m), jobAndEventOperations(m)...)
 	ops = append(ops, libraryReadOperations(m)...)
 	ops = append(ops, metadataOperations(m)...)
+	ops = append(ops, epubOperations(m)...)
 	ops = append(ops, libraryAdminOperations(m, allPerms)...)
 	return ops
 }
@@ -695,6 +696,134 @@ func volumeReadOperations(m *Module, libReadAccess AccessRule) []Operation {
 			Parameters:  append([]ParameterSpec{pathIDParam("id", "Opaque volume identifier.")}, thumbnailHeaderParams()...),
 			Responses:   thumbnailResponses(),
 			Handler:     m.handleGetVolumeThumbnail,
+		},
+	}
+}
+
+func epubIsolatedHeaders() map[string]HeaderSpec {
+	return map[string]HeaderSpec{
+		"Content-Security-Policy":      {Description: "Strict sandbox policy isolating EPUB content from app credentials.", Schema: strSchema()},
+		"X-Content-Type-Options":       {Description: "Prevents MIME sniffing.", Schema: strSchema()},
+		"Cross-Origin-Resource-Policy": {Description: "Restricts cross-origin embedding.", Schema: strSchema()},
+		"Referrer-Policy":              {Description: "Suppresses referrer leakage.", Schema: strSchema()},
+		"Cache-Control":                {Description: "private, no-cache", Schema: strSchema()},
+		"ETag":                         {Description: "Weak validator bound to asset revision and resource path.", Schema: strSchema()},
+	}
+}
+
+func epubOperations(m *Module) []Operation {
+	libReadAccess := AccessRule{
+		RequiredPermissions: []string{string(domain.PermissionLibraryRead)},
+		VisibilityRule:      "resource_visibility",
+		Rule:                "library:read and resource visibility",
+	}
+	isolatedHeaders := epubIsolatedHeaders()
+	epubStreamResponses := func(okDesc string) []ResponseSpec {
+		return []ResponseSpec{
+			{
+				Status:      http.StatusOK,
+				Description: okDesc,
+				Content: map[string]MediaContent{
+					"application/octet-stream": {Schema: binaryBytesSchema()},
+				},
+				Headers: isolatedHeaders,
+			},
+			{
+				Status:      http.StatusNotModified,
+				Description: "Resource matches If-None-Match.",
+				Headers:     isolatedHeaders,
+			},
+			errorJSONResponse(http.StatusBadRequest, "Invalid volume id, spine index, or resource reference."),
+			errorJSONResponse(http.StatusUnauthorized, "Authentication required."),
+			errorJSONResponse(http.StatusForbidden, "Missing library:read permission."),
+			errorJSONResponse(http.StatusNotFound, "Volume, spine item, or manifest resource not found or not visible."),
+			errorJSONResponse(http.StatusUnsupportedMediaType, "Selected asset is not an EPUB."),
+			errorJSONResponse(http.StatusServiceUnavailable, "EPUB service unavailable or library root offline."),
+		}
+	}
+	return []Operation{
+		{
+			ID:          "getVolumeEPUBPublication",
+			Method:      http.MethodGet,
+			Path:        "/api/v1/volumes/{id}/epub",
+			Tag:         "volumes",
+			Summary:     "Get EPUB publication metadata, manifest, and spine",
+			Description: "Returns validated OPF metadata, manifest items, and ordered spine references with configured base-URL links.",
+			Access:      libReadAccess,
+			Parameters:  []ParameterSpec{pathIDParam("id", "Opaque volume identifier.")},
+			Responses: []ResponseSpec{
+				jsonResponse(http.StatusOK, "EPUB publication metadata.", schemaRef("EPUBPublication"), noStoreHeaders()),
+				errorJSONResponse(http.StatusBadRequest, "Invalid volume identifier."),
+				errorJSONResponse(http.StatusUnauthorized, "Authentication required."),
+				errorJSONResponse(http.StatusForbidden, "Missing library:read permission."),
+				errorJSONResponse(http.StatusNotFound, "Volume not found or unavailable."),
+				errorJSONResponse(http.StatusUnsupportedMediaType, "Selected asset is not an EPUB."),
+				errorJSONResponse(http.StatusServiceUnavailable, "EPUB service unavailable or library root offline."),
+			},
+			Handler: m.handleGetVolumeEPUBPublication,
+		},
+		{
+			ID:          "getVolumeEPUBSpineItem",
+			Method:      http.MethodGet,
+			Path:        "/api/v1/volumes/{id}/epub/spine/{index}",
+			Tag:         "volumes",
+			Summary:     "Stream an EPUB spine item",
+			Description: "Streams one ordered EPUB spine resource with strict sandbox isolation headers.",
+			Access:      libReadAccess,
+			Parameters: []ParameterSpec{
+				pathIDParam("id", "Opaque volume identifier."),
+				{
+					Name:        "index",
+					In:          "path",
+					Required:    true,
+					Description: "Zero-based spine reading-order index.",
+					Schema:      intSchema(),
+				},
+				{
+					Name:        "If-None-Match",
+					In:          "header",
+					Required:    false,
+					Description: "Optional ETag for conditional revalidation.",
+					Schema:      strSchema(),
+				},
+			},
+			Responses: epubStreamResponses("EPUB spine item bytes."),
+			Handler:   m.handleGetVolumeEPUBSpineItem,
+		},
+		{
+			ID:          "getVolumeEPUBResource",
+			Method:      http.MethodGet,
+			Path:        "/api/v1/volumes/{id}/epub/resource",
+			Tag:         "volumes",
+			Summary:     "Stream a manifest-listed EPUB resource",
+			Description: "Resolves and streams one OPF manifest-listed EPUB resource with strict sandbox isolation headers.",
+			Access:      libReadAccess,
+			Parameters: []ParameterSpec{
+				pathIDParam("id", "Opaque volume identifier."),
+				{
+					Name:        "path",
+					In:          "query",
+					Required:    true,
+					Description: "Manifest path or relative URI reference.",
+					Schema:      nonEmptyStrSchema(),
+				},
+				{
+					Name:        "base",
+					In:          "query",
+					Required:    false,
+					Description: "Optional archive-relative base path for resolving relative URI references.",
+					Schema:      strSchema(),
+				},
+				{
+					Name:        "If-None-Match",
+					In:          "header",
+					Required:    false,
+					Description: "Optional ETag for conditional revalidation.",
+					Schema:      strSchema(),
+				},
+			},
+			Responses: epubStreamResponses("EPUB manifest resource bytes."),
+			Handler:   m.handleGetVolumeEPUBResource,
 		},
 	}
 }

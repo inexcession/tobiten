@@ -33,6 +33,8 @@ func mediaFormatForContainer(name string) (domain.MediaFormat, bool) {
 		return domain.MediaFormatCBR, true
 	case "cb7":
 		return domain.MediaFormatCB7, true
+	case "epub":
+		return domain.MediaFormatEPUB, true
 	default:
 		return "", false
 	}
@@ -58,6 +60,8 @@ func eligibleSuffixesForRegistry(formats *container.FormatRegistry) [][]byte {
 		case "cb7":
 			add(".cb7")
 			add(".7z")
+		case "epub":
+			add(".epub")
 		}
 	}
 	return suffixes

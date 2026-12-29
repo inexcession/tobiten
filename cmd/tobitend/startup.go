@@ -20,6 +20,7 @@ import (
 	"github.com/inexcession/tobiten/internal/config"
 	"github.com/inexcession/tobiten/internal/container"
 	"github.com/inexcession/tobiten/internal/container/cbz"
+	"github.com/inexcession/tobiten/internal/container/epub"
 	"github.com/inexcession/tobiten/internal/container/extractcache"
 	"github.com/inexcession/tobiten/internal/container/rar"
 	"github.com/inexcession/tobiten/internal/container/sevenzip"
@@ -995,7 +996,7 @@ func (d daemonDependencies) newDaemonServices(
 	jobRepo := postgres.NewJobRepository(pool)
 	jobService := jobs.NewService(jobRepo, jobs.ServiceOptions{})
 	transactor := postgres.NewTransactor(pool)
-	libraryService, metadataService, pageService, readingService, err := newDaemonCatalogueServices(transactor, jobService, archiveRT)
+	libraryService, metadataService, pageService, epubService, readingService, err := newDaemonCatalogueServices(transactor, jobService, archiveRT)
 	if err != nil {
 		return nil, err
 	}
@@ -1052,6 +1053,7 @@ func (d daemonDependencies) newDaemonServices(
 		LibraryConfig:     libraryConfigService,
 		Metadata:          metadataService,
 		Pages:             pageService,
+		EPUB:              epubService,
 		Reading:           readingService,
 		Curation:          coverService,
 		SystemDiagnostics: defaultSystemDiagnosticsService(cfg),
@@ -1151,7 +1153,7 @@ func daemonArchiveRuntimeFromContext(ctx context.Context) daemonArchiveRuntime {
 
 func newDaemonArchiveFormats() (*container.FormatRegistry, error) {
 	reg := container.NewFormatRegistry()
-	for _, f := range []container.Format{cbz.Format(), rar.Format(), sevenzip.Format()} {
+	for _, f := range []container.Format{cbz.Format(), rar.Format(), sevenzip.Format(), epub.Format()} {
 		if err := reg.Register(f); err != nil {
 			return nil, fmt.Errorf("registering %s container format: %w", f.Name, err)
 		}
@@ -1295,26 +1297,30 @@ func newDaemonCatalogueServices(
 	transactor *postgres.Transactor,
 	jobService *jobs.Service,
 	archiveRT daemonArchiveRuntime,
-) (*library.Service, *library.MetadataService, *library.PageService, *library.ReadingService, error) {
+) (*library.Service, *library.MetadataService, *library.PageService, *library.EPUBService, *library.ReadingService, error) {
 	libraryService, err := library.NewService(transactor, library.ServiceOptions{
 		ScanTrigger: jobService,
 	})
 	if err != nil {
-		return nil, nil, nil, nil, err
+		return nil, nil, nil, nil, nil, err
 	}
 	metadataService, err := library.NewMetadataService(transactor, transactor, library.MetadataServiceOptions{})
 	if err != nil {
-		return nil, nil, nil, nil, err
+		return nil, nil, nil, nil, nil, err
 	}
 	pageService, err := newDaemonPageService(transactor, archiveRT)
 	if err != nil {
-		return nil, nil, nil, nil, err
+		return nil, nil, nil, nil, nil, err
+	}
+	epubService, err := library.NewEPUBService(transactor, library.EPUBServiceOptions{})
+	if err != nil {
+		return nil, nil, nil, nil, nil, err
 	}
 	readingService, err := library.NewReadingService(transactor, transactor, library.ReadingServiceOptions{})
 	if err != nil {
-		return nil, nil, nil, nil, err
+		return nil, nil, nil, nil, nil, err
 	}
-	return libraryService, metadataService, pageService, readingService, nil
+	return libraryService, metadataService, pageService, epubService, readingService, nil
 }
 
 func newDaemonPageService(tx storage.ReadTransactor, archiveRT daemonArchiveRuntime) (*library.PageService, error) {

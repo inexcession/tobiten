@@ -13,6 +13,7 @@ import (
 	"github.com/inexcession/tobiten/internal/app"
 	"github.com/inexcession/tobiten/internal/container"
 	"github.com/inexcession/tobiten/internal/container/cbz"
+	"github.com/inexcession/tobiten/internal/container/epub"
 	"github.com/inexcession/tobiten/internal/container/rar"
 	"github.com/inexcession/tobiten/internal/container/sevenzip"
 	"github.com/inexcession/tobiten/internal/domain"
@@ -181,7 +182,7 @@ type ModuleOptions struct {
 	Workers int
 
 	// Formats selects the container format registry used during scans.
-	// When nil, a default registry with cbz, cbr, and cb7 formats is created.
+	// When nil, a default registry with cbz, cbr, cb7, and epub formats is created.
 	Formats *container.FormatRegistry
 
 	// DecoderLimiter optionally bounds concurrent CBR and CB7 decoder use.
@@ -223,7 +224,7 @@ func NewModule(sc *Scanner, opts ModuleOptions) (*Module, error) {
 	formats := opts.Formats
 	if formats == nil {
 		formats = container.NewFormatRegistry()
-		for _, f := range []container.Format{cbz.Format(), rar.Format(), sevenzip.Format()} {
+		for _, f := range []container.Format{cbz.Format(), rar.Format(), sevenzip.Format(), epub.Format()} {
 			if err := formats.Register(f); err != nil {
 				return nil, fmt.Errorf("scanner: register %s format: %w", f.Name, err)
 			}
