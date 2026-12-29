@@ -233,7 +233,7 @@ func ResolveSidecar(meta *sidecar.Metadata, relPath domain.PathIdentity, chain [
 // SecondarySeriesResolutions returns distinct secondary series memberships from
 // meta.Memberships (excluding primaryKey), preserving source order.
 func SecondarySeriesResolutions(meta *sidecar.Metadata, primaryKey string) []SecondarySeriesCandidate {
-	if meta == nil || len(meta.Memberships) <= 1 {
+	if meta == nil || len(meta.Memberships) == 0 {
 		return nil
 	}
 	seen := make(map[string]struct{}, len(meta.Memberships))
@@ -241,7 +241,7 @@ func SecondarySeriesResolutions(meta *sidecar.Metadata, primaryKey string) []Sec
 		seen[primaryKey] = struct{}{}
 	}
 	var out []SecondarySeriesCandidate
-	for _, m := range meta.Memberships[1:] {
+	for _, m := range meta.Memberships {
 		sr := MetadataSeriesResolution(m.SeriesTitle)
 		if sr == nil {
 			continue

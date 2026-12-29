@@ -1491,10 +1491,10 @@ func reconcileModifiedEPUBSeriesAndMemberships(
 		if existingPrimary == nil {
 			return nil
 		}
-		return reconcileImmutableModifyPrimary(ctx, tx, cw, libraryID, volumeID, *existingPrimary, res, nil, now)
+		return reconcileImmutableModifyEPUBPrimary(ctx, tx, cw, libraryID, volumeID, *existingPrimary, res, inspected, true, now)
 	}
 	if existingPrimary != nil && isImmutableModifyPrimary(*existingPrimary) {
-		return reconcileImmutableModifyPrimary(ctx, tx, cw, libraryID, volumeID, *existingPrimary, res, nil, now)
+		return reconcileImmutableModifyEPUBPrimary(ctx, tx, cw, libraryID, volumeID, *existingPrimary, res, inspected, false, now)
 	}
 
 	series, proposedSeries, seriesCreated, err := resolveOrCreateSeriesFromInspected(ctx, cw, libraryID, res, inspected, now)
@@ -1519,6 +1519,81 @@ func reconcileModifiedEPUBSeriesAndMemberships(
 		}
 	}
 	return nil
+}
+
+func reconcileImmutableModifyEPUBPrimary(
+	ctx context.Context,
+	tx storage.Tx,
+	cw storage.CatalogueWriteRepository,
+	libraryID, volumeID string,
+	primary domain.SeriesMembership,
+	res resolver.Result,
+	inspected InspectedFile,
+	volMembershipsLocked bool,
+	now time.Time,
+) error {
+	existingSeries, err := cw.GetSeriesByID(ctx, primary.SeriesID)
+	if err != nil {
+		return err
+	}
+	sameSeries := !res.Standalone && res.Series != nil &&
+		existingSeries.ResolverKey != nil &&
+		*existingSeries.ResolverKey == res.Series.Key
+
+	if volMembershipsLocked {
+		if !sameSeries {
+			return nil
+		}
+		proposedSeries := buildProposedSeriesFromSidecar(libraryID, *res.Series, inspected.OPFMetadata, now)
+		_, err = syncExistingSeries(ctx, cw, existingSeries.ID, proposedSeries, now)
+		return err
+	}
+
+	var excludeKey string
+	if !res.Standalone && res.Series != nil {
+		excludeKey = res.Series.Key
+	}
+	secondary, err := resolveSecondaryMemberships(ctx, cw, libraryID, excludeKey, inspected.OPFMetadata, now)
+	if err != nil {
+		return err
+	}
+	// Supply the protected primary in desired so ValidateSeriesMemberships sees
+	// exactly one primary alongside the declared secondary memberships; the
+	// repository preserves MANUAL/locked fields verbatim and never demotes it.
+	primaryKind := primary.Kind
+	primaryPos := normalizeZeroFloatPtr(primary.Position)
+	if sameSeries {
+		primaryKind = domain.MembershipKindSeries
+		primaryPos = normalizeZeroFloatPtr(res.Number)
+	}
+	desired := make([]domain.SeriesMembership, 0, 1+len(secondary))
+	seen := make(map[string]struct{}, 1+len(secondary))
+	seen[existingSeries.ID] = struct{}{}
+	desired = append(desired, domain.SeriesMembership{
+		VolumeID:  volumeID,
+		SeriesID:  existingSeries.ID,
+		IsPrimary: true,
+		Kind:      primaryKind,
+		Position:  primaryPos,
+		Source:    domain.MembershipSourceResolver,
+	})
+	for _, m := range secondary {
+		if _, dup := seen[m.SeriesID]; dup {
+			continue
+		}
+		seen[m.SeriesID] = struct{}{}
+		m.VolumeID = volumeID
+		desired = append(desired, m)
+	}
+	if err := tx.SeriesMemberships().SyncResolverMemberships(ctx, volumeID, desired); err != nil {
+		return err
+	}
+	if !sameSeries {
+		return nil
+	}
+	proposedSeries := buildProposedSeriesFromSidecar(libraryID, *res.Series, inspected.OPFMetadata, now)
+	_, err = syncExistingSeries(ctx, cw, existingSeries.ID, proposedSeries, now)
+	return err
 }
 
 func reconcileModifiedSeriesAndMemberships(
