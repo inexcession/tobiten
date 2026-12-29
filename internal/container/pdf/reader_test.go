@@ -28,8 +28,8 @@ func (r *trackingReaderAt) ReadAt(p []byte, off int64) (int, error) {
 func TestReaderMetadataOnlyAndBorrowedLifetime(t *testing.T) {
 	svc, err := NewService(ServiceOptions{
 		Pool: PoolOptions{
-			WaitTimeout: 45 * time.Second,
-			JobTimeout:  60 * time.Second,
+			WaitTimeout: 30 * time.Second,
+			JobTimeout:  DefaultJobTimeout,
 		},
 	})
 	if err != nil {
@@ -106,8 +106,8 @@ func TestInspectBorrowedWaitsForWorkerExitOnCancel(t *testing.T) {
 	svc, err := NewService(ServiceOptions{
 		Pool: PoolOptions{
 			Workers:     1,
-			WaitTimeout: 45 * time.Second,
-			JobTimeout:  60 * time.Second,
+			WaitTimeout: 30 * time.Second,
+			JobTimeout:  DefaultJobTimeout,
 		},
 	})
 	if err != nil {
@@ -148,4 +148,162 @@ func TestInspectBorrowedWaitsForWorkerExitOnCancel(t *testing.T) {
 	if !bra.exited.Load() {
 		t.Fatalf("InspectBorrowed returned before worker exited borrowed ReadAt")
 	}
+}
+
+func TestInspectBorrowedWaitsForCleanupOnStopParentCancelAndConcurrentStop(t *testing.T) {
+	t.Run("Service.Stop waits for blocked borrowed ReadAt", func(t *testing.T) {
+		svc, err := NewService(ServiceOptions{
+			Pool: PoolOptions{Workers: 1, WaitTimeout: 30 * time.Second, JobTimeout: DefaultJobTimeout},
+		})
+		if err != nil {
+			t.Fatalf("NewService: %v", err)
+		}
+		if err := svc.Start(context.Background()); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		bra := &blockingReaderAt{entered: make(chan struct{}), release: make(chan struct{})}
+		inspectDone := make(chan error, 1)
+		go func() {
+			_, err := svc.InspectBorrowed(context.Background(), bra, 128)
+			inspectDone <- err
+		}()
+		select {
+		case <-bra.entered:
+		case err := <-inspectDone:
+			t.Fatalf("InspectBorrowed exited before ReadAt entered: %v", err)
+		}
+
+		stopDone := make(chan error, 1)
+		stop2Done := make(chan error, 1)
+		go func() { stopDone <- svc.Stop() }()
+		// Wait briefly for first Stop to enter draining, then issue concurrent second Stop.
+		time.Sleep(15 * time.Millisecond)
+		go func() { stop2Done <- svc.Stop() }()
+
+		select {
+		case err := <-inspectDone:
+			t.Fatalf("InspectBorrowed returned before blocked ReadAt exited: %v", err)
+		case err := <-stopDone:
+			t.Fatalf("first Stop returned before blocked ReadAt exited: %v", err)
+		case err := <-stop2Done:
+			t.Fatalf("concurrent second Stop returned before blocked ReadAt exited: %v", err)
+		case <-time.After(30 * time.Millisecond):
+		}
+
+		close(bra.release)
+		if err := <-inspectDone; !errors.Is(err, ErrShutdown) {
+			t.Fatalf("InspectBorrowed err = %v, want ErrShutdown", err)
+		}
+		if err := <-stopDone; err != nil {
+			t.Fatalf("first Stop err = %v", err)
+		}
+		if err := <-stop2Done; err != nil {
+			t.Fatalf("second Stop err = %v", err)
+		}
+		if !bra.exited.Load() {
+			t.Fatalf("ReadAt did not exit before Stop/InspectBorrowed returned")
+		}
+		if st := svc.Stats(); st.Active != 0 || st.Queued != 0 || st.Waiting != 0 || st.RetainedBytes != 0 {
+			t.Fatalf("non-zero state after Stop: %+v", st)
+		}
+	})
+
+	t.Run("parent context cancel waits for blocked borrowed ReadAt", func(t *testing.T) {
+		parentCtx, parentCancel := context.WithCancel(context.Background())
+		svc, err := NewService(ServiceOptions{
+			Pool: PoolOptions{Workers: 1, WaitTimeout: 30 * time.Second, JobTimeout: DefaultJobTimeout},
+		})
+		if err != nil {
+			t.Fatalf("NewService: %v", err)
+		}
+		if err := svc.Start(parentCtx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = svc.Stop() }()
+
+		bra := &blockingReaderAt{entered: make(chan struct{}), release: make(chan struct{})}
+		inspectDone := make(chan error, 1)
+		go func() {
+			_, err := svc.InspectBorrowed(context.Background(), bra, 128)
+			inspectDone <- err
+		}()
+		select {
+		case <-bra.entered:
+		case err := <-inspectDone:
+			t.Fatalf("InspectBorrowed exited before ReadAt entered: %v", err)
+		}
+
+		parentCancel()
+		select {
+		case err := <-inspectDone:
+			t.Fatalf("InspectBorrowed returned on parent cancel before ReadAt exited: %v", err)
+		case <-time.After(30 * time.Millisecond):
+		}
+		close(bra.release)
+		if err := <-inspectDone; !errors.Is(err, ErrShutdown) {
+			t.Fatalf("InspectBorrowed err = %v, want ErrShutdown", err)
+		}
+		if !bra.exited.Load() {
+			t.Fatalf("ReadAt did not exit before InspectBorrowed returned")
+		}
+		deadline := time.Now().Add(time.Second)
+		for svc.Stats().Active > 0 && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+		if st := svc.Stats(); st.Active != 0 || st.Queued != 0 || st.Waiting != 0 {
+			t.Fatalf("non-zero state after parent cancel: %+v", st)
+		}
+	})
+
+	t.Run("queued borrowed cancel releases slot without running", func(t *testing.T) {
+		svc, err := NewService(ServiceOptions{
+			Pool: PoolOptions{Workers: 1, QueueSize: 1, WaitTimeout: 30 * time.Second, JobTimeout: DefaultJobTimeout},
+		})
+		if err != nil {
+			t.Fatalf("NewService: %v", err)
+		}
+		if err := svc.Start(context.Background()); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = svc.Stop() }()
+
+		blocker := &blockingReaderAt{entered: make(chan struct{}), release: make(chan struct{})}
+		activeDone := make(chan error, 1)
+		go func() {
+			_, err := svc.InspectBorrowed(context.Background(), blocker, 128)
+			activeDone <- err
+		}()
+		select {
+		case <-blocker.entered:
+		case err := <-activeDone:
+			t.Fatalf("InspectBorrowed exited before blocker ReadAt entered: %v", err)
+		}
+
+		var queuedRead atomic.Bool
+		queuedRA := &trackingReaderAt{data: loadFixture(t, "multipage.pdf")}
+		qCtx, qCancel := context.WithCancel(context.Background())
+		qDone := make(chan error, 1)
+		go func() {
+			_, err := svc.InspectBorrowed(qCtx, queuedRA, int64(len(queuedRA.data)))
+			qDone <- err
+		}()
+		deadline := time.Now().Add(time.Second)
+		for svc.Stats().Queued < 1 && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+		qCancel()
+		if err := <-qDone; !errors.Is(err, context.Canceled) {
+			t.Fatalf("queued borrow cancel err = %v, want context.Canceled", err)
+		}
+		if queuedRA.reads.Load() != 0 {
+			queuedRead.Store(true)
+		}
+		close(blocker.release)
+		if err := <-activeDone; err == nil {
+			t.Fatalf("expected error from blockingReaderAt")
+		}
+		if queuedRead.Load() {
+			t.Fatalf("canceled queued borrowed source was read")
+		}
+	})
 }

@@ -59,8 +59,8 @@ func TestServiceCoalescedRenderSourceOwnershipAndBudget(t *testing.T) {
 		},
 		Pool: PoolOptions{
 			Workers:                2,
-			WaitTimeout:            45 * time.Second,
-			JobTimeout:             60 * time.Second,
+			WaitTimeout:            30 * time.Second,
+			JobTimeout:             DefaultJobTimeout,
 			MaxRetainedResultBytes: 64 << 20,
 		},
 	})
@@ -185,8 +185,8 @@ func TestServiceRealCancellationHealthyRetryAndShutdown(t *testing.T) {
 		},
 		Pool: PoolOptions{
 			Workers:     2,
-			WaitTimeout: 45 * time.Second,
-			JobTimeout:  60 * time.Second,
+			WaitTimeout: 30 * time.Second,
+			JobTimeout:  DefaultJobTimeout,
 		},
 	})
 	if err != nil {
@@ -248,4 +248,203 @@ func TestServiceRealCancellationHealthyRetryAndShutdown(t *testing.T) {
 	if _, err := svc.Inspect(context.Background(), "rev-after-stop", opener); !errors.Is(err, ErrShutdown) {
 		t.Fatalf("Inspect after Stop err = %v, want ErrShutdown", err)
 	}
+}
+
+type delayedCloseSource struct {
+	reader     *bytes.Reader
+	size       int64
+	closeDelay time.Duration
+	closes     atomic.Int32
+}
+
+func (s *delayedCloseSource) ReadAt(p []byte, off int64) (int, error) {
+	return s.reader.ReadAt(p, off)
+}
+
+func (s *delayedCloseSource) Size() int64 { return s.size }
+
+func (s *delayedCloseSource) Close() error {
+	s.closes.Add(1)
+	time.Sleep(s.closeDelay)
+	return nil
+}
+
+func TestServiceInspectDelayedClosePastDeadlineAndActiveBudget(t *testing.T) {
+	pdfBytes := loadFixture(t, "multipage.pdf")
+
+	t.Run("delayed source close past job deadline rejects inspection success", func(t *testing.T) {
+		svc, err := NewService(ServiceOptions{
+			Pool: PoolOptions{
+				Workers:     1,
+				WaitTimeout: 30 * time.Second,
+				JobTimeout:  DefaultJobTimeout,
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewService: %v", err)
+		}
+		if err := svc.Start(context.Background()); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = svc.Stop() }()
+
+		// Warm compilation cache on normal deadline.
+		warmOpener := func(context.Context) (Source, error) { return NewBytesSource(pdfBytes), nil }
+		if _, err := svc.Inspect(context.Background(), "warm", warmOpener); err != nil {
+			t.Fatalf("warm inspect: %v", err)
+		}
+
+		// Now tighten JobTimeout on a fresh pool sharing the same warmed Runtime.
+		// Warmed Inspect completes well under 1.5s even under -race; delayed Close
+		// sleeps past the deadline so the post-Close context check rejects success.
+		tightPool, err := NewPool(PoolOptions{
+			Workers:     1,
+			WaitTimeout: 5 * time.Second,
+			JobTimeout:  1500 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("NewPool tight: %v", err)
+		}
+		if err := tightPool.Start(context.Background()); err != nil {
+			t.Fatalf("Start tight: %v", err)
+		}
+		defer tightPool.Stop()
+
+		tightSvc := &Service{runtime: svc.runtime, pool: tightPool, started: true}
+		src := &delayedCloseSource{reader: bytes.NewReader(pdfBytes), size: int64(len(pdfBytes)), closeDelay: 2 * time.Second}
+		info, err := tightSvc.Inspect(context.Background(), "slow-close", func(context.Context) (Source, error) {
+			return src, nil
+		})
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("delayed close inspect err = %v, want context.DeadlineExceeded", err)
+		}
+		if info.PageCount != 0 {
+			t.Fatalf("delayed close leaked metadata: %+v", info)
+		}
+		if src.closes.Load() != 1 {
+			t.Fatalf("source closes = %d, want 1", src.closes.Load())
+		}
+		// Healthy retry succeeds on the same warmed runtime after delayed close finishes.
+		okInfo, err := svc.Inspect(context.Background(), "healthy-after-deadline", warmOpener)
+		if err != nil || okInfo.PageCount != 3 {
+			t.Fatalf("healthy retry inspect = (%+v, %v), want count=3", okInfo, err)
+		}
+	})
+
+	t.Run("active encoding refuses before unaccounted allocation when budget occupied", func(t *testing.T) {
+		// Render once with an ample budget to measure the exact encoded size.
+		var renderCalls atomic.Int32
+		svc, err := NewService(ServiceOptions{
+			Runtime: RuntimeOptions{
+				OnCallStart: func(op string) {
+					if op == "render" {
+						renderCalls.Add(1)
+					}
+				},
+			},
+			Pool: PoolOptions{
+				Workers:                2,
+				WaitTimeout:            30 * time.Second,
+				JobTimeout:             DefaultJobTimeout,
+				MaxRetainedResultBytes: 64 << 20,
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewService measure: %v", err)
+		}
+		if err := svc.Start(context.Background()); err != nil {
+			t.Fatalf("Start measure: %v", err)
+		}
+		defer func() { _ = svc.Stop() }()
+
+		req := RenderRequest{PageIndex: 0, MaxWidth: 32, MaxHeight: 32, Format: RenderFormatPNG}
+		opener := func(ctx context.Context) (Source, error) {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			return NewBytesSource(pdfBytes), nil
+		}
+		sample, err := svc.RenderPage(context.Background(), "sample", req, opener)
+		if err != nil {
+			t.Fatalf("sample render: %v", err)
+		}
+		exactSize := sample.Size()
+		sample.Release()
+
+		// Build a tight pool sharing the warmed Runtime whose aggregate budget equals
+		// exactly one rendered page (exactSize bytes).
+		tightPool, err := NewPool(PoolOptions{
+			Workers:                2,
+			WaitTimeout:            10 * time.Second,
+			JobTimeout:             DefaultJobTimeout,
+			MaxRetainedResultBytes: exactSize,
+		})
+		if err != nil {
+			t.Fatalf("NewPool tight: %v", err)
+		}
+		if err := tightPool.Start(context.Background()); err != nil {
+			t.Fatalf("Start tight: %v", err)
+		}
+		defer tightPool.Stop()
+
+		tightSvc := &Service{runtime: svc.runtime, pool: tightPool, started: true}
+		first, err := tightSvc.RenderPage(context.Background(), "held-1", req, opener)
+		if err != nil {
+			t.Fatalf("first tight render: %v", err)
+		}
+		if got := tightSvc.Stats().RetainedBytes; got != exactSize {
+			t.Fatalf("retained after first = %d, want %d", got, exactSize)
+		}
+
+		// A distinct second render must refuse with ErrResultBudgetExceeded BEFORE
+		// invoking the WASM renderer or allocating an unaccounted encoded buffer.
+		callsBefore := renderCalls.Load()
+		_, err = tightSvc.RenderPage(context.Background(), "distinct-2", req, opener)
+		if !errors.Is(err, ErrResultBudgetExceeded) {
+			t.Fatalf("second distinct render err = %v, want ErrResultBudgetExceeded", err)
+		}
+		if renderCalls.Load() != callsBefore {
+			t.Fatalf("expected second render refused before guest call: before=%d after=%d", callsBefore, renderCalls.Load())
+		}
+		if tightPool.Budget().Peak() > exactSize {
+			t.Fatalf("budget peak %d exceeded limit %d", tightPool.Budget().Peak(), exactSize)
+		}
+
+		// Simultaneous two-job test after releasing first lease: peak never exceeds exactSize.
+		first.Release()
+		if tightSvc.Stats().RetainedBytes != 0 {
+			t.Fatalf("retained after release = %d, want 0", tightSvc.Stats().RetainedBytes)
+		}
+		var wg sync.WaitGroup
+		leases := make([]*ResultLease, 2)
+		errs := make([]error, 2)
+		for i, rev := range []string{"race-1", "race-2"} {
+			wg.Add(1)
+			go func(idx int, r string) {
+				defer wg.Done()
+				l, e := tightSvc.RenderPage(context.Background(), r, req, opener)
+				leases[idx] = l
+				errs[idx] = e
+			}(i, rev)
+		}
+		wg.Wait()
+		succeeded := 0
+		for i := range 2 {
+			if errs[i] == nil && leases[i] != nil {
+				succeeded++
+				leases[i].Release()
+			} else if !errors.Is(errs[i], ErrResultBudgetExceeded) {
+				t.Fatalf("concurrent job %d unexpected err = %v", i, errs[i])
+			}
+		}
+		if succeeded != 1 {
+			t.Fatalf("expected exactly 1 of 2 simultaneous jobs to fit exactSize budget, got %d", succeeded)
+		}
+		if tightPool.Budget().Peak() > exactSize {
+			t.Fatalf("concurrent peak %d exceeded limit %d", tightPool.Budget().Peak(), exactSize)
+		}
+		if tightSvc.Stats().RetainedBytes != 0 {
+			t.Fatalf("retained after concurrent cleanup = %d, want 0", tightSvc.Stats().RetainedBytes)
+		}
+	})
 }

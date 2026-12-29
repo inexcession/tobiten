@@ -71,9 +71,10 @@ type ResultBudget struct {
 }
 
 // NewResultBudget creates a ResultBudget with the given byte limit.
+// limit must be positive and at most DefaultMaxRetainedResultBytes.
 func NewResultBudget(limit int64) (*ResultBudget, error) {
-	if limit <= 0 {
-		return nil, fmt.Errorf("%w: result budget limit must be positive, got %d", ErrInvalidConfig, limit)
+	if limit <= 0 || limit > DefaultMaxRetainedResultBytes {
+		return nil, fmt.Errorf("%w: result budget limit %d out of range [1, %d]", ErrInvalidConfig, limit, DefaultMaxRetainedResultBytes)
 	}
 	return &ResultBudget{limit: limit}, nil
 }
@@ -81,7 +82,21 @@ func NewResultBudget(limit int64) (*ResultBudget, error) {
 // Limit returns the maximum aggregate retained result bytes.
 func (b *ResultBudget) Limit() int64 { return b.limit }
 
-// InUse returns the currently retained result bytes.
+// Remaining returns the currently available unreserved bytes.
+func (b *ResultBudget) Remaining() int64 {
+	if b == nil {
+		return 0
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	rem := b.limit - b.inUse
+	if rem < 0 {
+		return 0
+	}
+	return rem
+}
+
+// InUse returns the currently reserved active and retained result bytes.
 func (b *ResultBudget) InUse() int64 {
 	if b == nil {
 		return 0
@@ -91,7 +106,7 @@ func (b *ResultBudget) InUse() int64 {
 	return b.inUse
 }
 
-// Peak returns the high-water mark of retained result bytes.
+// Peak returns the high-water mark of reserved active and retained result bytes.
 func (b *ResultBudget) Peak() int64 {
 	if b == nil {
 		return 0
@@ -117,6 +132,29 @@ func (b *ResultBudget) reserve(size int64) error {
 	return nil
 }
 
+// tryReserveDelta reserves between minDelta and preferredDelta bytes in a single
+// lock acquisition. It returns the amount reserved (0 on failure).
+func (b *ResultBudget) tryReserveDelta(minDelta, preferredDelta int64) (int64, error) {
+	if minDelta < 0 || preferredDelta < minDelta {
+		return 0, fmt.Errorf("%w: invalid reservation delta [%d, %d]", ErrInvalidRequest, minDelta, preferredDelta)
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	avail := b.limit - b.inUse
+	if avail < minDelta {
+		return 0, fmt.Errorf("%w: need %d bytes, %d/%d in use", ErrResultBudgetExceeded, minDelta, b.inUse, b.limit)
+	}
+	grant := preferredDelta
+	if grant > avail {
+		grant = avail
+	}
+	b.inUse += grant
+	if b.inUse > b.peak {
+		b.peak = b.inUse
+	}
+	return grant, nil
+}
+
 func (b *ResultBudget) release(size int64) {
 	if size <= 0 {
 		return
@@ -129,11 +167,94 @@ func (b *ResultBudget) release(size int64) {
 	b.mu.Unlock()
 }
 
+// budgetedBuffer is an io.Writer that reserves its exact backing slice capacity
+// from ResultBudget before allocating or growing. Its reservation transfers
+// directly into a ResultLease via newResultLeaseFromBuffer without a second
+// reservation.
+type budgetedBuffer struct {
+	budget   *ResultBudget
+	maxBytes int64
+	data     []byte
+	reserved int64
+}
+
+func newBudgetedBuffer(budget *ResultBudget, maxBytes int64) *budgetedBuffer {
+	return &budgetedBuffer{
+		budget:   budget,
+		maxBytes: maxBytes,
+	}
+}
+
+func (b *budgetedBuffer) Write(p []byte) (int, error) {
+	curLen := int64(len(b.data))
+	addLen := int64(len(p))
+	if addLen > b.maxBytes-curLen {
+		return 0, fmt.Errorf("%w: output exceeds %d bytes", ErrOutputLimit, b.maxBytes)
+	}
+	needed := curLen + addLen
+	if needed > b.reserved {
+		minDelta := needed - b.reserved
+		preferred := b.reserved
+		if preferred < 512 {
+			preferred = 512
+		}
+		if preferred > b.maxBytes-b.reserved {
+			preferred = b.maxBytes - b.reserved
+		}
+		if preferred < minDelta {
+			preferred = minDelta
+		}
+		grant, err := b.budget.tryReserveDelta(minDelta, preferred)
+		if err != nil {
+			return 0, err
+		}
+		targetCap := b.reserved + grant
+		grown := make([]byte, len(b.data), int(targetCap))
+		copy(grown, b.data)
+		b.data = grown
+		b.reserved = targetCap
+	}
+	b.data = append(b.data, p...)
+	return len(p), nil
+}
+
+// shrinkIfFits replaces b.data with an exact-length copy only when the
+// temporary exact allocation fits inside the aggregate budget without
+// exceeding ResultBudget.Limit(). Otherwise it retains the already-reserved
+// backing slice unchanged.
+func (b *budgetedBuffer) shrinkIfFits() {
+	exact := int64(len(b.data))
+	if b.reserved <= exact {
+		return
+	}
+	if err := b.budget.reserve(exact); err != nil {
+		return
+	}
+	trimmed := make([]byte, len(b.data))
+	copy(trimmed, b.data)
+	oldReserved := b.reserved
+	b.data = trimmed
+	b.reserved = exact
+	b.budget.release(oldReserved)
+}
+
+func (b *budgetedBuffer) release() {
+	if b == nil {
+		return
+	}
+	if b.reserved > 0 && b.budget != nil {
+		b.budget.release(b.reserved)
+	}
+	b.data = nil
+	b.reserved = 0
+}
+
 type sharedResult struct {
-	budget *ResultBudget
-	size   int64
-	meta   RenderedOutputMetadata
-	data   []byte
+	budget   *ResultBudget
+	size     int64
+	reserved int64
+	meta     RenderedOutputMetadata
+	data     []byte
 
 	mu   sync.Mutex
 	refs int64
@@ -163,8 +284,9 @@ func newResultLease(budget *ResultBudget, out RenderedOutput) (*ResultLease, err
 		return nil, err
 	}
 	shared := &sharedResult{
-		budget: budget,
-		size:   size,
+		budget:   budget,
+		size:     size,
+		reserved: size,
 		meta: RenderedOutputMetadata{
 			PageIndex: out.PageIndex,
 			Width:     out.Width,
@@ -177,6 +299,34 @@ func newResultLease(budget *ResultBudget, out RenderedOutput) (*ResultLease, err
 		refs: 1,
 	}
 	return &ResultLease{shared: shared}, nil
+}
+
+// newResultLeaseFromBuffer transfers an already-reserved budgetedBuffer into
+// shared ResultLease ownership without taking a second reservation.
+func newResultLeaseFromBuffer(buf *budgetedBuffer, out RenderedOutput) *ResultLease {
+	size := int64(len(buf.data))
+	reserved := buf.reserved
+	data := buf.data
+	budget := buf.budget
+	// Transfer ownership so calling buf.release() afterwards is a no-op.
+	buf.data = nil
+	buf.reserved = 0
+	shared := &sharedResult{
+		budget:   budget,
+		size:     size,
+		reserved: reserved,
+		meta: RenderedOutputMetadata{
+			PageIndex: out.PageIndex,
+			Width:     out.Width,
+			Height:    out.Height,
+			Format:    out.Format,
+			Quality:   out.Quality,
+			Size:      size,
+		},
+		data: data,
+		refs: 1,
+	}
+	return &ResultLease{shared: shared}
 }
 
 // Dup returns an independent lease sharing the same immutable bytes and budget reservation.
@@ -274,7 +424,7 @@ func (l *ResultLease) Release() {
 		}
 		s.mu.Unlock()
 		if drop && s.budget != nil {
-			s.budget.release(s.size)
+			s.budget.release(s.reserved)
 		}
 	})
 }
@@ -323,19 +473,28 @@ type poolOutcome struct {
 }
 
 type poolWaiter struct {
-	ch        chan poolOutcome
-	delivered bool
+	ch                chan poolOutcome
+	waitForCompletion bool
+	delivered         bool
 }
 
 type poolTask struct {
-	key       WorkKey
-	run       func(ctx context.Context, budget *ResultBudget) (PoolResult, error)
-	waiters   []*poolWaiter
-	started   bool
-	abandoned bool
-	done      bool
-	doneCh    chan struct{}
-	jobCancel context.CancelFunc
+	key        WorkKey
+	run        func(ctx context.Context, budget *ResultBudget) (PoolResult, error)
+	waiters    []*poolWaiter
+	started    bool
+	abandoned  bool
+	done       bool
+	doneClosed bool
+	doneCh     chan struct{}
+	jobCancel  context.CancelFunc
+}
+
+func (t *poolTask) closeDoneLocked() {
+	if !t.doneClosed {
+		t.doneClosed = true
+		close(t.doneCh)
+	}
 }
 
 // Pool executes bounded PDF inspection and rendering jobs with coalescing on
@@ -354,6 +513,7 @@ type Pool struct {
 	cond           *sync.Cond
 	running        bool
 	closed         bool
+	genID          uint64
 	genCancel      context.CancelFunc
 	stopAfter      func() bool
 	inflight       map[WorkKey]*poolTask
@@ -377,11 +537,8 @@ func NewPool(opts PoolOptions) (*Pool, error) {
 	if opts.Workers < 0 || opts.Workers > MaxWorkers {
 		return nil, fmt.Errorf("%w: pdf workers must be 1 or 2, got %d", ErrInvalidConfig, opts.Workers)
 	}
-	if opts.QueueSize < 0 {
-		return nil, fmt.Errorf("%w: queue size cannot be negative: %d", ErrInvalidConfig, opts.QueueSize)
-	}
-	if opts.MaxWaiters < 0 {
-		return nil, fmt.Errorf("%w: max waiters cannot be negative: %d", ErrInvalidConfig, opts.MaxWaiters)
+	if opts.MaxWaiters < 0 || opts.MaxWaiters > DefaultMaxWaiters {
+		return nil, fmt.Errorf("%w: max waiters %d out of range [0, %d]", ErrInvalidConfig, opts.MaxWaiters, DefaultMaxWaiters)
 	}
 	if opts.WaitTimeout < 0 {
 		return nil, fmt.Errorf("%w: wait timeout cannot be negative: %s", ErrInvalidConfig, opts.WaitTimeout)
@@ -389,17 +546,21 @@ func NewPool(opts PoolOptions) (*Pool, error) {
 	if opts.JobTimeout < 0 {
 		return nil, fmt.Errorf("%w: job timeout cannot be negative: %s", ErrInvalidConfig, opts.JobTimeout)
 	}
-	if opts.MaxRetainedResultBytes < 0 {
-		return nil, fmt.Errorf("%w: max retained result bytes cannot be negative: %d", ErrInvalidConfig, opts.MaxRetainedResultBytes)
+	if opts.MaxRetainedResultBytes < 0 || opts.MaxRetainedResultBytes > DefaultMaxRetainedResultBytes {
+		return nil, fmt.Errorf("%w: max retained result bytes %d out of range [0, %d]", ErrInvalidConfig, opts.MaxRetainedResultBytes, DefaultMaxRetainedResultBytes)
 	}
 
 	workers := opts.Workers
 	if workers == 0 {
 		workers = DefaultWorkers
 	}
+	maxQueue := workers * 2
+	if opts.QueueSize < 0 || opts.QueueSize > maxQueue {
+		return nil, fmt.Errorf("%w: queue size %d out of range [0, %d]", ErrInvalidConfig, opts.QueueSize, maxQueue)
+	}
 	queueSize := opts.QueueSize
 	if queueSize == 0 {
-		queueSize = workers * 2
+		queueSize = maxQueue
 	}
 	maxWaiters := opts.MaxWaiters
 	if maxWaiters == 0 {
@@ -498,6 +659,8 @@ func (p *Pool) Start(ctx context.Context) error {
 		return err
 	}
 
+	p.genID++
+	myGen := p.genID
 	genCtx, genCancel := context.WithCancel(ctx)
 	p.genCancel = genCancel
 	p.closed = false
@@ -508,7 +671,9 @@ func (p *Pool) Start(ctx context.Context) error {
 	p.totalWaiters = 0
 	p.stopAfter = context.AfterFunc(genCtx, func() {
 		p.mu.Lock()
-		p.closeQueueLocked()
+		if p.running && p.genID == myGen {
+			p.closeQueueLocked()
+		}
 		p.mu.Unlock()
 	})
 
@@ -553,14 +718,48 @@ func (p *Pool) Stop() {
 func (p *Pool) closeQueueLocked() {
 	p.closed = true
 	for key, task := range p.inflight {
-		delete(p.inflight, key)
+		if !task.started {
+			// Unstarted queued task: remove immediately, close doneCh, and wake all waiters.
+			delete(p.inflight, key)
+			task.abandoned = true
+			task.closeDoneLocked()
+			p.finishTaskLocked(task, PoolResult{}, ErrShutdown)
+			continue
+		}
+		// Started task: cancel immediately. Non-borrowed waiters can wake with
+		// ErrShutdown right away; borrowed waiters stay attached until completeTask
+		// closes doneCh after actual host/guest cleanup finishes.
 		if task.jobCancel != nil {
 			task.jobCancel()
 		}
-		p.finishTaskLocked(task, PoolResult{}, ErrShutdown)
+		p.finishNonBorrowedWaitersLocked(task, ErrShutdown)
 	}
 	p.queue = nil
 	p.cond.Broadcast()
+}
+
+func (p *Pool) finishNonBorrowedWaitersLocked(task *poolTask, err error) {
+	if len(task.waiters) == 0 {
+		return
+	}
+	var kept []*poolWaiter
+	var woken []*poolWaiter
+	for _, w := range task.waiters {
+		if w.waitForCompletion {
+			kept = append(kept, w)
+			continue
+		}
+		w.delivered = true
+		p.totalWaiters--
+		if p.totalWaiters < 0 {
+			p.totalWaiters = 0
+		}
+		woken = append(woken, w)
+	}
+	task.waiters = kept
+	for _, w := range woken {
+		w.ch <- poolOutcome{err: err}
+	}
 }
 
 // Execute joins an existing in-flight job with the same WorkKey (when
@@ -596,7 +795,7 @@ func (p *Pool) Execute(
 		key.UniqueID = p.nextUnique.Add(1)
 	}
 
-	task, w, err := p.joinOrEnqueue(key, run)
+	task, w, err := p.joinOrEnqueue(key, waitForCompletion, run)
 	if err != nil {
 		return PoolResult{}, err
 	}
@@ -605,6 +804,7 @@ func (p *Pool) Execute(
 
 func (p *Pool) joinOrEnqueue(
 	key WorkKey,
+	waitForCompletion bool,
 	run func(ctx context.Context, budget *ResultBudget) (PoolResult, error),
 ) (*poolTask, *poolWaiter, error) {
 	p.mu.Lock()
@@ -620,7 +820,10 @@ func (p *Pool) joinOrEnqueue(
 		p.totalRefused++
 		return nil, nil, fmt.Errorf("%w: max %d attached waiters", ErrWaitersFull, p.maxWaiters)
 	}
-	w := &poolWaiter{ch: make(chan poolOutcome, 1)}
+	w := &poolWaiter{
+		ch:                make(chan poolOutcome, 1),
+		waitForCompletion: waitForCompletion,
+	}
 	if key.Revision != "" {
 		if existing, ok := p.inflight[key]; ok {
 			existing.waiters = append(existing.waiters, w)
@@ -655,6 +858,16 @@ func (p *Pool) joinOrEnqueue(
 	return task, w, nil
 }
 
+func checkCallerWait(ctx context.Context, key WorkKey, timeout time.Duration, deadline time.Time) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !time.Now().Before(deadline) {
+		return &WaitTimeoutError{Key: key, Timeout: timeout}
+	}
+	return nil
+}
+
 func (p *Pool) wait(
 	ctx context.Context,
 	key WorkKey,
@@ -663,11 +876,27 @@ func (p *Pool) wait(
 	timeout time.Duration,
 	waitForCompletion bool,
 ) (PoolResult, error) {
+	deadline := time.Now().Add(timeout)
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 
 	select {
 	case out := <-w.ch:
+		if waitForCompletion {
+			<-task.doneCh
+		}
+		if out.err != nil && errors.Is(out.err, ErrShutdown) {
+			if out.lease != nil {
+				out.lease.Release()
+			}
+			return PoolResult{}, out.err
+		}
+		if waitErr := checkCallerWait(ctx, key, timeout, deadline); waitErr != nil {
+			if out.lease != nil {
+				out.lease.Release()
+			}
+			return PoolResult{}, waitErr
+		}
 		return PoolResult{Info: out.info, Lease: out.lease}, out.err
 	case <-ctx.Done():
 		return p.detachOrDrain(task, w, ctx.Err(), waitForCompletion)
@@ -680,50 +909,23 @@ func (p *Pool) detachOrDrain(task *poolTask, w *poolWaiter, waitErr error, waitF
 	p.mu.Lock()
 	p.totalCanceled++
 	if w.delivered {
+		needBarrier := waitForCompletion && task.started
+		doneCh := task.doneCh
 		p.mu.Unlock()
 		out := <-w.ch
 		if out.lease != nil {
 			out.lease.Release()
 		}
+		if needBarrier {
+			<-doneCh
+		}
+		if out.err != nil && errors.Is(out.err, ErrShutdown) {
+			return PoolResult{}, out.err
+		}
 		return PoolResult{}, waitErr
 	}
-	for i, existing := range task.waiters {
-		if existing == w {
-			last := len(task.waiters) - 1
-			task.waiters[i] = task.waiters[last]
-			task.waiters[last] = nil
-			task.waiters = task.waiters[:last]
-			p.totalWaiters--
-			break
-		}
-	}
-	var cancelJob context.CancelFunc
-	var awaitDone chan struct{}
-	if len(task.waiters) == 0 && !task.done {
-		task.abandoned = true
-		p.totalAbandoned++
-		if p.inflight[task.key] == task {
-			delete(p.inflight, task.key)
-		}
-		if !task.started {
-			// Remove queued abandoned task immediately so it releases its slot
-			// and never starts running.
-			for i, qt := range p.queue {
-				if qt == task {
-					copy(p.queue[i:], p.queue[i+1:])
-					p.queue[len(p.queue)-1] = nil
-					p.queue = p.queue[:len(p.queue)-1]
-					break
-				}
-			}
-			close(task.doneCh)
-		} else {
-			cancelJob = task.jobCancel
-			if waitForCompletion {
-				awaitDone = task.doneCh
-			}
-		}
-	}
+	p.removeWaiterLocked(task, w)
+	cancelJob, awaitDone := p.abandonOrAwaitLocked(task, waitForCompletion)
 	p.mu.Unlock()
 
 	if cancelJob != nil {
@@ -735,6 +937,52 @@ func (p *Pool) detachOrDrain(task *poolTask, w *poolWaiter, waitErr error, waitF
 	return PoolResult{}, waitErr
 }
 
+func (p *Pool) removeWaiterLocked(task *poolTask, w *poolWaiter) {
+	for i, existing := range task.waiters {
+		if existing == w {
+			last := len(task.waiters) - 1
+			task.waiters[i] = task.waiters[last]
+			task.waiters[last] = nil
+			task.waiters = task.waiters[:last]
+			p.totalWaiters--
+			return
+		}
+	}
+}
+
+func (p *Pool) abandonOrAwaitLocked(task *poolTask, waitForCompletion bool) (context.CancelFunc, chan struct{}) {
+	if len(task.waiters) > 0 || task.done {
+		if waitForCompletion && task.started {
+			return nil, task.doneCh
+		}
+		return nil, nil
+	}
+	task.abandoned = true
+	p.totalAbandoned++
+	if p.inflight[task.key] == task {
+		delete(p.inflight, task.key)
+	}
+	if !task.started {
+		// Remove queued abandoned task immediately so it releases its slot
+		// and never starts running.
+		for i, qt := range p.queue {
+			if qt == task {
+				copy(p.queue[i:], p.queue[i+1:])
+				p.queue[len(p.queue)-1] = nil
+				p.queue = p.queue[:len(p.queue)-1]
+				break
+			}
+		}
+		task.done = true
+		task.closeDoneLocked()
+		return nil, nil
+	}
+	if waitForCompletion {
+		return task.jobCancel, task.doneCh
+	}
+	return task.jobCancel, nil
+}
+
 func (p *Pool) runWorker(genCtx context.Context) {
 	defer p.wg.Done()
 	for {
@@ -743,9 +991,31 @@ func (p *Pool) runWorker(genCtx context.Context) {
 			return
 		}
 		res, err := task.run(jobCtx, p.budget)
+		jobErr := jobCtx.Err()
+		genErr := genCtx.Err()
 		jobCancel()
-		if genCtx.Err() != nil && err != nil && !errors.Is(err, ErrShutdown) {
+
+		switch {
+		case genErr != nil:
+			if res.Lease != nil {
+				res.Lease.Release()
+				res.Lease = nil
+			}
+			res.Info = DocumentInfo{}
 			err = ErrShutdown
+		case jobErr != nil:
+			if res.Lease != nil {
+				res.Lease.Release()
+				res.Lease = nil
+			}
+			res.Info = DocumentInfo{}
+			err = jobErr
+		case err != nil:
+			if res.Lease != nil {
+				res.Lease.Release()
+				res.Lease = nil
+			}
+			res.Info = DocumentInfo{}
 		}
 		p.completeTask(task, res, err)
 	}
@@ -790,9 +1060,17 @@ func (p *Pool) completeTask(task *poolTask, res PoolResult, err error) {
 	} else {
 		p.totalCompleted++
 	}
+	if p.closed && err == nil {
+		if res.Lease != nil {
+			res.Lease.Release()
+			res.Lease = nil
+		}
+		res.Info = DocumentInfo{}
+		err = ErrShutdown
+	}
 	waiters, outcomes := p.prepareTaskOutcomesLocked(task, res, err)
 	task.jobCancel = nil
-	close(task.doneCh)
+	task.closeDoneLocked()
 	p.mu.Unlock()
 
 	// Release worker base lease before signaling waiters so a waiter that

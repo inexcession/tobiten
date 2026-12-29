@@ -493,4 +493,29 @@ func TestRuntimeIsolationMemoryCapsAndRecovery(t *testing.T) {
 		t.Fatalf("healthy retry after cancel: %v", err)
 	}
 	assertPixelNear(t, decodePNG(t, okOut.Data), 16, 32, 255, 0, 0, 5)
+
+	// 6. Hard-limit constructor validation (including one-over and Wazero >65536).
+	for _, tc := range []struct {
+		name string
+		opts RuntimeOptions
+	}{
+		{name: "memory limit one over", opts: RuntimeOptions{MemoryLimitPages: DefaultMemoryLimitPages + 1}},
+		{name: "memory limit over wazero max", opts: RuntimeOptions{MemoryLimitPages: 65537}},
+		{name: "max pages one over", opts: RuntimeOptions{MaxPages: DefaultMaxPages + 1}},
+		{name: "max pages negative", opts: RuntimeOptions{MaxPages: -1}},
+		{name: "max dimension one over", opts: RuntimeOptions{MaxDimension: DefaultMaxDimension + 1}},
+		{name: "max dimension negative", opts: RuntimeOptions{MaxDimension: -1}},
+		{name: "max pixels one over", opts: RuntimeOptions{MaxPixels: DefaultMaxPixels + 1}},
+		{name: "max pixels negative", opts: RuntimeOptions{MaxPixels: -1}},
+		{name: "max encoded one over", opts: RuntimeOptions{MaxEncodedBytes: DefaultMaxEncodedBytes + 1}},
+		{name: "max encoded negative", opts: RuntimeOptions{MaxEncodedBytes: -1}},
+		{name: "log sink one over", opts: RuntimeOptions{LogSinkBytes: DefaultLogSinkBytes + 1}},
+		{name: "log sink negative", opts: RuntimeOptions{LogSinkBytes: -1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := NewRuntime(tc.opts); !errors.Is(err, ErrInvalidConfig) {
+				t.Fatalf("NewRuntime(%s) err = %v, want ErrInvalidConfig", tc.name, err)
+			}
+		})
+	}
 }

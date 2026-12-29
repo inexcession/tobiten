@@ -213,21 +213,26 @@ type Runtime struct {
 
 // NewRuntime creates a Runtime with validated limits and a fresh shared
 // Wazero CompilationCache. Call Close after all in-flight operations drain.
+// Zero option values select defaults; values above the hard production caps
+// are rejected with ErrInvalidConfig.
 func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
-	if opts.MaxPages < 0 {
-		return nil, fmt.Errorf("%w: max pages cannot be negative: %d", ErrInvalidConfig, opts.MaxPages)
+	if opts.MemoryLimitPages > DefaultMemoryLimitPages {
+		return nil, fmt.Errorf("%w: memory limit pages %d exceeds max %d", ErrInvalidConfig, opts.MemoryLimitPages, DefaultMemoryLimitPages)
 	}
-	if opts.MaxDimension < 0 {
-		return nil, fmt.Errorf("%w: max dimension cannot be negative: %d", ErrInvalidConfig, opts.MaxDimension)
+	if opts.MaxPages < 0 || opts.MaxPages > DefaultMaxPages {
+		return nil, fmt.Errorf("%w: max pages %d out of range [0, %d]", ErrInvalidConfig, opts.MaxPages, DefaultMaxPages)
 	}
-	if opts.MaxPixels < 0 {
-		return nil, fmt.Errorf("%w: max pixels cannot be negative: %d", ErrInvalidConfig, opts.MaxPixels)
+	if opts.MaxDimension < 0 || opts.MaxDimension > DefaultMaxDimension {
+		return nil, fmt.Errorf("%w: max dimension %d out of range [0, %d]", ErrInvalidConfig, opts.MaxDimension, DefaultMaxDimension)
 	}
-	if opts.MaxEncodedBytes < 0 {
-		return nil, fmt.Errorf("%w: max encoded bytes cannot be negative: %d", ErrInvalidConfig, opts.MaxEncodedBytes)
+	if opts.MaxPixels < 0 || opts.MaxPixels > DefaultMaxPixels {
+		return nil, fmt.Errorf("%w: max pixels %d out of range [0, %d]", ErrInvalidConfig, opts.MaxPixels, DefaultMaxPixels)
 	}
-	if opts.LogSinkBytes < 0 {
-		return nil, fmt.Errorf("%w: log sink bytes cannot be negative: %d", ErrInvalidConfig, opts.LogSinkBytes)
+	if opts.MaxEncodedBytes < 0 || opts.MaxEncodedBytes > DefaultMaxEncodedBytes {
+		return nil, fmt.Errorf("%w: max encoded bytes %d out of range [0, %d]", ErrInvalidConfig, opts.MaxEncodedBytes, DefaultMaxEncodedBytes)
+	}
+	if opts.LogSinkBytes < 0 || opts.LogSinkBytes > DefaultLogSinkBytes {
+		return nil, fmt.Errorf("%w: log sink bytes %d out of range [0, %d]", ErrInvalidConfig, opts.LogSinkBytes, DefaultLogSinkBytes)
 	}
 
 	memPages := opts.MemoryLimitPages
@@ -429,30 +434,54 @@ type RenderedOutput struct {
 // and pixel ceilings, encodes the guest-backed bitmap while valid, cleans up
 // the bitmap before closing the document/instance/pool, and returns owned bytes.
 func (r *Runtime) Render(ctx context.Context, ra io.ReaderAt, size int64, req RenderRequest) (RenderedOutput, error) {
+	out, _, err := r.renderWithBudget(ctx, ra, size, req, nil)
+	return out, err
+}
+
+// renderWithBudget renders into a ResultBudget-accounted incremental writer
+// when budget is non-nil. When budget is non-nil, the caller owns the returned
+// *budgetedBuffer reservation on success (nil error) and must transfer it to a
+// ResultLease or release it; on error, renderWithBudget releases any reservation.
+func (r *Runtime) renderWithBudget(ctx context.Context, ra io.ReaderAt, size int64, req RenderRequest, budget *ResultBudget) (RenderedOutput, *budgetedBuffer, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
-		return RenderedOutput{}, err
+		return RenderedOutput{}, nil, err
 	}
 	if err := validateSource(ra, size); err != nil {
-		return RenderedOutput{}, err
+		return RenderedOutput{}, nil, err
 	}
 	normReq, err := r.normalizeRenderRequest(req)
 	if err != nil {
-		return RenderedOutput{}, err
+		return RenderedOutput{}, nil, err
+	}
+	if budget != nil && budget.Remaining() <= 0 {
+		return RenderedOutput{}, nil, fmt.Errorf("%w: 0/%d bytes available before render", ErrResultBudgetExceeded, budget.Limit())
 	}
 
-	var out RenderedOutput
+	var (
+		out RenderedOutput
+		buf *budgetedBuffer
+	)
 	err = r.withDocument(ctx, "render", ra, size, func(inst pdfium.Pdfium, _ requests.OpenDocument, docResp *responsesOpenDoc, docFS *documentFS) error {
 		var renderErr error
-		out, renderErr = r.renderDocument(ctx, inst, docResp.Document, docFS, normReq)
+		out, buf, renderErr = r.renderDocument(ctx, inst, docResp.Document, docFS, normReq, budget)
 		return renderErr
 	})
 	if err != nil {
-		return RenderedOutput{}, err
+		if buf != nil {
+			buf.release()
+		}
+		return RenderedOutput{}, nil, err
 	}
-	return out, nil
+	if err := ctx.Err(); err != nil {
+		if buf != nil {
+			buf.release()
+		}
+		return RenderedOutput{}, nil, err
+	}
+	return out, buf, nil
 }
 
 func (r *Runtime) renderDocument(
@@ -461,27 +490,28 @@ func (r *Runtime) renderDocument(
 	doc references.FPDF_DOCUMENT,
 	docFS *documentFS,
 	normReq RenderRequest,
-) (RenderedOutput, error) {
+	budget *ResultBudget,
+) (RenderedOutput, *budgetedBuffer, error) {
 	pageCount, err := r.boundedPageCount(ctx, inst, doc, docFS)
 	if err != nil {
-		return RenderedOutput{}, err
+		return RenderedOutput{}, nil, err
 	}
 	if normReq.PageIndex < 0 || normReq.PageIndex >= pageCount {
-		return RenderedOutput{}, fmt.Errorf("%w: index %d out of range [0, %d)", ErrInvalidPageIndex, normReq.PageIndex, pageCount)
+		return RenderedOutput{}, nil, fmt.Errorf("%w: index %d out of range [0, %d)", ErrInvalidPageIndex, normReq.PageIndex, pageCount)
 	}
 	sizeResp, err := inst.FPDF_GetPageSizeByIndex(&requests.FPDF_GetPageSizeByIndex{
 		Document: doc,
 		Index:    normReq.PageIndex,
 	})
 	if err != nil {
-		return RenderedOutput{}, classifyRuntimeErr(ctx, docFS, err)
+		return RenderedOutput{}, nil, classifyRuntimeErr(ctx, docFS, err)
 	}
 	targetW, targetH, err := r.resolveTargetSize(sizeResp.Width, sizeResp.Height, normReq.MaxWidth, normReq.MaxHeight)
 	if err != nil {
-		return RenderedOutput{}, err
+		return RenderedOutput{}, nil, err
 	}
 	if err := ctx.Err(); err != nil {
-		return RenderedOutput{}, err
+		return RenderedOutput{}, nil, err
 	}
 	raster, err := inst.RenderPageInPixels(&requests.RenderPageInPixels{
 		Page: requests.Page{
@@ -495,29 +525,29 @@ func (r *Runtime) renderDocument(
 		RenderForm: false,
 	})
 	if err != nil {
-		return RenderedOutput{}, classifyRuntimeErr(ctx, docFS, err)
+		return RenderedOutput{}, nil, classifyRuntimeErr(ctx, docFS, err)
 	}
 	defer raster.Cleanup()
 
 	if err := ctx.Err(); err != nil {
-		return RenderedOutput{}, err
+		return RenderedOutput{}, nil, err
 	}
 	if raster.Result.RenderedImage == nil {
-		return RenderedOutput{}, fmt.Errorf("%w: renderer returned empty image", ErrCorruptPDF)
+		return RenderedOutput{}, nil, fmt.Errorf("%w: renderer returned empty image", ErrCorruptPDF)
 	}
 	bounds := raster.Result.RenderedImage.Bounds()
 	if err := r.checkPixelBounds(bounds.Dx(), bounds.Dy()); err != nil {
-		return RenderedOutput{}, err
+		return RenderedOutput{}, nil, err
 	}
 	if bounds.Dx() != targetW || bounds.Dy() != targetH {
 		// Guard against any future rounding divergence in upstream sizing.
 		if err := r.checkPixelBounds(targetW, targetH); err != nil {
-			return RenderedOutput{}, err
+			return RenderedOutput{}, nil, err
 		}
 	}
-	encoded, err := encodeRenderedImage(ctx, raster.Result.RenderedImage, normReq.Format, normReq.Quality, r.maxEncodedBytes)
+	encoded, buf, err := encodeRenderedImage(ctx, raster.Result.RenderedImage, normReq.Format, normReq.Quality, r.maxEncodedBytes, budget)
 	if err != nil {
-		return RenderedOutput{}, err
+		return RenderedOutput{}, nil, err
 	}
 	return RenderedOutput{
 		PageIndex: normReq.PageIndex,
@@ -526,7 +556,7 @@ func (r *Runtime) renderDocument(
 		Format:    normReq.Format,
 		Quality:   normReq.Quality,
 		Data:      encoded,
-	}, nil
+	}, buf, nil
 }
 
 type responsesOpenDoc struct {
@@ -705,9 +735,9 @@ func (r *Runtime) checkPixelBounds(w, h int) error {
 	return nil
 }
 
-func encodeRenderedImage(ctx context.Context, src image.Image, format RenderFormat, quality int, maxBytes int64) ([]byte, error) {
+func encodeRenderedImage(ctx context.Context, src image.Image, format RenderFormat, quality int, maxBytes int64, budget *ResultBudget) ([]byte, *budgetedBuffer, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	// Copy pixels out of guest-backed memory into a fresh Go image before
 	// encoding so no guest slice can ever escape or alias during encoding.
@@ -721,32 +751,53 @@ func encodeRenderedImage(ctx context.Context, src image.Image, format RenderForm
 	case RenderFormatJPEG:
 		copied, err = copyToRGBAOnWhite(ctx, src)
 	default:
-		return nil, fmt.Errorf("%w: unsupported render format %q", ErrInvalidRequest, format)
+		return nil, nil, fmt.Errorf("%w: unsupported render format %q", ErrInvalidRequest, format)
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	bw := &cappedBuffer{maxBytes: maxBytes}
+	var (
+		w      io.Writer
+		capped *cappedBuffer
+		bb     *budgetedBuffer
+	)
+	if budget != nil {
+		bb = newBudgetedBuffer(budget, maxBytes)
+		w = bb
+	} else {
+		capped = &cappedBuffer{maxBytes: maxBytes}
+		w = capped
+	}
 	switch format {
 	case RenderFormatPNG:
-		err = png.Encode(bw, copied)
+		err = png.Encode(w, copied)
 	case RenderFormatJPEG:
-		err = jpeg.Encode(bw, copied, &jpeg.Options{Quality: quality})
+		err = jpeg.Encode(w, copied, &jpeg.Options{Quality: quality})
 	}
 	if err != nil {
-		if errors.Is(err, ErrOutputLimit) {
-			return nil, err
+		if bb != nil {
+			bb.release()
 		}
-		return nil, fmt.Errorf("%w: encode %s: %v", ErrCorruptPDF, format, err)
+		if errors.Is(err, ErrOutputLimit) || errors.Is(err, ErrResultBudgetExceeded) {
+			return nil, nil, err
+		}
+		return nil, nil, fmt.Errorf("%w: encode %s: %v", ErrCorruptPDF, format, err)
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		if bb != nil {
+			bb.release()
+		}
+		return nil, nil, err
 	}
-	return bw.buf.Bytes(), nil
+	if bb != nil {
+		bb.shrinkIfFits()
+		return bb.data, bb, nil
+	}
+	return capped.buf.Bytes(), nil, nil
 }
 
 func copyToNRGBA(ctx context.Context, src image.Image) (*image.NRGBA, error) {

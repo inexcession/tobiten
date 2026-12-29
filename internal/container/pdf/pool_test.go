@@ -32,16 +32,26 @@ func TestPoolConfigDefaultsAndValidation(t *testing.T) {
 		{name: "workers gt max", opts: PoolOptions{Workers: 3}},
 		{name: "negative workers", opts: PoolOptions{Workers: -1}},
 		{name: "negative queue", opts: PoolOptions{QueueSize: -1}},
+		{name: "queue gt 2x workers (default 2)", opts: PoolOptions{QueueSize: 5}},
+		{name: "queue gt 2x workers (workers 1)", opts: PoolOptions{Workers: 1, QueueSize: 3}},
 		{name: "negative waiters", opts: PoolOptions{MaxWaiters: -1}},
+		{name: "waiters gt max", opts: PoolOptions{MaxWaiters: DefaultMaxWaiters + 1}},
 		{name: "negative wait timeout", opts: PoolOptions{WaitTimeout: -time.Second}},
 		{name: "negative job timeout", opts: PoolOptions{JobTimeout: -time.Second}},
 		{name: "negative result budget", opts: PoolOptions{MaxRetainedResultBytes: -1}},
+		{name: "result budget gt max", opts: PoolOptions{MaxRetainedResultBytes: DefaultMaxRetainedResultBytes + 1}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := NewPool(tc.opts); !errors.Is(err, ErrInvalidConfig) {
 				t.Fatalf("err = %v, want ErrInvalidConfig", err)
 			}
 		})
+	}
+	if _, err := NewResultBudget(0); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("NewResultBudget(0) err = %v, want ErrInvalidConfig", err)
+	}
+	if _, err := NewResultBudget(DefaultMaxRetainedResultBytes + 1); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("NewResultBudget(max+1) err = %v, want ErrInvalidConfig", err)
 	}
 }
 
@@ -441,5 +451,123 @@ func TestPoolWriteToAndFormatString(t *testing.T) {
 	e := &WaitTimeoutError{Key: WorkKey{Kind: WorkKindRender, PageIndex: 2}, Timeout: time.Second}
 	if !errors.Is(e, ErrWaitTimeout) || !bytes.Contains([]byte(e.Error()), []byte(fmt.Sprint(2))) {
 		t.Fatalf("unexpected WaitTimeoutError: %v", e)
+	}
+}
+
+func TestPoolRejectsLateJobSuccessAndReadyExpiredWaiter(t *testing.T) {
+	p, err := NewPool(PoolOptions{
+		Workers:     1,
+		WaitTimeout: 500 * time.Millisecond,
+		JobTimeout:  40 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewPool: %v", err)
+	}
+	if err := p.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer p.Stop()
+
+	// 1. Task ignores jobCtx expiration and returns success + lease; pool must reject
+	// with context.DeadlineExceeded and release the lease.
+	res, err := p.Execute(context.Background(), WorkKey{Kind: WorkKindRender, Revision: "late-success"}, time.Second, false, func(jobCtx context.Context, budget *ResultBudget) (PoolResult, error) {
+		<-jobCtx.Done()
+		l, lerr := newResultLease(budget, RenderedOutput{PageIndex: 0, Data: []byte("late-bytes")})
+		if lerr != nil {
+			return PoolResult{}, lerr
+		}
+		return PoolResult{Info: DocumentInfo{PageCount: 1}, Lease: l}, nil
+	})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("late success err = %v, want context.DeadlineExceeded", err)
+	}
+	if res.Lease != nil || res.Info.PageCount != 0 {
+		t.Fatalf("late success leaked result: info=%+v lease=%v", res.Info, res.Lease)
+	}
+	if st := p.Stats(); st.RetainedBytes != 0 || st.Active != 0 {
+		t.Fatalf("late success leaked reservation/admission: %+v", st)
+	}
+
+	// 2. Ready outcome delivered to an already-canceled or already-expired waiter
+	// must be rejected and any lease released.
+	for _, mode := range []string{"canceled", "expired"} {
+		t.Run("ready_"+mode, func(t *testing.T) {
+			for range 50 {
+				task := &poolTask{
+					key:    WorkKey{Kind: WorkKindRender, Revision: "ready-" + mode},
+					doneCh: make(chan struct{}),
+				}
+				close(task.doneCh)
+				l, lerr := newResultLease(p.Budget(), RenderedOutput{Data: []byte("ready-data")})
+				if lerr != nil {
+					t.Fatalf("newResultLease: %v", lerr)
+				}
+				w := &poolWaiter{ch: make(chan poolOutcome, 1), delivered: true}
+				w.ch <- poolOutcome{info: DocumentInfo{PageCount: 3}, lease: l}
+
+				ctx := context.Background()
+				timeout := time.Second
+				if mode == "canceled" {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithCancel(ctx)
+					cancel()
+				} else {
+					timeout = 0
+				}
+				got, err := p.wait(ctx, task.key, task, w, timeout, false)
+				if mode == "canceled" && !errors.Is(err, context.Canceled) {
+					t.Fatalf("canceled ready err = %v, want context.Canceled (res=%+v)", err, got)
+				}
+				if mode == "expired" && !errors.Is(err, ErrWaitTimeout) {
+					t.Fatalf("expired ready err = %v, want ErrWaitTimeout (res=%+v)", err, got)
+				}
+				if got.Lease != nil || got.Info.PageCount != 0 {
+					t.Fatalf("ready %s leaked result: %+v", mode, got)
+				}
+				if p.Budget().InUse() != 0 {
+					t.Fatalf("ready %s leaked budget: %d", mode, p.Budget().InUse())
+				}
+			}
+		})
+	}
+}
+
+func TestBudgetedBufferIncrementalAndTransfer(t *testing.T) {
+	b, err := NewResultBudget(100)
+	if err != nil {
+		t.Fatalf("NewResultBudget: %v", err)
+	}
+	bb := newBudgetedBuffer(b, 100)
+	if _, err := bb.Write(bytes.Repeat([]byte("a"), 60)); err != nil {
+		t.Fatalf("first write: %v", err)
+	}
+	if b.InUse() != 100 {
+		// Preferred delta grows up to available budget (100), never above limit.
+		t.Fatalf("InUse after grow = %d, want <= 100 (exact 100)", b.InUse())
+	}
+	if _, err := bb.Write(bytes.Repeat([]byte("b"), 41)); !errors.Is(err, ErrOutputLimit) {
+		t.Fatalf("over per-result cap err = %v, want ErrOutputLimit", err)
+	}
+	if _, err := bb.Write(bytes.Repeat([]byte("b"), 40)); err != nil {
+		t.Fatalf("exact fit write: %v", err)
+	}
+	// Transfer without second reservation when budget is 100/100 full.
+	lease := newResultLeaseFromBuffer(bb, RenderedOutput{PageIndex: 0, Width: 1, Height: 1, Format: RenderFormatPNG})
+	bb.release() // no-op after ownership transfer
+	if b.InUse() != 100 {
+		t.Fatalf("InUse after transfer = %d, want 100", b.InUse())
+	}
+	if got := lease.Size(); got != 100 {
+		t.Fatalf("lease size = %d, want 100", got)
+	}
+	// A distinct buffer cannot reserve even 1 byte while lease holds 100/100.
+	other := newBudgetedBuffer(b, 100)
+	if _, err := other.Write([]byte("x")); !errors.Is(err, ErrResultBudgetExceeded) {
+		t.Fatalf("full budget write err = %v, want ErrResultBudgetExceeded", err)
+	}
+	other.release()
+	lease.Release()
+	if b.InUse() != 0 {
+		t.Fatalf("InUse after Release = %d, want 0", b.InUse())
 	}
 }

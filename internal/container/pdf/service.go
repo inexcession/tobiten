@@ -62,9 +62,12 @@ type Service struct {
 	runtime *Runtime
 	pool    *Pool
 
-	mu      sync.Mutex
-	started bool
-	closed  bool
+	mu       sync.Mutex
+	started  bool
+	stopping bool
+	stopped  bool
+	stopDone chan struct{}
+	stopErr  error
 }
 
 // NewService constructs a Service with validated runtime and pool limits.
@@ -92,42 +95,57 @@ func (s *Service) Start(ctx context.Context) error {
 		return ErrNotRunning
 	}
 	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
+	defer s.mu.Unlock()
+	if s.stopping || s.stopped {
 		return ErrRuntimeClosed
 	}
 	if s.started {
-		s.mu.Unlock()
 		return ErrAlreadyRunning
 	}
-	s.started = true
-	s.mu.Unlock()
-
 	if err := s.pool.Start(ctx); err != nil {
-		s.mu.Lock()
-		s.started = false
-		s.mu.Unlock()
 		return err
 	}
+	s.started = true
 	return nil
 }
 
 // Stop cancels queued and active jobs, waits for all workers and guest cleanup
-// to finish, and then closes the shared Wazero compilation cache.
+// to finish, and then closes the shared Wazero compilation cache. Concurrent
+// callers wait for the same drain and receive the same close error.
 func (s *Service) Stop() error {
 	if s == nil {
 		return nil
 	}
 	s.mu.Lock()
-	if s.closed {
+	if s.stopped {
+		err := s.stopErr
 		s.mu.Unlock()
-		return nil
+		return err
 	}
-	s.closed = true
+	if s.stopping {
+		done := s.stopDone
+		s.mu.Unlock()
+		<-done
+		s.mu.Lock()
+		err := s.stopErr
+		s.mu.Unlock()
+		return err
+	}
+	s.stopping = true
+	done := make(chan struct{})
+	s.stopDone = done
 	s.mu.Unlock()
 
 	s.pool.Stop()
-	return s.runtime.Close(context.Background())
+	err := s.runtime.Close(context.Background())
+
+	s.mu.Lock()
+	s.stopErr = err
+	s.stopped = true
+	s.stopping = false
+	close(done)
+	s.mu.Unlock()
+	return err
 }
 
 // Stats returns a point-in-time snapshot of pool admission and output budget stats.
@@ -181,6 +199,9 @@ func (s *Service) Inspect(ctx context.Context, revision string, openSource Sourc
 		info, inspectErr := s.runtime.Inspect(jobCtx, src, src.Size())
 		closeErr := src.Close()
 		if err := combineJobErr(inspectErr, closeErr); err != nil {
+			return PoolResult{}, err
+		}
+		if err := jobCtx.Err(); err != nil {
 			return PoolResult{}, err
 		}
 		return PoolResult{Info: info}, nil
@@ -245,6 +266,9 @@ func (s *Service) RenderPage(ctx context.Context, revision string, req RenderReq
 		Quality:   normReq.Quality,
 	}
 	res, err := s.pool.Execute(ctx, key, s.pool.WaitTimeout(), false, func(jobCtx context.Context, budget *ResultBudget) (PoolResult, error) {
+		if budget.Remaining() <= 0 {
+			return PoolResult{}, fmt.Errorf("%w: 0/%d bytes available", ErrResultBudgetExceeded, budget.Limit())
+		}
 		src, err := openSource(jobCtx)
 		if err != nil {
 			return PoolResult{}, err
@@ -252,19 +276,20 @@ func (s *Service) RenderPage(ctx context.Context, revision string, req RenderReq
 		if src == nil {
 			return PoolResult{}, ErrSourceRequired
 		}
-		out, renderErr := s.runtime.Render(jobCtx, src, src.Size(), normReq)
+		out, buf, renderErr := s.runtime.renderWithBudget(jobCtx, src, src.Size(), normReq, budget)
 		closeErr := src.Close()
 		if err := combineJobErr(renderErr, closeErr); err != nil {
+			buf.release()
 			return PoolResult{}, err
 		}
 		if err := jobCtx.Err(); err != nil {
+			buf.release()
 			return PoolResult{}, err
 		}
-		lease, err := newResultLease(budget, out)
-		if err != nil {
-			return PoolResult{}, err
+		if buf == nil {
+			return PoolResult{}, fmt.Errorf("%w: missing budgeted output buffer", ErrResultBudgetExceeded)
 		}
-		return PoolResult{Lease: lease}, nil
+		return PoolResult{Lease: newResultLeaseFromBuffer(buf, out)}, nil
 	})
 	if err != nil {
 		return nil, err

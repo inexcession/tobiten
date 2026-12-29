@@ -31,13 +31,19 @@ Existing direct/indirect Go module pins already present in Tobiten
     `jerbob92/pdfium-binaries` (commit `990f07d6d61e11968807b1bfbaeff9e400b41165`):
     `pdf_is_standalone = true`, `pdf_enable_v8 = false`, `pdf_enable_xfa = false`,
     `pdf_use_libyuv = false`, `use_custom_libcxx = false`, `wasm_standalone = true`,
-    `zlib_wasm_simd = true`, `jpeg_wasm_simd = true`, linked with Emscripten SDK
-    `6.0.13` (`-sSTANDALONE_WASM=1 -sSUPPORT_LONGJMP=wasm -mbulk-memory -msimd128`).
+    `zlib_wasm_simd = true`, `jpeg_wasm_simd = true`, using the recipe's
+    historical default Emscripten SDK `6.0.13`
+    (`-sSTANDALONE_WASM=1 -sSUPPORT_LONGJMP=wasm -mbulk-memory -msimd128`).
+    Because the embedded binary carries no `producers` section or build log,
+    Emscripten `6.0.13` is documented as the recipe default rather than a
+    proven exact producer version for this artifact.
   - `patches/wasm/jpeg_encode_shim.c` and `patches/wasm/jpeg_simd/*` are part of
     the MIT-licensed `jerbob92/pdfium-binaries` fork (derived from / wrapping
     `libjpeg-turbo`).
   - `patches/wasm/emscripten.patch` adapts `musl/src/stdio/freopen.c` using
-    `wasi-libc` style `__wasilibc_unmodified_upstream` blocks.
+    `wasi-libc` style `__wasilibc_unmodified_upstream` blocks; reference
+    `wasi-libc` license texts are pinned to commit
+    `bd443061336374f44a27e6330ebd07ef2cce2df1`.
 - Because the upstream module lacks an exact build-time `build.ninja` license
   manifest for the WASM binary, this inventory takes the **conservative union** of:
   1. All 18 license files from the matching-build native non-V8 reference archive
@@ -85,7 +91,7 @@ Existing direct/indirect Go module pins already present in Tobiten
 
 ### WASM-Specific Additions
 - `licenses/pdfium-binaries-fork.txt` — `jerbob92/pdfium-binaries` fork & JPEG/SIMD patches (MIT)
-- `licenses/emscripten-LICENSE.txt` — Emscripten `6.0.13` (MIT / University of Illinois NCSA)
+- `licenses/emscripten-LICENSE.txt` — Emscripten `6.0.13` recipe default (MIT / University of Illinois NCSA)
 - `licenses/emscripten-musl-COPYRIGHT.txt` — Emscripten bundled musl libc (MIT)
 - `licenses/emscripten-libcxx-LICENSE.txt` — Emscripten bundled libc++ (Apache-2.0 with LLVM Exceptions)
 - `licenses/emscripten-libcxxabi-LICENSE.txt` — Emscripten bundled libc++abi (Apache-2.0 with LLVM Exceptions)
@@ -93,8 +99,8 @@ Existing direct/indirect Go module pins already present in Tobiten
 - `licenses/emscripten-compiler-rt-LICENSE.txt` — Emscripten bundled compiler-rt (Apache-2.0 with LLVM Exceptions)
 - `licenses/emscripten-llvm-libc-LICENSE.txt` — Emscripten bundled llvm-libc (Apache-2.0 with LLVM Exceptions)
 - `licenses/emscripten-dlmalloc.txt` — dlmalloc 2.8.6 by Doug Lea (CC0 1.0 Universal / public domain)
-- `licenses/wasi-libc-LICENSE-MIT.txt` — wasi-libc (MIT)
-- `licenses/wasi-libc-LICENSE-APACHE-LLVM.txt` — wasi-libc (Apache-2.0 with LLVM Exceptions)
+- `licenses/wasi-libc-LICENSE-MIT.txt` — wasi-libc at `bd443061336374f44a27e6330ebd07ef2cce2df1` (MIT)
+- `licenses/wasi-libc-LICENSE-APACHE-LLVM.txt` — wasi-libc at `bd443061336374f44a27e6330ebd07ef2cce2df1` (Apache-2.0 with LLVM Exceptions)
 
 ## Unresolved Provenance Disclosed to Steering
 
