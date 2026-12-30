@@ -101,7 +101,7 @@ func TestRunDaemon_OwnsCoverPoolWithConfiguredWaitTimeout(t *testing.T) {
 	}
 
 	var capturedCover *curation.CoverService
-	deps := defaultDaemonDependencies()
+	deps := testDaemonDependencies()
 	deps.buildDaemonServices = func(pool *pgxpool.Pool, c *config.Config, setup *bootstrap.Setup, userRepo *postgres.UserRepository) (*daemonServices, error) {
 		ds, bErr := deps.newDaemonServices(pool, c, setup, userRepo)
 		if bErr != nil {

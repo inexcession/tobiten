@@ -167,7 +167,7 @@ func TestDaemonArchiveDelivery_EndToEndFormatsKomgaCoversDownloadAndAuth(t *test
 	}
 	t.Cleanup(setup.Close)
 
-	deps := defaultDaemonDependencies()
+	deps := testDaemonDependencies()
 	ds, err := deps.newDaemonServices(db.Pool, cfg, setup, userRepo)
 	if err != nil {
 		t.Fatalf("newDaemonServices: %v", err)
@@ -408,8 +408,8 @@ func TestDaemonArchiveDelivery_EndToEndFormatsKomgaCoversDownloadAndAuth(t *test
 		names[i] = f.Name
 	}
 	slices.Sort(names)
-	if !slices.Equal(names, []string{"cb7", "cbr", "cbz", "epub"}) {
-		t.Fatalf("registered container formats = %v, want [cb7 cbr cbz epub]", names)
+	if !slices.Equal(names, []string{"cb7", "cbr", "cbz", "epub", "pdf"}) {
+		t.Fatalf("registered container formats = %v, want [cb7 cbr cbz epub pdf]", names)
 	}
 }
 
@@ -474,7 +474,7 @@ func TestDaemonArchiveDelivery_OverLimitRAR4PPMdNoPublishNoLeak(t *testing.T) {
 		t.Fatalf("bootstrap.NewSetup: %v", err)
 	}
 	t.Cleanup(setup.Close)
-	deps := defaultDaemonDependencies()
+	deps := testDaemonDependencies()
 	ds, err := deps.newDaemonServices(db.Pool, cfg, setup, userRepo)
 	if err != nil {
 		t.Fatalf("newDaemonServices: %v", err)
@@ -582,7 +582,7 @@ func TestDaemonArchiveDelivery_SaturatedRuntimeStaleAndSuppressed(t *testing.T) 
 		t.Fatalf("bootstrap.NewSetup: %v", err)
 	}
 	t.Cleanup(setup.Close)
-	deps := defaultDaemonDependencies()
+	deps := testDaemonDependencies()
 	ds, err := deps.newDaemonServices(db.Pool, cfg, setup, userRepo)
 	if err != nil {
 		t.Fatalf("newDaemonServices: %v", err)

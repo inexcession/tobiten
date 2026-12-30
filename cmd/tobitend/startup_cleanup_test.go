@@ -82,7 +82,7 @@ func cleanupFixture(t *testing.T, failStartup bool) (*config.Config, **delayedSt
 		}
 	})
 	var local *delayedStop
-	deps := defaultDaemonDependencies()
+	deps := testDaemonDependencies()
 	deps.newLocalPostgres = func(opts embedded.Options) (localPostgres, error) {
 		opts.SocketDir = socketDir
 		supervisor, err := embedded.New(opts)
@@ -279,7 +279,7 @@ func TestRunDaemon_ShutdownGraceExpiryLogsComponentAndLeavesJobRecoverable(t *te
 	t.Cleanup(func() {
 		slog.SetDefault(originalLogger)
 	})
-	deps := defaultDaemonDependencies()
+	deps := testDaemonDependencies()
 	deps.shutdownGrace = 50 * time.Millisecond
 
 	var blockHandler atomic.Bool
@@ -414,7 +414,7 @@ func TestRunDaemon_WatcherAndCoverShutdownGraceExpiryLogsComponent(t *testing.T)
 		t.Cleanup(func() {
 			slog.SetDefault(originalLogger)
 		})
-		deps := defaultDaemonDependencies()
+		deps := testDaemonDependencies()
 		deps.shutdownGrace = 50 * time.Millisecond
 
 		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
@@ -492,7 +492,7 @@ func TestRunDaemon_WatcherAndCoverShutdownGraceExpiryLogsComponent(t *testing.T)
 		t.Cleanup(func() {
 			slog.SetDefault(originalLogger)
 		})
-		deps := defaultDaemonDependencies()
+		deps := testDaemonDependencies()
 		deps.shutdownGrace = 50 * time.Millisecond
 
 		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)

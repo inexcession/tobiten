@@ -1299,7 +1299,7 @@ func TestScanKillRecoveryHelperProcess(t *testing.T) {
 		t.Fatal("missing TOBITEN_SCAN_KILL_DB_URL or TOBITEN_SCAN_KILL_LIB_ID")
 	}
 
-	deps := defaultDaemonDependencies()
+	deps := testDaemonDependencies()
 	readyOnce := sync.Once{}
 	unblock := make(chan struct{})
 	deps.newDaemonScanner = func(pool *pgxpool.Pool, _ *config.Config) (*scanner.Scanner, error) {

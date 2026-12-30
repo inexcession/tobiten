@@ -75,12 +75,11 @@ func TestWalkRoot_PDFOptInNeverCallsFormatOpenAndIsolatesFailures(t *testing.T) 
 	if err != nil {
 		t.Fatalf("default WalkRoot: %v", err)
 	}
-	if defRes.InspectedCount != 2 {
-		// comic.cbz inspected, pdf-as.cbz skipped as corrupt, .pdf files skipped as non_cbz
-		t.Logf("default registry result: inspected=%d skipped=%+v", defRes.InspectedCount, defRes.SkippedByReason)
+	if defRes.InspectedCount != 1 || len(defRes.Files) != 1 || defRes.Files[0].RelPath.Display != "comic.cbz" || defRes.Files[0].Format != domain.MediaFormatCBZ {
+		t.Fatalf("default registry inspected = (%d, %+v), want single valid comic.cbz", defRes.InspectedCount, defRes.Files)
 	}
-	if defRes.SkippedByReason[SkipReasonNonCBZ] != 6 {
-		t.Fatalf("default registry non_cbz count = %d, want 6 (got %+v)", defRes.SkippedByReason[SkipReasonNonCBZ], defRes.SkippedByReason)
+	if defRes.SkippedByReason[SkipReasonNonCBZ] != 6 || defRes.SkippedByReason[SkipReasonCorruptArchive] != 1 || defRes.SkippedByReason[SkipReasonHidden] != 1 {
+		t.Fatalf("default registry skipped = %+v, want non_cbz=6 corrupt_archive=1 hidden=1", defRes.SkippedByReason)
 	}
 
 	svc := startTestPDFService(t, pdf.ServiceOptions{
@@ -270,29 +269,41 @@ func TestWalkRoot_PDFAdmissionAndShutdownIncompleteRetry(t *testing.T) {
 	}
 
 	// 3. Saturated pool (wait timeout) -> incomplete walk with ErrWaitTimeout.
-	// Occupy the sole worker and fill the queue (size 2) using a blocked source opener.
+	// Hold the sole worker with a real Pool task using an explicitly longer wait
+	// and job deadline than the scanner wait budget so the blocker cannot expire first.
 	svc := startTestPDFService(t, pdf.ServiceOptions{
-		Pool: pdf.PoolOptions{Workers: 1, QueueSize: 2, WaitTimeout: 40 * time.Millisecond, JobTimeout: 5 * time.Second},
+		Pool: pdf.PoolOptions{Workers: 1, QueueSize: 2, WaitTimeout: 3 * time.Second, JobTimeout: 60 * time.Second},
 	})
+	warmCtx, warmCancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer warmCancel()
+	if err := svc.Runtime().Warm(warmCtx); err != nil {
+		t.Fatalf("Warm: %v", err)
+	}
 	blockerStarted := make(chan struct{})
 	releaseBlocker := make(chan struct{})
 	var startOnce sync.Once
 	holdErrCh := make(chan error, 1)
 	go func() {
-		_, err := svc.Inspect(context.Background(), "hold-worker", func(ctx context.Context) (pdf.Source, error) {
-			startOnce.Do(func() { close(blockerStarted) })
-			select {
-			case <-releaseBlocker:
-				return nil, errors.New("released")
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			}
-		})
+		_, err := svc.Pool().Execute(
+			context.Background(),
+			pdf.WorkKey{Kind: pdf.WorkKindInspect, Revision: "hold-worker", PageIndex: -1},
+			10*time.Second,
+			false,
+			func(ctx context.Context, _ *pdf.ResultBudget) (pdf.PoolResult, error) {
+				startOnce.Do(func() { close(blockerStarted) })
+				select {
+				case <-releaseBlocker:
+					return pdf.PoolResult{}, nil
+				case <-ctx.Done():
+					return pdf.PoolResult{}, ctx.Err()
+				}
+			},
+		)
 		holdErrCh <- err
 	}()
 	select {
 	case <-blockerStarted:
-	case <-time.After(2 * time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("blocker job did not start")
 	}
 
@@ -301,16 +312,37 @@ func TestWalkRoot_PDFAdmissionAndShutdownIncompleteRetry(t *testing.T) {
 		Formats:    testPDFRegistry(t, svc),
 		PDFService: svc,
 	})
-	close(releaseBlocker)
-	if holdErr := <-holdErrCh; holdErr == nil {
-		t.Fatal("expected blocker job to return error on release")
-	}
-
 	if busyRes.Complete || !errors.Is(err, pdf.ErrWaitTimeout) {
+		close(releaseBlocker)
+		if hErr := <-holdErrCh; hErr != nil {
+			t.Logf("blocker exit: %v", hErr)
+		}
 		t.Fatalf("saturated WalkRoot = (complete=%v, err=%v), want incomplete + ErrWaitTimeout", busyRes.Complete, err)
+	}
+	if busyRes.SkippedByReason[SkipReasonCorruptArchive] != 0 || busyRes.InspectedCount != 0 {
+		close(releaseBlocker)
+		if hErr := <-holdErrCh; hErr != nil {
+			t.Logf("blocker exit: %v", hErr)
+		}
+		t.Fatalf("busy walk mutated outcomes: inspected=%d skipped=%+v", busyRes.InspectedCount, busyRes.SkippedByReason)
+	}
+	close(releaseBlocker)
+	if holdErr := <-holdErrCh; holdErr != nil {
+		t.Fatalf("blocker job failed while intentionally held: %v", holdErr)
 	}
 	if st := svc.Stats(); st.Active != 0 || st.Queued != 0 || st.Waiting != 0 || st.RetainedBytes != 0 {
 		t.Fatalf("pdf pool not idle after busy walk: %+v", st)
+	}
+
+	// Healthy retry after blocker release succeeds with real page count.
+	retryRes, err := WalkRoot(context.Background(), []byte(root), WalkOptions{
+		Workers:    1,
+		Formats:    testPDFRegistry(t, svc),
+		PDFService: svc,
+	})
+	if err != nil || !retryRes.Complete || retryRes.InspectedCount != 1 || retryRes.Files[0].PageCount != 3 {
+		t.Fatalf("healthy retry WalkRoot = (complete=%v, count=%d, err=%v), want complete + 1 file (3 pages)",
+			retryRes.Complete, retryRes.InspectedCount, err)
 	}
 
 	// 4. Genuine scan cancellation propagates context.Canceled cleanly.

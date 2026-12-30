@@ -40,7 +40,7 @@ func TestRunDaemonRecoversInterruptedJobsUnderOwnershipBeforeServing(t *testing.
 	t.Cleanup(func() {
 		slog.SetDefault(originalLogger)
 	})
-	deps := defaultDaemonDependencies()
+	deps := testDaemonDependencies()
 
 	repo := postgres.NewJobRepository(db.Pool)
 	var scanHookCalls, repackHookCalls int
@@ -239,7 +239,7 @@ func TestRunDaemonFailsStartupAndPreservesUnresolvedJobs(t *testing.T) {
 		}
 
 		// BuildRegistryWithServices registers no job kinds when runtime ScannerDeps are unset.
-		deps := defaultDaemonDependencies()
+		deps := testDaemonDependencies()
 		deps.buildDaemonRegistry = func(cfg *config.Config, services *app.Services, _ RegistryDeps) module.Registry {
 			return BuildRegistryWithServices(cfg, services)
 		}
@@ -287,7 +287,7 @@ func TestRunDaemonFailsStartupAndPreservesUnresolvedJobs(t *testing.T) {
 			t.Fatalf("SaveCheckpoint: %v", err)
 		}
 
-		deps := defaultDaemonDependencies()
+		deps := testDaemonDependencies()
 		deps.buildDaemonRegistry = func(cfg *config.Config, services *app.Services, _ RegistryDeps) module.Registry {
 			reg := BuildRegistryWithServices(cfg, services)
 			_ = reg.Register(&module.SimpleModule{

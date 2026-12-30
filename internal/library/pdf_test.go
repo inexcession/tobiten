@@ -496,3 +496,267 @@ func TestPDFServiceError_Classification(t *testing.T) {
 		}
 	}
 }
+
+func TestPDFVerifiedSourceAndCoalescedCaller(t *testing.T) {
+	gateActive := atomic.Bool{}
+	workerOpened := make(chan struct{}, 4)
+	releaseWorker := make(chan struct{})
+	var gateOnce sync.Once
+
+	svc := startLibraryTestPDFService(t, pdf.ServiceOptions{
+		Runtime: pdf.RuntimeOptions{
+			OnCallStart: func(op string) {
+				if op == "render" && gateActive.Load() {
+					gateOnce.Do(func() { close(workerOpened) })
+					<-releaseWorker
+				}
+			},
+		},
+		Pool: pdf.PoolOptions{Workers: 2, WaitTimeout: 10 * time.Second, JobTimeout: 60 * time.Second},
+	})
+	warmCtx, warmCancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer warmCancel()
+	if err := svc.Runtime().Warm(warmCtx); err != nil {
+		t.Fatalf("Warm: %v", err)
+	}
+
+	pdfA, pdfB := buildEqualStatPDFPair(t)
+	root := t.TempDir()
+	fileA := makeAuthorizedPDFFile(t, root, "owner.pdf", pdfA, nil)
+	fileB := makeAuthorizedPDFFile(t, root, "joiner.pdf", pdfA, nil)
+	fileB.AssetID = "ast-pdf-2"
+	fileB.VolumeID = "vol-pdf-2"
+	pathA := filepath.Join(root, "owner.pdf")
+	pathB := filepath.Join(root, "joiner.pdf")
+	infoA, err := os.Stat(pathA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	infoB, err := os.Stat(pathB)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	opener, _ := newLibraryTestPDFOpener(t, svc, nil)
+	req := pdf.RenderRequest{PageIndex: 0, MaxWidth: 128, MaxHeight: 128, Format: pdf.RenderFormatPNG}
+
+	// 1. Coalesced joiner whose source changes (equal stat, middle bytes) while
+	// worker renders must fail revalidation while the valid owner succeeds.
+	gateActive.Store(true)
+	type renderOut struct {
+		res *PDFRenderResult
+		err error
+	}
+	ownerCh := make(chan renderOut, 1)
+	go func() {
+		res, err := opener.RenderPDFPage(context.Background(), fileA, nil, req)
+		ownerCh <- renderOut{res: res, err: err}
+	}()
+	select {
+	case <-workerOpened:
+	case <-time.After(15 * time.Second):
+		close(releaseWorker)
+		t.Fatal("worker did not reach render gate")
+	}
+
+	// Wait until owner job has started and attach joiner with identical content revision.
+	joinerCh := make(chan renderOut, 1)
+	go func() {
+		res, err := opener.RenderPDFPage(context.Background(), fileB, nil, req)
+		joinerCh <- renderOut{res: res, err: err}
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if svc.Stats().TotalCoalesced >= 1 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if svc.Stats().TotalCoalesced < 1 {
+		close(releaseWorker)
+		t.Fatalf("joiner did not coalesce onto owner render job: stats=%+v", svc.Stats())
+	}
+
+	// Edit joiner's middle bytes while preserving size, mtime, and partial fingerprint.
+	if err := os.WriteFile(pathB, pdfB, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(pathB, infoB.ModTime(), infoB.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	close(releaseWorker)
+
+	ownerOut := <-ownerCh
+	joinerOut := <-joinerCh
+	if ownerOut.err != nil || ownerOut.res == nil || ownerOut.res.Lease == nil {
+		t.Fatalf("owner render failed: err=%v res=%v", ownerOut.err, ownerOut.res)
+	}
+	ownerOut.res.Lease.Release()
+	if joinerOut.res != nil || !errors.Is(joinerOut.err, ErrArchiveStale) {
+		if joinerOut.res != nil && joinerOut.res.Lease != nil {
+			joinerOut.res.Lease.Release()
+		}
+		t.Fatalf("stale coalesced joiner = (%v, %v), want nil + ErrArchiveStale", joinerOut.res, joinerOut.err)
+	}
+	if st := svc.Stats(); st.RetainedBytes != 0 {
+		t.Fatalf("retained bytes leaked after coalesced stale joiner: %+v", st)
+	}
+
+	// 2. Edit owner's middle bytes during render -> worker Close rehash rejects result.
+	workerOpened = make(chan struct{}, 4)
+	releaseWorker = make(chan struct{})
+	gateOnce = sync.Once{}
+	editCh := make(chan renderOut, 1)
+	go func() {
+		res, err := opener.RenderPDFPage(context.Background(), fileA, nil, req)
+		editCh <- renderOut{res: res, err: err}
+	}()
+	select {
+	case <-workerOpened:
+	case <-time.After(15 * time.Second):
+		close(releaseWorker)
+		t.Fatal("worker did not reach second render gate")
+	}
+	if err := os.WriteFile(pathA, pdfB, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(pathA, infoA.ModTime(), infoA.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	close(releaseWorker)
+
+	editOut := <-editCh
+	if editOut.res != nil || !errors.Is(editOut.err, ErrArchiveStale) {
+		if editOut.res != nil && editOut.res.Lease != nil {
+			editOut.res.Lease.Release()
+		}
+		t.Fatalf("mid-render equal-stat edit = (%v, %v), want nil + ErrArchiveStale", editOut.res, editOut.err)
+	}
+	if st := svc.Stats(); st.RetainedBytes != 0 {
+		t.Fatalf("retained bytes leaked after mid-render edit: %+v", st)
+	}
+
+	// 3. Healthy retry on updated file succeeds cleanly.
+	gateActive.Store(false)
+	retryRes, err := opener.RenderPDFPage(context.Background(), fileA, nil, req)
+	if err != nil || retryRes == nil || retryRes.Lease == nil {
+		t.Fatalf("healthy retry failed: (%v, %v)", retryRes, err)
+	}
+	retryRes.Lease.Release()
+	if st := svc.Stats(); st.RetainedBytes != 0 {
+		t.Fatalf("retained bytes after healthy retry = %+v", st)
+	}
+}
+
+func TestPDFLeaseReadCloser_ActiveReadBarrier(t *testing.T) {
+	svc := startLibraryTestPDFService(t, pdf.ServiceOptions{
+		Pool: pdf.PoolOptions{Workers: 1, WaitTimeout: 10 * time.Second, JobTimeout: 60 * time.Second},
+	})
+	warmCtx, warmCancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer warmCancel()
+	if err := svc.Runtime().Warm(warmCtx); err != nil {
+		t.Fatalf("Warm: %v", err)
+	}
+	data := loadLibraryPDFFixture(t, "multipage.pdf")
+	lease, err := svc.RenderPage(context.Background(), "barrier-rev", pdf.RenderRequest{
+		PageIndex: 0,
+		MaxWidth:  128,
+		MaxHeight: 128,
+		Format:    pdf.RenderFormatPNG,
+	}, func(context.Context) (pdf.Source, error) {
+		return pdf.NewBytesSource(data), nil
+	})
+	if err != nil {
+		t.Fatalf("RenderPage: %v", err)
+	}
+	wantBytes := lease.CopyBytes()
+	retainedBefore := svc.Stats().RetainedBytes
+	if retainedBefore <= 0 {
+		t.Fatalf("expected positive retained bytes, got %d", retainedBefore)
+	}
+
+	rc := NewPDFLeaseReadCloser(lease).(*pdfLeaseReadCloser)
+	// Hold readMu so the actual Read enters the active-read section and blocks inside it.
+	rc.readMu.Lock()
+	readDone := make(chan struct {
+		data []byte
+		err  error
+	}, 1)
+	go func() {
+		buf := make([]byte, len(wantBytes)+16)
+		n, err := rc.Read(buf)
+		readDone <- struct {
+			data []byte
+			err  error
+		}{data: buf[:n], err: err}
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		rc.mu.Lock()
+		nReads := rc.reads
+		rc.mu.Unlock()
+		if nReads == 1 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	rc.mu.Lock()
+	if rc.reads != 1 {
+		rc.mu.Unlock()
+		rc.readMu.Unlock()
+		t.Fatalf("expected 1 active read, got %d", rc.reads)
+	}
+	rc.mu.Unlock()
+
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- rc.Close()
+	}()
+
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		rc.mu.Lock()
+		isClosing := rc.closing
+		rc.mu.Unlock()
+		if isClosing {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	rc.mu.Lock()
+	stillClosing := rc.closing && !rc.closed && rc.lease != nil && rc.reader != nil
+	rc.mu.Unlock()
+	if !stillClosing {
+		rc.readMu.Unlock()
+		t.Fatal("expected Close to block in barrier with lease and reader retained")
+	}
+	select {
+	case err := <-closeDone:
+		rc.readMu.Unlock()
+		t.Fatalf("Close returned before active Read exited: %v", err)
+	default:
+	}
+	if got := svc.Stats().RetainedBytes; got != retainedBefore {
+		rc.readMu.Unlock()
+		t.Fatalf("retained bytes dropped while Read active: got %d want %d", got, retainedBefore)
+	}
+
+	rc.readMu.Unlock()
+	gotRead := <-readDone
+	if gotRead.err != nil || !bytes.Equal(gotRead.data, wantBytes) {
+		t.Fatalf("active Read result = (len=%d, err=%v), want %d bytes", len(gotRead.data), gotRead.err, len(wantBytes))
+	}
+	if err := <-closeDone; err != nil {
+		t.Fatalf("Close after Read exit: %v", err)
+	}
+	rc.mu.Lock()
+	cleared := rc.closed && rc.lease == nil && rc.reader == nil
+	rc.mu.Unlock()
+	if !cleared {
+		t.Fatal("expected closed=true and cleared lease/reader references")
+	}
+	if got := svc.Stats().RetainedBytes; got != 0 {
+		t.Fatalf("retained bytes after Close = %d, want 0", got)
+	}
+}

@@ -49,7 +49,7 @@ func TestStorageRootAliasesProvisionActualPGDATA(t *testing.T) {
 			originalLogger := slog.Default()
 			t.Cleanup(func() { slog.SetDefault(originalLogger) })
 			var supervisor *embedded.Supervisor
-			deps := defaultDaemonDependencies()
+			deps := testDaemonDependencies()
 			deps.newLocalPostgres = func(opts embedded.Options) (localPostgres, error) {
 				s, err := embedded.New(opts)
 				supervisor = s

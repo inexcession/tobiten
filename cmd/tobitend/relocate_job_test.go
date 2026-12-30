@@ -200,7 +200,7 @@ func TestRelocateKillRecoveryHelperProcess(t *testing.T) {
 		once.Do(func() { close(readyToKill) })
 	}
 
-	deps := defaultDaemonDependencies()
+	deps := testDaemonDependencies()
 	deps.newDaemonRelocator = func(pool *pgxpool.Pool, _ *config.Config) (*roots.Relocator, error) {
 		opts := roots.RelocatorOptions{}
 		switch mode {
@@ -355,7 +355,7 @@ func TestRunDaemonRelocateRoot_SIGKILLBothSidesRecovery(t *testing.T) {
 		}
 
 		// Start normal daemon: startup recovery completes before serving and settles the job cleanly.
-		if err := runDaemon(ctx, hostedConfig(t, db.URL), func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, _ *app.Services) error {
+		if err := testDaemonDependencies().runDaemon(ctx, hostedConfig(t, db.URL), func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, _ *app.Services) error {
 			got := waitDaemonJobState(serveCtx, t, jobRepo, jobID, domain.JobStateSucceeded)
 			wantAttempts := 2
 			if mode == "crash-after-activate" {

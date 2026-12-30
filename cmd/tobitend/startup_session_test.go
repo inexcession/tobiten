@@ -115,7 +115,7 @@ func TestDaemonSessionLoginAttributesAndSubpath(t *testing.T) {
 			t.Cleanup(func() {
 				slog.SetDefault(originalLogger)
 			})
-			deps := defaultDaemonDependencies()
+			deps := testDaemonDependencies()
 
 			deps.startServer = func(ctx context.Context, cfg *config.Config, logger *slog.Logger, services *app.Services) error {
 				reg := BuildRegistryWithServices(cfg, services)
@@ -214,7 +214,7 @@ func TestDaemonSessionCSRFAndKomgaCookieIsolation(t *testing.T) {
 	t.Cleanup(func() {
 		slog.SetDefault(originalLogger)
 	})
-	deps := defaultDaemonDependencies()
+	deps := testDaemonDependencies()
 
 	deps.startServer = func(ctx context.Context, cfg *config.Config, logger *slog.Logger, services *app.Services) error {
 		reg := BuildRegistryWithServices(cfg, services)
@@ -337,7 +337,7 @@ func TestDaemonSessionCredentialLifecycleRoleSyncAndLoginThrottle(t *testing.T) 
 	t.Cleanup(func() {
 		slog.SetDefault(originalLogger)
 	})
-	deps := defaultDaemonDependencies()
+	deps := testDaemonDependencies()
 
 	deps.startServer = func(ctx context.Context, cfg *config.Config, logger *slog.Logger, services *app.Services) error {
 		reg := BuildRegistryWithServices(cfg, services)

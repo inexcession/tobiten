@@ -168,7 +168,7 @@ func TestDaemonAdminDiagnostics_HostedPostgresEndToEnd(t *testing.T) {
 	originalLogger := slog.Default()
 	t.Cleanup(func() { slog.SetDefault(originalLogger) })
 
-	deps := defaultDaemonDependencies()
+	deps := testDaemonDependencies()
 	deps.startServer = func(ctx context.Context, cfg *config.Config, _ *slog.Logger, services *app.Services) error {
 		discard := slog.New(slog.NewTextHandler(io.Discard, nil))
 		serveDaemonHandler(t, cfg, discard, services, func(srv *api.Server) {
@@ -336,7 +336,7 @@ func TestDaemonAdminDiagnostics_LocalFakeProvidersEndToEnd(t *testing.T) {
 				t.Fatalf("config.Load: %v", err)
 			}
 
-			deps := defaultDaemonDependencies()
+			deps := testDaemonDependencies()
 			deps.newLocalPostgres = func(embedded.Options) (localPostgres, error) {
 				return tc.makeLocal(db.URL), nil
 			}
@@ -391,7 +391,7 @@ func TestDaemonAdminDiagnostics_RealLocalSupervisor(t *testing.T) {
 	t.Cleanup(func() { slog.SetDefault(originalLogger) })
 
 	var supervisor *embedded.Supervisor
-	deps := defaultDaemonDependencies()
+	deps := testDaemonDependencies()
 	deps.newLocalPostgres = func(opts embedded.Options) (localPostgres, error) {
 		s, err := embedded.New(opts)
 		supervisor = s

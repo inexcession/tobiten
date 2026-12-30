@@ -1310,7 +1310,7 @@ func TestDaemonThumbnailRoutes(t *testing.T) {
 	}
 	defer setup.Close()
 
-	daemonSvcs, err := newDaemonServices(db.Pool, cfg, setup, userRepo)
+	daemonSvcs, err := testDaemonDependencies().newDaemonServices(db.Pool, cfg, setup, userRepo)
 	if err != nil {
 		t.Fatalf("newDaemonServices: %v", err)
 	}

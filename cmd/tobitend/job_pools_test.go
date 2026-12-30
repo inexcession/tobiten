@@ -52,7 +52,7 @@ func TestRunDaemonBoundedWorkerPoolsNoStarvationAndJoinBeforeCleanup(t *testing.
 	t.Cleanup(func() {
 		slog.SetDefault(originalLogger)
 	})
-	deps := defaultDaemonDependencies()
+	deps := testDaemonDependencies()
 
 	const scanCap = 2
 	const totalScan = scanCap + 1 // N+1 queued/recovered jobs of SCAN
@@ -371,7 +371,7 @@ func TestRunDaemonPoolConfigValidation(t *testing.T) {
 		putSetting(t, db, "jobs.pool.scan", "0")
 
 		served := false
-		err := runDaemon(t.Context(), hostedConfig(t, db.URL), func(context.Context, *config.Config, *slog.Logger, *app.Services) error {
+		err := testDaemonDependencies().runDaemon(t.Context(), hostedConfig(t, db.URL), func(context.Context, *config.Config, *slog.Logger, *app.Services) error {
 			served = true
 			return nil
 		})
@@ -387,7 +387,7 @@ func TestRunDaemonPoolConfigValidation(t *testing.T) {
 		db := testdb.NewMigrated(t)
 		putSetting(t, db, "jobs.default_pool_size", "3")
 
-		deps := defaultDaemonDependencies()
+		deps := testDaemonDependencies()
 
 		deps.buildDaemonRegistry = func(cfg *config.Config, services *app.Services, _ RegistryDeps) module.Registry {
 			reg := BuildRegistryWithServices(cfg, services)
@@ -421,7 +421,7 @@ func TestRunDaemonPoolConfigValidation(t *testing.T) {
 		db := testdb.NewMigrated(t)
 		putSetting(t, db, "jobs.pool.custom.thumbnail", "3")
 
-		deps := defaultDaemonDependencies()
+		deps := testDaemonDependencies()
 
 		const customKind = domain.JobKind("custom.Thumbnail")
 		var active atomic.Int32
@@ -526,7 +526,7 @@ func TestRunDaemonPoolConfigValidation(t *testing.T) {
 				putSetting(t, db, tc.k2, tc.v2)
 
 				served := false
-				err := runDaemon(t.Context(), hostedConfig(t, db.URL), func(context.Context, *config.Config, *slog.Logger, *app.Services) error {
+				err := testDaemonDependencies().runDaemon(t.Context(), hostedConfig(t, db.URL), func(context.Context, *config.Config, *slog.Logger, *app.Services) error {
 					served = true
 					return nil
 				})

@@ -114,7 +114,7 @@ func TestDaemonEPUB_ScanSubpathKomgaNativeIsolationAndAuth(t *testing.T) {
 	}
 	t.Cleanup(setup.Close)
 
-	deps := defaultDaemonDependencies()
+	deps := testDaemonDependencies()
 	ds, err := deps.newDaemonServices(db.Pool, cfg, setup, userRepo)
 	if err != nil {
 		t.Fatalf("newDaemonServices: %v", err)

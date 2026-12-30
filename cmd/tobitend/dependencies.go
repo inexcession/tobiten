@@ -9,6 +9,7 @@ import (
 	"github.com/inexcession/tobiten/internal/app"
 	"github.com/inexcession/tobiten/internal/bootstrap"
 	"github.com/inexcession/tobiten/internal/config"
+	"github.com/inexcession/tobiten/internal/container/pdf"
 	"github.com/inexcession/tobiten/internal/jobs"
 	"github.com/inexcession/tobiten/internal/library/roots"
 	"github.com/inexcession/tobiten/internal/library/scanner"
@@ -37,6 +38,7 @@ type daemonDependencies struct {
 	startDaemonWatchers      func(context.Context, *pgxpool.Pool, *config.Config, *daemonServices) (*daemonWatchers, error)
 	stopDaemonWatchers       func(*daemonWatchers)
 	buildDaemonServices      func(*pgxpool.Pool, *config.Config, *bootstrap.Setup, *postgres.UserRepository) (*daemonServices, error)
+	warmPDFRuntime           func(context.Context, *pdf.Runtime) error
 	shutdownGrace            time.Duration
 	shutdownGraceSet         bool
 }

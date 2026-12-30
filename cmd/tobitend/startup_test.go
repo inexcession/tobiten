@@ -16,6 +16,7 @@ import (
 	"github.com/inexcession/tobiten/internal/app"
 	"github.com/inexcession/tobiten/internal/auth"
 	"github.com/inexcession/tobiten/internal/config"
+	"github.com/inexcession/tobiten/internal/container/pdf"
 	"github.com/inexcession/tobiten/internal/domain"
 	tobitenimage "github.com/inexcession/tobiten/internal/image"
 	"github.com/inexcession/tobiten/internal/jobs"
@@ -53,6 +54,19 @@ type daemonTest struct {
 	workers **daemonWorkers
 }
 
+func testNoopPDFWarm(ctx context.Context, _ *pdf.Runtime) error {
+	return ctx.Err()
+}
+
+// testDaemonDependencies returns daemon dependencies for unrelated non-PDF
+// tests, substituting a lightweight context-aware PDF warm callback while
+// keeping real PDF service creation, Start, registration, and Stop.
+func testDaemonDependencies() daemonDependencies {
+	deps := defaultDaemonDependencies()
+	deps.warmPDFRuntime = testNoopPDFWarm
+	return deps
+}
+
 func newDaemonTest(t *testing.T, timeout time.Duration) *daemonTest {
 	t.Helper()
 	originalLogger := slog.Default()
@@ -62,7 +76,7 @@ func newDaemonTest(t *testing.T, timeout time.Duration) *daemonTest {
 	dt := &daemonTest{
 		t:    t,
 		db:   db,
-		deps: defaultDaemonDependencies(),
+		deps: testDaemonDependencies(),
 	}
 	dt.ds, dt.workers = captureDaemonAssembly(&dt.deps)
 
@@ -142,7 +156,7 @@ func TestDaemonEnvironmentAdminProvisioning(t *testing.T) {
 	t.Setenv("TOBITEN_ADMIN_PASS", "initial-password")
 	var firstID, firstHash string
 	calls := 0
-	deps := defaultDaemonDependencies()
+	deps := testDaemonDependencies()
 	deps.startServer = func(ctx context.Context, cfg *config.Config, _ *slog.Logger, _ *app.Services) error {
 		calls++
 		if cfg.AdminPass != "" {
@@ -279,7 +293,7 @@ func TestRunDaemonOwnershipLossStopsServing(t *testing.T) {
 	otherPID, verifyOtherHeld := holdSameKeyLockInSeparateDB(t)
 	original := slog.Default()
 	t.Cleanup(func() { slog.SetDefault(original) })
-	err := runDaemon(t.Context(), hostedConfig(t, db.URL), func(ctx context.Context, _ *config.Config, _ *slog.Logger, _ *app.Services) error {
+	err := testDaemonDependencies().runDaemon(t.Context(), hostedConfig(t, db.URL), func(ctx context.Context, _ *config.Config, _ *slog.Logger, _ *app.Services) error {
 		// Identify and terminate only this fixture DB's dedicated owner lock session.
 		pids := queryDaemonLockPIDs(t, db)
 		if len(pids) != 1 || pids[0] == otherPID {
@@ -341,7 +355,7 @@ func TestLocalDaemonProvisioningAndRestart(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		err = runDaemon(t.Context(), cfg, func(ctx context.Context, cfg *config.Config, _ *slog.Logger, _ *app.Services) error {
+		err = testDaemonDependencies().runDaemon(t.Context(), cfg, func(ctx context.Context, cfg *config.Config, _ *slog.Logger, _ *app.Services) error {
 			// postmaster.pid records the actual socket directory, including long-path fallback.
 			pid, err := os.ReadFile(filepath.Join(dataDir, "postgres", "postmaster.pid"))
 			if err != nil {
@@ -394,7 +408,7 @@ func TestLocalStartupConflictCleansUp(t *testing.T) {
 	if err := d.close(); err != nil {
 		t.Fatal(err)
 	}
-	err = runDaemon(t.Context(), load(), func(context.Context, *config.Config, *slog.Logger, *app.Services) error {
+	err = testDaemonDependencies().runDaemon(t.Context(), load(), func(context.Context, *config.Config, *slog.Logger, *app.Services) error {
 		t.Fatal("served on identity conflict")
 		return nil
 	})

@@ -351,6 +351,7 @@ type daemonServices struct {
 	decoderLimiter   *container.DecoderLimiter
 	pdfService       *pdf.Service
 	pdfWarmTimeout   time.Duration
+	warmPDF          func(context.Context, *pdf.Runtime) error
 	extractCache     *extractcache.Service
 	archiveOpener    *library.ArchiveOpener
 	sessions         storage.SessionRepository
@@ -488,13 +489,22 @@ func (ds *daemonServices) warmAndStartPDF(ctx context.Context) error {
 	if ds == nil || ds.pdfService == nil {
 		return nil
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	warmTimeout := ds.pdfWarmTimeout
 	if warmTimeout <= 0 {
 		warmTimeout = defaultDaemonPDFWarmTimeout
 	}
 	warmCtx, warmCancel := context.WithTimeout(ctx, warmTimeout)
 	defer warmCancel()
-	if err := ds.pdfService.Runtime().Warm(warmCtx); err != nil {
+	warmFn := ds.warmPDF
+	if warmFn == nil {
+		warmFn = func(c context.Context, rt *pdf.Runtime) error {
+			return rt.Warm(c)
+		}
+	}
+	if err := warmFn(warmCtx, ds.pdfService.Runtime()); err != nil {
 		return fmt.Errorf("warming pdf runtime: %w", err)
 	}
 	if err := ds.pdfService.Start(ctx); err != nil {
@@ -1063,6 +1073,7 @@ func (d daemonDependencies) newDaemonServices(
 		pages:    pageService,
 		reading:  readingService,
 		sessions: sessionRepo,
+		warmPDF:  d.warmPDFRuntime,
 		triggerScan: func(ctx context.Context, libraryID string, opts scanner.TriggerScanOptions) (string, error) {
 			return scanner.TriggerScan(ctx, jobService, libraryID, opts)
 		},
@@ -1462,10 +1473,6 @@ func (d daemonDependencies) newDaemonCoverService(
 
 // runDaemon owns storage until HTTP serving has stopped. The dedicated lock
 // connection is monitored independently; loss cancels application operations.
-func runDaemon(ctx context.Context, cfg *config.Config, serve func(context.Context, *config.Config, *slog.Logger, *app.Services) error) error {
-	return defaultDaemonDependencies().runDaemon(ctx, cfg, serve)
-}
-
 func (d daemonDependencies) runDaemon(ctx context.Context, cfg *config.Config, serve daemonServeFunc) (err error) {
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)

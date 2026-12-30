@@ -135,7 +135,7 @@ func TestDaemonArchiveLifecycle_ExtractCacheReconcileRestartAndZeroBudget(t *tes
 	// Start daemon run #1: must reconcile and remove interrupted stage dir,
 	// share one ArchiveOpener/DecoderLimiter/ExtractCache, and serve solid CB7.
 	cfg1 := loadCfg("64")
-	deps := defaultDaemonDependencies()
+	deps := testDaemonDependencies()
 	ds1, err := deps.newDaemonServices(db.Pool, cfg1, setup, userRepo)
 	if err != nil {
 		t.Fatalf("newDaemonServices #1: %v", err)

@@ -77,7 +77,7 @@ func assertJSONLifecycle(t *testing.T, output string, count int) {
 func TestLifecycleErrorsUseConfiguredStructuredLogging(t *testing.T) {
 	for _, format := range []string{"json", "text", "table"} {
 		t.Run(format, func(t *testing.T) {
-			deps := defaultDaemonDependencies()
+			deps := testDaemonDependencies()
 			deps.startDaemon = func(_ context.Context, cfg *config.Config, _ func(context.Context, *config.Config, *slog.Logger, *app.Services) error) error {
 				if err := setupLogging(cfg); err != nil {
 					return err
@@ -101,7 +101,7 @@ func TestLifecycleErrorsUseConfiguredStructuredLogging(t *testing.T) {
 }
 
 func TestBootstrapLogsCarryServiceAndStructuredErrors(t *testing.T) {
-	deps := defaultDaemonDependencies()
+	deps := testDaemonDependencies()
 	deps.newLocalPostgres = func(opts embedded.Options) (localPostgres, error) {
 		opts.Logger.Warn("bootstrap diagnostic")
 		return nil, errors.Join(errors.New("bootstrap failed"), errors.New("second cause"))

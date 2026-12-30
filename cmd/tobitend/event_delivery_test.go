@@ -46,7 +46,7 @@ func TestRunDaemonEventDeliveryPipelineAndLifecycleSuppression(t *testing.T) {
 	t.Cleanup(func() {
 		slog.SetDefault(originalLogger)
 	})
-	deps := defaultDaemonDependencies()
+	deps := testDaemonDependencies()
 
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
@@ -134,7 +134,7 @@ func TestRunDaemonRegularJobPositiveControlAndEventDeliverySuppression(t *testin
 	t.Cleanup(func() {
 		slog.SetDefault(originalLogger)
 	})
-	deps := defaultDaemonDependencies()
+	deps := testDaemonDependencies()
 
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
@@ -218,7 +218,7 @@ func TestRunDaemonEventDeliveryInvertedCommitContentionRetryAndRestart(t *testin
 	t.Cleanup(func() {
 		slog.SetDefault(originalLogger)
 	})
-	deps := defaultDaemonDependencies()
+	deps := testDaemonDependencies()
 
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()

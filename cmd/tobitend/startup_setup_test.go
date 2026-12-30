@@ -67,7 +67,7 @@ func TestDaemonInteractiveSetupAndRestart(t *testing.T) {
 	var firstID string
 	var retained app.SetupService
 	calls := 0
-	deps := defaultDaemonDependencies()
+	deps := testDaemonDependencies()
 	deps.startServer = func(ctx context.Context, cfg *config.Config, logger *slog.Logger, services *app.Services) error {
 		calls++
 		if services == nil || services.Setup == nil || services.Admin != nil {

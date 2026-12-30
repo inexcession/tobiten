@@ -214,7 +214,7 @@ func TestDaemonEventsSSE_RealStreamOrderVisibilityAndLogging(t *testing.T) {
 	t.Cleanup(func() {
 		slog.SetDefault(originalLogger)
 	})
-	deps := defaultDaemonDependencies()
+	deps := testDaemonDependencies()
 
 	var mu sync.Mutex
 	var sharedRunner *jobs.Runner
@@ -615,7 +615,7 @@ func TestDaemonEventsSSE_OpenStreamRoleDowngradeRevocationAndGracefulShutdown(t 
 	t.Cleanup(func() {
 		slog.SetDefault(originalLogger)
 	})
-	deps := defaultDaemonDependencies()
+	deps := testDaemonDependencies()
 
 	var mu sync.Mutex
 	var sharedRunner *jobs.Runner
