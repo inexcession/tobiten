@@ -27,6 +27,7 @@ import (
 	"github.com/inexcession/tobiten/internal/container"
 	"github.com/inexcession/tobiten/internal/container/cbz"
 	"github.com/inexcession/tobiten/internal/container/extractcache"
+	"github.com/inexcession/tobiten/internal/container/pdf"
 	"github.com/inexcession/tobiten/internal/domain"
 	"github.com/inexcession/tobiten/internal/image"
 	"github.com/inexcession/tobiten/internal/library"
@@ -307,6 +308,7 @@ type archiveCoverSpec struct {
 	fileSnapshot    *storage.AuthorizedAssetFile
 	verifiedArchive bool
 	expectedRev     *library.ArchiveRevision
+	verifiedPDF     *library.VerifiedPDFRevision
 	selectedOrdinal int
 	sourceCodec     image.Codec
 }
@@ -562,7 +564,7 @@ func (s *CoverService) getOrGenerateCover(
 		return image.CoverEntry{}, err
 	}
 
-	cached, hit, err := s.lookupWarmCover(ctx, deadline, waitTimeout, spec, false)
+	cached, hit, err := s.lookupWarmCover(ctx, deadline, waitTimeout, spec, spec.verifiedPDF != nil)
 	if err != nil || hit {
 		return cached, err
 	}
@@ -627,7 +629,7 @@ func (s *CoverService) lookupWarmCover(
 		entry, err := s.revalidateCoverResult(ctx, deadline, waitTimeout, spec, cached)
 		return entry, err == nil, err
 	}
-	if spec.verifiedArchive {
+	if spec.verifiedArchive || spec.verifiedPDF != nil {
 		if err := checkCallerDeadline(ctx, deadline, waitTimeout, spec.key); err != nil {
 			return image.CoverEntry{}, false, err
 		}
@@ -645,6 +647,16 @@ func (s *CoverService) prepareVerifiedCoverSpec(
 	if err != nil {
 		return archiveCoverSpec{}, err
 	}
+	if spec.format == domain.MediaFormatPDF {
+		if s.archiveOpener == nil || s.archiveOpener.PDFService() == nil {
+			return archiveCoverSpec{}, &CoverUnavailableError{
+				AssetID: spec.assetID,
+				Reason:  "corrupt_or_unsupported_archive",
+				Err:     container.ErrUnsupported,
+			}
+		}
+		return s.prepareVerifiedPDFCoverSpec(ctx, deadline, totalWaitOrDefault(waitTimeout, s.waitTimeout), spec)
+	}
 	if !usesArchiveOpener(spec.format) {
 		return spec, nil
 	}
@@ -658,6 +670,13 @@ func (s *CoverService) prepareVerifiedCoverSpec(
 	return s.prepareVerifiedArchiveCoverSpec(ctx, deadline, waitTimeout, spec)
 }
 
+func totalWaitOrDefault(wait, fallback time.Duration) time.Duration {
+	if wait > 0 {
+		return wait
+	}
+	return fallback
+}
+
 func (s *CoverService) revalidateCoverResult(
 	ctx context.Context,
 	deadline time.Time,
@@ -665,6 +684,15 @@ func (s *CoverService) revalidateCoverResult(
 	spec archiveCoverSpec,
 	entry image.CoverEntry,
 ) (image.CoverEntry, error) {
+	if spec.verifiedPDF != nil {
+		if err := s.revalidatePDFCoverCaller(ctx, deadline, waitTimeout, spec); err != nil {
+			return image.CoverEntry{}, err
+		}
+		if err := checkCallerDeadline(ctx, deadline, waitTimeout, spec.key); err != nil {
+			return image.CoverEntry{}, err
+		}
+		return entry, nil
+	}
 	if spec.verifiedArchive {
 		if err := s.revalidateArchiveCoverCaller(ctx, deadline, waitTimeout, spec); err != nil {
 			return image.CoverEntry{}, err
@@ -775,7 +803,8 @@ func isArchiveTransientBusyError(err error) bool {
 		errors.Is(err, extractcache.ErrWaitTimeout) ||
 		errors.Is(err, extractcache.ErrCapacity) ||
 		errors.Is(err, extractcache.ErrShutdown) ||
-		errors.Is(err, extractcache.ErrNotRunning)
+		errors.Is(err, extractcache.ErrNotRunning) ||
+		library.IsTransientPDFError(err)
 }
 
 func cloneTimePtr(t *time.Time) *time.Time {
@@ -1025,6 +1054,9 @@ func (s *CoverService) executeTask(genCtx context.Context, task *coverTask) (ima
 }
 
 func (s *CoverService) generateArchiveCover(genCtx context.Context, spec archiveCoverSpec) (image.CoverEntry, error) {
+	if spec.format == domain.MediaFormatPDF {
+		return s.generatePDFCover(genCtx, spec)
+	}
 	if usesArchiveOpener(spec.format) {
 		return s.generateArchiveOpenerCover(genCtx, spec)
 	}
@@ -1082,6 +1114,130 @@ func (s *CoverService) generateArchiveCover(genCtx context.Context, spec archive
 		return image.CoverEntry{}, fmt.Errorf("curation: cache cover %s: %w", spec.assetID, err)
 	}
 	return entry, nil
+}
+
+func (s *CoverService) prepareVerifiedPDFCoverSpec(
+	ctx context.Context,
+	deadline time.Time,
+	totalWait time.Duration,
+	spec archiveCoverSpec,
+) (archiveCoverSpec, error) {
+	if err := checkCallerDeadline(ctx, deadline, totalWait, spec.key); err != nil {
+		return archiveCoverSpec{}, err
+	}
+	inspectCtx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+
+	inspected, err := s.archiveOpener.InspectPDF(inspectCtx, cloneAuthorizedAssetFile(spec.fileSnapshot))
+	if deadlineErr := checkCallerDeadline(ctx, deadline, totalWait, spec.key); deadlineErr != nil {
+		return archiveCoverSpec{}, deadlineErr
+	}
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) && inspectCtx.Err() == context.DeadlineExceeded {
+			return archiveCoverSpec{}, &CoverWaitTimeoutError{
+				Key:     spec.key,
+				Timeout: totalWait,
+			}
+		}
+		return archiveCoverSpec{}, classifyPDFCoverError(ctx, spec.assetID, "inspect pdf", err)
+	}
+	if spec.pageIdx < 0 || spec.pageIdx >= inspected.Info.PageCount || spec.suppressedSet[spec.pageIdx] {
+		return archiveCoverSpec{}, &CoverUnavailableError{AssetID: spec.assetID, Reason: "no_displayable_page"}
+	}
+	revKey, err := image.ArchiveRevisionCoverKey(spec.key.Digest, string(inspected.Verified.ExtractKey), spec.pageIdx, spec.rendition).Normalize()
+	if err != nil {
+		return archiveCoverSpec{}, err
+	}
+	verified := inspected.Verified
+	spec.key = revKey
+	spec.verifiedPDF = &verified
+	spec.selectedOrdinal = spec.pageIdx
+	spec.sourceCodec = image.CodecJPEG
+	return spec, nil
+}
+
+func (s *CoverService) revalidatePDFCoverCaller(
+	ctx context.Context,
+	deadline time.Time,
+	totalWait time.Duration,
+	spec archiveCoverSpec,
+) error {
+	if err := checkCallerDeadline(ctx, deadline, totalWait, spec.key); err != nil {
+		return err
+	}
+	vCtx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+
+	cur, err := s.archiveOpener.VerifyPDF(vCtx, cloneAuthorizedAssetFile(spec.fileSnapshot))
+	if deadlineErr := checkCallerDeadline(ctx, deadline, totalWait, spec.key); deadlineErr != nil {
+		return deadlineErr
+	}
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) && vCtx.Err() == context.DeadlineExceeded {
+			return &CoverWaitTimeoutError{
+				Key:     spec.key,
+				Timeout: totalWait,
+			}
+		}
+		return classifyPDFCoverError(ctx, spec.assetID, "revalidate pdf", err)
+	}
+	if spec.verifiedPDF == nil || !cur.Matches(*spec.verifiedPDF) || string(cur.ExtractKey) != spec.key.ArchiveRevisionKey {
+		return &CoverUnavailableError{
+			AssetID: spec.assetID,
+			Reason:  "source_changed",
+			Err:     library.ErrArchiveStale,
+		}
+	}
+	return nil
+}
+
+func (s *CoverService) generatePDFCover(genCtx context.Context, spec archiveCoverSpec) (image.CoverEntry, error) {
+	if s.archiveOpener == nil || s.archiveOpener.PDFService() == nil {
+		return image.CoverEntry{}, &CoverUnavailableError{
+			AssetID: spec.assetID,
+			Reason:  "corrupt_or_unsupported_archive",
+			Err:     container.ErrUnsupported,
+		}
+	}
+	if spec.verifiedPDF == nil {
+		return image.CoverEntry{}, &CoverUnavailableError{
+			AssetID: spec.assetID,
+			Reason:  "source_changed",
+			Err:     library.ErrArchiveStale,
+		}
+	}
+	expected := *spec.verifiedPDF
+	req := pdf.RenderRequest{
+		PageIndex: spec.pageIdx,
+		MaxWidth:  spec.rendition.MaxWidth,
+		MaxHeight: spec.rendition.MaxHeight,
+		Format:    pdf.RenderFormatJPEG,
+		Quality:   spec.rendition.Quality,
+	}
+	res, err := s.archiveOpener.RenderPDFPage(genCtx, cloneAuthorizedAssetFile(spec.fileSnapshot), &expected, req)
+	if err != nil {
+		op := fmt.Sprintf("render cover page %d of", spec.pageIdx)
+		return image.CoverEntry{}, classifyPDFCoverError(genCtx, spec.assetID, op, err)
+	}
+	// Hold the result lease through the cover cache write.
+	defer res.Lease.Release()
+
+	data := res.Lease.CopyBytes()
+	entry, err := s.cache.Put(genCtx, spec.key, data)
+	if err != nil {
+		return image.CoverEntry{}, fmt.Errorf("curation: cache cover %s: %w", spec.assetID, err)
+	}
+	return entry, nil
+}
+
+func classifyPDFCoverError(genCtx context.Context, assetID, op string, err error) error {
+	if genCtx != nil && genCtx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+		return err
+	}
+	if (genCtx == nil || genCtx.Err() == nil) && errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("curation: %s %s: %w", op, assetID, err)
+	}
+	return classifyArchiveOpenerCoverError(genCtx, assetID, op, err)
 }
 
 func (s *CoverService) prepareVerifiedArchiveCoverSpec(
@@ -1812,6 +1968,7 @@ func (s *CoverService) tryVolumeAssetCandidates(
 			errors.Is(genErr, ErrCoverPoolClosed) ||
 			errors.Is(genErr, ErrCoverWaitTimeout) ||
 			errors.Is(genErr, ErrCoverQueueFull) ||
+			((ctx == nil || ctx.Err() == nil) && errors.Is(genErr, context.DeadlineExceeded)) ||
 			isArchiveTransientBusyError(genErr) {
 			return nil, nil, nil, fmt.Errorf("%w: %w", app.ErrServiceBusy, genErr)
 		}

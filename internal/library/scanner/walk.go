@@ -17,6 +17,7 @@ import (
 	"github.com/inexcession/tobiten/internal/container"
 	"github.com/inexcession/tobiten/internal/container/cbz"
 	"github.com/inexcession/tobiten/internal/container/epub"
+	"github.com/inexcession/tobiten/internal/container/pdf"
 	"github.com/inexcession/tobiten/internal/domain"
 	"github.com/inexcession/tobiten/internal/library/paths"
 	"github.com/inexcession/tobiten/internal/metadata/comicinfo"
@@ -183,6 +184,10 @@ type WalkOptions struct {
 	// during archive inspection without holding permits across unrelated I/O.
 	DecoderLimiter *container.DecoderLimiter
 
+	// PDFService runs context-aware metadata-only PDF inspection when PDF is
+	// registered in Formats. Scanner never invokes contextless Format.Open for PDFs.
+	PDFService *pdf.Service
+
 	// OnEntry, when non-nil, is called sequentially from a single goroutine as each
 	// result is produced. Returning a non-nil error cancels the walk, marks the
 	// result incomplete, and returns that error. When nil, WalkRoot collects all
@@ -221,6 +226,7 @@ type walkRuntime struct {
 	workers            int
 	formats            *container.FormatRegistry
 	limiter            *container.DecoderLimiter
+	pdfService         *pdf.Service
 	eligibleSuffixes   [][]byte
 	readDir            func([]byte) ([]os.DirEntry, error)
 	stat               func([]byte) (os.FileInfo, error)
@@ -380,6 +386,7 @@ func newWalkRuntime(rootBytes []byte, opts WalkOptions) (*walkRuntime, error) {
 		workers:          workers,
 		formats:          formats,
 		limiter:          opts.DecoderLimiter,
+		pdfService:       opts.PDFService,
 		eligibleSuffixes: eligibleSuffixesForRegistry(formats),
 		readDir:          readDirFn,
 		stat:             statFn,
@@ -725,8 +732,8 @@ func (rt *walkRuntime) runWorker(
 			if cancelled {
 				return
 			}
-			if entry.Skipped != nil && errors.Is(entry.Skipped.Err, container.ErrDecoderBusy) {
-				cancel(fmt.Errorf("scanner: decoder admission for %q: %w", task.relPath.Display, entry.Skipped.Err))
+			if entry.Skipped != nil && (errors.Is(entry.Skipped.Err, container.ErrDecoderBusy) || isRetryablePDFError(walkCtx, entry.Skipped.Err)) {
+				cancel(fmt.Errorf("scanner: admission for %q: %w", task.relPath.Display, entry.Skipped.Err))
 				return
 			}
 			if err := emitEntry(walkCtx, resultsCh, entry); err != nil {
@@ -817,6 +824,10 @@ func (rt *walkRuntime) inspectArchiveContent(
 		return skippedEntry(task.relPath, SkipReasonCorruptArchive, fmt.Errorf("%w: %q", container.ErrUnknownFormat, matched.Name)), false
 	}
 
+	if mediaFormat == domain.MediaFormatPDF {
+		return rt.inspectPDFArchive(ctx, task, f, size, mtime, digest)
+	}
+
 	if rt.limiter != nil && (mediaFormat == domain.MediaFormatCBR || mediaFormat == domain.MediaFormatCB7) {
 		return rt.inspectAdmittedArchive(ctx, task, f, size, mtime, digest, matched, mediaFormat)
 	}
@@ -836,6 +847,46 @@ func (rt *walkRuntime) inspectArchiveContent(
 	}()
 
 	return inspectDirectArchive(task, size, mtime, digest, mediaFormat, cr), false
+}
+
+func (rt *walkRuntime) inspectPDFArchive(
+	ctx context.Context,
+	task inspectTask,
+	f ReadAtCloser,
+	size int64,
+	mtime time.Time,
+	digest string,
+) (WalkEntry, bool) {
+	if rt.pdfService == nil {
+		return skippedEntry(task.relPath, SkipReasonUnreadable, pdf.ErrNotRunning), false
+	}
+	reader, err := pdf.NewReader(ctx, rt.pdfService, f, size)
+	if err != nil {
+		if isContextAbortErr(ctx, err) {
+			return WalkEntry{}, true
+		}
+		if isRetryablePDFError(ctx, err) {
+			return skippedEntry(task.relPath, SkipReasonUnreadable, err), false
+		}
+		return skippedEntry(task.relPath, classifyOpenArchiveError(err), err), false
+	}
+	defer func() {
+		_ = reader.Close()
+	}()
+	info := reader.DocumentInfo()
+	return WalkEntry{
+		Kind: EntryInspected,
+		Inspected: &InspectedFile{
+			RelPath:        task.relPath,
+			Size:           size,
+			Mtime:          mtime,
+			Format:         domain.MediaFormatPDF,
+			DigestKind:     domain.DigestKindXXH364Partial,
+			Digest:         digest,
+			PageCount:      info.PageCount,
+			CoverPageIndex: 0,
+		},
+	}, false
 }
 
 func (rt *walkRuntime) inspectAdmittedArchive(
@@ -1251,7 +1302,10 @@ func classifyOpenArchiveError(err error) SkipReason {
 	if errors.Is(err, container.ErrUnknownFormat) ||
 		errors.Is(err, container.ErrCorrupt) ||
 		errors.Is(err, container.ErrUnsupported) ||
-		errors.Is(err, container.ErrEncrypted) {
+		errors.Is(err, container.ErrEncrypted) ||
+		errors.Is(err, container.ErrExtractionLimit) ||
+		errors.Is(err, pdf.ErrInvalidPageIndex) ||
+		errors.Is(err, pdf.ErrInvalidRequest) {
 		return SkipReasonCorruptArchive
 	}
 	return SkipReasonUnreadable

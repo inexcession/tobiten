@@ -18,6 +18,7 @@ import (
 	"github.com/inexcession/tobiten/internal/app"
 	"github.com/inexcession/tobiten/internal/container"
 	"github.com/inexcession/tobiten/internal/container/extractcache"
+	"github.com/inexcession/tobiten/internal/container/pdf"
 	"github.com/inexcession/tobiten/internal/domain"
 	"github.com/inexcession/tobiten/internal/library/paths"
 	"github.com/inexcession/tobiten/internal/library/scanner"
@@ -308,16 +309,19 @@ type ArchiveOpenerOptions struct {
 	Formats      *container.FormatRegistry
 	Limiter      *container.DecoderLimiter
 	ExtractCache *extractcache.Service
+	PDF          *pdf.Service
 	OpenFile     func(ctx context.Context, rawPath []byte) (PageReadAtCloser, error)
 }
 
 // ArchiveOpener verifies authorized archive sources and opens metadata or
 // member streams across direct and solid-cached backends using one injected
-// FormatRegistry, DecoderLimiter, and optional extractcache.Service.
+// FormatRegistry, DecoderLimiter, optional extractcache.Service, and optional
+// pdf.Service.
 type ArchiveOpener struct {
 	formats      *container.FormatRegistry
 	limiter      *container.DecoderLimiter
 	extractCache *extractcache.Service
+	pdf          *pdf.Service
 	openFile     func(ctx context.Context, rawPath []byte) (PageReadAtCloser, error)
 }
 
@@ -342,6 +346,7 @@ func NewArchiveOpener(opts ArchiveOpenerOptions) (*ArchiveOpener, error) {
 		formats:      opts.Formats,
 		limiter:      opts.Limiter,
 		extractCache: opts.ExtractCache,
+		pdf:          opts.PDF,
 		openFile:     openFn,
 	}, nil
 }

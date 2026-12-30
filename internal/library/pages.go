@@ -30,6 +30,7 @@ import (
 	"github.com/inexcession/tobiten/internal/container"
 	"github.com/inexcession/tobiten/internal/container/cbz"
 	"github.com/inexcession/tobiten/internal/container/extractcache"
+	"github.com/inexcession/tobiten/internal/container/pdf"
 	"github.com/inexcession/tobiten/internal/domain"
 	tobitenimage "github.com/inexcession/tobiten/internal/image"
 	"github.com/inexcession/tobiten/internal/library/paths"
@@ -535,6 +536,9 @@ func (s *PageService) ListVolumePages(ctx context.Context, principal *domain.Pri
 	if file.Format == domain.MediaFormatEPUB {
 		return []app.PageEntry{}, nil
 	}
+	if file.Format == domain.MediaFormatPDF {
+		return s.listPDFVolumePages(ctx, file)
+	}
 	if usesArchiveOpener(file.Format) {
 		return s.listArchiveVolumePages(ctx, file)
 	}
@@ -601,6 +605,9 @@ func (s *PageService) OpenVolumePage(
 	}
 	if file.Format == domain.MediaFormatEPUB {
 		return nil, app.ErrNotFound
+	}
+	if file.Format == domain.MediaFormatPDF {
+		return s.openPDFVolumePage(ctx, file, pageNumber, opts.IfNoneMatch)
 	}
 	if usesArchiveOpener(file.Format) {
 		return s.openArchiveVolumePage(ctx, file, pageNumber, convert, opts.IfNoneMatch)
@@ -775,6 +782,118 @@ func validateConvertibleHeader(sp sniffedPage, maxPixels int64) error {
 		return fmt.Errorf("%w: page dimensions %dx%d exceed limit", app.ErrUnsupportedMediaType, *sp.width, *sp.height)
 	}
 	return nil
+}
+
+func (s *PageService) listPDFVolumePages(ctx context.Context, file *storage.AuthorizedAssetFile) ([]app.PageEntry, error) {
+	if s.archiveOpener == nil || s.archiveOpener.PDFService() == nil {
+		return nil, fmt.Errorf("%w: %w: pdf service not configured", app.ErrNotFound, container.ErrUnsupported)
+	}
+	inspected, err := s.archiveOpener.InspectPDF(ctx, file)
+	if err != nil {
+		return nil, classifyPDFServiceError(ctx, err)
+	}
+	visible := visiblePDFOrdinals(inspected.Info.PageCount, file.SuppressedPages)
+	out := make([]app.PageEntry, len(visible))
+	for i, ordinal := range visible {
+		out[i] = app.PageEntry{
+			Number:    i + 1,
+			FileName:  fmt.Sprintf("page-%04d.png", ordinal+1),
+			MediaType: tobitenimage.CodecPNG.ContentType(),
+			Width:     nil,
+			Height:    nil,
+			SizeBytes: 0,
+		}
+	}
+	return out, nil
+}
+
+func (s *PageService) openPDFVolumePage(
+	ctx context.Context,
+	file *storage.AuthorizedAssetFile,
+	pageNumber int,
+	ifNoneMatch string,
+) (*app.PageStream, error) {
+	if s.archiveOpener == nil || s.archiveOpener.PDFService() == nil {
+		return nil, fmt.Errorf("%w: %w: pdf service not configured", app.ErrNotFound, container.ErrUnsupported)
+	}
+	inspected, err := s.archiveOpener.InspectPDF(ctx, file)
+	if err != nil {
+		return nil, classifyPDFServiceError(ctx, err)
+	}
+	visible := visiblePDFOrdinals(inspected.Info.PageCount, file.SuppressedPages)
+	if pageNumber > len(visible) {
+		return nil, app.ErrNotFound
+	}
+	ordinal := visible[pageNumber-1]
+	req := pdf.RenderRequest{
+		PageIndex: ordinal,
+		MaxWidth:  PDFPageFitMaxDimension,
+		MaxHeight: PDFPageFitMaxDimension,
+		Format:    pdf.RenderFormatPNG,
+	}
+	fileName := fmt.Sprintf("page-%04d.png", ordinal+1)
+	etag := computePDFPageETag(file.AssetID, inspected.Verified, ordinal, req)
+	if etagMatchesIfNoneMatch(ifNoneMatch, etag) {
+		return &app.PageStream{
+			AssetID:     file.AssetID,
+			PageNumber:  pageNumber,
+			FileName:    fileName,
+			ETag:        etag,
+			NotModified: true,
+		}, nil
+	}
+	expected := inspected.Verified
+	res, err := s.archiveOpener.RenderPDFPage(ctx, file, &expected, req)
+	if err != nil {
+		return nil, classifyPDFServiceError(ctx, err)
+	}
+	meta := res.Lease.Meta()
+	size := res.Lease.Size()
+	w, h := meta.Width, meta.Height
+	body := NewPDFLeaseReadCloser(res.Lease)
+	if body == nil {
+		res.Lease.Release()
+		return nil, fmt.Errorf("%w: empty pdf render lease", app.ErrServiceBusy)
+	}
+	return &app.PageStream{
+		AssetID:    file.AssetID,
+		PageNumber: pageNumber,
+		FileName:   fileName,
+		MediaType:  tobitenimage.CodecPNG.ContentType(),
+		Width:      &w,
+		Height:     &h,
+		SizeBytes:  size,
+		ETag:       etag,
+		Converted:  true,
+		Body:       body,
+	}, nil
+}
+
+func visiblePDFOrdinals(pageCount int, suppressedPages []int) []int {
+	if pageCount <= 0 {
+		return []int{}
+	}
+	suppressed := buildSuppressedSet(suppressedPages)
+	out := make([]int, 0, pageCount)
+	for i := range pageCount {
+		if !suppressed[i] {
+			out = append(out, i)
+		}
+	}
+	return out
+}
+
+func classifyPDFServiceError(ctx context.Context, err error) error {
+	if err == nil {
+		return nil
+	}
+	if ctx != nil && ctx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+		return err
+	}
+	if IsTransientPDFError(err) || ((ctx == nil || ctx.Err() == nil) && errors.Is(err, context.DeadlineExceeded)) {
+		return fmt.Errorf("%w: %w", app.ErrServiceBusy, err)
+	}
+	return classifyArchiveOpenerError(err)
 }
 
 func (s *PageService) listArchiveVolumePages(ctx context.Context, file *storage.AuthorizedAssetFile) ([]app.PageEntry, error) {
@@ -1196,6 +1315,10 @@ func (s *PageService) OpenVolumeFile(
 		return nil, err
 	}
 
+	if file.Format == domain.MediaFormatPDF {
+		return s.openPDFVolumeFile(ctx, file)
+	}
+
 	f, size, modTime, err := s.openVerifiedFile(ctx, file)
 	if err != nil {
 		return nil, err
@@ -1218,6 +1341,37 @@ func (s *PageService) OpenVolumeFile(
 		SizeBytes: size,
 		ModTime:   modTime,
 		ETag:      computeFileETag(file, size, modTime),
+		Content:   content,
+	}, nil
+}
+
+func (s *PageService) openPDFVolumeFile(
+	ctx context.Context,
+	file *storage.AuthorizedAssetFile,
+) (*app.FileStream, error) {
+	if s.archiveOpener == nil {
+		return nil, fmt.Errorf("%w: %w: pdf opener not configured", app.ErrNotFound, container.ErrUnsupported)
+	}
+	f, verified, err := s.archiveOpener.OpenVerifiedPDFFile(ctx, file)
+	if err != nil {
+		return nil, classifyPDFServiceError(ctx, err)
+	}
+	var content io.ReadSeekCloser
+	if rsc, ok := f.(io.ReadSeekCloser); ok {
+		content = rsc
+	} else {
+		content = &sectionReadSeekCloser{
+			SectionReader: io.NewSectionReader(f, 0, verified.Revision.Size),
+			closer:        f,
+		}
+	}
+	return &app.FileStream{
+		AssetID:   file.AssetID,
+		FileName:  baseDisplayName(file.RelPathDisplay),
+		MediaType: containerFormatMediaType(file.Format),
+		SizeBytes: verified.Revision.Size,
+		ModTime:   verified.Revision.ModTime,
+		ETag:      computePDFFileETag(file.AssetID, verified.Revision, verified.ExtractKey),
 		Content:   content,
 	}, nil
 }
@@ -1582,6 +1736,33 @@ func computeFileETag(file *storage.AuthorizedAssetFile, size int64, modTime time
 	// Emit a weak validator (RFC 9110 §8.8.1) because openVerifiedFile does not verify
 	// a full-file content digest on every download request.
 	return fmt.Sprintf(`W/"%x"`, h.Sum(nil))
+}
+
+func computePDFFileETag(assetID string, rev ArchiveRevision, extractKey extractcache.Key) string {
+	h := sha256.New()
+	writePageETagField(h, "pdf-file")
+	writePageETagField(h, assetID)
+	writePageETagField(h, rev.ContainerFormat)
+	writePageETagField(h, string(extractKey))
+	writePageETagField(h, strconv.FormatInt(rev.ExtractRevision.Size, 10))
+	writePageETagField(h, rev.ExtractRevision.Digest.String())
+	return fmt.Sprintf(`"%x"`, h.Sum(nil))
+}
+
+func computePDFPageETag(assetID string, verified VerifiedPDFRevision, ordinal int, req pdf.RenderRequest) string {
+	h := sha256.New()
+	writePageETagField(h, "pdf-page")
+	writePageETagField(h, assetID)
+	writePageETagField(h, verified.Revision.ContainerFormat)
+	writePageETagField(h, string(verified.ExtractKey))
+	writePageETagField(h, strconv.FormatInt(verified.Revision.ExtractRevision.Size, 10))
+	writePageETagField(h, verified.Revision.ExtractRevision.Digest.String())
+	writePageETagField(h, strconv.Itoa(ordinal))
+	writePageETagField(h, string(req.Format))
+	writePageETagField(h, strconv.Itoa(req.MaxWidth))
+	writePageETagField(h, strconv.Itoa(req.MaxHeight))
+	writePageETagField(h, strconv.Itoa(req.Quality))
+	return fmt.Sprintf(`"%x"`, h.Sum(nil))
 }
 
 func computeArchivePageETag(assetID string, rev ArchiveRevision, extractKey extractcache.Key, ordinal int, convert string) string {

@@ -14,6 +14,7 @@ import (
 	"github.com/inexcession/tobiten/internal/container"
 	"github.com/inexcession/tobiten/internal/container/cbz"
 	"github.com/inexcession/tobiten/internal/container/epub"
+	"github.com/inexcession/tobiten/internal/container/pdf"
 	"github.com/inexcession/tobiten/internal/container/rar"
 	"github.com/inexcession/tobiten/internal/container/sevenzip"
 	"github.com/inexcession/tobiten/internal/domain"
@@ -188,6 +189,9 @@ type ModuleOptions struct {
 	// DecoderLimiter optionally bounds concurrent CBR and CB7 decoder use.
 	DecoderLimiter *container.DecoderLimiter
 
+	// PDFService optionally supplies the shared context-aware PDF inspection service.
+	PDFService *pdf.Service
+
 	// CancelCheckInterval sets the minimum interval between database cancellation
 	// probes during a scan. Zero selects DefaultCancelCheckInterval.
 	CancelCheckInterval time.Duration
@@ -200,6 +204,7 @@ type Module struct {
 	workers             int
 	formats             *container.FormatRegistry
 	limiter             *container.DecoderLimiter
+	pdfService          *pdf.Service
 	cancelCheckInterval time.Duration
 }
 
@@ -235,6 +240,7 @@ func NewModule(sc *Scanner, opts ModuleOptions) (*Module, error) {
 		workers:             opts.Workers,
 		formats:             formats,
 		limiter:             opts.DecoderLimiter,
+		pdfService:          opts.PDFService,
 		cancelCheckInterval: opts.CancelCheckInterval,
 	}, nil
 }
@@ -303,6 +309,7 @@ func (m *Module) handleScanJob(ctx context.Context, exec *jobs.Execution) error 
 		Workers:        m.workers,
 		Formats:        m.formats,
 		DecoderLimiter: m.limiter,
+		PDFService:     m.pdfService,
 		OnProgress: func(scannedCount int64, currentPath string) {
 			exec.ReportProgress(ctx, scannedCount, currentPath)
 		},

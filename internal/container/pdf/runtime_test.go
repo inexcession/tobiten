@@ -530,3 +530,75 @@ func TestRuntimeIsolationMemoryCapsAndRecovery(t *testing.T) {
 		})
 	}
 }
+
+func TestRuntimeWarm_PrecompilesEmptyFSAndReusesCache(t *testing.T) {
+	var warmStarts, warmCleanups atomic.Int64
+	rt, err := NewRuntime(RuntimeOptions{
+		OnCallStart: func(op string) {
+			if op == "warm" {
+				warmStarts.Add(1)
+			}
+		},
+		OnCleanupDone: func(op string) {
+			if op == "warm" {
+				warmCleanups.Add(1)
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewRuntime: %v", err)
+	}
+	defer func() { _ = rt.Close(context.Background()) }()
+
+	// Verify emptyFS exposes no user documents or ambient host paths.
+	if _, err := (emptyFS{}).Open(VirtualDocumentName); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("emptyFS.Open(%s) = %v, want ErrNotExist", VirtualDocumentName, err)
+	}
+	if _, err := (emptyFS{}).Open("etc/passwd"); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("emptyFS.Open(etc/passwd) = %v, want ErrNotExist", err)
+	}
+	entries, err := (emptyFS{}).ReadDir(".")
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("emptyFS.ReadDir(.) = (%v, %v), want empty nil", entries, err)
+	}
+
+	// Pre-canceled context must fail immediately without running warm.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := rt.Warm(canceledCtx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Warm(canceled) = %v, want context.Canceled", err)
+	}
+	if warmStarts.Load() != 0 {
+		t.Fatalf("warm ran on canceled context: %d", warmStarts.Load())
+	}
+
+	// Real no-document warm compiles pinned engine into shared cache and closes temp pool.
+	warmCtx, warmCancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer warmCancel()
+	if err := rt.Warm(warmCtx); err != nil {
+		t.Fatalf("Warm: %v", err)
+	}
+	if warmStarts.Load() != 1 || warmCleanups.Load() != 1 {
+		t.Fatalf("warm hooks = (start=%d, cleanup=%d), want (1, 1)", warmStarts.Load(), warmCleanups.Load())
+	}
+
+	// First real document inspection reuses the warmed compilation cache quickly.
+	data := loadFixture(t, "multipage.pdf")
+	inspectCtx, inspectCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer inspectCancel()
+	info, err := rt.Inspect(inspectCtx, bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		t.Fatalf("Inspect after Warm: %v", err)
+	}
+	if info.PageCount != 3 {
+		t.Fatalf("PageCount = %d, want 3", info.PageCount)
+	}
+
+	// Closed runtime refuses Warm.
+	if err := rt.Close(context.Background()); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := rt.Warm(context.Background()); !errors.Is(err, ErrRuntimeClosed) {
+		t.Fatalf("Warm after Close = %v, want ErrRuntimeClosed", err)
+	}
+}

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/inexcession/tobiten/internal/container"
+	"github.com/inexcession/tobiten/internal/container/pdf"
 	"github.com/inexcession/tobiten/internal/domain"
 	"github.com/inexcession/tobiten/internal/events"
 	"github.com/inexcession/tobiten/internal/logging"
@@ -69,6 +70,9 @@ type Options struct {
 	// DecoderLimiter optionally bounds concurrent CBR and CB7 decoder use
 	// when ScanOptions.DecoderLimiter is nil.
 	DecoderLimiter *container.DecoderLimiter
+	// PDFService optionally supplies the shared context-aware PDF inspection
+	// service when ScanOptions.PDFService is nil.
+	PDFService *pdf.Service
 }
 
 // ScanOptions configures a single library scan pass.
@@ -84,6 +88,10 @@ type ScanOptions struct {
 	// DecoderLimiter optionally bounds concurrent CBR and CB7 decoder use.
 	// When nil, Scanner's configured DecoderLimiter is used.
 	DecoderLimiter *container.DecoderLimiter
+
+	// PDFService optionally supplies the shared context-aware PDF inspection service.
+	// When nil, Scanner's configured PDFService is used.
+	PDFService *pdf.Service
 
 	// OpenDir optionally overrides opening a directory for incremental pre-check reads.
 	OpenDir func(rawDir []byte) (DirStream, error)
@@ -189,14 +197,15 @@ type ScanResult struct {
 // opening them, collects inspection data for changed existing paths, and indexes
 // newly discovered CBZ files sequentially in one transaction per file.
 type Scanner struct {
-	tx      storage.Transactor
-	indexer *Indexer
-	outbox  *events.Outbox
-	now     func() time.Time
-	logger  *slog.Logger
-	open    func(ctx context.Context, rawPath []byte) (ReadAtCloser, error)
-	readDir func(rawDir []byte) ([]os.DirEntry, error)
-	limiter *container.DecoderLimiter
+	tx         storage.Transactor
+	indexer    *Indexer
+	outbox     *events.Outbox
+	now        func() time.Time
+	logger     *slog.Logger
+	open       func(ctx context.Context, rawPath []byte) (ReadAtCloser, error)
+	readDir    func(rawDir []byte) ([]os.DirEntry, error)
+	limiter    *container.DecoderLimiter
+	pdfService *pdf.Service
 }
 
 // NewScanner constructs a Scanner backed by tx.
@@ -217,14 +226,15 @@ func NewScanner(tx storage.Transactor, opts Options) (*Scanner, error) {
 		return nil, err
 	}
 	return &Scanner{
-		tx:      tx,
-		indexer: idx,
-		outbox:  outbox,
-		now:     nowFn,
-		logger:  opts.Logger,
-		open:    opts.Open,
-		readDir: opts.ReadDir,
-		limiter: opts.DecoderLimiter,
+		tx:         tx,
+		indexer:    idx,
+		outbox:     outbox,
+		now:        nowFn,
+		logger:     opts.Logger,
+		open:       opts.Open,
+		readDir:    opts.ReadDir,
+		limiter:    opts.DecoderLimiter,
+		pdfService: opts.PDFService,
 	}, nil
 }
 
@@ -604,12 +614,17 @@ func (s *Scanner) scanOneRoot(
 	if limiter == nil {
 		limiter = s.limiter
 	}
+	pdfService := opts.PDFService
+	if pdfService == nil {
+		pdfService = s.pdfService
+	}
 	walkOpts := WalkOptions{
 		Workers:        opts.Workers,
 		Known:          knownForWalk,
 		KnownPaths:     knownPaths,
 		Formats:        opts.Formats,
 		DecoderLimiter: limiter,
+		PDFService:     pdfService,
 		OnEntry:        state.handleEntry,
 		CheckCancel:    walkCheckCancel,
 		ReadDir:        readDirFn,

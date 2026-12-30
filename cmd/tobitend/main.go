@@ -16,6 +16,7 @@ import (
 	"github.com/inexcession/tobiten/internal/app"
 	"github.com/inexcession/tobiten/internal/config"
 	"github.com/inexcession/tobiten/internal/container"
+	"github.com/inexcession/tobiten/internal/container/pdf"
 	tobitenimage "github.com/inexcession/tobiten/internal/image"
 	"github.com/inexcession/tobiten/internal/image/purego"
 	"github.com/inexcession/tobiten/internal/library/roots"
@@ -66,6 +67,7 @@ type RegistryDeps struct {
 	ScannerWorkers int
 	ArchiveFormats *container.FormatRegistry
 	DecoderLimiter *container.DecoderLimiter
+	PDFService     *pdf.Service
 	Relocator      *roots.Relocator
 }
 
@@ -129,6 +131,7 @@ func BuildRegistryWithDeps(cfg *config.Config, services *app.Services, deps Regi
 			Workers:        deps.ScannerWorkers,
 			Formats:        deps.ArchiveFormats,
 			DecoderLimiter: deps.DecoderLimiter,
+			PDFService:     deps.PDFService,
 		})
 		if err != nil {
 			slog.Error("failed to initialize scanner module", logging.Err(err))

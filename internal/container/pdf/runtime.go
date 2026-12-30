@@ -281,6 +281,65 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 // MemoryLimitPages returns the per-instance WASM memory cap in 64 KiB pages.
 func (r *Runtime) MemoryLimitPages() uint32 { return r.memoryLimitPages }
 
+func (r *Runtime) newRuntimeConfig(cache wazero.CompilationCache) wazero.RuntimeConfig {
+	return wazero.NewRuntimeConfig().
+		WithCoreFeatures(api.CoreFeaturesV2 | experimental.CoreFeaturesExceptionHandling).
+		WithMemoryLimitPages(r.memoryLimitPages).
+		WithCloseOnContextDone(true).
+		WithCompilationCache(cache)
+}
+
+func (r *Runtime) newBoundedLogSinks() (io.Writer, io.Writer) {
+	return &boundedDiscardWriter{remaining: r.logSinkBytes}, &boundedDiscardWriter{remaining: r.logSinkBytes}
+}
+
+// Warm precompiles the pinned embedded PDFium WASM module into the runtime's
+// shared compilation cache using an explicit empty filesystem, bounded log
+// sinks, zero idle instances, and the same runtime configuration used by
+// document operations. The temporary pool is closed before Warm returns.
+func (r *Runtime) Warm(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	cache, err := r.getCache()
+	if err != nil {
+		return err
+	}
+	if r.onCallStart != nil {
+		r.onCallStart("warm")
+	}
+	defer func() {
+		if r.onCleanupDone != nil {
+			r.onCleanupDone("warm")
+		}
+	}()
+
+	fsConfig := wazero.NewFSConfig().WithFSMount(emptyFS{}, "/")
+	stdoutSink, stderrSink := r.newBoundedLogSinks()
+
+	pool, err := webassembly.Init(webassembly.Config{
+		Context:       ctx,
+		MinIdle:       0,
+		MaxIdle:       0,
+		MaxTotal:      1,
+		RuntimeConfig: r.newRuntimeConfig(cache),
+		FSConfig:      fsConfig,
+		Stdout:        stdoutSink,
+		Stderr:        stderrSink,
+		ReuseWorkers:  false,
+	})
+	if err != nil {
+		return classifyRuntimeErr(ctx, nil, err)
+	}
+	if closeErr := pool.Close(); closeErr != nil {
+		return classifyRuntimeErr(ctx, nil, closeErr)
+	}
+	return ctx.Err()
+}
+
 // Close closes the shared Wazero compilation cache. Callers must ensure all
 // active Inspect and Render calls have returned before calling Close.
 func (r *Runtime) Close(ctx context.Context) error {
@@ -589,21 +648,14 @@ func (r *Runtime) withDocument(
 
 	docFS := newDocumentFS(ctx, ra, size)
 	fsConfig := wazero.NewFSConfig().WithFSMount(docFS, "/")
-	runtimeConfig := wazero.NewRuntimeConfig().
-		WithCoreFeatures(api.CoreFeaturesV2 | experimental.CoreFeaturesExceptionHandling).
-		WithMemoryLimitPages(r.memoryLimitPages).
-		WithCloseOnContextDone(true).
-		WithCompilationCache(cache)
-
-	stdoutSink := &boundedDiscardWriter{remaining: r.logSinkBytes}
-	stderrSink := &boundedDiscardWriter{remaining: r.logSinkBytes}
+	stdoutSink, stderrSink := r.newBoundedLogSinks()
 
 	pool, err := webassembly.Init(webassembly.Config{
 		Context:       ctx,
 		MinIdle:       0,
 		MaxIdle:       0,
 		MaxTotal:      1,
-		RuntimeConfig: runtimeConfig,
+		RuntimeConfig: r.newRuntimeConfig(cache),
 		FSConfig:      fsConfig,
 		Stdout:        stdoutSink,
 		Stderr:        stderrSink,
@@ -1243,3 +1295,81 @@ func (e documentDirEntry) Name() string               { return VirtualDocumentNa
 func (e documentDirEntry) IsDir() bool                { return false }
 func (e documentDirEntry) Type() fs.FileMode          { return 0 }
 func (e documentDirEntry) Info() (fs.FileInfo, error) { return documentFileInfo(e), nil }
+
+// emptyFS is a read-only fs.FS containing only an empty root directory, used
+// for no-document startup precompilation without exposing host paths.
+type emptyFS struct{}
+
+var (
+	_ fs.FS          = emptyFS{}
+	_ fs.StatFS      = emptyFS{}
+	_ fs.ReadDirFS   = emptyFS{}
+	_ fs.ReadDirFile = (*emptyDir)(nil)
+)
+
+func (emptyFS) Open(name string) (fs.File, error) {
+	if !fs.ValidPath(name) {
+		return nil, &fs.PathError{Op: "open", Path: name, Err: fs.ErrInvalid}
+	}
+	if name == "." {
+		return &emptyDir{}, nil
+	}
+	return nil, &fs.PathError{Op: "open", Path: name, Err: fs.ErrNotExist}
+}
+
+func (emptyFS) Stat(name string) (fs.FileInfo, error) {
+	if !fs.ValidPath(name) {
+		return nil, &fs.PathError{Op: "stat", Path: name, Err: fs.ErrInvalid}
+	}
+	if name == "." {
+		return documentDirInfo{}, nil
+	}
+	return nil, &fs.PathError{Op: "stat", Path: name, Err: fs.ErrNotExist}
+}
+
+func (emptyFS) ReadDir(name string) ([]fs.DirEntry, error) {
+	if !fs.ValidPath(name) {
+		return nil, &fs.PathError{Op: "readdir", Path: name, Err: fs.ErrInvalid}
+	}
+	if name != "." {
+		return nil, &fs.PathError{Op: "readdir", Path: name, Err: fs.ErrNotExist}
+	}
+	return nil, nil
+}
+
+type emptyDir struct {
+	mu     sync.Mutex
+	closed bool
+}
+
+func (d *emptyDir) Stat() (fs.FileInfo, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return nil, &fs.PathError{Op: "stat", Path: ".", Err: fs.ErrClosed}
+	}
+	return documentDirInfo{}, nil
+}
+
+func (d *emptyDir) Read([]byte) (int, error) {
+	return 0, &fs.PathError{Op: "read", Path: ".", Err: fs.ErrInvalid}
+}
+
+func (d *emptyDir) Close() error {
+	d.mu.Lock()
+	d.closed = true
+	d.mu.Unlock()
+	return nil
+}
+
+func (d *emptyDir) ReadDir(n int) ([]fs.DirEntry, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return nil, &fs.PathError{Op: "readdir", Path: ".", Err: fs.ErrClosed}
+	}
+	if n <= 0 {
+		return nil, nil
+	}
+	return nil, io.EOF
+}

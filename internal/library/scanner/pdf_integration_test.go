@@ -1,0 +1,194 @@
+package scanner
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/inexcession/tobiten/internal/container/pdf"
+	"github.com/inexcession/tobiten/internal/domain"
+	"github.com/inexcession/tobiten/internal/storage"
+	"github.com/inexcession/tobiten/internal/storage/postgres"
+	"github.com/inexcession/tobiten/internal/testdb"
+)
+
+func TestPDFScan_PersistEditRenameAndRetrySafety(t *testing.T) {
+	db := testdb.NewMigrated(t)
+	tx := postgres.NewTransactor(db.Pool)
+	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
+	defer cancel()
+
+	svc := startTestPDFService(t, pdf.ServiceOptions{
+		Pool: pdf.PoolOptions{Workers: 1, WaitTimeout: 10 * time.Second, JobTimeout: 60 * time.Second},
+	})
+	if err := svc.Runtime().Warm(ctx); err != nil {
+		t.Fatalf("Warm: %v", err)
+	}
+	formats := testPDFRegistry(t, svc)
+
+	root := t.TempDir()
+	pdfV1 := buildScannerSyntheticPDF(2, "v1")
+	pdfV2 := buildScannerSyntheticPDF(4, "v2-edited")
+	origPath := filepath.Join(root, "Series Vol 01.pdf")
+	if err := os.WriteFile(origPath, pdfV1, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	rootID, err := domain.NewRootPathIdentity([]byte(root))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var libID string
+	err = tx.WithTx(ctx, func(tCtx storage.Tx) error {
+		lib := domain.Library{Name: "PDFs", Mode: domain.LibraryModeVirtual, ResolverChain: domain.DefaultResolverChain()}
+		if err := tCtx.Libraries().CreateLibrary(ctx, &lib); err != nil {
+			return err
+		}
+		libID = lib.ID
+		lr := domain.LibraryRoot{LibraryID: lib.ID, Path: rootID, State: domain.LibraryRootStateOnline}
+		return tCtx.Libraries().CreateLibraryRoot(ctx, &lr)
+	})
+	if err != nil {
+		t.Fatalf("seed library: %v", err)
+	}
+
+	sc, err := NewScanner(tx, Options{PDFService: svc})
+	if err != nil {
+		t.Fatalf("NewScanner: %v", err)
+	}
+
+	// 1. Initial scan indexes PDF with real page count and non-ZIP partial fingerprint.
+	res1, err := sc.ScanLibrary(ctx, libID, ScanOptions{Workers: 1, Formats: formats})
+	if err != nil {
+		t.Fatalf("initial ScanLibrary: %v", err)
+	}
+	if !res1.Complete || res1.IndexedCount != 1 {
+		t.Fatalf("initial scan = %+v, want complete with 1 indexed", res1)
+	}
+	wantFP1, err := PartialFingerprint(bytes.NewReader(pdfV1), int64(len(pdfV1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	assets := mustListLibraryAssets(ctx, t, tx, libID)
+	if len(assets) != 1 {
+		t.Fatalf("assets = %d, want 1", len(assets))
+	}
+	a1 := assets[0]
+	if a1.Format != domain.MediaFormatPDF || a1.PageCount != 2 || a1.MissingSince != nil || a1.RetiredAt != nil {
+		t.Fatalf("initial asset = %+v", a1)
+	}
+	if cur := currentAssetDigest(a1); cur != wantFP1 {
+		t.Fatalf("initial digest = %q, want %q", cur, wantFP1)
+	}
+
+	// 2. Rename preserves asset and volume IDs via non-ZIP fingerprint.
+	renamedPath := filepath.Join(root, "Series Vol 01 Renamed.pdf")
+	if err := os.Rename(origPath, renamedPath); err != nil {
+		t.Fatal(err)
+	}
+	res2, err := sc.ScanLibrary(ctx, libID, ScanOptions{Workers: 1, Formats: formats})
+	if err != nil {
+		t.Fatalf("rename ScanLibrary: %v", err)
+	}
+	if !res2.Complete || res2.MovedCount != 1 || res2.MissingCount != 0 {
+		t.Fatalf("rename scan = %+v, want 1 moved, 0 missing", res2)
+	}
+	assets = mustListLibraryAssets(ctx, t, tx, libID)
+	if len(assets) != 1 || assets[0].ID != a1.ID || assets[0].VolumeID != a1.VolumeID || assets[0].PageCount != 2 {
+		t.Fatalf("after rename asset = %+v, want same ID=%s VolumeID=%s", assets, a1.ID, a1.VolumeID)
+	}
+
+	// 3. Edit replaces content -> updates page count and records new digest while keeping IDs.
+	newTime := time.Now().Add(2 * time.Second)
+	if err := os.WriteFile(renamedPath, pdfV2, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(renamedPath, newTime, newTime); err != nil {
+		t.Fatal(err)
+	}
+	wantFP2, err := PartialFingerprint(bytes.NewReader(pdfV2), int64(len(pdfV2)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res3, err := sc.ScanLibrary(ctx, libID, ScanOptions{Workers: 1, Formats: formats})
+	if err != nil {
+		t.Fatalf("edit ScanLibrary: %v", err)
+	}
+	if !res3.Complete || res3.ModifiedCount != 1 {
+		t.Fatalf("edit scan = %+v, want 1 modified", res3)
+	}
+	assets = mustListLibraryAssets(ctx, t, tx, libID)
+	if len(assets) != 1 || assets[0].ID != a1.ID || assets[0].PageCount != 4 || currentAssetDigest(assets[0]) != wantFP2 {
+		t.Fatalf("after edit asset = %+v, want PageCount=4 digest=%s", assets, wantFP2)
+	}
+
+	// 4. Stopped PDF service during rescan after edit aborts without marking existing PDF missing or corrupt.
+	pdfV3 := buildScannerSyntheticPDF(5, "v3-retry")
+	newTime3 := newTime.Add(2 * time.Second)
+	if err := os.WriteFile(renamedPath, pdfV3, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(renamedPath, newTime3, newTime3); err != nil {
+		t.Fatal(err)
+	}
+	stoppedSvc, err := pdf.NewService(pdf.ServiceOptions{Pool: pdf.PoolOptions{Workers: 1}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stoppedSvc.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_ = stoppedSvc.Stop()
+	retryRes, retryErr := sc.ScanLibrary(ctx, libID, ScanOptions{
+		Workers:    1,
+		Formats:    testPDFRegistry(t, stoppedSvc),
+		PDFService: stoppedSvc,
+	})
+	if retryRes.Complete || retryRes.ApplyRemovals || !errors.Is(retryErr, pdf.ErrShutdown) {
+		t.Fatalf("stopped retry scan = (complete=%v, applyRemovals=%v, err=%v), want incomplete + ErrShutdown",
+			retryRes.Complete, retryRes.ApplyRemovals, retryErr)
+	}
+	assets = mustListLibraryAssets(ctx, t, tx, libID)
+	if len(assets) != 1 || assets[0].MissingSince != nil || assets[0].PageCount != 4 {
+		t.Fatalf("after stopped retry scan asset mutated: %+v", assets)
+	}
+
+	// 5. Healthy retry succeeds and persists the updated 5-page PDF.
+	res5, err := sc.ScanLibrary(ctx, libID, ScanOptions{Workers: 1, Formats: formats})
+	if err != nil {
+		t.Fatalf("healthy retry ScanLibrary: %v", err)
+	}
+	if !res5.Complete || res5.ModifiedCount != 1 {
+		t.Fatalf("healthy retry scan = %+v, want complete + 1 modified", res5)
+	}
+	assets = mustListLibraryAssets(ctx, t, tx, libID)
+	if len(assets) != 1 || assets[0].PageCount != 5 || assets[0].MissingSince != nil {
+		t.Fatalf("after healthy retry asset = %+v, want PageCount=5", assets)
+	}
+}
+
+func mustListLibraryAssets(ctx context.Context, t *testing.T, tx storage.Transactor, libID string) []domain.MediaAsset {
+	t.Helper()
+	var assets []domain.MediaAsset
+	if err := tx.WithTx(ctx, func(tCtx storage.Tx) error {
+		var err error
+		assets, err = tCtx.CatalogueWrites().ListAssetsByLibrary(ctx, libID)
+		return err
+	}); err != nil {
+		t.Fatalf("ListAssetsByLibrary: %v", err)
+	}
+	return assets
+}
+
+func currentAssetDigest(a domain.MediaAsset) string {
+	for _, d := range a.Digests {
+		if d.IsCurrent && d.Kind == domain.DigestKindXXH364Partial {
+			return d.Value
+		}
+	}
+	return ""
+}

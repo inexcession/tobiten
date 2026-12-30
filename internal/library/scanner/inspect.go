@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/inexcession/tobiten/internal/container"
+	"github.com/inexcession/tobiten/internal/container/pdf"
 	"github.com/inexcession/tobiten/internal/domain"
 	"github.com/inexcession/tobiten/internal/metadata/comicinfo"
 )
@@ -35,6 +36,8 @@ func mediaFormatForContainer(name string) (domain.MediaFormat, bool) {
 		return domain.MediaFormatCB7, true
 	case "epub":
 		return domain.MediaFormatEPUB, true
+	case "pdf":
+		return domain.MediaFormatPDF, true
 	default:
 		return "", false
 	}
@@ -62,9 +65,27 @@ func eligibleSuffixesForRegistry(formats *container.FormatRegistry) [][]byte {
 			add(".7z")
 		case "epub":
 			add(".epub")
+		case "pdf":
+			add(".pdf")
 		}
 	}
 	return suffixes
+}
+
+func isRetryablePDFError(ctx context.Context, err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, pdf.ErrQueueFull) ||
+		errors.Is(err, pdf.ErrWaitersFull) ||
+		errors.Is(err, pdf.ErrWaitTimeout) ||
+		errors.Is(err, pdf.ErrShutdown) ||
+		errors.Is(err, pdf.ErrNotRunning) ||
+		errors.Is(err, pdf.ErrRuntimeClosed) ||
+		errors.Is(err, pdf.ErrResultBudgetExceeded) {
+		return true
+	}
+	return (ctx == nil || ctx.Err() == nil) && errors.Is(err, context.DeadlineExceeded)
 }
 
 func hasEligibleArchiveSuffix(name []byte, suffixes [][]byte) bool {

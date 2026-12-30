@@ -22,6 +22,7 @@ import (
 	"github.com/inexcession/tobiten/internal/container/cbz"
 	"github.com/inexcession/tobiten/internal/container/epub"
 	"github.com/inexcession/tobiten/internal/container/extractcache"
+	"github.com/inexcession/tobiten/internal/container/pdf"
 	"github.com/inexcession/tobiten/internal/container/rar"
 	"github.com/inexcession/tobiten/internal/container/sevenzip"
 	"github.com/inexcession/tobiten/internal/domain"
@@ -348,6 +349,8 @@ type daemonServices struct {
 	coverCache       *tobitenimage.CoverCache
 	archiveFormats   *container.FormatRegistry
 	decoderLimiter   *container.DecoderLimiter
+	pdfService       *pdf.Service
+	pdfWarmTimeout   time.Duration
 	extractCache     *extractcache.Service
 	archiveOpener    *library.ArchiveOpener
 	sessions         storage.SessionRepository
@@ -429,6 +432,9 @@ func (ds *daemonServices) startBackground(ctx context.Context) (err error) {
 	if err := ds.startExtractCache(ctx); err != nil {
 		return err
 	}
+	if err := ds.warmAndStartPDF(ctx); err != nil {
+		return err
+	}
 	if ds.pages != nil {
 		if err := ds.pages.Start(ctx); err != nil {
 			return fmt.Errorf("starting page conversion service: %w", err)
@@ -476,6 +482,27 @@ func runSessionReaper(ctx context.Context, done chan struct{}, repo storage.Sess
 	}
 }
 
+const defaultDaemonPDFWarmTimeout = 120 * time.Second
+
+func (ds *daemonServices) warmAndStartPDF(ctx context.Context) error {
+	if ds == nil || ds.pdfService == nil {
+		return nil
+	}
+	warmTimeout := ds.pdfWarmTimeout
+	if warmTimeout <= 0 {
+		warmTimeout = defaultDaemonPDFWarmTimeout
+	}
+	warmCtx, warmCancel := context.WithTimeout(ctx, warmTimeout)
+	defer warmCancel()
+	if err := ds.pdfService.Runtime().Warm(warmCtx); err != nil {
+		return fmt.Errorf("warming pdf runtime: %w", err)
+	}
+	if err := ds.pdfService.Start(ctx); err != nil {
+		return fmt.Errorf("starting pdf service: %w", err)
+	}
+	return nil
+}
+
 const defaultDaemonShutdownGrace = 10 * time.Second
 
 func stopWithGrace(component string, grace time.Duration, stop func()) {
@@ -519,6 +546,9 @@ func (ds *daemonServices) stopBackground() {
 	}
 	if ds.pages != nil {
 		stopWithGrace("page conversion service", grace, ds.pages.Stop)
+	}
+	if ds.pdfService != nil {
+		stopWithGrace("pdf service", grace, func() { _ = ds.pdfService.Stop() })
 	}
 	if ds.extractCache != nil {
 		stopWithGrace("extraction cache", grace, func() { _ = ds.extractCache.Close() })
@@ -872,6 +902,7 @@ func (d daemonDependencies) runDaemonJobs(
 		ScannerWorkers: scannerWorkers,
 		ArchiveFormats: archiveRT.formats,
 		DecoderLimiter: archiveRT.limiter,
+		PDFService:     archiveRT.pdfService,
 		Relocator:      relocator,
 	})
 	runner, delivery, dispatcher, progressHub, err := buildDaemonJobComponents(cancel, pool, parsed.defaultPoolSize)
@@ -940,6 +971,23 @@ func newDaemonServices(
 	return defaultDaemonDependencies().newDaemonServices(pool, cfg, setup, userRepo)
 }
 
+func closeDaemonArchiveRuntime(rt daemonArchiveRuntime) {
+	if rt.pdfService != nil {
+		_ = rt.pdfService.Stop()
+	}
+	if rt.extractCache != nil {
+		_ = rt.extractCache.Close()
+	}
+}
+
+func (ds *daemonServices) attachArchiveRuntime(rt daemonArchiveRuntime) {
+	ds.archiveFormats = rt.formats
+	ds.decoderLimiter = rt.limiter
+	ds.pdfService = rt.pdfService
+	ds.extractCache = rt.extractCache
+	ds.archiveOpener = rt.opener
+}
+
 func (d daemonDependencies) newDaemonServices(
 	pool *pgxpool.Pool,
 	cfg *config.Config,
@@ -988,8 +1036,8 @@ func (d daemonDependencies) newDaemonServices(
 	}
 	closeArchiveOnErr := true
 	defer func() {
-		if closeArchiveOnErr && archiveRT.extractCache != nil {
-			_ = archiveRT.extractCache.Close()
+		if closeArchiveOnErr {
+			closeDaemonArchiveRuntime(archiveRT)
 		}
 	}()
 	eventRepo := postgres.NewEventRepository(pool)
@@ -1009,20 +1057,17 @@ func (d daemonDependencies) newDaemonServices(
 		Sessions: sessionRepo,
 	})
 	ds := &daemonServices{
-		jobs:           jobService,
-		events:         eventService,
-		metadata:       metadataService,
-		pages:          pageService,
-		reading:        readingService,
-		archiveFormats: archiveRT.formats,
-		decoderLimiter: archiveRT.limiter,
-		extractCache:   archiveRT.extractCache,
-		archiveOpener:  archiveRT.opener,
-		sessions:       sessionRepo,
+		jobs:     jobService,
+		events:   eventService,
+		metadata: metadataService,
+		pages:    pageService,
+		reading:  readingService,
+		sessions: sessionRepo,
 		triggerScan: func(ctx context.Context, libraryID string, opts scanner.TriggerScanOptions) (string, error) {
 			return scanner.TriggerScan(ctx, jobService, libraryID, opts)
 		},
 	}
+	ds.attachArchiveRuntime(archiveRT)
 	coverService, coverCache, err := d.newDaemonCoverService(transactor, cfg, reserved.covers, archiveRT)
 	if err != nil {
 		return nil, err
@@ -1127,19 +1172,21 @@ func effectiveDaemonExtractWorkers(cfg *config.Config, logger *slog.Logger) int 
 type daemonArchiveRuntime struct {
 	formats      *container.FormatRegistry
 	limiter      *container.DecoderLimiter
+	pdfService   *pdf.Service
 	extractCache *extractcache.Service
 	opener       *library.ArchiveOpener
 }
 
 type daemonArchiveRuntimeContextKey struct{}
 
-func withDaemonArchiveRuntime(ctx context.Context, formats *container.FormatRegistry, limiter *container.DecoderLimiter) context.Context {
-	if formats == nil && limiter == nil {
+func withDaemonArchiveRuntime(ctx context.Context, formats *container.FormatRegistry, limiter *container.DecoderLimiter, pdfService *pdf.Service) context.Context {
+	if formats == nil && limiter == nil && pdfService == nil {
 		return ctx
 	}
 	return context.WithValue(ctx, daemonArchiveRuntimeContextKey{}, daemonArchiveRuntime{
-		formats: formats,
-		limiter: limiter,
+		formats:    formats,
+		limiter:    limiter,
+		pdfService: pdfService,
 	})
 }
 
@@ -1166,6 +1213,29 @@ func newDaemonArchiveRuntime(cfg *config.Config, extractDir string) (daemonArchi
 	if err != nil {
 		return daemonArchiveRuntime{}, err
 	}
+	pdfWorkers := config.DefaultPDFWorkers
+	pdfWaitTimeout := config.DefaultPDFWaitTimeout
+	if cfg != nil {
+		if cfg.PDFWorkers > 0 {
+			pdfWorkers = cfg.PDFWorkers
+		}
+		if cfg.PDFWaitTimeout > 0 {
+			pdfWaitTimeout = cfg.PDFWaitTimeout
+		}
+	}
+	pdfSvc, err := pdf.NewService(pdf.ServiceOptions{
+		Pool: pdf.PoolOptions{
+			Workers:     pdfWorkers,
+			WaitTimeout: pdfWaitTimeout,
+		},
+	})
+	if err != nil {
+		return daemonArchiveRuntime{}, fmt.Errorf("initializing pdf service: %w", err)
+	}
+	if err := formats.Register(pdf.Format(pdfSvc)); err != nil {
+		_ = pdfSvc.Stop()
+		return daemonArchiveRuntime{}, fmt.Errorf("registering pdf container format: %w", err)
+	}
 	waitTimeout := config.DefaultExtractWaitTimeout
 	if cfg != nil && cfg.ExtractWaitTimeout > 0 {
 		waitTimeout = cfg.ExtractWaitTimeout
@@ -1176,6 +1246,7 @@ func newDaemonArchiveRuntime(cfg *config.Config, extractDir string) (daemonArchi
 		WaitTimeout: waitTimeout,
 	})
 	if err != nil {
+		_ = pdfSvc.Stop()
 		return daemonArchiveRuntime{}, fmt.Errorf("initializing decoder limiter: %w", err)
 	}
 
@@ -1187,11 +1258,13 @@ func newDaemonArchiveRuntime(cfg *config.Config, extractDir string) (daemonArchi
 		maxBytes, err = extractcache.MBToBytes(cfg.ExtractCacheMaxMB)
 	}
 	if err != nil {
+		_ = pdfSvc.Stop()
 		return daemonArchiveRuntime{}, fmt.Errorf("computing extraction cache budget: %w", err)
 	}
 	extractWorkers := effectiveDaemonExtractWorkers(cfg, slog.Default())
 	queueSize, err := extractcache.DefaultQueueCapacity(extractWorkers)
 	if err != nil {
+		_ = pdfSvc.Stop()
 		return daemonArchiveRuntime{}, fmt.Errorf("computing extraction queue capacity: %w", err)
 	}
 	extractCache, err := extractcache.NewService(extractcache.Options{
@@ -1202,20 +1275,24 @@ func newDaemonArchiveRuntime(cfg *config.Config, extractDir string) (daemonArchi
 		WaitTimeout: waitTimeout,
 	})
 	if err != nil {
+		_ = pdfSvc.Stop()
 		return daemonArchiveRuntime{}, fmt.Errorf("initializing extraction cache: %w", err)
 	}
 	opener, err := library.NewArchiveOpener(library.ArchiveOpenerOptions{
 		Formats:      formats,
 		Limiter:      limiter,
 		ExtractCache: extractCache,
+		PDF:          pdfSvc,
 	})
 	if err != nil {
+		_ = pdfSvc.Stop()
 		_ = extractCache.Close()
 		return daemonArchiveRuntime{}, fmt.Errorf("initializing archive opener: %w", err)
 	}
 	return daemonArchiveRuntime{
 		formats:      formats,
 		limiter:      limiter,
+		pdfService:   pdfSvc,
 		extractCache: extractCache,
 		opener:       opener,
 	}, nil
@@ -1434,7 +1511,7 @@ func (d daemonDependencies) runDaemon(ctx context.Context, cfg *config.Config, s
 	}
 	defer ds.stopBackground()
 	jobsCtx := withDaemonReservedPaths(ctx, ds.reservedPaths)
-	jobsCtx = withDaemonArchiveRuntime(jobsCtx, ds.archiveFormats, ds.decoderLimiter)
+	jobsCtx = withDaemonArchiveRuntime(jobsCtx, ds.archiveFormats, ds.decoderLimiter, ds.pdfService)
 	workers, err := d.startJobs(jobsCtx, cancel, store.pool, cfg, ds.app)
 	if err != nil {
 		return err
