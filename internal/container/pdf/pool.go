@@ -1055,17 +1055,25 @@ func (p *Pool) completeTask(
 	}
 
 	// Keep jobCtx live until the locked publication decision so a deadline
-	// expiring while waiting for p.mu rejects any late success deterministically.
+	// expiring while waiting for p.mu or before Go's asynchronous timer callback
+	// updates Err rejects any late success deterministically.
+	now := time.Now()
+	genDeadline, genHasDeadline := genCtx.Deadline()
+	jobDeadline, jobHasDeadline := jobCtx.Deadline()
+	jobErr := jobCtx.Err()
+	if jobErr == nil && jobHasDeadline && !now.Before(jobDeadline) {
+		jobErr = context.DeadlineExceeded
+	}
 	var rejectedLease *ResultLease
 	switch {
-	case genCtx.Err() != nil || p.closed:
+	case genCtx.Err() != nil || p.closed || (genHasDeadline && !now.Before(genDeadline)):
 		rejectedLease = res.Lease
 		res = PoolResult{}
 		err = ErrShutdown
-	case jobCtx.Err() != nil:
+	case jobErr != nil:
 		rejectedLease = res.Lease
 		res = PoolResult{}
-		err = jobCtx.Err()
+		err = jobErr
 	case err != nil:
 		rejectedLease = res.Lease
 		res = PoolResult{}

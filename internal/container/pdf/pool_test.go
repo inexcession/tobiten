@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -645,6 +646,104 @@ func TestPoolLockedPublicationDeadline(t *testing.T) {
 			t.Fatalf("iter %d: healthy retry failed: res=%+v err=%v", i, retryRes, retryErr)
 		}
 		retryRes.Lease.Release()
+	}
+}
+
+func TestPoolJobDeadlineBeforeTimerNotification(t *testing.T) {
+	old := runtime.GOMAXPROCS(1)
+	defer runtime.GOMAXPROCS(old)
+
+	p, err := NewPool(PoolOptions{
+		Workers:     1,
+		WaitTimeout: time.Second,
+		JobTimeout:  time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewPool: %v", err)
+	}
+	if err := p.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer p.Stop()
+
+	const trials = 100
+	before := p.Stats()
+	lateSuccess := 0
+	pendingNotifications := 0
+	for i := range trials {
+		timerPending := make(chan bool, 1)
+		out, err := p.Execute(
+			context.Background(),
+			WorkKey{Kind: WorkKindRender, Revision: fmt.Sprintf("timer-lag-%d", i)},
+			time.Second,
+			false,
+			func(ctx context.Context, budget *ResultBudget) (PoolResult, error) {
+				lease, lerr := newResultLease(budget, RenderedOutput{Data: []byte("late")})
+				if lerr != nil {
+					return PoolResult{}, lerr
+				}
+				deadline, ok := ctx.Deadline()
+				if !ok {
+					lease.Release()
+					return PoolResult{}, errors.New("missing job deadline")
+				}
+				// Reach the monotonic hard deadline without yielding to the
+				// asynchronous timer callback that updates ctx.Err().
+				for time.Now().Before(deadline) {
+				}
+				timerPending <- ctx.Err() == nil
+				return PoolResult{Info: DocumentInfo{PageCount: 1}, Lease: lease}, nil
+			},
+		)
+		if <-timerPending {
+			pendingNotifications++
+		}
+		if err == nil {
+			lateSuccess++
+			if out.Lease != nil {
+				out.Lease.Release()
+			}
+			continue
+		}
+		if !errors.Is(err, context.DeadlineExceeded) || out.Lease != nil || out.Info.PageCount != 0 {
+			t.Fatalf("trial %d: unexpected outcome err=%v out=%+v", i, err, out)
+		}
+	}
+	t.Logf("timer notification pending at absolute deadline: %d/%d; late successes: %d/%d", pendingNotifications, trials, lateSuccess, trials)
+	if lateSuccess != 0 {
+		t.Fatalf("published %d/%d expired results (pending timer notifications=%d)", lateSuccess, trials, pendingNotifications)
+	}
+	if pendingNotifications == 0 {
+		t.Fatalf("did not exercise pending timer notification path across %d trials", trials)
+	}
+	after := p.Stats()
+	if after.RetainedBytes != 0 || after.Active != 0 || after.Queued != 0 || after.Waiting != 0 {
+		t.Fatalf("leaked state after expired trials: %+v", after)
+	}
+	if after.TotalFailed != before.TotalFailed+trials || after.TotalCompleted != before.TotalCompleted {
+		t.Fatalf("unexpected counters before=%+v after=%+v", before, after)
+	}
+
+	// Healthy retry on the same pool succeeds after expired rejections.
+	retryRes, retryErr := p.Execute(
+		context.Background(),
+		WorkKey{Kind: WorkKindRender, Revision: "timer-lag-retry"},
+		time.Second,
+		false,
+		func(_ context.Context, budget *ResultBudget) (PoolResult, error) {
+			l, lerr := newResultLease(budget, RenderedOutput{PageIndex: 0, Data: []byte("ok")})
+			if lerr != nil {
+				return PoolResult{}, lerr
+			}
+			return PoolResult{Info: DocumentInfo{PageCount: 2}, Lease: l}, nil
+		},
+	)
+	if retryErr != nil || retryRes.Info.PageCount != 2 || retryRes.Lease == nil {
+		t.Fatalf("healthy retry failed: res=%+v err=%v", retryRes, retryErr)
+	}
+	retryRes.Lease.Release()
+	if st := p.Stats(); st.RetainedBytes != 0 || st.TotalCompleted != before.TotalCompleted+1 {
+		t.Fatalf("post-retry stats unexpected: %+v", st)
 	}
 }
 
