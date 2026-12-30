@@ -193,29 +193,46 @@ func (b *budgetedBuffer) Write(p []byte) (int, error) {
 	}
 	needed := curLen + addLen
 	if needed > b.reserved {
-		minDelta := needed - b.reserved
-		preferred := b.reserved
-		if preferred < 512 {
-			preferred = 512
-		}
-		if preferred > b.maxBytes-b.reserved {
-			preferred = b.maxBytes - b.reserved
-		}
-		if preferred < minDelta {
-			preferred = minDelta
-		}
-		grant, err := b.budget.tryReserveDelta(minDelta, preferred)
-		if err != nil {
+		if err := b.growTo(needed); err != nil {
 			return 0, err
 		}
-		targetCap := b.reserved + grant
-		grown := make([]byte, len(b.data), int(targetCap))
-		copy(grown, b.data)
-		b.data = grown
-		b.reserved = targetCap
 	}
 	b.data = append(b.data, p...)
 	return len(p), nil
+}
+
+// growTo reserves the entire replacement backing capacity while the old
+// backing slice remains reserved and live during copy. The old reservation is
+// released only after copying and replacing b.data.
+func (b *budgetedBuffer) growTo(needed int64) error {
+	var preferred int64
+	if b.reserved == 0 {
+		preferred = 512
+		if preferred > b.maxBytes {
+			preferred = b.maxBytes
+		}
+	} else {
+		preferred = b.maxBytes
+		if b.reserved <= b.maxBytes/2 {
+			preferred = b.reserved * 2
+		}
+	}
+	if preferred < needed {
+		preferred = needed
+	}
+	newCap, err := b.budget.tryReserveDelta(needed, preferred)
+	if err != nil {
+		return err
+	}
+	grown := make([]byte, len(b.data), int(newCap))
+	copy(grown, b.data)
+	oldReserved := b.reserved
+	b.data = grown
+	b.reserved = newCap
+	if oldReserved > 0 {
+		b.budget.release(oldReserved)
+	}
+	return nil
 }
 
 // shrinkIfFits replaces b.data with an exact-length copy only when the
@@ -991,33 +1008,7 @@ func (p *Pool) runWorker(genCtx context.Context) {
 			return
 		}
 		res, err := task.run(jobCtx, p.budget)
-		jobErr := jobCtx.Err()
-		genErr := genCtx.Err()
-		jobCancel()
-
-		switch {
-		case genErr != nil:
-			if res.Lease != nil {
-				res.Lease.Release()
-				res.Lease = nil
-			}
-			res.Info = DocumentInfo{}
-			err = ErrShutdown
-		case jobErr != nil:
-			if res.Lease != nil {
-				res.Lease.Release()
-				res.Lease = nil
-			}
-			res.Info = DocumentInfo{}
-			err = jobErr
-		case err != nil:
-			if res.Lease != nil {
-				res.Lease.Release()
-				res.Lease = nil
-			}
-			res.Info = DocumentInfo{}
-		}
-		p.completeTask(task, res, err)
+		p.completeTask(genCtx, jobCtx, task, jobCancel, res, err)
 	}
 }
 
@@ -1049,32 +1040,54 @@ func (p *Pool) nextTask(genCtx context.Context) (*poolTask, context.Context, con
 	}
 }
 
-func (p *Pool) completeTask(task *poolTask, res PoolResult, err error) {
+func (p *Pool) completeTask(
+	genCtx context.Context,
+	jobCtx context.Context,
+	task *poolTask,
+	jobCancel context.CancelFunc,
+	res PoolResult,
+	err error,
+) {
 	p.mu.Lock()
 	p.active--
 	if p.inflight[task.key] == task {
 		delete(p.inflight, task.key)
 	}
+
+	// Keep jobCtx live until the locked publication decision so a deadline
+	// expiring while waiting for p.mu rejects any late success deterministically.
+	var rejectedLease *ResultLease
+	switch {
+	case genCtx.Err() != nil || p.closed:
+		rejectedLease = res.Lease
+		res = PoolResult{}
+		err = ErrShutdown
+	case jobCtx.Err() != nil:
+		rejectedLease = res.Lease
+		res = PoolResult{}
+		err = jobCtx.Err()
+	case err != nil:
+		rejectedLease = res.Lease
+		res = PoolResult{}
+	}
+
 	if err != nil {
 		p.totalFailed++
 	} else {
 		p.totalCompleted++
-	}
-	if p.closed && err == nil {
-		if res.Lease != nil {
-			res.Lease.Release()
-			res.Lease = nil
-		}
-		res.Info = DocumentInfo{}
-		err = ErrShutdown
 	}
 	waiters, outcomes := p.prepareTaskOutcomesLocked(task, res, err)
 	task.jobCancel = nil
 	task.closeDoneLocked()
 	p.mu.Unlock()
 
-	// Release worker base lease before signaling waiters so a waiter that
-	// releases immediately never observes a leftover budget reservation.
+	jobCancel()
+
+	// Release any rejected or worker-owned base lease before signaling waiters
+	// so a caller that releases immediately never observes a leftover reservation.
+	if rejectedLease != nil {
+		rejectedLease.Release()
+	}
 	if res.Lease != nil {
 		res.Lease.Release()
 	}

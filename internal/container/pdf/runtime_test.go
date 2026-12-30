@@ -380,8 +380,9 @@ func TestRuntimeInspectAndRenderFixtures(t *testing.T) {
 
 func TestRuntimeIsolationMemoryCapsAndRecovery(t *testing.T) {
 	multipage := loadFixture(t, "multipage.pdf")
-	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
-	defer cancel()
+	phaseCtx := func() (context.Context, context.CancelFunc) {
+		return context.WithTimeout(context.Background(), 120*time.Second)
+	}
 
 	// 1. Host filesystem path denied inside guest.
 	hostRT, err := NewRuntime(RuntimeOptions{VirtualPath: "/etc/passwd"})
@@ -389,7 +390,9 @@ func TestRuntimeIsolationMemoryCapsAndRecovery(t *testing.T) {
 		t.Fatalf("NewRuntime hostRT: %v", err)
 	}
 	defer func() { _ = hostRT.Close(context.Background()) }()
-	if _, err := hostRT.Inspect(ctx, bytes.NewReader(multipage), int64(len(multipage))); err == nil {
+	ctx1, cancel1 := phaseCtx()
+	defer cancel1()
+	if _, err := hostRT.Inspect(ctx1, bytes.NewReader(multipage), int64(len(multipage))); err == nil {
 		t.Fatalf("expected /etc/passwd to be denied inside guest FS")
 	}
 
@@ -399,7 +402,9 @@ func TestRuntimeIsolationMemoryCapsAndRecovery(t *testing.T) {
 		t.Fatalf("NewRuntime minMemRT: %v", err)
 	}
 	defer func() { _ = minMemRT.Close(context.Background()) }()
-	if _, err := minMemRT.Inspect(ctx, bytes.NewReader(multipage), int64(len(multipage))); !errors.Is(err, ErrMemoryLimit) {
+	ctx2, cancel2 := phaseCtx()
+	defer cancel2()
+	if _, err := minMemRT.Inspect(ctx2, bytes.NewReader(multipage), int64(len(multipage))); !errors.Is(err, ErrMemoryLimit) {
 		t.Fatalf("1-page memory limit err = %v, want ErrMemoryLimit", err)
 	}
 
@@ -409,7 +414,9 @@ func TestRuntimeIsolationMemoryCapsAndRecovery(t *testing.T) {
 		t.Fatalf("NewRuntime tightMemRT: %v", err)
 	}
 	defer func() { _ = tightMemRT.Close(context.Background()) }()
-	_, err = tightMemRT.Render(ctx, bytes.NewReader(multipage), int64(len(multipage)), RenderRequest{
+	ctx3, cancel3 := phaseCtx()
+	defer cancel3()
+	_, err = tightMemRT.Render(ctx3, bytes.NewReader(multipage), int64(len(multipage)), RenderRequest{
 		PageIndex: 1,
 		MaxWidth:  4096,
 		MaxHeight: 4096,
@@ -430,20 +437,22 @@ func TestRuntimeIsolationMemoryCapsAndRecovery(t *testing.T) {
 	}
 	defer func() { _ = capRT.Close(context.Background()) }()
 
+	ctx4, cancel4 := phaseCtx()
+	defer cancel4()
 	sixPages := buildMultiPagePDF(6)
-	if _, err := capRT.Inspect(ctx, bytes.NewReader(sixPages), int64(len(sixPages))); !errors.Is(err, ErrPageCountLimit) {
+	if _, err := capRT.Inspect(ctx4, bytes.NewReader(sixPages), int64(len(sixPages))); !errors.Is(err, ErrPageCountLimit) {
 		t.Fatalf("page count cap err = %v, want ErrPageCountLimit", err)
 	}
-	if _, err := capRT.Render(ctx, bytes.NewReader(multipage), int64(len(multipage)), RenderRequest{PageIndex: 0, MaxWidth: 129}); !errors.Is(err, ErrDimensionLimit) {
+	if _, err := capRT.Render(ctx4, bytes.NewReader(multipage), int64(len(multipage)), RenderRequest{PageIndex: 0, MaxWidth: 129}); !errors.Is(err, ErrDimensionLimit) {
 		t.Fatalf("dimension cap err = %v, want ErrDimensionLimit", err)
 	}
-	if _, err := capRT.Render(ctx, bytes.NewReader(multipage), int64(len(multipage)), RenderRequest{PageIndex: 0, MaxWidth: 0, MaxHeight: 0}); !errors.Is(err, ErrInvalidRequest) {
+	if _, err := capRT.Render(ctx4, bytes.NewReader(multipage), int64(len(multipage)), RenderRequest{PageIndex: 0, MaxWidth: 0, MaxHeight: 0}); !errors.Is(err, ErrInvalidRequest) {
 		t.Fatalf("zero dims err = %v, want ErrInvalidRequest", err)
 	}
-	if _, err := capRT.Render(ctx, bytes.NewReader(multipage), int64(len(multipage)), RenderRequest{PageIndex: 1, MaxWidth: 100, MaxHeight: 100}); !errors.Is(err, ErrPixelLimit) {
+	if _, err := capRT.Render(ctx4, bytes.NewReader(multipage), int64(len(multipage)), RenderRequest{PageIndex: 1, MaxWidth: 100, MaxHeight: 100}); !errors.Is(err, ErrPixelLimit) {
 		t.Fatalf("pixel cap err = %v, want ErrPixelLimit", err)
 	}
-	if _, err := capRT.Render(ctx, bytes.NewReader(multipage), int64(len(multipage)), RenderRequest{PageIndex: 1, MaxWidth: 64, MaxHeight: 64}); !errors.Is(err, ErrOutputLimit) {
+	if _, err := capRT.Render(ctx4, bytes.NewReader(multipage), int64(len(multipage)), RenderRequest{PageIndex: 1, MaxWidth: 64, MaxHeight: 64}); !errors.Is(err, ErrOutputLimit) {
 		t.Fatalf("output cap err = %v, want ErrOutputLimit", err)
 	}
 
@@ -457,6 +466,8 @@ func TestRuntimeIsolationMemoryCapsAndRecovery(t *testing.T) {
 	}
 	defer func() { _ = rt.Close(context.Background()) }()
 
+	ctx, cancel := phaseCtx()
+	defer cancel()
 	// Warm the compilation cache so cancellation hits active render work quickly.
 	if _, err := rt.Render(ctx, bytes.NewReader(multipage), int64(len(multipage)), RenderRequest{
 		PageIndex: 0,

@@ -25,10 +25,20 @@ func (r *trackingReaderAt) ReadAt(p []byte, off int64) (int, error) {
 	return bytes.NewReader(r.data).ReadAt(p, off)
 }
 
+func warmTestRuntime(t *testing.T, svc *Service) {
+	t.Helper()
+	data := loadFixture(t, "multipage.pdf")
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	if _, err := svc.Runtime().Inspect(ctx, bytes.NewReader(data), int64(len(data))); err != nil {
+		t.Fatalf("warm test runtime: %v", err)
+	}
+}
+
 func TestReaderMetadataOnlyAndBorrowedLifetime(t *testing.T) {
 	svc, err := NewService(ServiceOptions{
 		Pool: PoolOptions{
-			WaitTimeout: 30 * time.Second,
+			WaitTimeout: DefaultWaitTimeout,
 			JobTimeout:  DefaultJobTimeout,
 		},
 	})
@@ -39,6 +49,7 @@ func TestReaderMetadataOnlyAndBorrowedLifetime(t *testing.T) {
 		t.Fatalf("Start: %v", err)
 	}
 	defer func() { _ = svc.Stop() }()
+	warmTestRuntime(t, svc)
 
 	src := &trackingReaderAt{data: loadFixture(t, "multipage.pdf")}
 	reader, err := NewReader(context.Background(), svc, src, int64(len(src.data)))
@@ -117,6 +128,7 @@ func TestInspectBorrowedWaitsForWorkerExitOnCancel(t *testing.T) {
 		t.Fatalf("Start: %v", err)
 	}
 	defer func() { _ = svc.Stop() }()
+	warmTestRuntime(t, svc)
 
 	bra := &blockingReaderAt{
 		entered: make(chan struct{}),
@@ -161,6 +173,7 @@ func TestInspectBorrowedWaitsForCleanupOnStopParentCancelAndConcurrentStop(t *te
 		if err := svc.Start(context.Background()); err != nil {
 			t.Fatalf("Start: %v", err)
 		}
+		warmTestRuntime(t, svc)
 		bra := &blockingReaderAt{entered: make(chan struct{}), release: make(chan struct{})}
 		inspectDone := make(chan error, 1)
 		go func() {
@@ -220,6 +233,7 @@ func TestInspectBorrowedWaitsForCleanupOnStopParentCancelAndConcurrentStop(t *te
 			t.Fatalf("Start: %v", err)
 		}
 		defer func() { _ = svc.Stop() }()
+		warmTestRuntime(t, svc)
 
 		bra := &blockingReaderAt{entered: make(chan struct{}), release: make(chan struct{})}
 		inspectDone := make(chan error, 1)
@@ -266,6 +280,7 @@ func TestInspectBorrowedWaitsForCleanupOnStopParentCancelAndConcurrentStop(t *te
 			t.Fatalf("Start: %v", err)
 		}
 		defer func() { _ = svc.Stop() }()
+		warmTestRuntime(t, svc)
 
 		blocker := &blockingReaderAt{entered: make(chan struct{}), release: make(chan struct{})}
 		activeDone := make(chan error, 1)

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"testing"
-	"time"
 
 	"github.com/inexcession/tobiten/internal/container"
 	"github.com/inexcession/tobiten/internal/container/cbz"
@@ -44,12 +43,7 @@ func TestSniff(t *testing.T) {
 }
 
 func TestOptInFormatRegistry(t *testing.T) {
-	svc, err := NewService(ServiceOptions{
-		Pool: PoolOptions{
-			WaitTimeout: 45 * time.Second,
-			JobTimeout:  60 * time.Second,
-		},
-	})
+	svc, err := NewService(ServiceOptions{})
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
 	}
@@ -57,6 +51,7 @@ func TestOptInFormatRegistry(t *testing.T) {
 		t.Fatalf("Start: %v", err)
 	}
 	defer func() { _ = svc.Stop() }()
+	warmTestRuntime(t, svc)
 
 	reg := container.NewFormatRegistry()
 	if err := reg.Register(cbz.Format()); err != nil {

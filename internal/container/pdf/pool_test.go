@@ -571,3 +571,224 @@ func TestBudgetedBufferIncrementalAndTransfer(t *testing.T) {
 		t.Fatalf("InUse after Release = %d, want 0", b.InUse())
 	}
 }
+
+func TestPoolLockedPublicationDeadline(t *testing.T) {
+	p, err := NewPool(PoolOptions{
+		Workers:     1,
+		WaitTimeout: 3 * time.Second,
+		JobTimeout:  200 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewPool: %v", err)
+	}
+	if err := p.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer p.Stop()
+
+	for i := range 3 {
+		key := WorkKey{Kind: WorkKindRender, Revision: fmt.Sprintf("locked-deadline-%d", i), PageIndex: 0}
+		before := p.Stats()
+		entered := make(chan struct{})
+		lockHeld := make(chan struct{})
+		resCh := make(chan PoolResult, 1)
+		errCh := make(chan error, 1)
+
+		go func() {
+			r, e := p.Execute(context.Background(), key, 3*time.Second, false, func(_ context.Context, budget *ResultBudget) (PoolResult, error) {
+				l, lerr := newResultLease(budget, RenderedOutput{PageIndex: 0, Data: []byte("late-at-lock")})
+				if lerr != nil {
+					return PoolResult{}, lerr
+				}
+				close(entered)
+				<-lockHeld
+				return PoolResult{Info: DocumentInfo{PageCount: 3}, Lease: l}, nil
+			})
+			resCh <- r
+			errCh <- e
+		}()
+
+		// Wait until worker finished creating its result BEFORE the job deadline,
+		// acquire p.mu so completeTask deterministically blocks on it, let the job
+		// deadline pass while holding p.mu, then release p.mu.
+		<-entered
+		p.mu.Lock()
+		close(lockHeld)
+		time.Sleep(250 * time.Millisecond)
+		p.mu.Unlock()
+
+		gotErr := <-errCh
+		gotRes := <-resCh
+		if !errors.Is(gotErr, context.DeadlineExceeded) {
+			t.Fatalf("iter %d: err = %v, want context.DeadlineExceeded", i, gotErr)
+		}
+		if gotRes.Info.PageCount != 0 || gotRes.Lease != nil {
+			t.Fatalf("iter %d: leaked late result: info=%+v lease=%v", i, gotRes.Info, gotRes.Lease)
+		}
+		after := p.Stats()
+		if after.RetainedBytes != 0 || after.Active != 0 {
+			t.Fatalf("iter %d: leaked reservation/active: %+v", i, after)
+		}
+		if after.TotalFailed != before.TotalFailed+1 || after.TotalCompleted != before.TotalCompleted {
+			t.Fatalf("iter %d: unexpected counters before=%+v after=%+v", i, before, after)
+		}
+
+		// Healthy retry on the same key must succeed.
+		retryRes, retryErr := p.Execute(context.Background(), key, time.Second, false, func(_ context.Context, budget *ResultBudget) (PoolResult, error) {
+			l, lerr := newResultLease(budget, RenderedOutput{PageIndex: 0, Data: []byte("ok")})
+			if lerr != nil {
+				return PoolResult{}, lerr
+			}
+			return PoolResult{Info: DocumentInfo{PageCount: 3}, Lease: l}, nil
+		})
+		if retryErr != nil || retryRes.Info.PageCount != 3 || retryRes.Lease == nil {
+			t.Fatalf("iter %d: healthy retry failed: res=%+v err=%v", i, retryRes, retryErr)
+		}
+		retryRes.Lease.Release()
+	}
+}
+
+func TestBudgetedBufferGrowthOverlapAccounting(t *testing.T) {
+	t.Run("insufficient headroom refuses before allocation", func(t *testing.T) {
+		b, err := NewResultBudget(1024)
+		if err != nil {
+			t.Fatalf("NewResultBudget: %v", err)
+		}
+		bb := newBudgetedBuffer(b, 1024)
+		first := bytes.Repeat([]byte("a"), 512)
+		if _, err := bb.Write(first); err != nil {
+			t.Fatalf("first write: %v", err)
+		}
+		if b.InUse() != 512 || b.Peak() != 512 {
+			t.Fatalf("after first write inUse=%d peak=%d, want 512/512", b.InUse(), b.Peak())
+		}
+		oldPtr := &bb.data[0]
+		if _, err := bb.Write([]byte("z")); !errors.Is(err, ErrResultBudgetExceeded) {
+			t.Fatalf("growth write err = %v, want ErrResultBudgetExceeded", err)
+		}
+		// Backing slice must remain unchanged and peak must never exceed limit.
+		if len(bb.data) != 512 || cap(bb.data) != 512 || &bb.data[0] != oldPtr {
+			t.Fatalf("refused growth mutated backing slice: len=%d cap=%d", len(bb.data), cap(bb.data))
+		}
+		if b.Peak() != 512 || b.InUse() != 512 {
+			t.Fatalf("after refused growth inUse=%d peak=%d, want 512/512", b.InUse(), b.Peak())
+		}
+		bb.release()
+		if b.InUse() != 0 {
+			t.Fatalf("inUse after release = %d, want 0", b.InUse())
+		}
+
+		// Healthy retry fitting within budget succeeds.
+		retry := newBudgetedBuffer(b, 1024)
+		if _, err := retry.Write(first); err != nil {
+			t.Fatalf("healthy retry write: %v", err)
+		}
+		retry.release()
+		if b.InUse() != 0 {
+			t.Fatalf("inUse after retry release = %d, want 0", b.InUse())
+		}
+	})
+
+	t.Run("smaller replacement that fits", func(t *testing.T) {
+		b, err := NewResultBudget(1200)
+		if err != nil {
+			t.Fatalf("NewResultBudget: %v", err)
+		}
+		bb := newBudgetedBuffer(b, 2048)
+		first := bytes.Repeat([]byte("b"), 512)
+		if _, err := bb.Write(first); err != nil {
+			t.Fatalf("first write: %v", err)
+		}
+		if _, err := bb.Write([]byte("!")); err != nil {
+			t.Fatalf("smaller growth write: %v", err)
+		}
+		if b.Peak() != 1200 || b.InUse() != 688 {
+			t.Fatalf("inUse=%d peak=%d, want 688/1200", b.InUse(), b.Peak())
+		}
+		if len(bb.data) != 513 || bb.data[512] != '!' || !bytes.Equal(bb.data[:512], first) {
+			t.Fatalf("grown bytes corrupted: len=%d", len(bb.data))
+		}
+		bb.release()
+		if b.InUse() != 0 {
+			t.Fatalf("inUse after release = %d, want 0", b.InUse())
+		}
+	})
+
+	t.Run("full doubling with enough headroom", func(t *testing.T) {
+		b, err := NewResultBudget(1536)
+		if err != nil {
+			t.Fatalf("NewResultBudget: %v", err)
+		}
+		bb := newBudgetedBuffer(b, 2048)
+		first := bytes.Repeat([]byte("c"), 512)
+		if _, err := bb.Write(first); err != nil {
+			t.Fatalf("first write: %v", err)
+		}
+		if _, err := bb.Write([]byte("?")); err != nil {
+			t.Fatalf("doubling write: %v", err)
+		}
+		if b.Peak() != 1536 || b.InUse() != 1024 {
+			t.Fatalf("inUse=%d peak=%d, want 1024/1536", b.InUse(), b.Peak())
+		}
+		if len(bb.data) != 513 || bb.data[512] != '?' {
+			t.Fatalf("grown bytes corrupted: len=%d", len(bb.data))
+		}
+		bb.release()
+		if b.InUse() != 0 {
+			t.Fatalf("inUse after release = %d, want 0", b.InUse())
+		}
+	})
+
+	t.Run("concurrent active growth plus retained lease", func(t *testing.T) {
+		b, err := NewResultBudget(1024)
+		if err != nil {
+			t.Fatalf("NewResultBudget: %v", err)
+		}
+		held, err := newResultLease(b, RenderedOutput{Data: bytes.Repeat([]byte("h"), 400)})
+		if err != nil {
+			t.Fatalf("newResultLease: %v", err)
+		}
+		var wg sync.WaitGroup
+		for range 4 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				bb := newBudgetedBuffer(b, 1024)
+				defer bb.release()
+				if _, err := bb.Write(bytes.Repeat([]byte("x"), 300)); err != nil {
+					return
+				}
+				_, _ = bb.Write(bytes.Repeat([]byte("y"), 200))
+			}()
+		}
+		wg.Wait()
+		if b.Peak() > 1024 {
+			t.Fatalf("concurrent peak %d exceeded limit 1024", b.Peak())
+		}
+		if b.InUse() != 400 {
+			t.Fatalf("inUse after workers finished = %d, want 400", b.InUse())
+		}
+		held.Release()
+		if b.InUse() != 0 {
+			t.Fatalf("inUse after final release = %d, want 0", b.InUse())
+		}
+	})
+
+	t.Run("per-result maxBytes still enforced on growth", func(t *testing.T) {
+		b, err := NewResultBudget(4096)
+		if err != nil {
+			t.Fatalf("NewResultBudget: %v", err)
+		}
+		bb := newBudgetedBuffer(b, 600)
+		if _, err := bb.Write(bytes.Repeat([]byte("m"), 512)); err != nil {
+			t.Fatalf("first write: %v", err)
+		}
+		if _, err := bb.Write(bytes.Repeat([]byte("n"), 89)); !errors.Is(err, ErrOutputLimit) {
+			t.Fatalf("over maxBytes err = %v, want ErrOutputLimit", err)
+		}
+		bb.release()
+		if b.InUse() != 0 {
+			t.Fatalf("inUse after release = %d, want 0", b.InUse())
+		}
+	})
+}

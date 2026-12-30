@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -71,6 +72,7 @@ func TestServiceCoalescedRenderSourceOwnershipAndBudget(t *testing.T) {
 		t.Fatalf("Start: %v", err)
 	}
 	defer func() { _ = svc.Stop() }()
+	warmTestRuntime(t, svc)
 
 	pdfBytes := loadFixture(t, "multipage.pdf")
 	var opens atomic.Int32
@@ -195,6 +197,7 @@ func TestServiceRealCancellationHealthyRetryAndShutdown(t *testing.T) {
 	if err := svc.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
+	warmTestRuntime(t, svc)
 
 	pdfBytes := loadFixture(t, "multipage.pdf")
 	opener := func(context.Context) (Source, error) { return NewBytesSource(pdfBytes), nil }
@@ -287,6 +290,7 @@ func TestServiceInspectDelayedClosePastDeadlineAndActiveBudget(t *testing.T) {
 			t.Fatalf("Start: %v", err)
 		}
 		defer func() { _ = svc.Stop() }()
+		warmTestRuntime(t, svc)
 
 		// Warm compilation cache on normal deadline.
 		warmOpener := func(context.Context) (Source, error) { return NewBytesSource(pdfBytes), nil }
@@ -356,6 +360,7 @@ func TestServiceInspectDelayedClosePastDeadlineAndActiveBudget(t *testing.T) {
 			t.Fatalf("Start measure: %v", err)
 		}
 		defer func() { _ = svc.Stop() }()
+		warmTestRuntime(t, svc)
 
 		req := RenderRequest{PageIndex: 0, MaxWidth: 32, MaxHeight: 32, Format: RenderFormatPNG}
 		opener := func(ctx context.Context) (Source, error) {
@@ -447,4 +452,127 @@ func TestServiceInspectDelayedClosePastDeadlineAndActiveBudget(t *testing.T) {
 			t.Fatalf("retained after concurrent cleanup = %d, want 0", tightSvc.Stats().RetainedBytes)
 		}
 	})
+}
+
+func buildMultiStripePDF() []byte {
+	var content bytes.Buffer
+	// Alternating diagonal-ish bars produce >8 KiB of encoded JPEG/PNG bytes so
+	// image/jpeg flushes multiple 4 KiB chunks and exercises budgetedBuffer growth.
+	for i := range 64 {
+		x := float64(i * 4)
+		if i%2 == 0 {
+			content.WriteString("1 0 0 rg ")
+		} else {
+			content.WriteString("0 0 1 rg ")
+		}
+		fmt.Fprintf(&content, "%.0f 0 4 256 re f\n", x)
+	}
+	c := content.String()
+	return buildSyntheticPDF([]string{
+		"<< /Type /Catalog /Pages 2 0 R >>",
+		"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+		"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 256 256] /Resources << >> /Contents 4 0 R >>",
+		fmt.Sprintf("<< /Length %d >>\nstream\n%sendstream", len(c), c),
+	})
+}
+
+func TestServiceActiveBudgetGrowthOverlap(t *testing.T) {
+	pdfBytes := buildMultiStripePDF()
+	opener := func(ctx context.Context) (Source, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return NewBytesSource(pdfBytes), nil
+	}
+
+	svc, err := NewService(ServiceOptions{
+		Pool: PoolOptions{
+			Workers:                2,
+			WaitTimeout:            30 * time.Second,
+			JobTimeout:             DefaultJobTimeout,
+			MaxRetainedResultBytes: 64 << 20,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	if err := svc.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = svc.Stop() }()
+	warmTestRuntime(t, svc)
+
+	// Measure a render whose JPEG output exceeds Go's 4 KiB internal encoder
+	// flush buffer so budgetedBuffer receives multiple writes and must grow.
+	req := RenderRequest{PageIndex: 0, MaxWidth: 512, MaxHeight: 512, Format: RenderFormatJPEG, Quality: 95}
+	sample, err := svc.RenderPage(context.Background(), "growth-sample", req, opener)
+	if err != nil {
+		t.Fatalf("sample render: %v", err)
+	}
+	exactSize := sample.Size()
+	sample.Release()
+	if exactSize <= 4096 {
+		t.Fatalf("expected encoded JPEG > 4096 bytes to force multi-write growth, got %d", exactSize)
+	}
+
+	// Cap strictly at exactSize: initial 4096-byte flush succeeds, then the
+	// overlapping growth replacement cannot fit inside exactSize -> ErrResultBudgetExceeded.
+	refusePool, err := NewPool(PoolOptions{
+		Workers:                1,
+		WaitTimeout:            10 * time.Second,
+		JobTimeout:             DefaultJobTimeout,
+		MaxRetainedResultBytes: exactSize,
+	})
+	if err != nil {
+		t.Fatalf("NewPool refuse: %v", err)
+	}
+	if err := refusePool.Start(context.Background()); err != nil {
+		t.Fatalf("Start refuse: %v", err)
+	}
+	defer refusePool.Stop()
+
+	refuseSvc := &Service{runtime: svc.runtime, pool: refusePool, started: true}
+	_, err = refuseSvc.RenderPage(context.Background(), "growth-refuse", req, opener)
+	if !errors.Is(err, ErrResultBudgetExceeded) {
+		t.Fatalf("growth-overlap render err = %v, want ErrResultBudgetExceeded (exactSize=%d)", err, exactSize)
+	}
+	if refusePool.Budget().Peak() > exactSize {
+		t.Fatalf("refuse peak %d exceeded limit %d", refusePool.Budget().Peak(), exactSize)
+	}
+	if refuseSvc.Stats().RetainedBytes != 0 {
+		t.Fatalf("retained after refused growth = %d, want 0", refuseSvc.Stats().RetainedBytes)
+	}
+
+	// With enough headroom for overlapping growth, render succeeds cleanly.
+	roomLimit := exactSize * 3
+	roomPool, err := NewPool(PoolOptions{
+		Workers:                1,
+		WaitTimeout:            10 * time.Second,
+		JobTimeout:             DefaultJobTimeout,
+		MaxRetainedResultBytes: roomLimit,
+	})
+	if err != nil {
+		t.Fatalf("NewPool room: %v", err)
+	}
+	if err := roomPool.Start(context.Background()); err != nil {
+		t.Fatalf("Start room: %v", err)
+	}
+	defer roomPool.Stop()
+
+	roomSvc := &Service{runtime: svc.runtime, pool: roomPool, started: true}
+	lease, err := roomSvc.RenderPage(context.Background(), "growth-ok", req, opener)
+	if err != nil {
+		t.Fatalf("headroom growth render: %v", err)
+	}
+	if roomPool.Budget().Peak() > roomLimit {
+		t.Fatalf("room peak %d exceeded limit %d", roomPool.Budget().Peak(), roomLimit)
+	}
+	if lease.Size() != exactSize {
+		t.Fatalf("headroom lease size = %d, want %d", lease.Size(), exactSize)
+	}
+	assertPixelNear(t, decodeJPEG(t, lease.CopyBytes()), 2, 128, 255, 0, 0, 30)
+	lease.Release()
+	if roomSvc.Stats().RetainedBytes != 0 {
+		t.Fatalf("retained after release = %d, want 0", roomSvc.Stats().RetainedBytes)
+	}
 }
