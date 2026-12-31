@@ -1490,26 +1490,18 @@ func TestPool_WorkerPanicContainedCoalescedAndHealthyRetry(t *testing.T) {
 		}
 
 		entered := make(chan struct{})
-		release := make(chan struct{})
 		errCh := make(chan error, 1)
 		go func() {
 			_, execErr := p.Execute(context.Background(), WorkKey{Kind: WorkKindCount, Revision: "rev-stop", PageIndex: -1}, 2*time.Second, true,
-				func(context.Context, *ResultBudget) (PoolResult, error) {
+				func(jobCtx context.Context, _ *ResultBudget) (PoolResult, error) {
 					close(entered)
-					<-release
+					<-jobCtx.Done()
 					panic("panic during shutdown")
 				})
 			errCh <- execErr
 		}()
 		<-entered
-		stopDone := make(chan struct{})
-		go func() {
-			p.Stop()
-			close(stopDone)
-		}()
-		waitForPDFStats(t, p, func(st PoolStats) bool { return st.Active == 1 }, "wait active")
-		close(release)
-		<-stopDone
+		p.Stop()
 		if err := <-errCh; !errors.Is(err, ErrShutdown) {
 			t.Fatalf("shutdown precedence err = %v, want ErrShutdown", err)
 		}
