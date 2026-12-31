@@ -1,6 +1,7 @@
 package library
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -8,7 +9,6 @@ import (
 	"image/png"
 	"io"
 	"io/fs"
-	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -28,11 +28,11 @@ import (
 	"github.com/inexcession/tobiten/internal/storage"
 )
 
-func loadLibraryPDFFixture(t *testing.T, name string) []byte {
+func loadLibraryPDFFixture(t *testing.T) []byte {
 	t.Helper()
-	data, err := os.ReadFile(filepath.Join("..", "container", "pdf", "testdata", name))
+	data, err := os.ReadFile(filepath.Join("..", "container", "pdf", "testdata", "multipage.pdf"))
 	if err != nil {
-		t.Fatalf("read pdf fixture %s: %v", name, err)
+		t.Fatalf("read pdf fixture multipage.pdf: %v", err)
 	}
 	return data
 }
@@ -174,7 +174,7 @@ func TestPDFLeaseReadCloser_CloseWaitsForActiveReadsAndReleasesOnce(t *testing.T
 	if err := svc.Runtime().Warm(warmCtx); err != nil {
 		t.Fatalf("Warm: %v", err)
 	}
-	data := loadLibraryPDFFixture(t, "multipage.pdf")
+	data := loadLibraryPDFFixture(t)
 	lease, err := svc.RenderPage(context.Background(), "lease-test-rev", pdf.RenderRequest{
 		PageIndex: 0,
 		MaxWidth:  128,
@@ -279,7 +279,7 @@ func TestPDFPageService_ListRenderConditionalOriginalAndNoDecoderPermit(t *testi
 	}
 
 	root := t.TempDir()
-	rawPDF := loadLibraryPDFFixture(t, "multipage.pdf")
+	rawPDF := loadLibraryPDFFixture(t)
 	// Suppress ordinal 1 (middle page) -> visible pages are 1 (ordinal 0) and 2 (ordinal 2).
 	file := makeAuthorizedPDFFile(t, root, "sample.pdf", rawPDF, []int{1})
 	opener, lim := newLibraryTestPDFOpener(t, svc, nil)
@@ -660,7 +660,7 @@ func TestPDFLeaseReadCloser_ActiveReadBarrier(t *testing.T) {
 	if err := svc.Runtime().Warm(warmCtx); err != nil {
 		t.Fatalf("Warm: %v", err)
 	}
-	data := loadLibraryPDFFixture(t, "multipage.pdf")
+	data := loadLibraryPDFFixture(t)
 	lease, err := svc.RenderPage(context.Background(), "barrier-rev", pdf.RenderRequest{
 		PageIndex: 0,
 		MaxWidth:  128,
@@ -840,29 +840,35 @@ func TestPDFPageService_BoundedTransferReleasesLease(t *testing.T) {
 	if err := svc.Runtime().Warm(warmCtx); err != nil {
 		t.Fatalf("Warm: %v", err)
 	}
-	data := loadLibraryPDFFixture(t, "multipage.pdf")
+	data := loadLibraryPDFFixture(t)
 	pages := &pdfTransferPages{svc: svc, data: data}
-	srv := startLibTransferServer(t, pages, transfer.Policy{
+	ln := newLibPipeListener()
+	startLibTransferServerWithListener(t, ln, pages, transfer.Policy{
 		IdleWriteTimeout: 120 * time.Millisecond,
 		MediaMaxDuration: 260 * time.Millisecond,
 	})
 
-	// 1. Stalled TCP client holding a real pdf.ResultLease releases lease at IdleWriteTimeout.
-	c, err := net.Dial("tcp", srv.Addr())
-	if err != nil {
-		t.Fatal(err)
-	}
+	// 1. Stalled client over net.Pipe (deterministic backpressure) holding a real
+	// pdf.ResultLease releases the lease once at IdleWriteTimeout.
+	c := ln.Dial()
 	defer c.Close()
-	_ = c.(*net.TCPConn).SetReadBuffer(4096)
 	if _, err := io.WriteString(c, "GET /komga/api/v1/books/vol-pdf/pages/1 HTTP/1.1\r\nHost: x\r\n\r\n"); err != nil {
 		t.Fatal(err)
 	}
+	var sawRetained bool
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		if b := pages.lastBody.Load(); b != nil && b.closes.Load() == 1 && svc.Stats().RetainedBytes == 0 {
+		b := pages.lastBody.Load()
+		if b != nil && svc.Stats().RetainedBytes > 0 {
+			sawRetained = true
+		}
+		if b != nil && b.closes.Load() == 1 && svc.Stats().RetainedBytes == 0 {
 			break
 		}
-		time.Sleep(15 * time.Millisecond)
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !sawRetained {
+		t.Fatalf("did not observe retained PDF lease bytes while stalled: stats=%+v", svc.Stats())
 	}
 	if b := pages.lastBody.Load(); b == nil || b.closes.Load() != 1 || svc.Stats().RetainedBytes != 0 {
 		t.Fatalf("stalled PDF lease not released: body=%v stats=%+v", b, svc.Stats())
@@ -870,7 +876,13 @@ func TestPDFPageService_BoundedTransferReleasesLease(t *testing.T) {
 
 	// 2. Subsequent healthy PDF render succeeds and releases its lease cleanly.
 	pages.serveSmall.Store(true)
-	resp, err := http.Get(srv.URL() + "/komga/api/v1/books/vol-pdf/pages/1")
+	cOK := ln.Dial()
+	defer cOK.Close()
+	_ = cOK.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := io.WriteString(cOK, "GET /komga/api/v1/books/vol-pdf/pages/1 HTTP/1.1\r\nHost: x\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(cOK), &http.Request{Method: http.MethodGet})
 	if err != nil {
 		t.Fatal(err)
 	}

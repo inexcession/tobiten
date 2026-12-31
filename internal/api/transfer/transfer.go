@@ -182,7 +182,6 @@ type Session struct {
 	contentLength int64
 	bytesWritten  int64
 	wroteHeader   bool
-	deadlineSet   bool
 	reason        Reason
 	err           error
 }
@@ -232,15 +231,42 @@ func (s *Session) Unwrap() http.ResponseWriter {
 
 // WriteHeader records the response status and declared Content-Length (ignoring
 // 1xx informational statuses other than 101 Switching Protocols) and applies the
-// active write deadline before delegating to the underlying writer.
+// active write deadline before delegating to the underlying writer. If the
+// session is already stopped, canceled, expired, or deadline installation fails,
+// WriteHeader returns without calling the underlying writer.
 func (s *Session) WriteHeader(code int) {
 	s.mu.Lock()
 	if s.wroteHeader {
 		s.mu.Unlock()
 		return
 	}
+	if s.reason != ReasonNone {
+		s.mu.Unlock()
+		return
+	}
+	s.mu.Unlock()
+
+	d, err := s.nextDeadline(s.now())
+	if err != nil {
+		s.recordDeadlineOrCancel(err)
+		return
+	}
+	if err := s.applyWriteDeadline(d); err != nil {
+		s.recordErr(ReasonWriteError, err)
+		return
+	}
+
 	isInfo := code >= 100 && code <= 199 && code != http.StatusSwitchingProtocols
 	if !isInfo {
+		s.mu.Lock()
+		if s.wroteHeader {
+			s.mu.Unlock()
+			return
+		}
+		if s.reason != ReasonNone {
+			s.mu.Unlock()
+			return
+		}
 		s.statusCode = code
 		s.wroteHeader = true
 		if rawCL := strings.TrimSpace(s.w.Header().Get("Content-Length")); rawCL != "" {
@@ -248,13 +274,7 @@ func (s *Session) WriteHeader(code int) {
 				s.contentLength = cl
 			}
 		}
-	}
-	s.mu.Unlock()
-
-	if d, err := s.nextDeadline(s.now()); err == nil {
-		_ = s.applyWriteDeadline(d)
-	} else {
-		s.recordDeadlineOrCancel(err)
+		s.mu.Unlock()
 	}
 	s.w.WriteHeader(code)
 }
@@ -265,18 +285,20 @@ func (s *Session) WriteHeader(code int) {
 // and absolute elapsed checks run between writes even for WriterTo sources such
 // as bytes.Reader.
 func (s *Session) Write(p []byte) (int, error) {
+	if err := s.Check(); err != nil {
+		return 0, err
+	}
 	s.mu.Lock()
 	wroteHeader := s.wroteHeader
 	s.mu.Unlock()
 	if !wroteHeader {
 		s.WriteHeader(http.StatusOK)
-	}
-	if len(p) == 0 {
-		if _, err := s.nextDeadline(s.now()); err != nil {
-			s.recordDeadlineOrCancel(err)
+		if err := s.Check(); err != nil {
 			return 0, err
 		}
-		return 0, nil
+	}
+	if len(p) == 0 {
+		return 0, s.Check()
 	}
 
 	var total int
@@ -284,6 +306,9 @@ func (s *Session) Write(p []byte) (int, error) {
 		chunk := p
 		if len(chunk) > copyChunkSize {
 			chunk = p[:copyChunkSize]
+		}
+		if err := s.Check(); err != nil {
+			return total, err
 		}
 		deadline, err := s.nextDeadline(s.now())
 		if err != nil {
@@ -309,6 +334,9 @@ func (s *Session) Write(p []byte) (int, error) {
 			s.recordErr(ReasonShortWrite, ErrShortWrite)
 			return total, io.ErrShortWrite
 		}
+		if err := s.Check(); err != nil {
+			return total, err
+		}
 		p = p[len(chunk):]
 	}
 	return total, nil
@@ -319,14 +347,20 @@ func (s *Session) Flush() {
 	_ = s.FlushError()
 }
 
-// FlushError enforces cancellation and active deadlines before flushing buffered
-// response output through http.ResponseController.
+// FlushError enforces cancellation and active deadlines before and after
+// flushing buffered response output through http.ResponseController.
 func (s *Session) FlushError() error {
+	if err := s.Check(); err != nil {
+		return err
+	}
 	s.mu.Lock()
 	wroteHeader := s.wroteHeader
 	s.mu.Unlock()
 	if !wroteHeader {
 		s.WriteHeader(http.StatusOK)
+		if err := s.Check(); err != nil {
+			return err
+		}
 	}
 	deadline, err := s.nextDeadline(s.now())
 	if err != nil {
@@ -338,17 +372,25 @@ func (s *Session) FlushError() error {
 		return err
 	}
 	err = s.rc.Flush()
-	if err == nil || errors.Is(err, http.ErrNotSupported) {
-		return nil
+	if err != nil && !errors.Is(err, http.ErrNotSupported) {
+		s.recordErr(ReasonFlushError, err)
+		return err
 	}
-	s.recordErr(ReasonFlushError, err)
-	return err
+	return s.Check()
 }
 
-// Check verifies that the request context has not been canceled and that any
-// absolute media retention deadline has not elapsed.
+// Check verifies that the session has not already stopped, that the request
+// context has not been canceled, and that any absolute media retention deadline
+// has not elapsed.
 func (s *Session) Check() error {
-	_, err := s.nextDeadline(s.now())
+	s.mu.Lock()
+	reason := s.reason
+	err := s.err
+	s.mu.Unlock()
+	if reason != ReasonNone {
+		return err
+	}
+	_, err = s.nextDeadline(s.now())
 	if err != nil {
 		s.recordDeadlineOrCancel(err)
 	}
@@ -357,8 +399,8 @@ func (s *Session) Check() error {
 
 // Copy streams src into s using a 32 KiB buffer, checking cancellation and the
 // absolute retention deadline around every read and write, verifying declared
-// Content-Length on EOF, flushing buffered output under the active deadline, and
-// clearing the connection write deadline only after a clean flush.
+// Content-Length on EOF, and flushing buffered output while retaining the
+// active write deadline through net/http's final response framing.
 func (s *Session) Copy(src io.Reader) Result {
 	buf := make([]byte, copyChunkSize)
 	for {
@@ -386,17 +428,23 @@ func (s *Session) Copy(src io.Reader) Result {
 }
 
 // ServeContent serves seekable content (full, HEAD, conditional, single-range,
-// and multipart/byteranges) through s while tracking source read/seek errors and
-// enforcing write deadlines on every write and final flush.
+// and multipart/byteranges) through s while guarding every source Read/Seek
+// admission (including multipart producers), tracking source read/seek errors,
+// and enforcing write deadlines through final flush and net/http response framing.
 func (s *Session) ServeContent(r *http.Request, name string, modtime time.Time, rs io.ReadSeeker) Result {
-	tr := &trackingReadSeeker{rs: rs}
+	if err := s.Check(); err != nil {
+		return s.result()
+	}
+	tr := &trackingReadSeeker{rs: rs, admit: s.Check}
 	http.ServeContent(s, r, name, modtime, tr)
 	return s.FinishForMethod(r.Method, tr.ReadErr())
 }
 
-// Finish validates any source read error and declared Content-Length, flushes
-// buffered output under the active deadline on clean completion, and clears the
-// connection write deadline only after a clean flush.
+// Finish validates any source read error and declared Content-Length and flushes
+// buffered output under the active deadline on clean completion. The active
+// write deadline is intentionally retained so net/http's post-handler
+// finishRequest (chunk terminator, trailers, final conn flush) remains bounded;
+// net/http resets the connection deadline after finishRequest completes.
 func (s *Session) Finish(readErr error) Result {
 	return s.FinishForMethod(http.MethodGet, readErr)
 }
@@ -419,12 +467,13 @@ func (s *Session) FinishForMethod(method string, readErr error) Result {
 	isBodyResponse := method != http.MethodHead && (statusCode == http.StatusOK || statusCode == http.StatusPartialContent)
 	if isBodyResponse {
 		shortRead := contentLength >= 0 && bytesWritten < contentLength
-		if readErr != nil && !(errors.Is(readErr, io.EOF) && !shortRead) {
-			if s.ctx.Err() != nil || errors.Is(readErr, context.Canceled) || errors.Is(readErr, context.DeadlineExceeded) {
+		if readErr != nil && (!errors.Is(readErr, io.EOF) || shortRead) {
+			switch {
+			case s.ctx.Err() != nil || errors.Is(readErr, context.Canceled) || errors.Is(readErr, context.DeadlineExceeded):
 				s.recordErr(ReasonCanceled, readErr)
-			} else if errors.Is(readErr, io.EOF) {
+			case errors.Is(readErr, io.EOF):
 				s.recordErr(ReasonUnexpectedEOF, ErrUnexpectedEOF)
-			} else {
+			default:
 				s.recordErr(ReasonReadError, readErr)
 			}
 			return s.result()
@@ -436,7 +485,6 @@ func (s *Session) FinishForMethod(method string, readErr error) Result {
 	}
 
 	if !wroteHeader {
-		s.clearWriteDeadline()
 		return s.result()
 	}
 
@@ -453,8 +501,10 @@ func (s *Session) FinishForMethod(method string, readErr error) Result {
 		s.recordErr(ReasonFlushError, err)
 		return s.result()
 	}
+	if err := s.Check(); err != nil {
+		return s.result()
+	}
 
-	s.clearWriteDeadline()
 	return s.result()
 }
 
@@ -474,30 +524,10 @@ func (s *Session) nextDeadline(now time.Time) (time.Time, error) {
 
 func (s *Session) applyWriteDeadline(d time.Time) error {
 	err := s.rc.SetWriteDeadline(d)
-	if err == nil {
-		s.mu.Lock()
-		s.deadlineSet = !d.IsZero()
-		s.mu.Unlock()
-		return nil
-	}
-	if errors.Is(err, http.ErrNotSupported) {
+	if err == nil || errors.Is(err, http.ErrNotSupported) {
 		return nil
 	}
 	return err
-}
-
-func (s *Session) clearWriteDeadline() {
-	s.mu.Lock()
-	wasSet := s.deadlineSet
-	s.mu.Unlock()
-	if !wasSet {
-		return
-	}
-	if err := s.rc.SetWriteDeadline(time.Time{}); err == nil {
-		s.mu.Lock()
-		s.deadlineSet = false
-		s.mu.Unlock()
-	}
 }
 
 func (s *Session) recordDeadlineOrCancel(err error) {
@@ -531,6 +561,7 @@ func (s *Session) result() Result {
 
 type trackingReadSeeker struct {
 	rs      io.ReadSeeker
+	admit   func() error
 	mu      sync.Mutex
 	readErr error
 }
@@ -554,12 +585,24 @@ func (t *trackingReadSeeker) ReadErr() error {
 }
 
 func (t *trackingReadSeeker) Read(p []byte) (int, error) {
+	if t.admit != nil {
+		if err := t.admit(); err != nil {
+			t.recordErr(err)
+			return 0, err
+		}
+	}
 	n, err := t.rs.Read(p)
 	t.recordErr(err)
 	return n, err
 }
 
 func (t *trackingReadSeeker) Seek(offset int64, whence int) (int64, error) {
+	if t.admit != nil {
+		if err := t.admit(); err != nil {
+			t.recordErr(err)
+			return 0, err
+		}
+	}
 	n, err := t.rs.Seek(offset, whence)
 	t.recordErr(err)
 	return n, err

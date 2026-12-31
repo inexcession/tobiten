@@ -2,6 +2,7 @@ package library
 
 import (
 	"archive/zip"
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/binary"
@@ -2773,8 +2774,11 @@ type libTransferZeroReader struct{}
 func (libTransferZeroReader) Read(p []byte) (int, error) { clear(p); return len(p), nil }
 
 type libTransferDirectArchive struct {
+	format   string
 	pageSize int64
 	payload  []byte
+	onOpen   func()
+	closes   *atomic.Int64
 }
 
 func (a libTransferDirectArchive) entries() []container.Entry {
@@ -2784,7 +2788,7 @@ func (a libTransferDirectArchive) entries() []container.Entry {
 	}
 	return []container.Entry{{Index: 0, NameBytes: []byte("001.jpg"), Name: "001.jpg", Size: sz}}
 }
-func (a libTransferDirectArchive) Format() string             { return "cbr" }
+func (a libTransferDirectArchive) Format() string             { return a.format }
 func (a libTransferDirectArchive) Entries() []container.Entry { return a.entries() }
 func (a libTransferDirectArchive) Pages() []container.Entry   { return a.entries() }
 func (a libTransferDirectArchive) ComicInfo() (container.Entry, bool) {
@@ -2796,10 +2800,77 @@ func (a libTransferDirectArchive) Open(i int) (io.ReadCloser, error) {
 	if i != 0 {
 		return nil, container.ErrEntryNotFound
 	}
-	if len(a.payload) > 0 {
-		return io.NopCloser(bytes.NewReader(a.payload)), nil
+	if a.onOpen != nil {
+		a.onOpen()
 	}
-	return io.NopCloser(io.LimitReader(libTransferZeroReader{}, a.pageSize)), nil
+	var r io.Reader
+	if len(a.payload) > 0 {
+		r = bytes.NewReader(a.payload)
+	} else {
+		r = io.LimitReader(libTransferZeroReader{}, a.pageSize)
+	}
+	return &libTransferCloseMember{r: r, closes: a.closes}, nil
+}
+
+type libTransferCloseMember struct {
+	r      io.Reader
+	closes *atomic.Int64
+}
+
+func (m *libTransferCloseMember) Read(p []byte) (int, error) { return m.r.Read(p) }
+func (m *libTransferCloseMember) Close() error {
+	if m.closes != nil {
+		m.closes.Add(1)
+	}
+	return nil
+}
+
+type libPipeListener struct {
+	mu     sync.Mutex
+	conns  chan net.Conn
+	closed chan struct{}
+	once   sync.Once
+}
+
+func newLibPipeListener() *libPipeListener {
+	return &libPipeListener{
+		conns:  make(chan net.Conn, 16),
+		closed: make(chan struct{}),
+	}
+}
+
+func (l *libPipeListener) Dial() net.Conn {
+	srvConn, cliConn := net.Pipe()
+	l.mu.Lock()
+	select {
+	case <-l.closed:
+		l.mu.Unlock()
+		_ = srvConn.Close()
+		_ = cliConn.Close()
+		return nil
+	default:
+		l.conns <- srvConn
+	}
+	l.mu.Unlock()
+	return cliConn
+}
+
+func (l *libPipeListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.conns:
+		return c, nil
+	case <-l.closed:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *libPipeListener) Close() error {
+	l.once.Do(func() { close(l.closed) })
+	return nil
+}
+
+func (l *libPipeListener) Addr() net.Addr {
+	return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0}
 }
 
 type libTransferPolicyModule struct {
@@ -2827,7 +2898,7 @@ func (libTransferReaderAuth) Authenticate(*http.Request) (module.AuthResult, err
 	return module.AuthSuccess(testPagePrincipal()), nil
 }
 
-func startLibTransferServer(t *testing.T, pages app.PageService, policy transfer.Policy) *api.Server {
+func startLibTransferServerWithListener(t *testing.T, ln net.Listener, pages app.PageService, policy transfer.Policy) {
 	t.Helper()
 	mod := komga.NewModule(&app.Services{Pages: pages}, komga.Options{})
 	mount := mod.RouteMounts()[0]
@@ -2837,6 +2908,7 @@ func startLibTransferServer(t *testing.T, pages app.PageService, policy transfer
 	}
 	srv, err := api.NewServer(api.ServerOptions{
 		Config:         &config.Config{Host: "127.0.0.1", Port: 0},
+		Listener:       ln,
 		Registry:       reg,
 		Authenticators: []module.Authenticator{libTransferReaderAuth{}},
 	})
@@ -2846,16 +2918,6 @@ func startLibTransferServer(t *testing.T, pages app.PageService, policy transfer
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	go func() { _ = srv.Run(ctx) }()
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		conn, err := net.DialTimeout("tcp", srv.Addr(), 50*time.Millisecond)
-		if err == nil {
-			_ = conn.Close()
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	return srv
 }
 
 type libTransferSolidPages struct {
@@ -2886,127 +2948,205 @@ func (p libTransferSolidPages) OpenVolumePage(ctx context.Context, pr *domain.Pr
 }
 
 func TestArchiveOpenerBoundedTransfer_DirectAndSolidCachePinRelease(t *testing.T) {
-	t.Run("direct CBR stalled and trickling clients free shared permits for inspect and 4th reader", func(t *testing.T) {
-		const pageSize = 16 << 20
-		magic := []byte("L03T212CBR")
-		var serveHealthy atomic.Bool
-		healthyPayload := []byte("healthy-cbr-page-bytes")
+	for _, variant := range []struct {
+		name   string
+		format domain.MediaFormat
+		ext    string
+		magic  string
+	}{
+		{"direct-cbr", domain.MediaFormatCBR, ".cbr", "L03T212CBR"},
+		{"direct-cb7", domain.MediaFormatCB7, ".cb7", "L03T212CB7"},
+	} {
+		t.Run(variant.name+" stalled and trickling clients free 3 simultaneous permits for inspect and 4th reader", func(t *testing.T) {
+			const pageSize = 16 << 20
+			magic := []byte(variant.magic)
+			var serveHealthy atomic.Bool
+			healthyPayload := []byte("healthy-" + string(variant.format) + "-page-bytes")
+			var memberCloses atomic.Int64
+			var gateActive atomic.Bool
+			gateActive.Store(true)
+			allThreeHeld := make(chan struct{})
+			var heldCount atomic.Int32
 
-		formats := container.NewFormatRegistry()
-		if err := formats.Register(container.Format{
-			Name:  "cbr",
-			Sniff: func(h []byte) bool { return bytes.HasPrefix(h, magic) },
-			Open: func(io.ReaderAt, int64) (container.ContainerReader, error) {
-				if serveHealthy.Load() {
-					return libTransferDirectArchive{payload: healthyPayload}, nil
-				}
-				return libTransferDirectArchive{pageSize: pageSize}, nil
-			},
-		}); err != nil {
-			t.Fatal(err)
-		}
-		lim := newTestLimiter(t, container.DecoderLimiterConfig{
-			Capacity:    3,
-			MaxWaiters:  32,
-			WaitTimeout: 200 * time.Millisecond,
-		})
-		opener, err := NewArchiveOpener(ArchiveOpenerOptions{Formats: formats, Limiter: lim})
-		if err != nil {
-			t.Fatal(err)
-		}
-		root := t.TempDir()
-		data := append(append([]byte(nil), magic...), make([]byte, 4096)...)
-		if err := os.WriteFile(filepath.Join(root, "book.cbr"), data, 0o600); err != nil {
-			t.Fatal(err)
-		}
-		fp, err := scanner.PartialFingerprint(bytes.NewReader(data), int64(len(data)))
-		if err != nil {
-			t.Fatal(err)
-		}
-		file := &storage.AuthorizedAssetFile{
-			AssetID: "ast-direct", VolumeID: "vol-1",
-			RootPathBytes: []byte(root), RootState: string(domain.LibraryRootStateOnline),
-			RelPathBytes: []byte("book.cbr"), FileSize: int64(len(data)),
-			Format: domain.MediaFormatCBR, DigestKind: domain.DigestKindXXH364Partial,
-			Digest: fp, PageCount: 1,
-		}
-		svc, err := NewPageService(stubPageReadTx{file: file}, PageServiceOptions{Formats: formats, ArchiveOpener: opener})
-		if err != nil {
-			t.Fatal(err)
-		}
-		srv := startLibTransferServer(t, svc, transfer.Policy{
-			IdleWriteTimeout: 120 * time.Millisecond,
-			MediaMaxDuration: 260 * time.Millisecond,
-		})
-
-		// Three stalled real TCP clients hold all 3 daemon-equivalent permits.
-		var conns []net.Conn
-		for range 3 {
-			c, err := net.Dial("tcp", srv.Addr())
+			formats := container.NewFormatRegistry()
+			if err := formats.Register(container.Format{
+				Name:  strings.ToLower(string(variant.format)),
+				Sniff: func(h []byte) bool { return bytes.HasPrefix(h, magic) },
+				Open: func(io.ReaderAt, int64) (container.ContainerReader, error) {
+					if serveHealthy.Load() {
+						return libTransferDirectArchive{format: strings.ToLower(string(variant.format)), payload: healthyPayload, closes: &memberCloses}, nil
+					}
+					return libTransferDirectArchive{
+						format:   strings.ToLower(string(variant.format)),
+						pageSize: pageSize,
+						closes:   &memberCloses,
+						onOpen: func() {
+							if gateActive.Load() {
+								if heldCount.Add(1) == 3 {
+									close(allThreeHeld)
+								}
+								<-allThreeHeld
+							}
+						},
+					}, nil
+				},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			lim := newTestLimiter(t, container.DecoderLimiterConfig{
+				Capacity:    3,
+				MaxWaiters:  32,
+				WaitTimeout: 120 * time.Millisecond,
+			})
+			opener, err := NewArchiveOpener(ArchiveOpenerOptions{Formats: formats, Limiter: lim})
 			if err != nil {
 				t.Fatal(err)
 			}
-			_ = c.(*net.TCPConn).SetReadBuffer(4096)
-			if _, err := io.WriteString(c, "GET /komga/api/v1/books/vol-1/pages/1 HTTP/1.1\r\nHost: x\r\n\r\n"); err != nil {
+			root := t.TempDir()
+			data := append(append([]byte(nil), magic...), make([]byte, 4096)...)
+			fileName := "book" + variant.ext
+			if err := os.WriteFile(filepath.Join(root, fileName), data, 0o600); err != nil {
 				t.Fatal(err)
 			}
-			conns = append(conns, c)
-		}
-		defer func() {
-			for _, c := range conns {
-				_ = c.Close()
+			fp, err := scanner.PartialFingerprint(bytes.NewReader(data), int64(len(data)))
+			if err != nil {
+				t.Fatal(err)
 			}
-		}()
-
-		// Wait until all 3 permits are freed automatically by the bounded idle write deadline.
-		deadline := time.Now().Add(3 * time.Second)
-		for time.Now().Before(deadline) {
-			st := lim.Stats()
-			if st.Active == 0 && st.Retained == 0 && st.PeakActive >= 1 {
-				break
+			file := &storage.AuthorizedAssetFile{
+				AssetID: "ast-direct-" + string(variant.format), VolumeID: "vol-1",
+				RootPathBytes: []byte(root), RootState: string(domain.LibraryRootStateOnline),
+				RelPathBytes: []byte(fileName), FileSize: int64(len(data)),
+				Format: variant.format, DigestKind: domain.DigestKindXXH364Partial,
+				Digest: fp, PageCount: 1,
 			}
-			time.Sleep(15 * time.Millisecond)
-		}
-		if st := lim.Stats(); st.Active != 0 || st.Retained != 0 {
-			t.Fatalf("stalled CBR readers did not release permits: %+v", st)
-		}
-
-		// Independent scanner/cover path (opener.Inspect) and healthy 4th reader both succeed.
-		if _, err := opener.Inspect(t.Context(), file); err != nil {
-			t.Fatalf("opener.Inspect after stalled release failed: %v", err)
-		}
-		serveHealthy.Store(true)
-		resp, err := http.Get(srv.URL() + "/komga/api/v1/books/vol-1/pages/1")
-		if err != nil {
-			t.Fatal(err)
-		}
-		got, _ := io.ReadAll(resp.Body)
-		_ = resp.Body.Close()
-		if resp.StatusCode != http.StatusOK || !bytes.Equal(got, healthyPayload) {
-			t.Fatalf("healthy 4th CBR page = (%d, %q), want (200, %q)", resp.StatusCode, got, healthyPayload)
-		}
-
-		// Trickling client stops at MediaMaxDuration and frees its permit.
-		serveHealthy.Store(false)
-		respT, err := http.Get(srv.URL() + "/komga/api/v1/books/vol-1/pages/1")
-		if err != nil {
-			t.Fatal(err)
-		}
-		buf := make([]byte, 8192)
-		var readErr error
-		for {
-			_, readErr = respT.Body.Read(buf)
-			if readErr != nil {
-				break
+			svc, err := NewPageService(stubPageReadTx{file: file}, PageServiceOptions{Formats: formats, ArchiveOpener: opener})
+			if err != nil {
+				t.Fatal(err)
 			}
-			time.Sleep(25 * time.Millisecond)
-		}
-		_ = respT.Body.Close()
-		if errors.Is(readErr, io.EOF) {
-			t.Fatal("expected trickling direct CBR reader to abort at MediaMaxDuration, got clean EOF")
-		}
-		assertNoLeakedResources(t, lim, nil, nil)
-	})
+			ln := newLibPipeListener()
+			startLibTransferServerWithListener(t, ln, svc, transfer.Policy{
+				IdleWriteTimeout: 150 * time.Millisecond,
+				MediaMaxDuration: 280 * time.Millisecond,
+			})
+
+			// Three stalled clients hold all 3 daemon-equivalent permits simultaneously.
+			var conns []net.Conn
+			for range 3 {
+				c := ln.Dial()
+				if _, err := io.WriteString(c, "GET /komga/api/v1/books/vol-1/pages/1 HTTP/1.1\r\nHost: x\r\n\r\n"); err != nil {
+					t.Fatal(err)
+				}
+				conns = append(conns, c)
+			}
+			defer func() {
+				for _, c := range conns {
+					_ = c.Close()
+				}
+			}()
+
+			select {
+			case <-allThreeHeld:
+			case <-time.After(3 * time.Second):
+				t.Fatalf("did not reach 3 simultaneously held permits: stats=%+v", lim.Stats())
+			}
+			// Wait briefly for the 3rd OpenMember call to transition Active -> Retained.
+			waitDeadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(waitDeadline) {
+				if st := lim.Stats(); st.Active == 3 && st.Retained == 3 {
+					break
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			if st := lim.Stats(); st.Active != 3 || st.Retained != 3 {
+				t.Fatalf("expected 3 active and 3 retained permits, got %+v", st)
+			}
+			// While all 3 are pinned, scanner/cover Inspect is refused.
+			if _, busyErr := opener.Inspect(t.Context(), file); !errors.Is(busyErr, container.ErrDecoderBusy) && !errors.Is(busyErr, container.ErrDecoderWaitTimeout) {
+				t.Fatalf("expected Inspect to be refused while 3 permits held, got %v", busyErr)
+			}
+
+			// Bounded idle write deadline releases all 3 permits and closes each member once.
+			deadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(deadline) {
+				st := lim.Stats()
+				if st.Active == 0 && st.Retained == 0 && memberCloses.Load() == 3 {
+					break
+				}
+				time.Sleep(15 * time.Millisecond)
+			}
+			assertNoLeakedResources(t, lim, nil, nil)
+			if memberCloses.Load() != 3 {
+				t.Fatalf("member closes after 3 stalled clients = %d, want 3", memberCloses.Load())
+			}
+
+			// Independent scanner/cover path (opener.Inspect) and healthy 4th reader both succeed.
+			gateActive.Store(false)
+			if _, err := opener.Inspect(t.Context(), file); err != nil {
+				t.Fatalf("opener.Inspect after stalled release failed: %v", err)
+			}
+			serveHealthy.Store(true)
+			c4 := ln.Dial()
+			defer c4.Close()
+			_ = c4.SetDeadline(time.Now().Add(2 * time.Second))
+			if _, err := io.WriteString(c4, "GET /komga/api/v1/books/vol-1/pages/1 HTTP/1.1\r\nHost: x\r\n\r\n"); err != nil {
+				t.Fatal(err)
+			}
+			resp4, err := http.ReadResponse(bufio.NewReader(c4), &http.Request{Method: http.MethodGet})
+			if err != nil {
+				t.Fatal(err)
+			}
+			got4, _ := io.ReadAll(resp4.Body)
+			_ = resp4.Body.Close()
+			if resp4.StatusCode != http.StatusOK || !bytes.Equal(got4, healthyPayload) {
+				t.Fatalf("healthy 4th page = (%d, %q), want (200, %q)", resp4.StatusCode, got4, healthyPayload)
+			}
+
+			// Trickling client on net.Pipe progresses steadily below 150ms idle and aborts at 280ms cap.
+			serveHealthy.Store(false)
+			beforeCloses := memberCloses.Load()
+			cT := ln.Dial()
+			defer cT.Close()
+			_ = cT.SetDeadline(time.Now().Add(2 * time.Second))
+			if _, err := io.WriteString(cT, "GET /komga/api/v1/books/vol-1/pages/1 HTTP/1.1\r\nHost: x\r\n\r\n"); err != nil {
+				t.Fatal(err)
+			}
+			respT, err := http.ReadResponse(bufio.NewReader(cT), &http.Request{Method: http.MethodGet})
+			if err != nil {
+				t.Fatal(err)
+			}
+			buf := make([]byte, 32*1024)
+			startTrickle := time.Now()
+			var readErr error
+			var chunksRead int
+			for {
+				n, err := respT.Body.Read(buf)
+				if n > 0 {
+					chunksRead++
+				}
+				if err != nil {
+					readErr = err
+					break
+				}
+				time.Sleep(35 * time.Millisecond)
+			}
+			trickleElapsed := time.Since(startTrickle)
+			_ = respT.Body.Close()
+			if errors.Is(readErr, io.EOF) {
+				t.Fatal("expected trickling direct archive reader to abort at MediaMaxDuration, got clean EOF")
+			}
+			if chunksRead < 3 || trickleElapsed < 240*time.Millisecond {
+				t.Fatalf("trickling direct %s stopped too early: chunks=%d elapsed=%s (want near 280ms cap)", variant.format, chunksRead, trickleElapsed)
+			}
+			deadline = time.Now().Add(2 * time.Second)
+			for (memberCloses.Load() != beforeCloses+1 || lim.Stats().Active != 0) && time.Now().Before(deadline) {
+				time.Sleep(15 * time.Millisecond)
+			}
+			if memberCloses.Load() != beforeCloses+1 {
+				t.Fatalf("trickling member close count = %d, want %d", memberCloses.Load(), beforeCloses+1)
+			}
+			assertNoLeakedResources(t, lim, nil, nil)
+		})
+	}
 
 	t.Run("solid extraction cache pin releases after stalled client deadline", func(t *testing.T) {
 		const solidPageSize = 8 << 20
@@ -3057,29 +3197,33 @@ func TestArchiveOpenerBoundedTransfer_DirectAndSolidCachePinRelease(t *testing.T
 		if err != nil {
 			t.Fatal(err)
 		}
-		srv := startLibTransferServer(t, libTransferSolidPages{svc: svc, opener: opener, file: file}, transfer.Policy{
+		ln := newLibPipeListener()
+		startLibTransferServerWithListener(t, ln, libTransferSolidPages{svc: svc, opener: opener, file: file}, transfer.Policy{
 			IdleWriteTimeout: 120 * time.Millisecond,
 			MediaMaxDuration: 260 * time.Millisecond,
 		})
 
-		c, err := net.Dial("tcp", srv.Addr())
-		if err != nil {
-			t.Fatal(err)
-		}
+		c := ln.Dial()
 		defer c.Close()
-		_ = c.(*net.TCPConn).SetReadBuffer(4096)
 		if _, err := io.WriteString(c, "GET /komga/api/v1/books/vol-solid/pages/1 HTTP/1.1\r\nHost: x\r\n\r\n"); err != nil {
 			t.Fatal(err)
 		}
 
-		// Wait for extraction cache pin to be acquired and then released after bounded deadline.
+		// Explicitly observe the pin held during the stalled response, then released.
+		var sawPinned bool
 		deadline := time.Now().Add(4 * time.Second)
 		for time.Now().Before(deadline) {
 			u := cache.Budget().Usage()
-			if u.CommittedBytes > 0 && u.PinnedCount == 0 {
+			if u.PinnedCount > 0 {
+				sawPinned = true
+			}
+			if sawPinned && u.CommittedBytes > 0 && u.PinnedCount == 0 {
 				break
 			}
-			time.Sleep(15 * time.Millisecond)
+			time.Sleep(5 * time.Millisecond)
+		}
+		if !sawPinned {
+			t.Fatalf("did not observe active extraction cache pin before release, usage=%+v", cache.Budget().Usage())
 		}
 		assertNoLeakedResources(t, lim, cache, nil)
 		if u := cache.Budget().Usage(); u.CommittedBytes == 0 {

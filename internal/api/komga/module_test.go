@@ -1,6 +1,7 @@
 package komga_test
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/base64"
@@ -4136,7 +4137,55 @@ func (a dummyFakeArchive) Open(int) (io.ReadCloser, error) {
 	return io.NopCloser(io.LimitReader(zeroPageReader{}, a.size)), nil
 }
 
-func startBoundedKomgaServer(t *testing.T, policy transfer.Policy, svcs *app.Services) *api.Server {
+type testPipeListener struct {
+	mu     sync.Mutex
+	conns  chan net.Conn
+	closed chan struct{}
+	once   sync.Once
+}
+
+func newTestPipeListener() *testPipeListener {
+	return &testPipeListener{
+		conns:  make(chan net.Conn, 16),
+		closed: make(chan struct{}),
+	}
+}
+
+func (l *testPipeListener) Dial() net.Conn {
+	srvConn, cliConn := net.Pipe()
+	l.mu.Lock()
+	select {
+	case <-l.closed:
+		l.mu.Unlock()
+		_ = srvConn.Close()
+		_ = cliConn.Close()
+		return nil
+	default:
+		l.conns <- srvConn
+	}
+	l.mu.Unlock()
+	return cliConn
+}
+
+func (l *testPipeListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.conns:
+		return c, nil
+	case <-l.closed:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *testPipeListener) Close() error {
+	l.once.Do(func() { close(l.closed) })
+	return nil
+}
+
+func (l *testPipeListener) Addr() net.Addr {
+	return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0}
+}
+
+func startBoundedKomgaServerWithListener(t *testing.T, ln net.Listener, policy transfer.Policy, svcs *app.Services) {
 	t.Helper()
 	mod := komga.NewModule(svcs, komga.Options{})
 	mount := mod.RouteMounts()[0]
@@ -4146,6 +4195,7 @@ func startBoundedKomgaServer(t *testing.T, policy transfer.Policy, svcs *app.Ser
 	}
 	srv, err := api.NewServer(api.ServerOptions{
 		Config:         &config.Config{Host: "127.0.0.1", Port: 0},
+		Listener:       ln,
 		Registry:       reg,
 		Authenticators: []module.Authenticator{staticReaderAuth{}},
 	})
@@ -4155,17 +4205,6 @@ func startBoundedKomgaServer(t *testing.T, policy transfer.Policy, svcs *app.Ser
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	go func() { _ = srv.Run(ctx) }()
-	// Wait until listener accepts connections.
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		conn, err := net.DialTimeout("tcp", srv.Addr(), 50*time.Millisecond)
-		if err == nil {
-			_ = conn.Close()
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	return srv
 }
 
 func TestKomgaBoundedMediaTransfer_StalledAndTricklingReleasePermits(t *testing.T) {
@@ -4173,7 +4212,7 @@ func TestKomgaBoundedMediaTransfer_StalledAndTricklingReleasePermits(t *testing.
 	lim, err := container.NewDecoderLimiter(container.DecoderLimiterConfig{
 		Capacity:    3,
 		MaxWaiters:  32,
-		WaitTimeout: 150 * time.Millisecond,
+		WaitTimeout: 120 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -4185,13 +4224,24 @@ func TestKomgaBoundedMediaTransfer_StalledAndTricklingReleasePermits(t *testing.
 			return dummyFakeArchive{size: pageSize}, nil
 		},
 	}
+
+	var logBuf syncLogBuf
+	origLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	defer slog.SetDefault(origLogger)
+
 	var closedBodies atomic.Int64
 	var serveSmall atomic.Bool
+	var gateActive atomic.Bool
+	gateActive.Store(true)
+	allThreeHeld := make(chan struct{})
+	var heldCount atomic.Int32
 	smallPage := []byte("healthy-4th-page")
 
-	srv := startBoundedKomgaServer(t, transfer.Policy{
-		IdleWriteTimeout: 120 * time.Millisecond,
-		MediaMaxDuration: 300 * time.Millisecond,
+	ln := newTestPipeListener()
+	startBoundedKomgaServerWithListener(t, ln, transfer.Policy{
+		IdleWriteTimeout: 150 * time.Millisecond,
+		MediaMaxDuration: 280 * time.Millisecond,
 	}, &app.Services{
 		Library: &fakeLibraryService{},
 		Pages: &boundedTransferPageService{
@@ -4207,6 +4257,17 @@ func TestKomgaBoundedMediaTransfer_StalledAndTricklingReleasePermits(t *testing.
 						Body: &trackingCloseReader{r: bytes.NewReader(smallPage), onDone: func() { _ = rc.Close(); closedBodies.Add(1) }},
 					}, nil
 				}
+				if gateActive.Load() {
+					if heldCount.Add(1) == 3 {
+						close(allThreeHeld)
+					}
+					select {
+					case <-allThreeHeld:
+					case <-ctx.Done():
+						_ = rc.Close()
+						return nil, ctx.Err()
+					}
+				}
 				return &app.PageStream{
 					AssetID: "a-stall", PageNumber: 1, FileName: "001.jpg", MediaType: "image/jpeg",
 					SizeBytes: pageSize,
@@ -4217,14 +4278,10 @@ func TestKomgaBoundedMediaTransfer_StalledAndTricklingReleasePermits(t *testing.
 		},
 	})
 
-	// 1. Three stalled readers hold all 3 permits; bounded idle deadline releases all 3.
+	// 1. Three stalled readers hold all 3 permits simultaneously before any write proceeds.
 	var conns []net.Conn
 	for range 3 {
-		c, err := net.Dial("tcp", srv.Addr())
-		if err != nil {
-			t.Fatal(err)
-		}
-		_ = c.(*net.TCPConn).SetReadBuffer(4096)
+		c := ln.Dial()
 		if _, err := io.WriteString(c, "GET /komga/api/v1/books/vol-1/pages/1 HTTP/1.1\r\nHost: x\r\n\r\n"); err != nil {
 			t.Fatal(err)
 		}
@@ -4236,45 +4293,86 @@ func TestKomgaBoundedMediaTransfer_StalledAndTricklingReleasePermits(t *testing.
 		}
 	}()
 
+	select {
+	case <-allThreeHeld:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("did not reach 3 simultaneously held permits: stats=%+v", lim.Stats())
+	}
+	if st := lim.Stats(); st.Active != 3 || st.Retained != 3 {
+		t.Fatalf("expected 3 active and 3 retained permits, got %+v", st)
+	}
+	// While all 3 are pinned, independent admission is refused.
+	if _, busyErr := lim.OpenMember(t.Context(), format, bytes.NewReader([]byte("x")), 1, 0); busyErr == nil {
+		t.Fatal("expected independent OpenMember to be refused while 3 permits are held")
+	}
+
+	// Bounded idle write deadline releases all 3 permits and closes each body exactly once.
 	deadline := time.Now().Add(3 * time.Second)
-	for lim.Stats().Active != 0 && time.Now().Before(deadline) {
+	for (closedBodies.Load() != 3 || lim.Stats().Active != 0) && time.Now().Before(deadline) {
 		time.Sleep(15 * time.Millisecond)
 	}
 	if closedBodies.Load() != 3 || lim.Stats().Active != 0 || lim.Stats().Retained != 0 {
 		t.Fatalf("expected all 3 stalled bodies closed and permits released, closed=%d stats=%+v", closedBodies.Load(), lim.Stats())
 	}
 
-	// Healthy 4th request succeeds immediately after stalled readers release permits.
+	// Healthy 4th request succeeds and reuses the same connection past IdleWriteTimeout.
+	gateActive.Store(false)
 	serveSmall.Store(true)
-	resp, err := http.Get(srv.URL() + "/komga/api/v1/books/vol-1/pages/1")
+	c4 := ln.Dial()
+	defer c4.Close()
+	_ = c4.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, err := io.WriteString(c4, "GET /komga/api/v1/books/vol-1/pages/1 HTTP/1.1\r\nHost: x\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	br4 := bufio.NewReader(c4)
+	resp4, err := http.ReadResponse(br4, &http.Request{Method: http.MethodGet})
 	if err != nil {
 		t.Fatal(err)
 	}
-	body, _ := io.ReadAll(resp.Body)
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK || !bytes.Equal(body, smallPage) {
-		t.Fatalf("healthy 4th request = (%d, %q), want (200, %q)", resp.StatusCode, body, smallPage)
+	body4, _ := io.ReadAll(resp4.Body)
+	_ = resp4.Body.Close()
+	if resp4.StatusCode != http.StatusOK || !bytes.Equal(body4, smallPage) {
+		t.Fatalf("healthy 4th request = (%d, %q), want (200, %q)", resp4.StatusCode, body4, smallPage)
 	}
 
-	// 2. Trickling reader keeps pulling data under idle timeout, stops at MediaMaxDuration.
+	// 2. Trickling media reader on net.Pipe progresses steadily below 150ms idle and
+	// stops specifically at the 280ms absolute MediaMaxDuration cap.
 	serveSmall.Store(false)
 	beforeClose := closedBodies.Load()
-	respT, err := http.Get(srv.URL() + "/komga/api/v1/books/vol-1/pages/1")
+	logBuf.Reset()
+	cT := ln.Dial()
+	defer cT.Close()
+	_ = cT.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, err := io.WriteString(cT, "GET /komga/api/v1/books/vol-1/pages/1 HTTP/1.1\r\nHost: x\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	brT := bufio.NewReader(cT)
+	respT, err := http.ReadResponse(brT, &http.Request{Method: http.MethodGet})
 	if err != nil {
 		t.Fatal(err)
 	}
-	buf := make([]byte, 8192)
+	startTrickle := time.Now()
+	buf := make([]byte, 32*1024)
 	var readErr error
+	var chunksRead int
 	for {
-		_, readErr = respT.Body.Read(buf)
-		if readErr != nil {
+		n, err := respT.Body.Read(buf)
+		if n > 0 {
+			chunksRead++
+		}
+		if err != nil {
+			readErr = err
 			break
 		}
-		time.Sleep(25 * time.Millisecond)
+		time.Sleep(35 * time.Millisecond) // strictly below 150ms idle timeout
 	}
+	trickleElapsed := time.Since(startTrickle)
 	_ = respT.Body.Close()
 	if errors.Is(readErr, io.EOF) {
-		t.Fatal("expected trickling page reader to be aborted at absolute retention deadline, got clean EOF")
+		t.Fatal("expected trickling page reader to abort at MediaMaxDuration, got clean EOF")
+	}
+	if chunksRead < 3 || trickleElapsed < 240*time.Millisecond {
+		t.Fatalf("trickling page stopped too early: chunks=%d elapsed=%s (want >=240ms near 280ms cap, not 150ms idle)", chunksRead, trickleElapsed)
 	}
 	deadline = time.Now().Add(2 * time.Second)
 	for (closedBodies.Load() != beforeClose+1 || lim.Stats().Active != 0) && time.Now().Before(deadline) {
@@ -4286,13 +4384,19 @@ func TestKomgaBoundedMediaTransfer_StalledAndTricklingReleasePermits(t *testing.
 }
 
 func TestKomgaBoundedOriginalAndThumbnail_IdleOnlyVsAbsoluteCap(t *testing.T) {
-	origPayload := bytes.Repeat([]byte("O"), 512*1024)
+	origPayload := bytes.Repeat([]byte("O"), 384*1024) // 12 * 32 KiB (~420ms at 35ms/32KiB > 240ms cap)
 	thumbPayload := bytes.Repeat([]byte("T"), 16<<20)
 	var origClosed atomic.Int64
 
-	srv := startBoundedKomgaServer(t, transfer.Policy{
-		IdleWriteTimeout: 140 * time.Millisecond,
-		MediaMaxDuration: 180 * time.Millisecond,
+	var logBuf syncLogBuf
+	origLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	defer slog.SetDefault(origLogger)
+
+	ln := newTestPipeListener()
+	startBoundedKomgaServerWithListener(t, ln, transfer.Policy{
+		IdleWriteTimeout: 150 * time.Millisecond,
+		MediaMaxDuration: 240 * time.Millisecond,
 	}, &app.Services{
 		Library:  &fakeLibraryService{},
 		Curation: &staticBigCurationService{data: thumbPayload},
@@ -4312,8 +4416,16 @@ func TestKomgaBoundedOriginalAndThumbnail_IdleOnlyVsAbsoluteCap(t *testing.T) {
 		},
 	})
 
-	// 1. Slow-but-steady original download takes >2x MediaMaxDuration and still completes byte-exact.
-	resp, err := http.Get(srv.URL() + "/komga/api/v1/books/vol-1/file")
+	// 1. Slow-but-steady original download on net.Pipe (zero kernel buffering) runs
+	// well past MediaMaxDuration (240ms) with identical pacing and finishes byte-exact.
+	cOrig := ln.Dial()
+	defer cOrig.Close()
+	_ = cOrig.SetDeadline(time.Now().Add(3 * time.Second))
+	if _, err := io.WriteString(cOrig, "GET /komga/api/v1/books/vol-1/file HTTP/1.1\r\nHost: x\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	brOrig := bufio.NewReader(cOrig)
+	resp, err := http.ReadResponse(brOrig, &http.Request{Method: http.MethodGet})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -4321,22 +4433,22 @@ func TestKomgaBoundedOriginalAndThumbnail_IdleOnlyVsAbsoluteCap(t *testing.T) {
 	chunk := make([]byte, 32*1024)
 	start := time.Now()
 	for {
-		n, rerr := resp.Body.Read(chunk)
+		n, rerr := io.ReadFull(resp.Body, chunk)
 		if n > 0 {
 			got.Write(chunk[:n])
 		}
 		if rerr != nil {
-			if !errors.Is(rerr, io.EOF) {
+			if !errors.Is(rerr, io.EOF) && !errors.Is(rerr, io.ErrUnexpectedEOF) {
 				_ = resp.Body.Close()
 				t.Fatalf("slow original download failed: %v after %s", rerr, time.Since(start))
 			}
 			break
 		}
-		time.Sleep(25 * time.Millisecond)
+		time.Sleep(35 * time.Millisecond)
 	}
 	_ = resp.Body.Close()
-	if elapsed := time.Since(start); elapsed < 250*time.Millisecond {
-		t.Fatalf("expected slow original download to run past 180ms MediaMaxDuration, took %s", elapsed)
+	if elapsed := time.Since(start); elapsed < 320*time.Millisecond {
+		t.Fatalf("expected slow original download to actively stream past 240ms MediaMaxDuration, took %s", elapsed)
 	}
 	if !bytes.Equal(got.Bytes(), origPayload) {
 		t.Fatalf("original download byte mismatch: got %d want %d", got.Len(), len(origPayload))
@@ -4345,15 +4457,26 @@ func TestKomgaBoundedOriginalAndThumbnail_IdleOnlyVsAbsoluteCap(t *testing.T) {
 		t.Fatalf("original close count = %d, want 1", origClosed.Load())
 	}
 
-	// 2. Stalled original download (multipart range) still terminates at IdleWriteTimeout.
-	origClosed.Store(0)
-	c, err := net.Dial("tcp", srv.Addr())
-	if err != nil {
+	// Same-socket keep-alive reuse after clean original download succeeds.
+	if _, err := io.WriteString(cOrig, "HEAD /komga/api/v1/books/vol-1/file HTTP/1.1\r\nHost: x\r\n\r\n"); err != nil {
 		t.Fatal(err)
 	}
-	defer c.Close()
-	_ = c.(*net.TCPConn).SetReadBuffer(4096)
-	_, err = io.WriteString(c, "GET /komga/api/v1/books/vol-1/file HTTP/1.1\r\nHost: x\r\nRange: bytes=0-262143, 262144-524287\r\n\r\n")
+	respHead, err := http.ReadResponse(brOrig, &http.Request{Method: http.MethodHead})
+	if err != nil {
+		t.Fatalf("same-socket HEAD failed: %v", err)
+	}
+	_ = respHead.Body.Close()
+	if respHead.StatusCode != http.StatusOK || respHead.Header.Get("ETag") != `"orig-etag"` {
+		t.Fatalf("same-socket HEAD = (%d, %q)", respHead.StatusCode, respHead.Header.Get("ETag"))
+	}
+
+	// 2. Stalled original download (multipart range) on net.Pipe genuinely times out at IdleWriteTimeout.
+	origClosed.Store(0)
+	logBuf.Reset()
+	cMP := ln.Dial()
+	defer cMP.Close()
+	_ = cMP.SetDeadline(time.Now().Add(2 * time.Second))
+	_, err = io.WriteString(cMP, "GET /komga/api/v1/books/vol-1/file HTTP/1.1\r\nHost: x\r\nRange: bytes=0-32767, 32768-65535\r\n\r\n")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -4364,23 +4487,38 @@ func TestKomgaBoundedOriginalAndThumbnail_IdleOnlyVsAbsoluteCap(t *testing.T) {
 	if origClosed.Load() != 1 {
 		t.Fatalf("stalled multipart original did not close at idle deadline: closes=%d", origClosed.Load())
 	}
+	if logs := logBuf.String(); !strings.Contains(logs, "file stream write stopped") || !strings.Contains(logs, "timeout") {
+		t.Fatalf("expected multipart write timeout log, got: %s", logs)
+	}
 
-	// 3. Trickling thumbnail IS capped by MediaMaxDuration and aborts without clean EOF.
-	respThumb, err := http.Get(srv.URL() + "/komga/api/v1/books/vol-1/thumbnail")
+	// 3. Trickling thumbnail on net.Pipe IS capped by MediaMaxDuration (240ms) and aborts.
+	cThumb := ln.Dial()
+	defer cThumb.Close()
+	_ = cThumb.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, err := io.WriteString(cThumb, "GET /komga/api/v1/books/vol-1/thumbnail HTTP/1.1\r\nHost: x\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	brThumb := bufio.NewReader(cThumb)
+	respThumb, err := http.ReadResponse(brThumb, &http.Request{Method: http.MethodGet})
 	if err != nil {
 		t.Fatal(err)
 	}
-	buf := make([]byte, 8192)
+	buf := make([]byte, 32*1024)
+	thumbStart := time.Now()
 	var thumbErr error
 	for {
 		_, thumbErr = respThumb.Body.Read(buf)
 		if thumbErr != nil {
 			break
 		}
-		time.Sleep(25 * time.Millisecond)
+		time.Sleep(35 * time.Millisecond)
 	}
+	thumbElapsed := time.Since(thumbStart)
 	_ = respThumb.Body.Close()
 	if errors.Is(thumbErr, io.EOF) {
 		t.Fatal("expected trickling thumbnail to abort at MediaMaxDuration, got clean EOF")
+	}
+	if thumbElapsed < 200*time.Millisecond {
+		t.Fatalf("trickling thumbnail stopped too early at %s (want near 240ms cap)", thumbElapsed)
 	}
 }

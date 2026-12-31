@@ -1,6 +1,7 @@
 package transfer
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -214,9 +216,9 @@ func TestSession_DeadlineMinIdleAndAbsoluteThroughUnwrapAndFlush(t *testing.T) {
 		t.Fatalf("unexpected result: %+v", res)
 	}
 	deadlines := inner.deadlineSnapshot()
-	if len(deadlines) != 7 {
-		// 100 Continue, 200 OK, write 1, write 2, write 3, final flush, clear (zero).
-		t.Fatalf("expected 7 deadlines (100, 200, 3 writes, flush, clear); got %d: %v", len(deadlines), deadlines)
+	if len(deadlines) != 6 {
+		// 100 Continue, 200 OK, write 1, write 2, write 3, final flush (retained for net/http finishRequest).
+		t.Fatalf("expected 6 deadlines (100, 200, 3 writes, flush); got %d: %v", len(deadlines), deadlines)
 	}
 	// Write 1 deadline = t0 + 30s
 	if !deadlines[2].Equal(t0.Add(30 * time.Second)) {
@@ -230,13 +232,9 @@ func TestSession_DeadlineMinIdleAndAbsoluteThroughUnwrapAndFlush(t *testing.T) {
 	if !deadlines[4].Equal(t0.Add(100 * time.Second)) {
 		t.Fatalf("write 3 deadline = %v, want %v", deadlines[4], t0.Add(100*time.Second))
 	}
-	// Flush deadline at t0+90s -> capped at t0+100s
+	// Flush deadline at t0+90s -> capped at t0+100s and retained (NOT cleared to zero).
 	if !deadlines[5].Equal(t0.Add(100 * time.Second)) {
 		t.Fatalf("flush deadline = %v, want %v", deadlines[5], t0.Add(100*time.Second))
-	}
-	// Final call clears write deadline for keep-alive reuse.
-	if !deadlines[6].IsZero() {
-		t.Fatalf("expected zero deadline clear after clean flush, got %v", deadlines[6])
 	}
 	if inner.flushCount != 1 {
 		t.Fatalf("flushCount = %d, want 1", inner.flushCount)
@@ -436,42 +434,74 @@ func TestSession_RealTCP_StalledTricklingBufferedFlushAndKeepAlive(t *testing.T)
 		}
 	})
 
-	t.Run("stalled buffered response hits deadline on final flush", func(t *testing.T) {
-		done := make(chan Result, 1)
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
+	t.Run("stalled terminal chunk write keeps active deadline on net.Pipe", func(t *testing.T) {
+		serverConn, client := net.Pipe()
+		defer client.Close()
+		observed := &observedPipeConn{
+			Conn:            serverConn,
+			terminalStarted: make(chan time.Time, 1),
+			terminalDone:    make(chan error, 1),
 		}
+		listener := &singleConnListener{conn: observed, closed: make(chan struct{})}
+		result := make(chan Result, 1)
 		srv := &http.Server{
 			ReadHeaderTimeout: 5 * time.Second,
 			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				sess := Start(w, r, Options{IdleTimeout: 100 * time.Millisecond, MaxDuration: 2 * time.Second})
-				sess.WriteHeader(http.StatusOK)
-				// Write >2 MiB to fill kernel buffers, then a tiny tail triggers final Flush.
-				payload := make([]byte, (2<<20)+17)
-				res := sess.Copy(bytes.NewReader(payload))
-				done <- res
+				s := Start(w, r, Options{IdleTimeout: 80 * time.Millisecond, MaxDuration: 150 * time.Millisecond})
+				s.Header().Set("Content-Type", "image/jpeg")
+				s.WriteHeader(http.StatusOK)
+				result <- s.Copy(bytes.NewReader([]byte("abc")))
 			}),
 		}
-		go func() { _ = srv.Serve(ln) }()
-		defer srv.Close()
+		go func() { _ = srv.Serve(listener) }()
+		defer func() { _ = client.Close(); _ = srv.Close() }()
 
-		c, err := net.Dial("tcp", ln.Addr().String())
-		if err != nil {
+		if err := client.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
 			t.Fatal(err)
 		}
-		defer c.Close()
-		_ = c.(*net.TCPConn).SetReadBuffer(4096)
-		if _, err := io.WriteString(c, "GET /flush HTTP/1.1\r\nHost: x\r\n\r\n"); err != nil {
+		if _, err := io.WriteString(client, "GET /page HTTP/1.1\r\nHost: x\r\n\r\n"); err != nil {
 			t.Fatal(err)
+		}
+		br := bufio.NewReader(client)
+		for {
+			line, err := br.ReadString('\n')
+			if err != nil {
+				t.Fatal(err)
+			}
+			if line == "\r\n" {
+				break
+			}
+		}
+		line, err := br.ReadString('\n')
+		if err != nil || line != "3\r\n" {
+			t.Fatalf("chunk header = %q err=%v", line, err)
+		}
+		body := make([]byte, 5)
+		if _, err := io.ReadFull(br, body); err != nil || string(body) != "abc\r\n" {
+			t.Fatalf("body = %q err=%v", body, err)
+		}
+		// Do not read the terminal 0\r\n\r\n chunk. net/http finishRequest must
+		// still hold a bounded non-zero deadline and time out deterministically.
+		var dl time.Time
+		select {
+		case dl = <-observed.terminalStarted:
+		case <-time.After(time.Second):
+			t.Fatal("terminal chunk write did not start")
+		}
+		if dl.IsZero() {
+			t.Fatal("terminal chunk write had zero deadline")
+		}
+		res := <-result
+		if !res.OK() {
+			t.Fatalf("expected Copy to finish cleanly before terminal chunk block, got %+v", res)
 		}
 		select {
-		case res := <-done:
-			if res.OK() || !IsTimeout(res.Err) {
-				t.Fatalf("expected timeout on stalled flush/write, got %+v", res)
+		case err := <-observed.terminalDone:
+			if !IsTimeout(err) {
+				t.Fatalf("terminal chunk write err = %v, want timeout", err)
 			}
-		case <-time.After(3 * time.Second):
-			t.Fatal("stalled buffered flush did not terminate")
+		case <-time.After(500 * time.Millisecond):
+			t.Fatalf("terminal chunk blocked beyond configured deadline %v", dl)
 		}
 	})
 
@@ -581,14 +611,202 @@ func TestSession_RealTCP_StalledTricklingBufferedFlushAndKeepAlive(t *testing.T)
 		_, _ = io.Copy(io.Discard, resp1.Body)
 		_ = resp1.Body.Close()
 
-		resp2, err := client.Get("http://" + ln.Addr().String() + "/slow-next")
+		var reused bool
+		req2, _ := http.NewRequest(http.MethodGet, "http://"+ln.Addr().String()+"/slow-next", nil)
+		req2 = req2.WithContext(httptrace.WithClientTrace(req2.Context(), &httptrace.ClientTrace{
+			GotConn: func(info httptrace.GotConnInfo) { reused = info.Reused },
+		}))
+		resp2, err := client.Do(req2)
 		if err != nil {
 			t.Fatal(err)
 		}
 		body2, _ := io.ReadAll(resp2.Body)
 		_ = resp2.Body.Close()
+		if !reused {
+			t.Fatal("expected follow-up request to reuse the exact same keep-alive socket")
+		}
 		if resp2.StatusCode != http.StatusOK || !strings.EqualFold(string(body2), "ok") {
 			t.Fatalf("keep-alive follow-up = (%d, %q), want (200, ok)", resp2.StatusCode, body2)
+		}
+	})
+}
+
+type singleConnListener struct {
+	conn     net.Conn
+	closed   chan struct{}
+	once     sync.Once
+	accepted bool
+}
+
+func (l *singleConnListener) Accept() (net.Conn, error) {
+	if !l.accepted {
+		l.accepted = true
+		return l.conn, nil
+	}
+	<-l.closed
+	return nil, net.ErrClosed
+}
+func (l *singleConnListener) Close() error   { l.once.Do(func() { close(l.closed) }); return nil }
+func (l *singleConnListener) Addr() net.Addr { return l.conn.LocalAddr() }
+
+type observedPipeConn struct {
+	net.Conn
+	mu              sync.Mutex
+	deadline        time.Time
+	terminalStarted chan time.Time
+	terminalDone    chan error
+}
+
+func (c *observedPipeConn) SetWriteDeadline(d time.Time) error {
+	c.mu.Lock()
+	c.deadline = d
+	c.mu.Unlock()
+	return c.Conn.SetWriteDeadline(d)
+}
+
+func (c *observedPipeConn) Write(p []byte) (int, error) {
+	if bytes.Equal(p, []byte("0\r\n\r\n")) {
+		c.mu.Lock()
+		d := c.deadline
+		c.mu.Unlock()
+		c.terminalStarted <- d
+		n, err := c.Conn.Write(p)
+		c.terminalDone <- err
+		return n, err
+	}
+	return c.Conn.Write(p)
+}
+
+type countingReadSeeker struct {
+	r            *bytes.Reader
+	mu           sync.Mutex
+	reads, seeks int
+}
+
+func (r *countingReadSeeker) Read(p []byte) (int, error) {
+	r.mu.Lock()
+	r.reads++
+	r.mu.Unlock()
+	return r.r.Read(p)
+}
+
+func (r *countingReadSeeker) Seek(o int64, w int) (int64, error) {
+	r.mu.Lock()
+	r.seeks++
+	r.mu.Unlock()
+	return r.r.Seek(o, w)
+}
+
+func (r *countingReadSeeker) counts() (reads, seeks int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.reads, r.seeks
+}
+
+func TestSession_LateFlushAndWriteCannotPublishSuccess(t *testing.T) {
+	t.Run("late successful flush returns retention exceeded", func(t *testing.T) {
+		clk := &fakeClock{now: time.Date(2026, 12, 31, 0, 0, 0, 0, time.UTC)}
+		w := newFakeDeadlineWriter()
+		w.onFlush = func() { clk.Advance(101 * time.Millisecond) }
+		req := httptest.NewRequest(http.MethodGet, "/page", nil)
+		s := Start(w, req, Options{IdleTimeout: 80 * time.Millisecond, MaxDuration: 100 * time.Millisecond, Now: clk.Now})
+		res := s.Copy(bytes.NewReader([]byte("abc")))
+		if res.Reason != ReasonRetentionExceeded || !errors.Is(res.Err, ErrRetentionExceeded) {
+			t.Fatalf("flush completed beyond cap reported %+v", res)
+		}
+		deadlines := w.deadlineSnapshot()
+		if len(deadlines) == 0 || deadlines[len(deadlines)-1].IsZero() {
+			t.Fatalf("expected non-zero deadline retained on late flush, got %v", deadlines)
+		}
+	})
+
+	t.Run("FlushError rechecks absolute deadline after flush", func(t *testing.T) {
+		clk := &fakeClock{now: time.Date(2026, 12, 31, 0, 0, 0, 0, time.UTC)}
+		w := newFakeDeadlineWriter()
+		w.onFlush = func() { clk.Advance(101 * time.Millisecond) }
+		req := httptest.NewRequest(http.MethodGet, "/page", nil)
+		s := Start(w, req, Options{IdleTimeout: 80 * time.Millisecond, MaxDuration: 100 * time.Millisecond, Now: clk.Now})
+		s.WriteHeader(http.StatusOK)
+		if err := s.FlushError(); !errors.Is(err, ErrRetentionExceeded) {
+			t.Fatalf("FlushError = %v, want ErrRetentionExceeded", err)
+		}
+	})
+
+	t.Run("failed deadline install prevents WriteHeader and Write", func(t *testing.T) {
+		w := newFakeDeadlineWriter()
+		w.deadlineErr = errors.New("set deadline failed")
+		req := httptest.NewRequest(http.MethodGet, "/page", nil)
+		s := Start(w, req, Options{IdleTimeout: 80 * time.Millisecond, MaxDuration: 100 * time.Millisecond})
+		s.WriteHeader(http.StatusOK)
+		if w.wroteHeader {
+			t.Fatal("WriteHeader must not delegate when SetWriteDeadline fails")
+		}
+		if _, err := s.Write([]byte("abc")); err == nil || w.buf.Len() != 0 {
+			t.Fatalf("Write after failed deadline = (len=%d, err=%v), want error with 0 bytes", w.buf.Len(), err)
+		}
+	})
+
+	t.Run("expired WriteHeader does not delegate", func(t *testing.T) {
+		clk := &fakeClock{now: time.Date(2026, 12, 31, 0, 0, 0, 0, time.UTC)}
+		w := newFakeDeadlineWriter()
+		req := httptest.NewRequest(http.MethodGet, "/page", nil)
+		s := Start(w, req, Options{IdleTimeout: 80 * time.Millisecond, MaxDuration: 100 * time.Millisecond, Now: clk.Now})
+		clk.Advance(101 * time.Millisecond)
+		s.WriteHeader(http.StatusOK)
+		if w.wroteHeader || s.result().Reason != ReasonRetentionExceeded {
+			t.Fatalf("expired WriteHeader delegated=%v result=%+v", w.wroteHeader, s.result())
+		}
+	})
+}
+
+func TestSession_ServeContentGuardsSourceOperations(t *testing.T) {
+	t.Run("expired before entry performs zero seeks and reads", func(t *testing.T) {
+		clk := &fakeClock{now: time.Date(2026, 12, 31, 0, 0, 0, 0, time.UTC)}
+		w := newFakeDeadlineWriter()
+		req := httptest.NewRequest(http.MethodGet, "/cover", nil)
+		s := Start(w, req, Options{IdleTimeout: 80 * time.Millisecond, MaxDuration: 100 * time.Millisecond, Now: clk.Now})
+		s.Header().Set("Content-Type", "image/jpeg")
+		clk.Advance(101 * time.Millisecond)
+		src := &countingReadSeeker{r: bytes.NewReader(bytes.Repeat([]byte("x"), 64<<10))}
+		res := s.ServeContent(req, "", time.Time{}, src)
+		reads, seeks := src.counts()
+		if res.Reason != ReasonRetentionExceeded || reads != 0 || seeks != 0 || w.wroteHeader {
+			t.Fatalf("expired source performed work: reads=%d seeks=%d wroteHeader=%v result=%+v", reads, seeks, w.wroteHeader, res)
+		}
+	})
+
+	t.Run("expiry during first write prevents second read", func(t *testing.T) {
+		clk := &fakeClock{now: time.Date(2026, 12, 31, 0, 0, 0, 0, time.UTC)}
+		w := newFakeDeadlineWriter()
+		w.onWrite = func(int) { clk.Advance(101 * time.Millisecond) }
+		req := httptest.NewRequest(http.MethodGet, "/cover", nil)
+		s := Start(w, req, Options{IdleTimeout: 80 * time.Millisecond, MaxDuration: 100 * time.Millisecond, Now: clk.Now})
+		s.Header().Set("Content-Type", "image/jpeg")
+		src := &countingReadSeeker{r: bytes.NewReader(bytes.Repeat([]byte("x"), 64<<10))}
+		res := s.ServeContent(req, "", time.Time{}, src)
+		reads, seeks := src.counts()
+		if res.Reason != ReasonRetentionExceeded || reads != 1 {
+			t.Fatalf("source reentered after absolute deadline: reads=%d seeks=%d result=%+v", reads, seeks, res)
+		}
+	})
+
+	t.Run("multipart write error refuses subsequent source operations", func(t *testing.T) {
+		w := newFakeDeadlineWriter()
+		w.writeErr = errors.New("client disconnected")
+		req := httptest.NewRequest(http.MethodGet, "/file", nil)
+		req.Header.Set("Range", "bytes=0-3, 16-19, 32-35")
+		s := Start(w, req, Options{IdleTimeout: time.Second, MaxDuration: 0})
+		src := &countingReadSeeker{r: bytes.NewReader(bytes.Repeat([]byte("z"), 1024))}
+		res := s.ServeContent(req, "", time.Time{}, src)
+		readsAfter, seeksAfter := src.counts()
+		if res.Reason != ReasonWriteError {
+			t.Fatalf("result = %+v, want ReasonWriteError", res)
+		}
+		// Give any exiting multipart producer goroutine a brief moment; counts must stay stopped.
+		time.Sleep(20 * time.Millisecond)
+		readsLater, seeksLater := src.counts()
+		if readsLater != readsAfter || seeksLater != seeksAfter {
+			t.Fatalf("multipart producer ran after stop: before=(%d,%d) after=(%d,%d)", readsAfter, seeksAfter, readsLater, seeksLater)
 		}
 	})
 }
