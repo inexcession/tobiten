@@ -181,6 +181,8 @@ type ScanResult struct {
 	Complete           bool
 	Roots              []RootScanResult
 	IncompletePrefixes []RootIncompletePrefix
+	GuardedRoots       []RootGuardDiagnostic
+	ConfirmedRoots     []RootRemovalConfirmationResult
 	IndexedCount       int
 	MovedCount         int
 	ModifiedCount      int
@@ -379,7 +381,42 @@ func (s *Scanner) ScanLibrary(ctx context.Context, libraryID string, opts ScanOp
 		return res, errors.Join(rootErrs...)
 	}
 	s.logIncompletePrefixes(res)
+	s.logGuardedRoots(res)
 	return res, nil
+}
+
+func (s *Scanner) logGuardedRoots(res ScanResult) {
+	if len(res.GuardedRoots) == 0 && len(res.ConfirmedRoots) == 0 {
+		return
+	}
+	logger := s.logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	for _, guarded := range res.GuardedRoots {
+		attrs := []any{
+			slog.String("library_id", res.LibraryID),
+			slog.String("library_root_id", guarded.LibraryRootID),
+			slog.String("root_path", guarded.RootPath.Display),
+			slog.Int("proposed_removals", guarded.ProposedRemovalCount),
+			slog.String("marker_file", RootMarkerFilename),
+			slog.String("marker_status", guarded.MarkerStatus),
+			slog.String("confirmation_token", guarded.ConfirmationToken),
+		}
+		if guarded.Err != nil {
+			attrs = append(attrs, logging.Err(guarded.Err))
+		}
+		logger.Warn("scanner withheld removals for root with zero confirmed known assets; supply confirmation_token in .tobiten-root to confirm catalogue soft-removals", attrs...)
+	}
+	for _, confirmed := range res.ConfirmedRoots {
+		logger.Info("scanner applied explicitly confirmed catalogue soft-removals",
+			slog.String("library_id", res.LibraryID),
+			slog.String("library_root_id", confirmed.LibraryRootID),
+			slog.String("root_path", confirmed.RootPath.Display),
+			slog.Int("marked_missing", confirmed.MarkedMissingCount),
+			slog.Int("retired", confirmed.RetiredCount),
+		)
+	}
 }
 
 func (s *Scanner) logIncompletePrefixes(res ScanResult) {

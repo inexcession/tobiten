@@ -2,18 +2,24 @@ package scanner_test
 
 import (
 	"archive/zip"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/inexcession/tobiten/internal/container"
+	"github.com/inexcession/tobiten/internal/container/cbz"
+	"github.com/inexcession/tobiten/internal/container/pdf"
+	"github.com/inexcession/tobiten/internal/container/pdf/pdftest"
 	"github.com/inexcession/tobiten/internal/domain"
 	"github.com/inexcession/tobiten/internal/library/scanner"
 	"github.com/inexcession/tobiten/internal/storage"
@@ -2347,5 +2353,611 @@ func TestMissing_DirectoryDepthProtectsAssetsAndRecovers(t *testing.T) {
 	gotActive, err = cw.GetAssetByID(ctx, active.ID)
 	if err != nil || !gotActive.IsAvailable() || gotActive.RelPathDisplay != "returned.cbz" {
 		t.Fatalf("recovered asset: %+v, %v", gotActive, err)
+	}
+}
+
+func makeMissingTestCBZ(t *testing.T, series, num, payload string) []byte {
+	t.Helper()
+	return buildDeterministicZip(t, "",
+		zipEntry{name: "ComicInfo.xml", data: []byte(`<ComicInfo><Series>` + series + `</Series><Number>` + num + `</Number></ComicInfo>`), method: zip.Deflate},
+		zipEntry{name: "001.jpg", data: []byte(payload), method: zip.Store},
+	)
+}
+
+func makeMissingTestMinimalPDF() []byte {
+	var b bytes.Buffer
+	b.WriteString("%PDF-1.4\n")
+	objs := []string{
+		"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+		"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+		"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>\nendobj\n",
+	}
+	offsets := make([]int, len(objs))
+	for i, o := range objs {
+		offsets[i] = b.Len()
+		b.WriteString(o)
+	}
+	xref := b.Len()
+	b.WriteString("xref\n0 4\n0000000000 65535 f \n")
+	for _, off := range offsets {
+		line := []byte("0000000000 00000 n \n")
+		for j := 9; j >= 0 && off > 0; j-- {
+			line[j] = byte('0' + off%10)
+			off /= 10
+		}
+		b.Write(line)
+	}
+	b.WriteString("trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n")
+	b.WriteString(strings.TrimSpace(string(intToBytes(xref))))
+	b.WriteString("\n%%EOF\n")
+	return b.Bytes()
+}
+
+func intToBytes(n int) []byte {
+	if n == 0 {
+		return []byte{'0'}
+	}
+	var buf [20]byte
+	i := len(buf)
+	for n > 0 {
+		i--
+		buf[i] = byte('0' + n%10)
+		n /= 10
+	}
+	return buf[i:]
+}
+
+type stalledReadAtFile struct {
+	*os.File
+	stall *atomic.Bool
+	delay time.Duration
+}
+
+func (f *stalledReadAtFile) ReadAt(p []byte, off int64) (int, error) {
+	if f.stall.Load() {
+		time.Sleep(f.delay)
+	}
+	return f.File.ReadAt(p, off)
+}
+
+func TestMissing_GuardedRootIsolationConfirmationAndStaleRejection(t *testing.T) {
+	t.Parallel()
+	db, transactor := setupIndexerTestDB(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	base := t.TempDir()
+	r1Dir := filepath.Join(base, "r1")
+	r2Dir := filepath.Join(base, "r2")
+	marker1 := filepath.Join(r1Dir, scanner.RootMarkerFilename)
+
+	old1Bytes := makeMissingTestCBZ(t, "Guarded", "1", "old1-payload")
+	old2Bytes := makeMissingTestCBZ(t, "Guarded", "2", "old2-payload-longer")
+	moveFromR1Bytes := makeMissingTestCBZ(t, "GuardedMove", "1", "from-r1-to-r2")
+	keep2Bytes := makeMissingTestCBZ(t, "Healthy", "1", "keep2-payload")
+	moveToR1Bytes := makeMissingTestCBZ(t, "HealthyMove", "1", "from-r2-to-r1")
+	del2Bytes := makeMissingTestCBZ(t, "Healthy", "2", "del2-payload")
+	newR1Bytes := makeMissingTestCBZ(t, "WrongMount", "1", "unverified-new-in-r1")
+	newR2aBytes := makeMissingTestCBZ(t, "Healthy", "3", "healthy-new-a")
+	newR2bBytes := makeMissingTestCBZ(t, "Healthy", "4", "healthy-new-b")
+
+	writeDiskFile(t, marker1, nil)
+	writeDiskFile(t, filepath.Join(r1Dir, "old1.cbz"), old1Bytes)
+	writeDiskFile(t, filepath.Join(r1Dir, "old2.cbz"), old2Bytes)
+	writeDiskFile(t, filepath.Join(r1Dir, "move_out.cbz"), moveFromR1Bytes)
+	writeDiskFile(t, filepath.Join(r2Dir, "keep2.cbz"), keep2Bytes)
+	writeDiskFile(t, filepath.Join(r2Dir, "move_in.cbz"), moveToR1Bytes)
+	writeDiskFile(t, filepath.Join(r2Dir, "del2.cbz"), del2Bytes)
+
+	lib, roots := seedLibrary(t, transactor, "Guarded Isolation Lib", nil, []byte(r1Dir), []byte(r2Dir))
+	r1, r2 := roots[0], roots[1]
+
+	t0 := time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC)
+	clock := newFakeClock(t0)
+	sc := mustScanner(t, transactor, scanner.Options{Now: clock.Now})
+	if res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{}); err != nil || !res.Complete || res.IndexedCount != 6 {
+		t.Fatalf("baseline scan = (%+v, %v)", res, err)
+	}
+	r1Before := listAssetsForRoot(ctx, t, transactor, r1.ID)
+	r2Before := listAssetsForRoot(ctx, t, transactor, r2.ID)
+	origOld1 := findAssetByRelPath(t, r1Before, "old1.cbz")
+	origOld2 := findAssetByRelPath(t, r1Before, "old2.cbz")
+	origMoveOut := findAssetByRelPath(t, r1Before, "move_out.cbz")
+	origMoveIn := findAssetByRelPath(t, r2Before, "move_in.cbz")
+	origDel2 := findAssetByRelPath(t, r2Before, "del2.cbz")
+
+	// Mark old2 missing and let grace elapse so the later guarded snapshot includes both mark_missing and retire_missing.
+	clock.Advance(time.Hour)
+	if err := os.Remove(filepath.Join(r1Dir, "old2.cbz")); err != nil {
+		t.Fatal(err)
+	}
+	if res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{}); err != nil || !res.Complete || res.MissingCount != 1 {
+		t.Fatalf("mark old2 missing = (%+v, %v)", res, err)
+	}
+
+	// Replace remaining active files in r1, cross-root move in BOTH directions, add ambiguous new file in r1, mutate healthy r2.
+	clock.Advance(8 * 24 * time.Hour)
+	if err := os.Remove(filepath.Join(r1Dir, "old1.cbz")); err != nil {
+		t.Fatal(err)
+	}
+	mustRenameDiskFile(t, filepath.Join(r1Dir, "move_out.cbz"), filepath.Join(r2Dir, "moved_from_r1.cbz"))
+	mustRenameDiskFile(t, filepath.Join(r2Dir, "move_in.cbz"), filepath.Join(r1Dir, "moved_from_r2.cbz"))
+	writeDiskFile(t, filepath.Join(r1Dir, "wrong_mount_new.cbz"), newR1Bytes)
+	if err := os.Remove(filepath.Join(r2Dir, "del2.cbz")); err != nil {
+		t.Fatal(err)
+	}
+	writeDiskFile(t, filepath.Join(r2Dir, "healthy_new_a.cbz"), newR2aBytes)
+
+	// Repeated guarded passes with blank marker: r2 progresses every pass; r1 stays fully isolated.
+	res1, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{})
+	if err != nil {
+		t.Fatalf("guarded pass 1: %v", err)
+	}
+	if res1.Complete || res1.ApplyRemovals || res1.MovedCount != 0 || res1.IndexedCount != 1 || res1.MissingCount != 1 || res1.RetiredCount != 0 {
+		t.Fatalf("guarded pass 1 unexpected result: %+v", res1)
+	}
+	if len(res1.GuardedRoots) != 1 || res1.GuardedRoots[0].LibraryRootID != r1.ID ||
+		res1.GuardedRoots[0].MarkerStatus != scanner.MarkerStatusBlank ||
+		res1.GuardedRoots[0].ProposedRemovalCount != 2 {
+		t.Fatalf("guarded pass 1 diagnostics = %+v", res1.GuardedRoots)
+	}
+	token := res1.GuardedRoots[0].ConfirmationToken
+	digest := res1.GuardedRoots[0].ConfirmationDigest
+
+	writeDiskFile(t, filepath.Join(r2Dir, "healthy_new_b.cbz"), newR2bBytes)
+	res2, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{})
+	if err != nil {
+		t.Fatalf("guarded pass 2: %v", err)
+	}
+	if res2.Complete || res2.ApplyRemovals || res2.MovedCount != 0 || res2.IndexedCount != 1 || res2.MissingCount != 0 {
+		t.Fatalf("guarded pass 2 unexpected result: %+v", res2)
+	}
+	if len(res2.GuardedRoots) != 1 || res2.GuardedRoots[0].ConfirmationToken != token {
+		t.Fatalf("guarded pass 2 token drifted: got %+v want %q", res2.GuardedRoots, token)
+	}
+
+	cw := postgres.NewCatalogueWriteRepository(db.Pool)
+	for _, tc := range []struct {
+		id   string
+		root string
+		rel  string
+		miss bool
+	}{
+		{origOld1.ID, r1.ID, "old1.cbz", false},
+		{origOld2.ID, r1.ID, "old2.cbz", true},
+		{origMoveOut.ID, r1.ID, "move_out.cbz", false},
+		{origMoveIn.ID, r2.ID, "move_in.cbz", false},
+		{origDel2.ID, r2.ID, "del2.cbz", true},
+	} {
+		got, err := cw.GetAssetByID(ctx, tc.id)
+		if err != nil || got.LibraryRootID != tc.root || got.RelPathDisplay != tc.rel || got.IsMissing() != tc.miss || got.RetiredAt != nil {
+			t.Fatalf("asset %s state = (%+v, %v), want root=%s rel=%s missing=%v unretired", tc.id, got, err, tc.root, tc.rel, tc.miss)
+		}
+	}
+	if gotR1 := listAssetsForRoot(ctx, t, transactor, r1.ID); len(gotR1) != 3 {
+		t.Fatalf("r1 must not index new candidates while guarded: got %d (%+v)", len(gotR1), gotR1)
+	}
+	if gotR2 := listAssetsForRoot(ctx, t, transactor, r2.ID); len(gotR2) != 5 {
+		t.Fatalf("r2 must have keep2+move_in+del2+healthy_new_a+healthy_new_b: got %d", len(gotR2))
+	}
+
+	// Refuse wrong root ID, stale digest, ordinary text, oversized, and symlink markers.
+	refusals := []struct {
+		name       string
+		write      func()
+		wantStatus string
+	}{
+		{name: "ordinary text", write: func() { writeDiskFile(t, marker1, []byte("empty root")) }, wantStatus: scanner.MarkerStatusOrdinary},
+		{name: "wrong root copied marker", write: func() {
+			writeDiskFile(t, marker1, []byte(scanner.RemovalConfirmationVersion+" "+r2.ID+" "+digest+"\n"))
+		}, wantStatus: scanner.MarkerStatusWrongRoot},
+		{name: "stale digest", write: func() {
+			writeDiskFile(t, marker1, []byte(scanner.RemovalConfirmationVersion+" "+r1.ID+" "+strings.Repeat("0", 64)+"\n"))
+		}, wantStatus: scanner.MarkerStatusStaleDigest},
+		{name: "oversized", write: func() {
+			writeDiskFile(t, marker1, append([]byte(token+" "), bytes.Repeat([]byte("z"), 4096)...))
+		}, wantStatus: scanner.MarkerStatusOversized},
+		{name: "symlink to exact token", write: func() {
+			target := filepath.Join(base, "real-token")
+			writeDiskFile(t, target, []byte(token+"\n"))
+			if err := os.Remove(marker1); err != nil {
+				t.Fatal(err)
+			}
+			mustSymlink(t, target, marker1)
+		}, wantStatus: scanner.MarkerStatusSymlink},
+	}
+	for _, tc := range refusals {
+		tc.write()
+		resRef, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{})
+		if err != nil {
+			t.Fatalf("%s scan error: %v", tc.name, err)
+		}
+		if resRef.ApplyRemovals || resRef.MissingCount != 0 || resRef.RetiredCount != 0 || resRef.MovedCount != 0 || resRef.IndexedCount != 0 {
+			t.Fatalf("%s unexpectedly applied writes: %+v", tc.name, resRef)
+		}
+		if len(resRef.GuardedRoots) != 1 || resRef.GuardedRoots[0].MarkerStatus != tc.wantStatus {
+			t.Fatalf("%s marker_status = %+v, want %q", tc.name, resRef.GuardedRoots, tc.wantStatus)
+		}
+	}
+
+	// Exact valid regular marker authorizes soft-missing + retirement, moves touching r1, and new indexing in r1 without mutating marker.
+	if err := os.Remove(marker1); err != nil {
+		t.Fatal(err)
+	}
+	markerPayload := []byte(token + "\n")
+	writeDiskFile(t, marker1, markerPayload)
+	beforeMarkerStat, err := os.Stat(marker1)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	resConf, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{})
+	if err != nil {
+		t.Fatalf("confirmed scan: %v", err)
+	}
+	if !resConf.Complete || !resConf.ApplyRemovals || len(resConf.GuardedRoots) != 0 ||
+		resConf.MissingCount != 1 || resConf.RetiredCount != 1 || resConf.MovedCount != 2 || resConf.IndexedCount != 1 {
+		t.Fatalf("unexpected confirmed scan result: %+v", resConf)
+	}
+	if len(resConf.ConfirmedRoots) != 1 || resConf.ConfirmedRoots[0].LibraryRootID != r1.ID ||
+		resConf.ConfirmedRoots[0].MarkedMissingCount != 1 || resConf.ConfirmedRoots[0].RetiredCount != 1 {
+		t.Fatalf("unexpected ConfirmedRoots: %+v", resConf.ConfirmedRoots)
+	}
+	afterMarkerBytes, err := os.ReadFile(marker1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	afterMarkerStat, err := os.Stat(marker1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(afterMarkerBytes, markerPayload) || !afterMarkerStat.ModTime().Equal(beforeMarkerStat.ModTime()) || afterMarkerStat.Mode() != beforeMarkerStat.Mode() {
+		t.Fatal("confirmation marker was modified on disk")
+	}
+
+	gotOld1, _ := cw.GetAssetByID(ctx, origOld1.ID)
+	gotOld2, _ := cw.GetAssetByID(ctx, origOld2.ID)
+	gotMoveOut, _ := cw.GetAssetByID(ctx, origMoveOut.ID)
+	gotMoveIn, _ := cw.GetAssetByID(ctx, origMoveIn.ID)
+	if !gotOld1.IsMissing() || gotOld1.RetiredAt != nil {
+		t.Fatalf("old1 should be soft-missing (unretired): %+v", gotOld1)
+	}
+	if gotOld2.MissingSince == nil || gotOld2.RetiredAt == nil {
+		t.Fatalf("old2 should be retired: %+v", gotOld2)
+	}
+	if gotMoveOut.LibraryRootID != r2.ID || gotMoveOut.RelPathDisplay != "moved_from_r1.cbz" {
+		t.Fatalf("move_out should preserve identity in r2: %+v", gotMoveOut)
+	}
+	if gotMoveIn.LibraryRootID != r1.ID || gotMoveIn.RelPathDisplay != "moved_from_r2.cbz" {
+		t.Fatalf("move_in should preserve identity in r1: %+v", gotMoveIn)
+	}
+
+	// Subsequent loss with the old marker still on disk must fail closed (stale_digest) and issue a new token.
+	clock.Advance(time.Hour)
+	if err := os.Remove(filepath.Join(r1Dir, "moved_from_r2.cbz")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(r1Dir, "wrong_mount_new.cbz")); err != nil {
+		t.Fatal(err)
+	}
+	resStale, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{})
+	if err != nil {
+		t.Fatalf("stale-token scan: %v", err)
+	}
+	if resStale.ApplyRemovals || resStale.MissingCount != 0 || len(resStale.GuardedRoots) != 1 ||
+		resStale.GuardedRoots[0].MarkerStatus != scanner.MarkerStatusStaleDigest ||
+		resStale.GuardedRoots[0].ConfirmationToken == token {
+		t.Fatalf("expected stale token rejection with fresh token, got %+v", resStale)
+	}
+
+	// Reappearance of soft-missing old1 restores its original asset and volume identity.
+	clock.Advance(time.Hour)
+	writeDiskFile(t, filepath.Join(r1Dir, "old1.cbz"), old1Bytes)
+	resRestore, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{})
+	if err != nil {
+		t.Fatalf("restore scan: %v", err)
+	}
+	if resRestore.RestoredCount != 1 {
+		t.Fatalf("expected old1 restored, got %+v", resRestore)
+	}
+	restoredOld1, _ := cw.GetAssetByID(ctx, origOld1.ID)
+	if !restoredOld1.IsAvailable() || restoredOld1.VolumeID != origOld1.VolumeID {
+		t.Fatalf("restored old1 lost identity: got %+v want id=%s vol=%s", restoredOld1, origOld1.ID, origOld1.VolumeID)
+	}
+}
+
+func TestMissing_GuardedRootIdentityReturnClearsWithoutMarker(t *testing.T) {
+	t.Parallel()
+	db, transactor := setupIndexerTestDB(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	rootDir := filepath.Join(t.TempDir(), "r1")
+	marker := filepath.Join(rootDir, scanner.RootMarkerFilename)
+	old1Bytes := makeMissingTestCBZ(t, "Return", "1", "return-old1")
+	old2Bytes := makeMissingTestCBZ(t, "Return", "2", "return-old2")
+	newBytes := makeMissingTestCBZ(t, "Return", "3", "return-new")
+	writeDiskFile(t, marker, nil)
+	writeDiskFile(t, filepath.Join(rootDir, "old1.cbz"), old1Bytes)
+	writeDiskFile(t, filepath.Join(rootDir, "old2.cbz"), old2Bytes)
+
+	lib, roots := seedLibrary(t, transactor, "Identity Return Lib", nil, []byte(rootDir))
+	r1 := roots[0]
+	sc := mustScanner(t, transactor, scanner.Options{})
+	if res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{}); err != nil || res.IndexedCount != 2 {
+		t.Fatalf("baseline = (%+v, %v)", res, err)
+	}
+	origOld1 := findAssetByRelPath(t, listAssetsForRoot(ctx, t, transactor, r1.ID), "old1.cbz")
+	origOld2 := findAssetByRelPath(t, listAssetsForRoot(ctx, t, transactor, r1.ID), "old2.cbz")
+
+	// Hide both originals and add an unrelated file: pass 1 stays guarded and withholds new.cbz.
+	if err := os.Remove(filepath.Join(rootDir, "old1.cbz")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(rootDir, "old2.cbz")); err != nil {
+		t.Fatal(err)
+	}
+	writeDiskFile(t, filepath.Join(rootDir, "new.cbz"), newBytes)
+	res1, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{})
+	if err != nil || res1.ApplyRemovals || res1.IndexedCount != 0 || len(res1.GuardedRoots) != 1 {
+		t.Fatalf("guarded pass = (%+v, %v)", res1, err)
+	}
+
+	// Restore one original known asset without modifying the blank marker -> guard clears.
+	writeDiskFile(t, filepath.Join(rootDir, "old1.cbz"), old1Bytes)
+	res2, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{})
+	if err != nil || !res2.Complete || !res2.ApplyRemovals || res2.IndexedCount != 1 || res2.MissingCount != 1 || len(res2.GuardedRoots) != 0 {
+		t.Fatalf("identity-return pass = (%+v, %v)", res2, err)
+	}
+	cw := postgres.NewCatalogueWriteRepository(db.Pool)
+	got1, _ := cw.GetAssetByID(ctx, origOld1.ID)
+	got2, _ := cw.GetAssetByID(ctx, origOld2.ID)
+	if !got1.IsAvailable() || !got2.IsMissing() {
+		t.Fatalf("expected old1 active and old2 missing, got (%+v, %+v)", got1, got2)
+	}
+}
+
+func TestMissing_GuardedRootConcurrentMarkerSwapAndSnapshotChangeRollback(t *testing.T) {
+	t.Parallel()
+
+	t.Run("marker swapped to symlink before locked recheck fails closed without guarded root writes", func(t *testing.T) {
+		t.Parallel()
+		db, transactor := setupIndexerTestDB(t)
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+
+		base := t.TempDir()
+		r1Dir := filepath.Join(base, "r1")
+		r2Dir := filepath.Join(base, "r2")
+		marker1 := filepath.Join(r1Dir, scanner.RootMarkerFilename)
+		writeDiskFile(t, marker1, nil)
+		writeDiskFile(t, filepath.Join(r1Dir, "old1.cbz"), makeMissingTestCBZ(t, "Swap", "1", "swap-old1"))
+		writeDiskFile(t, filepath.Join(r2Dir, "keep2.cbz"), makeMissingTestCBZ(t, "SwapH", "1", "swap-keep2"))
+		writeDiskFile(t, filepath.Join(r2Dir, "del2.cbz"), makeMissingTestCBZ(t, "SwapH", "2", "swap-del2"))
+
+		lib, roots := seedLibrary(t, transactor, "Concurrent Marker Swap Lib", nil, []byte(r1Dir), []byte(r2Dir))
+		r1, r2 := roots[0], roots[1]
+
+		sc := mustScanner(t, transactor, scanner.Options{})
+		if res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{}); err != nil || res.IndexedCount != 3 {
+			t.Fatalf("baseline = (%+v, %v)", res, err)
+		}
+		origOld1 := findAssetByRelPath(t, listAssetsForRoot(ctx, t, transactor, r1.ID), "old1.cbz")
+		origDel2 := findAssetByRelPath(t, listAssetsForRoot(ctx, t, transactor, r2.ID), "del2.cbz")
+
+		if err := os.Remove(filepath.Join(r1Dir, "old1.cbz")); err != nil {
+			t.Fatal(err)
+		}
+		writeDiskFile(t, filepath.Join(r1Dir, "new1.cbz"), makeMissingTestCBZ(t, "SwapNew", "1", "swap-new1"))
+		if err := os.Remove(filepath.Join(r2Dir, "del2.cbz")); err != nil {
+			t.Fatal(err)
+		}
+		writeDiskFile(t, filepath.Join(r2Dir, "new2.cbz"), makeMissingTestCBZ(t, "SwapH", "3", "swap-new2"))
+
+		resGuard, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{})
+		if err != nil || len(resGuard.GuardedRoots) != 1 {
+			t.Fatalf("discover token = (%+v, %v)", resGuard, err)
+		}
+		token := resGuard.GuardedRoots[0].ConfirmationToken
+		tokenFile := filepath.Join(base, "ext-token")
+		writeDiskFile(t, tokenFile, []byte(token+"\n"))
+		writeDiskFile(t, marker1, []byte(token+"\n"))
+
+		// Swap marker1 to a symlink on the re-check inside the locked confirmation transaction.
+		var swapped atomic.Bool
+		var r1Stats atomic.Int32
+		res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{
+			Stat: func(rawPath []byte) (os.FileInfo, error) {
+				if string(rawPath) == r1Dir && r1Stats.Add(1) == 3 && swapped.CompareAndSwap(false, true) {
+					_ = os.Remove(marker1)
+					_ = os.Symlink(tokenFile, marker1)
+				}
+				return os.Stat(string(rawPath))
+			},
+		})
+		if err != nil {
+			t.Fatalf("concurrent swap scan error: %v", err)
+		}
+		if !swapped.Load() {
+			t.Fatal("test hook did not trigger marker swap during confirmation recheck")
+		}
+		if res.ApplyRemovals || len(res.GuardedRoots) != 1 || res.GuardedRoots[0].MarkerStatus != scanner.MarkerStatusSymlink {
+			t.Fatalf("expected symlink rejection on recheck, got %+v", res)
+		}
+		cw := postgres.NewCatalogueWriteRepository(db.Pool)
+		gotOld1, _ := cw.GetAssetByID(ctx, origOld1.ID)
+		if !gotOld1.IsAvailable() {
+			t.Fatalf("old1 must remain active on rollback: %+v", gotOld1)
+		}
+		if len(listAssetsForRoot(ctx, t, transactor, r1.ID)) != 1 {
+			t.Fatalf("new1 must not be indexed when confirmation rolled back")
+		}
+		gotDel2, _ := cw.GetAssetByID(ctx, origDel2.ID)
+		if !gotDel2.IsMissing() {
+			t.Fatalf("healthy sibling del2 should still be marked missing: %+v", gotDel2)
+		}
+	})
+
+	t.Run("concurrent DB asset change before locked recheck fails closed as stale_snapshot", func(t *testing.T) {
+		t.Parallel()
+		db, transactor := setupIndexerTestDB(t)
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+
+		r1Dir := filepath.Join(t.TempDir(), "r1")
+		marker1 := filepath.Join(r1Dir, scanner.RootMarkerFilename)
+		writeDiskFile(t, marker1, nil)
+		writeDiskFile(t, filepath.Join(r1Dir, "old1.cbz"), makeMissingTestCBZ(t, "Snap", "1", "snap-old1"))
+
+		lib, roots := seedLibrary(t, transactor, "Concurrent Snapshot Lib", nil, []byte(r1Dir))
+		r1 := roots[0]
+		sc := mustScanner(t, transactor, scanner.Options{})
+		if res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{}); err != nil || res.IndexedCount != 1 {
+			t.Fatalf("baseline = (%+v, %v)", res, err)
+		}
+		origOld1 := findAssetByRelPath(t, listAssetsForRoot(ctx, t, transactor, r1.ID), "old1.cbz")
+
+		if err := os.Remove(filepath.Join(r1Dir, "old1.cbz")); err != nil {
+			t.Fatal(err)
+		}
+		writeDiskFile(t, filepath.Join(r1Dir, "new1.cbz"), makeMissingTestCBZ(t, "SnapNew", "1", "snap-new1"))
+
+		resGuard, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{})
+		if err != nil || len(resGuard.GuardedRoots) != 1 {
+			t.Fatalf("discover token = (%+v, %v)", resGuard, err)
+		}
+		writeDiskFile(t, marker1, []byte(resGuard.GuardedRoots[0].ConfirmationToken+"\n"))
+
+		var mutated atomic.Bool
+		var r1Stats atomic.Int32
+		res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{
+			Stat: func(rawPath []byte) (os.FileInfo, error) {
+				if string(rawPath) == r1Dir && r1Stats.Add(1) == 3 && mutated.CompareAndSwap(false, true) {
+					_, _ = db.Exec(ctx, `UPDATE media_assets SET updated_at = updated_at + interval '1 second' WHERE id = $1`, origOld1.ID)
+				}
+				return os.Stat(string(rawPath))
+			},
+		})
+		if err != nil {
+			t.Fatalf("concurrent snapshot scan error: %v", err)
+		}
+		if !mutated.Load() {
+			t.Fatal("test hook did not mutate DB row before confirmation recheck")
+		}
+		if res.ApplyRemovals || len(res.GuardedRoots) != 1 || res.GuardedRoots[0].MarkerStatus != scanner.MarkerStatusStaleSnapshot {
+			t.Fatalf("expected stale_snapshot rejection, got %+v", res)
+		}
+		cw := postgres.NewCatalogueWriteRepository(db.Pool)
+		gotOld1, _ := cw.GetAssetByID(ctx, origOld1.ID)
+		if !gotOld1.IsAvailable() {
+			t.Fatalf("old1 must remain active on stale_snapshot rollback: %+v", gotOld1)
+		}
+		if len(listAssetsForRoot(ctx, t, transactor, r1.ID)) != 1 {
+			t.Fatalf("new1 must not be indexed when confirmation rolled back")
+		}
+	})
+}
+
+func TestMissing_GuardedRootCoexistsWithDocumentTimeout(t *testing.T) {
+	t.Parallel()
+	_, transactor := setupIndexerTestDB(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	var countStarted atomic.Bool
+	svc := pdftest.StartService(t, pdf.ServiceOptions{
+		Runtime: pdf.RuntimeOptions{
+			OnCallStart: func(op string) {
+				if op == "count" {
+					countStarted.Store(true)
+				}
+			},
+		},
+		Pool: pdf.PoolOptions{Workers: 1, WaitTimeout: 2 * time.Second, JobTimeout: 400 * time.Millisecond},
+	})
+	formats := container.NewFormatRegistry()
+	if err := formats.Register(cbz.Format()); err != nil {
+		t.Fatal(err)
+	}
+	if err := formats.Register(pdf.Format(svc)); err != nil {
+		t.Fatal(err)
+	}
+
+	base := t.TempDir()
+	r1Dir := filepath.Join(base, "r1")
+	r2Dir := filepath.Join(base, "r2")
+	marker1 := filepath.Join(r1Dir, scanner.RootMarkerFilename)
+	writeDiskFile(t, marker1, nil)
+	writeDiskFile(t, filepath.Join(r1Dir, "old1.cbz"), makeMissingTestCBZ(t, "Coexist", "1", "coexist-old1"))
+	writeDiskFile(t, filepath.Join(r2Dir, "keep2.cbz"), makeMissingTestCBZ(t, "CoexistH", "1", "coexist-keep2"))
+
+	lib, roots := seedLibrary(t, transactor, "Guard DocumentTimeout Lib", nil, []byte(r1Dir), []byte(r2Dir))
+	r1, r2 := roots[0], roots[1]
+
+	sc := mustScanner(t, transactor, scanner.Options{PDFService: svc})
+	if res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{Formats: formats}); err != nil || res.IndexedCount != 2 {
+		t.Fatalf("baseline = (%+v, %v)", res, err)
+	}
+
+	// Replace r1 and capture a valid token for r1 on a healthy scan first.
+	if err := os.Remove(filepath.Join(r1Dir, "old1.cbz")); err != nil {
+		t.Fatal(err)
+	}
+	writeDiskFile(t, filepath.Join(r1Dir, "wrong_mount.cbz"), makeMissingTestCBZ(t, "WrongMount", "1", "coexist-wrong-mount"))
+	resToken, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{Formats: formats})
+	if err != nil || len(resToken.GuardedRoots) != 1 {
+		t.Fatalf("token discovery = (%+v, %v)", resToken, err)
+	}
+	writeDiskFile(t, marker1, []byte(resToken.GuardedRoots[0].ConfirmationToken+"\n"))
+
+	// Now introduce a timed-out PDF in r2 and a healthy new CBZ in r2.
+	slowPDFPath := filepath.Join(r2Dir, "slow.pdf")
+	writeDiskFile(t, slowPDFPath, makeMissingTestMinimalPDF())
+	writeDiskFile(t, filepath.Join(r2Dir, "healthy_new.cbz"), makeMissingTestCBZ(t, "CoexistH", "2", "coexist-healthy-new"))
+
+	timeoutSc := mustScanner(t, transactor, scanner.Options{
+		PDFService: svc,
+		Open: func(_ context.Context, rawPath []byte) (scanner.ReadAtCloser, error) {
+			f, openErr := os.Open(string(rawPath))
+			if openErr != nil {
+				return nil, openErr
+			}
+			if string(rawPath) == slowPDFPath {
+				return &stalledReadAtFile{File: f, stall: &countStarted, delay: 700 * time.Millisecond}, nil
+			}
+			return f, nil
+		},
+	})
+	resTimeout, err := timeoutSc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{Formats: formats})
+	if err != nil {
+		t.Fatalf("document-timeout coexistence scan: %v", err)
+	}
+	if !countStarted.Load() || len(resTimeout.IncompletePrefixes) != 1 || resTimeout.IncompletePrefixes[0].Reason != scanner.SkipReasonDocumentTimeout {
+		t.Fatalf("expected document_timeout observation, got countStarted=%v prefixes=%+v", countStarted.Load(), resTimeout.IncompletePrefixes)
+	}
+	if resTimeout.ApplyRemovals || resTimeout.MissingCount != 0 || resTimeout.IndexedCount != 1 {
+		t.Fatalf("expected only healthy_new.cbz indexed during document timeout despite marker, got %+v", resTimeout)
+	}
+	if len(resTimeout.GuardedRoots) != 0 {
+		t.Fatalf("document-timeout pass must not emit zero-confirmed guard: %+v", resTimeout.GuardedRoots)
+	}
+	if gotR1 := listAssetsForRoot(ctx, t, transactor, r1.ID); len(gotR1) != 1 || !gotR1[0].IsAvailable() {
+		t.Fatalf("r1 must remain untouched (no confirmation removal, no wrong_mount.cbz indexed): %+v", gotR1)
+	}
+	if gotR2 := listAssetsForRoot(ctx, t, transactor, r2.ID); len(gotR2) != 2 {
+		t.Fatalf("r2 should have keep2 + healthy_new, got %+v", gotR2)
+	}
+
+	// Remove the timed-out PDF and remove the marker: r1 must STILL be guarded because wrong_mount.cbz was withheld.
+	if err := os.Remove(slowPDFPath); err != nil {
+		t.Fatal(err)
+	}
+	writeDiskFile(t, marker1, nil)
+	resAfter, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{Formats: formats})
+	if err != nil {
+		t.Fatalf("post-timeout healthy scan: %v", err)
+	}
+	if resAfter.ApplyRemovals || resAfter.MissingCount != 0 || len(resAfter.GuardedRoots) != 1 || resAfter.GuardedRoots[0].LibraryRootID != r1.ID {
+		t.Fatalf("r1 must remain guarded after document-timeout pass: %+v", resAfter)
 	}
 }

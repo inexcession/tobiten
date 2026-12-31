@@ -85,6 +85,14 @@ type reconciliationPlan struct {
 	MarkMissing                  []plannedAssetTransition
 	RetireMissing                []plannedAssetTransition
 	UnconfirmedRootsWithRemovals map[string]struct{}
+
+	// Retained planner state so reconcileLibraryPass can re-evaluate guarded
+	// moves and candidates if an operator marker explicitly confirms a root.
+	proposedMoves    map[string]plannedMove
+	candidates       []candidateObservation
+	matchedObs       []bool
+	existingByLoc    map[assetLocation]domain.MediaAsset
+	samePathRestores []plannedRestore
 }
 
 func (p reconciliationPlan) hasWrites() bool {
@@ -142,41 +150,55 @@ func (s *Scanner) reconcileLibraryPass(
 
 	reconcileNow := s.now().UTC().Truncate(time.Microsecond)
 	plan := planReconciliation(res.Roots, preWalkAssets, obs, reconcileNow, gracePeriod)
-	if !plan.hasWrites() {
+	if !plan.hasWrites() && len(plan.UnconfirmedRootsWithRemovals) == 0 {
 		return false, s.tx.WithReadCommittedTx(ctx, func(tx storage.Tx) error {
 			return lockAndVerifyRootSnapshot(ctx, tx, libraryID, checkedRoots)
 		})
 	}
 
-	if len(plan.UnconfirmedRootsWithRemovals) > 0 && !hasAnyIncompletePrefixes(res.Roots) {
-		if err := s.verifyCheckedRootsAvailable(ctx, checkedRoots, probeOpts); err != nil {
-			return false, err
-		}
-		markRootsIncomplete(res, plan.UnconfirmedRootsWithRemovals)
-		return true, nil
-	}
+	guardedRoots, tentativelyConfirmed, diagnostics := evaluateGuardedRoots(res.Roots, checkedRoots, plan)
+	plans := buildReconcilePassPlans(plan, guardedRoots, tentativelyConfirmed)
 
-	if err := s.executePreRemovalWrites(ctx, libraryID, checkedRoots, plan, checkCancel, res); err != nil {
+	if err := s.executePreRemovalWrites(ctx, libraryID, checkedRoots, plans.healthyPreRemoval, checkCancel, res); err != nil {
 		return false, err
 	}
-
 	if err := s.verifyCheckedRootsAvailable(ctx, checkedRoots, probeOpts); err != nil {
 		return false, err
 	}
-	var writeErrs []error
-	markMissing := filterTransitionsExcludingRoots(plan.MarkMissing, plan.UnconfirmedRootsWithRemovals)
-	retireMissing := filterTransitionsExcludingRoots(plan.RetireMissing, plan.UnconfirmedRootsWithRemovals)
-	if err := s.executeMarkMissing(ctx, libraryID, checkedRoots, markMissing, reconcileNow, checkCancel, res); err != nil {
-		if errors.Is(err, ErrStalePreCheck) || isScanAbortErr(ctx, err) {
-			return false, err
-		}
-		writeErrs = append(writeErrs, err)
+
+	writeErrs, abortErr := s.executeHealthyRemovals(ctx, libraryID, checkedRoots, plans.healthyMarkMissing, plans.healthyRetireMissing, gracePeriod, reconcileNow, checkCancel, res)
+	if abortErr != nil {
+		return false, abortErr
 	}
-	if err := s.executeRetireMissing(ctx, libraryID, checkedRoots, retireMissing, gracePeriod, reconcileNow, checkCancel, res); err != nil {
-		if errors.Is(err, ErrStalePreCheck) || isScanAbortErr(ctx, err) {
-			return false, errors.Join(append(writeErrs, err)...)
-		}
+
+	confirmedAppliedRoots, confirmErrs, abortErr := s.executeConfirmedRoots(
+		ctx,
+		libraryID,
+		checkedRoots,
+		preWalkAssets,
+		tentativelyConfirmed,
+		gracePeriod,
+		reconcileNow,
+		probeOpts,
+		checkCancel,
+		&guardedRoots,
+		&diagnostics,
+		res,
+	)
+	writeErrs = append(writeErrs, confirmErrs...)
+	if abortErr != nil {
+		return false, errors.Join(append(writeErrs, abortErr)...)
+	}
+
+	if err := s.executeConfirmedFollowUpWrites(ctx, libraryID, checkedRoots, plans, confirmedAppliedRoots, guardedRoots, checkCancel, res); err != nil {
 		writeErrs = append(writeErrs, err)
+		if errors.Is(err, ErrStalePreCheck) || isScanAbortErr(ctx, err) {
+			return false, errors.Join(writeErrs...)
+		}
+	}
+
+	if len(guardedRoots) > 0 {
+		recordGuardedRoots(res, guardedRoots, diagnostics)
 	}
 	if len(writeErrs) > 0 {
 		if err := checkScanCancel(ctx, checkCancel); err != nil {
@@ -184,11 +206,310 @@ func (s *Scanner) reconcileLibraryPass(
 		}
 		return false, errors.Join(writeErrs...)
 	}
-	if len(plan.UnconfirmedRootsWithRemovals) > 0 {
-		markRootsIncomplete(res, plan.UnconfirmedRootsWithRemovals)
-		return true, checkScanCancel(ctx, checkCancel)
+	return len(guardedRoots) > 0, checkScanCancel(ctx, checkCancel)
+}
+
+type reconcilePassPlans struct {
+	healthyPreRemoval    reconciliationPlan
+	healthyMarkMissing   []plannedAssetTransition
+	healthyRetireMissing []plannedAssetTransition
+	deferredMoveComps    [][]plannedMove
+	activeModifies       []plannedModify
+	activeRestores       []plannedRestore
+	activeToIndex        []observedFile
+}
+
+func buildReconcilePassPlans(
+	plan reconciliationPlan,
+	guardedRoots map[string]struct{},
+	tentativelyConfirmed map[string]RootRemovalConfirmation,
+) reconcilePassPlans {
+	tentativeSet := confirmationRootSet(tentativelyConfirmed)
+	allPendingGuardRoots := unionRootSets(guardedRoots, tentativeSet)
+
+	activeMoves, activeMoveComps := filterGuardedMoveComponents(plan.proposedMoves, guardedRoots)
+	activeModifies := plan.Modifies
+	activeRestores := plan.Restores
+	activeToIndex := plan.ToIndex
+	if len(tentativelyConfirmed) > 0 {
+		var histRestores []plannedRestore
+		activeModifies, histRestores, activeToIndex = classifyUnmatchedCandidates(plan.candidates, plan.matchedObs, plan.existingByLoc, activeMoves, nil)
+		activeRestores = mergeSamePathRestores(plan.samePathRestores, histRestores)
+		activeToIndex = filterObservedFilesExcludingRoots(activeToIndex, guardedRoots)
 	}
-	return false, checkScanCancel(ctx, checkCancel)
+
+	healthyMoveComps, deferredMoveComps := splitMoveComponentsTouchingRoots(activeMoveComps, allPendingGuardRoots)
+	return reconcilePassPlans{
+		healthyPreRemoval: reconciliationPlan{
+			MoveComponents: healthyMoveComps,
+			Modifies:       filterModifiesExcludingRoots(activeModifies, tentativeSet),
+			Restores:       filterRestoresExcludingRoots(activeRestores, tentativeSet),
+			MtimeRefreshes: plan.MtimeRefreshes,
+			ToIndex:        filterObservedFilesExcludingRoots(activeToIndex, allPendingGuardRoots),
+		},
+		healthyMarkMissing:   filterTransitionsExcludingRoots(plan.MarkMissing, allPendingGuardRoots),
+		healthyRetireMissing: filterTransitionsExcludingRoots(plan.RetireMissing, allPendingGuardRoots),
+		deferredMoveComps:    deferredMoveComps,
+		activeModifies:       activeModifies,
+		activeRestores:       activeRestores,
+		activeToIndex:        activeToIndex,
+	}
+}
+
+func (s *Scanner) executeHealthyRemovals(
+	ctx context.Context,
+	libraryID string,
+	checkedRoots []RootCheckResult,
+	markMissing []plannedAssetTransition,
+	retireMissing []plannedAssetTransition,
+	gracePeriod time.Duration,
+	reconcileNow time.Time,
+	checkCancel func(context.Context) error,
+	res *ScanResult,
+) ([]error, error) {
+	var writeErrs []error
+	if err := s.executeMarkMissing(ctx, libraryID, checkedRoots, markMissing, reconcileNow, checkCancel, res); err != nil {
+		if errors.Is(err, ErrStalePreCheck) || isScanAbortErr(ctx, err) {
+			return nil, err
+		}
+		writeErrs = append(writeErrs, err)
+	}
+	if err := s.executeRetireMissing(ctx, libraryID, checkedRoots, retireMissing, gracePeriod, reconcileNow, checkCancel, res); err != nil {
+		if errors.Is(err, ErrStalePreCheck) || isScanAbortErr(ctx, err) {
+			return nil, errors.Join(append(writeErrs, err)...)
+		}
+		writeErrs = append(writeErrs, err)
+	}
+	return writeErrs, nil
+}
+
+func (s *Scanner) executeConfirmedRoots(
+	ctx context.Context,
+	libraryID string,
+	checkedRoots []RootCheckResult,
+	preWalkAssets []domain.MediaAsset,
+	tentativelyConfirmed map[string]RootRemovalConfirmation,
+	gracePeriod time.Duration,
+	reconcileNow time.Time,
+	probeOpts PreCheckOptions,
+	checkCancel func(context.Context) error,
+	guardedRoots *map[string]struct{},
+	diagnostics *[]RootGuardDiagnostic,
+	res *ScanResult,
+) (map[string]struct{}, []error, error) {
+	if len(tentativelyConfirmed) == 0 {
+		return nil, nil, nil
+	}
+	checkedByID := make(map[string]RootCheckResult, len(checkedRoots))
+	for _, cr := range checkedRoots {
+		checkedByID[cr.LibraryRootID] = cr
+	}
+	preWalkByRoot := indexPreWalkAssetsByRoot(preWalkAssets, len(checkedRoots))
+	confirmedIDs := make([]string, 0, len(tentativelyConfirmed))
+	for id := range tentativelyConfirmed {
+		confirmedIDs = append(confirmedIDs, id)
+	}
+	slices.Sort(confirmedIDs)
+
+	confirmedApplied := make(map[string]struct{}, len(confirmedIDs))
+	var writeErrs []error
+	for _, rootID := range confirmedIDs {
+		conf := tentativelyConfirmed[rootID]
+		marked, retired, confirmErr := s.applyConfirmedRootRemovals(
+			ctx,
+			libraryID,
+			checkedRoots,
+			checkedByID[rootID],
+			conf,
+			preWalkByRoot[rootID],
+			gracePeriod,
+			reconcileNow,
+			probeOpts,
+			checkCancel,
+		)
+		if confirmErr != nil {
+			var rejected confirmationRejectedError
+			if errors.As(confirmErr, &rejected) {
+				if *guardedRoots == nil {
+					*guardedRoots = make(map[string]struct{})
+				}
+				(*guardedRoots)[rootID] = struct{}{}
+				*diagnostics = append(*diagnostics, RootGuardDiagnostic{
+					LibraryRootID:        rootID,
+					RootPath:             conf.RootPath,
+					ProposedRemovalCount: len(conf.transitions),
+					ConfirmationToken:    conf.Token,
+					ConfirmationDigest:   conf.Digest,
+					MarkerStatus:         rejected.status,
+					Err:                  rejected.err,
+				})
+				continue
+			}
+			if errors.Is(confirmErr, ErrStalePreCheck) || isScanAbortErr(ctx, confirmErr) {
+				return confirmedApplied, writeErrs, confirmErr
+			}
+			writeErrs = append(writeErrs, confirmErr)
+			continue
+		}
+		res.MissingCount += marked
+		res.RetiredCount += retired
+		confirmedApplied[rootID] = struct{}{}
+		res.ConfirmedRoots = append(res.ConfirmedRoots, RootRemovalConfirmationResult{
+			LibraryRootID:      rootID,
+			RootPath:           conf.RootPath,
+			ConfirmationToken:  conf.Token,
+			MarkedMissingCount: marked,
+			RetiredCount:       retired,
+		})
+	}
+	return confirmedApplied, writeErrs, nil
+}
+
+func (s *Scanner) executeConfirmedFollowUpWrites(
+	ctx context.Context,
+	libraryID string,
+	checkedRoots []RootCheckResult,
+	plans reconcilePassPlans,
+	confirmedAppliedRoots map[string]struct{},
+	guardedRoots map[string]struct{},
+	checkCancel func(context.Context) error,
+	res *ScanResult,
+) error {
+	if len(confirmedAppliedRoots) == 0 {
+		return nil
+	}
+	var confirmedMoveComps [][]plannedMove
+	for _, comp := range plans.deferredMoveComps {
+		if componentTouchesGuardedRoot(comp, guardedRoots) {
+			continue
+		}
+		confirmedMoveComps = append(confirmedMoveComps, comp)
+	}
+	confirmedPlan := reconciliationPlan{
+		MoveComponents: confirmedMoveComps,
+		Modifies:       filterModifiesForRoots(plans.activeModifies, confirmedAppliedRoots),
+		Restores:       filterRestoresForRoots(plans.activeRestores, confirmedAppliedRoots),
+		ToIndex:        filterObservedFilesForRoots(plans.activeToIndex, confirmedAppliedRoots),
+	}
+	return s.executePreRemovalWrites(ctx, libraryID, checkedRoots, confirmedPlan, checkCancel, res)
+}
+
+func evaluateGuardedRoots(
+	rootResults []RootScanResult,
+	checkedRoots []RootCheckResult,
+	plan reconciliationPlan,
+) (map[string]struct{}, map[string]RootRemovalConfirmation, []RootGuardDiagnostic) {
+	if len(plan.UnconfirmedRootsWithRemovals) == 0 {
+		return nil, nil, nil
+	}
+	checkedByID := make(map[string]RootCheckResult, len(checkedRoots))
+	for _, cr := range checkedRoots {
+		checkedByID[cr.LibraryRootID] = cr
+	}
+	scanByID := make(map[string]RootScanResult, len(rootResults))
+	for _, rr := range rootResults {
+		scanByID[rr.LibraryRootID] = rr
+	}
+
+	rootIDs := make([]string, 0, len(plan.UnconfirmedRootsWithRemovals))
+	for id := range plan.UnconfirmedRootsWithRemovals {
+		rootIDs = append(rootIDs, id)
+	}
+	slices.Sort(rootIDs)
+
+	var (
+		guardedRoots         map[string]struct{}
+		tentativelyConfirmed map[string]RootRemovalConfirmation
+		diagnostics          []RootGuardDiagnostic
+	)
+	for _, rootID := range rootIDs {
+		rootCheck, ok := checkedByID[rootID]
+		if !ok {
+			if scanRes, hasScan := scanByID[rootID]; hasScan {
+				rootCheck = RootCheckResult{
+					LibraryRootID: scanRes.LibraryRootID,
+					RootPath:      scanRes.RootPath,
+				}
+			} else {
+				rootCheck = RootCheckResult{LibraryRootID: rootID}
+			}
+		}
+		conf := buildRootRemovalConfirmation(rootCheck, plan.MarkMissing, plan.RetireMissing)
+		if scanRes, hasScan := scanByID[rootID]; hasScan && len(scanRes.IncompletePrefixes) > 0 {
+			if guardedRoots == nil {
+				guardedRoots = make(map[string]struct{})
+			}
+			guardedRoots[rootID] = struct{}{}
+			diagnostics = append(diagnostics, RootGuardDiagnostic{
+				LibraryRootID:        rootID,
+				RootPath:             rootCheck.RootPath,
+				ProposedRemovalCount: len(conf.transitions),
+				ConfirmationToken:    conf.Token,
+				ConfirmationDigest:   conf.Digest,
+				MarkerStatus:         MarkerStatusIncompleteRoot,
+			})
+			continue
+		}
+
+		markerStatus, markerErr := verifyRemovalConfirmationMarker(rootCheck.RootPath.Bytes, rootID, conf.Digest)
+		if markerStatus == MarkerStatusConfirmed {
+			if tentativelyConfirmed == nil {
+				tentativelyConfirmed = make(map[string]RootRemovalConfirmation)
+			}
+			tentativelyConfirmed[rootID] = conf
+			continue
+		}
+		if guardedRoots == nil {
+			guardedRoots = make(map[string]struct{})
+		}
+		guardedRoots[rootID] = struct{}{}
+		diagnostics = append(diagnostics, RootGuardDiagnostic{
+			LibraryRootID:        rootID,
+			RootPath:             rootCheck.RootPath,
+			ProposedRemovalCount: len(conf.transitions),
+			ConfirmationToken:    conf.Token,
+			ConfirmationDigest:   conf.Digest,
+			MarkerStatus:         markerStatus,
+			Err:                  markerErr,
+		})
+	}
+	return guardedRoots, tentativelyConfirmed, diagnostics
+}
+
+func recordGuardedRoots(res *ScanResult, guardedRoots map[string]struct{}, diagnostics []RootGuardDiagnostic) {
+	markRootsIncomplete(res, guardedRoots)
+	slices.SortFunc(diagnostics, func(a, b RootGuardDiagnostic) int {
+		return cmp.Compare(a.LibraryRootID, b.LibraryRootID)
+	})
+	res.GuardedRoots = diagnostics
+}
+
+func confirmationRootSet(confs map[string]RootRemovalConfirmation) map[string]struct{} {
+	if len(confs) == 0 {
+		return nil
+	}
+	out := make(map[string]struct{}, len(confs))
+	for id := range confs {
+		out[id] = struct{}{}
+	}
+	return out
+}
+
+func unionRootSets(a, b map[string]struct{}) map[string]struct{} {
+	if len(a) == 0 {
+		return b
+	}
+	if len(b) == 0 {
+		return a
+	}
+	out := make(map[string]struct{}, len(a)+len(b))
+	for id := range a {
+		out[id] = struct{}{}
+	}
+	for id := range b {
+		out[id] = struct{}{}
+	}
+	return out
 }
 
 func (s *Scanner) executePreRemovalWrites(
@@ -272,10 +593,13 @@ func planReconciliation(
 		// matching for this pass, and defer candidates matching any unresolved
 		// active or missing identity across all roots (including skipped and
 		// incomplete-protected paths) at both unoccupied and ambiguous occupied
-		// destinations.
+		// destinations. Also withhold new candidates inside zero-confirmed roots
+		// so they cannot indirectly release the guard on a subsequent scan.
 		unresolvedDigests := buildUnresolvedDigestOwners(preWalkAssets, obs, confirmedInPlace)
 		modifies, histRestores, toIndex := classifyUnmatchedCandidates(candidates, make([]bool, len(candidates)), existingByLoc, nil, unresolvedDigests)
 		restores := mergeSamePathRestores(samePathRestores, histRestores)
+		zeroConfirmedForTimeout := findRootsWithZeroConfirmedForTimeout(roots, preWalkAssets, obs, confirmedInPlace, modifies, restores, unconfirmedActive)
+		toIndex = filterObservedFilesExcludingRoots(toIndex, zeroConfirmedForTimeout)
 		return reconciliationPlan{
 			Modifies:       modifies,
 			Restores:       restores,
@@ -313,6 +637,7 @@ func planReconciliation(
 	if len(unconfirmedRoots) > 0 {
 		modifies, histRestores, toIndex = classifyUnmatchedCandidates(candidates, matchedObs, existingByLoc, executableMoves, nil)
 		restores = mergeSamePathRestores(samePathRestores, histRestores)
+		toIndex = filterObservedFilesExcludingRoots(toIndex, unconfirmedRoots)
 	}
 
 	return reconciliationPlan{
@@ -324,6 +649,11 @@ func planReconciliation(
 		MarkMissing:                  markMissing,
 		RetireMissing:                retireMissing,
 		UnconfirmedRootsWithRemovals: unconfirmedRoots,
+		proposedMoves:                proposedMoves,
+		candidates:                   candidates,
+		matchedObs:                   matchedObs,
+		existingByLoc:                existingByLoc,
+		samePathRestores:             samePathRestores,
 	}
 }
 
@@ -374,8 +704,164 @@ func componentTouchesGuardedRoot(comp []plannedMove, unconfirmedRoots map[string
 		if _, guarded := unconfirmedRoots[mv.Asset.LibraryRootID]; guarded {
 			return true
 		}
+		if _, guarded := unconfirmedRoots[mv.TargetRootID]; guarded {
+			return true
+		}
 	}
 	return false
+}
+
+func splitMoveComponentsTouchingRoots(
+	components [][]plannedMove,
+	roots map[string]struct{},
+) ([][]plannedMove, [][]plannedMove) {
+	if len(components) == 0 || len(roots) == 0 {
+		return components, nil
+	}
+	without := make([][]plannedMove, 0, len(components))
+	touching := make([][]plannedMove, 0)
+	for _, comp := range components {
+		if componentTouchesGuardedRoot(comp, roots) {
+			touching = append(touching, comp)
+			continue
+		}
+		without = append(without, comp)
+	}
+	return without, touching
+}
+
+func filterObservedFilesExcludingRoots(files []observedFile, excluded map[string]struct{}) []observedFile {
+	if len(files) == 0 || len(excluded) == 0 {
+		return files
+	}
+	out := make([]observedFile, 0, len(files))
+	for _, f := range files {
+		if _, skip := excluded[f.rootID]; skip {
+			continue
+		}
+		out = append(out, f)
+	}
+	return out
+}
+
+func filterObservedFilesForRoots(files []observedFile, included map[string]struct{}) []observedFile {
+	if len(files) == 0 || len(included) == 0 {
+		return nil
+	}
+	out := make([]observedFile, 0, len(files))
+	for _, f := range files {
+		if _, keep := included[f.rootID]; keep {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+func filterModifiesExcludingRoots(items []plannedModify, excluded map[string]struct{}) []plannedModify {
+	if len(items) == 0 || len(excluded) == 0 {
+		return items
+	}
+	out := make([]plannedModify, 0, len(items))
+	for _, item := range items {
+		if _, skip := excluded[item.RootID]; skip {
+			continue
+		}
+		out = append(out, item)
+	}
+	return out
+}
+
+func filterModifiesForRoots(items []plannedModify, included map[string]struct{}) []plannedModify {
+	if len(items) == 0 || len(included) == 0 {
+		return nil
+	}
+	out := make([]plannedModify, 0, len(items))
+	for _, item := range items {
+		if _, keep := included[item.RootID]; keep {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+func filterRestoresExcludingRoots(items []plannedRestore, excluded map[string]struct{}) []plannedRestore {
+	if len(items) == 0 || len(excluded) == 0 {
+		return items
+	}
+	out := make([]plannedRestore, 0, len(items))
+	for _, item := range items {
+		if _, skip := excluded[item.RootID]; skip {
+			continue
+		}
+		out = append(out, item)
+	}
+	return out
+}
+
+func filterRestoresForRoots(items []plannedRestore, included map[string]struct{}) []plannedRestore {
+	if len(items) == 0 || len(included) == 0 {
+		return nil
+	}
+	out := make([]plannedRestore, 0, len(items))
+	for _, item := range items {
+		if _, keep := included[item.RootID]; keep {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+func findRootsWithZeroConfirmedForTimeout(
+	roots []RootScanResult,
+	preWalkAssets []domain.MediaAsset,
+	obs *libraryWalkObservations,
+	confirmedInPlace map[string]struct{},
+	modifies []plannedModify,
+	restores []plannedRestore,
+	unconfirmedActive []domain.MediaAsset,
+) map[string]struct{} {
+	if len(unconfirmedActive) == 0 {
+		return nil
+	}
+	pendingByRoot := make(map[string]int, len(roots))
+	for _, asset := range unconfirmedActive {
+		pendingByRoot[asset.LibraryRootID]++
+	}
+	confirmedInRoot := make(map[string]int, len(roots))
+	for _, asset := range preWalkAssets {
+		if _, ok := confirmedInPlace[asset.ID]; ok {
+			confirmedInRoot[asset.LibraryRootID]++
+			continue
+		}
+		loc := assetLocation{
+			rootID:       asset.LibraryRootID,
+			relPathBytes: string(asset.RelPathBytes),
+		}
+		if _, ok := obs.seenUnchanged[loc]; ok {
+			confirmedInRoot[asset.LibraryRootID]++
+		}
+	}
+	for _, mod := range modifies {
+		if mod.RootID == mod.Existing.LibraryRootID {
+			confirmedInRoot[mod.RootID]++
+		}
+	}
+	for _, r := range restores {
+		if r.RootID == r.Existing.LibraryRootID {
+			confirmedInRoot[r.RootID]++
+		}
+	}
+	var out map[string]struct{}
+	for _, rootRes := range roots {
+		if pendingByRoot[rootRes.LibraryRootID] == 0 || confirmedInRoot[rootRes.LibraryRootID] > 0 {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]struct{})
+		}
+		out[rootRes.LibraryRootID] = struct{}{}
+	}
+	return out
 }
 
 func findRootsWithZeroConfirmedKnownAssets(
@@ -437,15 +923,6 @@ func findRootsWithZeroConfirmedKnownAssets(
 		unconfirmedRoots[rootRes.LibraryRootID] = struct{}{}
 	}
 	return unconfirmedRoots
-}
-
-func hasAnyIncompletePrefixes(roots []RootScanResult) bool {
-	for _, r := range roots {
-		if len(r.IncompletePrefixes) > 0 {
-			return true
-		}
-	}
-	return false
 }
 
 func hasAnyDocumentTimeout(roots []RootScanResult) bool {

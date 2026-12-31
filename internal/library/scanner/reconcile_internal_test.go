@@ -626,3 +626,130 @@ func TestPlanReconciliation_DocumentTimeoutDefersProtectedAndOccupiedAmbiguity(t
 		}
 	})
 }
+
+func TestPlanReconciliation_GuardedRootBlocksDestinationMovesAndNewCandidates(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+
+	t.Run("move from healthy root into guarded root is withheld atomically", func(t *testing.T) {
+		t.Parallel()
+		guardedOld := makeTestAssetForPlanner("g-old", "gone.cbz", now, false,
+			domain.AssetDigest{AssetID: "g-old", Kind: domain.DigestKindXXH364Partial, Value: "d-guarded-old", IsCurrent: true, Reason: domain.DigestReasonScan, RecordedAt: now},
+		)
+		guardedOld.LibraryRootID = "root-guarded"
+
+		healthyKeep := makeTestAssetForPlanner("h-keep", "keep.cbz", now, false,
+			domain.AssetDigest{AssetID: "h-keep", Kind: domain.DigestKindXXH364Partial, Value: "d-keep", IsCurrent: true, Reason: domain.DigestReasonScan, RecordedAt: now},
+		)
+		healthyKeep.LibraryRootID = "root-healthy"
+
+		healthyMoveToGuarded := makeTestAssetForPlanner("h-move", "to-guarded.cbz", now, false,
+			domain.AssetDigest{AssetID: "h-move", Kind: domain.DigestKindXXH364Partial, Value: "d-move-to-guarded", IsCurrent: true, Reason: domain.DigestReasonScan, RecordedAt: now},
+		)
+		healthyMoveToGuarded.LibraryRootID = "root-healthy"
+
+		healthyChainStart := makeTestAssetForPlanner("h-c1", "c1.cbz", now, false,
+			domain.AssetDigest{AssetID: "h-c1", Kind: domain.DigestKindXXH364Partial, Value: "d-c1", IsCurrent: true, Reason: domain.DigestReasonScan, RecordedAt: now},
+		)
+		healthyChainStart.LibraryRootID = "root-healthy"
+
+		healthyChainMid := makeTestAssetForPlanner("h-c2", "c2.cbz", now, false,
+			domain.AssetDigest{AssetID: "h-c2", Kind: domain.DigestKindXXH364Partial, Value: "d-c2", IsCurrent: true, Reason: domain.DigestReasonScan, RecordedAt: now},
+		)
+		healthyChainMid.LibraryRootID = "root-healthy"
+
+		healthyMoveInternal := makeTestAssetForPlanner("h-self", "self.cbz", now, false,
+			domain.AssetDigest{AssetID: "h-self", Kind: domain.DigestKindXXH364Partial, Value: "d-self", IsCurrent: true, Reason: domain.DigestReasonScan, RecordedAt: now},
+		)
+		healthyMoveInternal.LibraryRootID = "root-healthy"
+
+		healthyDel := makeTestAssetForPlanner("h-del", "del.cbz", now, false,
+			domain.AssetDigest{AssetID: "h-del", Kind: domain.DigestKindXXH364Partial, Value: "d-del", IsCurrent: true, Reason: domain.DigestReasonScan, RecordedAt: now},
+		)
+		healthyDel.LibraryRootID = "root-healthy"
+
+		roots := []RootScanResult{
+			{LibraryRootID: "root-guarded", Complete: true},
+			{LibraryRootID: "root-healthy", Complete: true},
+		}
+		obs := newLibraryWalkObservations()
+		obs.seenUnchanged[assetLocation{rootID: "root-healthy", relPathBytes: "keep.cbz"}] = struct{}{}
+		makeCand := func(rootID, rel, digest string) observedFile {
+			c := makeTestCandidateForPlanner(rel, digest)
+			c.rootID = rootID
+			return observedFile{rootID: rootID, inspected: c.inspected}
+		}
+		obs.newFiles = []observedFile{
+			makeCand("root-guarded", "arrived-from-healthy.cbz", "d-move-to-guarded"),
+			makeCand("root-guarded", "c2-into-guarded.cbz", "d-c2"),
+			makeCand("root-guarded", "ambiguous-new.cbz", "d-brand-new-guarded"),
+			makeCand("root-healthy", "c2.cbz", "d-c1"),
+			makeCand("root-healthy", "self-renamed.cbz", "d-self"),
+			makeCand("root-healthy", "healthy-new.cbz", "d-brand-new-healthy"),
+		}
+
+		preWalk := []domain.MediaAsset{guardedOld, healthyKeep, healthyMoveToGuarded, healthyChainStart, healthyChainMid, healthyMoveInternal, healthyDel}
+		plan := planReconciliation(roots, preWalk, obs, now.Add(time.Hour), DefaultMissingGracePeriod)
+
+		if _, guarded := plan.UnconfirmedRootsWithRemovals["root-guarded"]; !guarded || len(plan.UnconfirmedRootsWithRemovals) != 1 {
+			t.Fatalf("UnconfirmedRootsWithRemovals = %+v, want {root-guarded}", plan.UnconfirmedRootsWithRemovals)
+		}
+		if len(plan.MoveComponents) != 1 || len(plan.MoveComponents[0]) != 1 || plan.MoveComponents[0][0].Asset.ID != healthyMoveInternal.ID {
+			t.Fatalf("expected only healthy internal move h-self, got %+v", plan.MoveComponents)
+		}
+		if len(plan.ToIndex) != 1 || plan.ToIndex[0].rootID != "root-healthy" || plan.ToIndex[0].inspected.RelPath.Display != "healthy-new.cbz" {
+			t.Fatalf("expected only healthy-new.cbz indexed (guarded new & move candidates withheld), got %+v", plan.ToIndex)
+		}
+		var missingIDs []string
+		for _, m := range plan.MarkMissing {
+			missingIDs = append(missingIDs, m.Existing.ID)
+		}
+		if len(missingIDs) != 2 {
+			t.Fatalf("MarkMissing = %v, want [g-old, h-del] (h-move/h-c1/h-c2 protected)", missingIDs)
+		}
+	})
+
+	t.Run("document timeout with zero-confirmed root withholds ambiguous new candidates without triggering guard", func(t *testing.T) {
+		t.Parallel()
+		guardedOld := makeTestAssetForPlanner("g-old", "gone.cbz", now, false,
+			domain.AssetDigest{AssetID: "g-old", Kind: domain.DigestKindXXH364Partial, Value: "d-guarded-old", IsCurrent: true, Reason: domain.DigestReasonScan, RecordedAt: now},
+		)
+		guardedOld.LibraryRootID = "root-guarded"
+
+		healthyKeep := makeTestAssetForPlanner("h-keep", "keep.cbz", now, false,
+			domain.AssetDigest{AssetID: "h-keep", Kind: domain.DigestKindXXH364Partial, Value: "d-keep", IsCurrent: true, Reason: domain.DigestReasonScan, RecordedAt: now},
+		)
+		healthyKeep.LibraryRootID = "root-healthy"
+
+		slowID, err := domain.NewRelativePathIdentity([]byte("slow.pdf"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		roots := []RootScanResult{
+			{LibraryRootID: "root-guarded", Complete: true},
+			{LibraryRootID: "root-healthy", Complete: false, IncompletePrefixes: []IncompletePrefix{{RelPath: slowID, Reason: SkipReasonDocumentTimeout}}},
+		}
+		obs := newLibraryWalkObservations()
+		obs.seenUnchanged[assetLocation{rootID: "root-healthy", relPathBytes: "keep.cbz"}] = struct{}{}
+		makeCand := func(rootID, rel, digest string) observedFile {
+			c := makeTestCandidateForPlanner(rel, digest)
+			c.rootID = rootID
+			return observedFile{rootID: rootID, inspected: c.inspected}
+		}
+		obs.newFiles = []observedFile{
+			makeCand("root-guarded", "wrong-mount-new.cbz", "d-wrong-mount-brand-new"),
+			makeCand("root-healthy", "healthy-new.cbz", "d-healthy-brand-new"),
+		}
+
+		plan := planReconciliation(roots, []domain.MediaAsset{guardedOld, healthyKeep}, obs, now.Add(time.Hour), DefaultMissingGracePeriod)
+		if len(plan.UnconfirmedRootsWithRemovals) != 0 {
+			t.Fatalf("document timeout must not emit zero-confirmed guard: %+v", plan.UnconfirmedRootsWithRemovals)
+		}
+		if len(plan.MarkMissing) != 0 || len(plan.RetireMissing) != 0 || len(plan.MoveComponents) != 0 {
+			t.Fatalf("document timeout must withhold missing/retire/moves: %+v", plan)
+		}
+		if len(plan.ToIndex) != 1 || plan.ToIndex[0].rootID != "root-healthy" || plan.ToIndex[0].inspected.RelPath.Display != "healthy-new.cbz" {
+			t.Fatalf("ToIndex = %+v, want only healthy-new.cbz (wrong-mount-new.cbz withheld)", plan.ToIndex)
+		}
+	})
+}

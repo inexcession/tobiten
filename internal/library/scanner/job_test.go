@@ -685,8 +685,8 @@ func TestScanModuleRunner_UnreadableSubtreeWithZeroConfirmedAssetsInRootIndexesS
 	for _, a := range listAssetsForRoot(ctx, t, transactor, r1.ID) {
 		r1After[a.RelPathDisplay] = a
 	}
-	if len(r1After) != 3 {
-		t.Fatalf("r1 assets = %d, want 3 (Blocked/v01 + Outside/unobserved + NewInR1/added_r1)", len(r1After))
+	if len(r1After) != 2 {
+		t.Fatalf("r1 assets = %d, want 2 (Blocked/v01 + Outside/unobserved; NewInR1/added_r1 withheld while zero-confirmed)", len(r1After))
 	}
 	for _, protectedRel := range []string{"Blocked/v01.cbz", "Outside/unobserved.cbz"} {
 		got, ok := r1After[protectedRel]
@@ -694,8 +694,8 @@ func TestScanModuleRunner_UnreadableSubtreeWithZeroConfirmedAssetsInRootIndexesS
 			t.Fatalf("r1 protected asset %q = (%+v, %v), want active original %s", protectedRel, got, ok, r1Before[protectedRel].ID)
 		}
 	}
-	if got, ok := r1After["NewInR1/added_r1.cbz"]; !ok || !got.IsAvailable() {
-		t.Fatalf("expected NewInR1/added_r1.cbz persisted and available, got (%+v, %v)", got, ok)
+	if got, ok := r1After["NewInR1/added_r1.cbz"]; ok {
+		t.Fatalf("expected NewInR1/added_r1.cbz withheld while r1 has zero confirmed known assets, got %+v", got)
 	}
 
 	r2After := make(map[string]domain.MediaAsset)
@@ -718,6 +718,24 @@ func TestScanModuleRunner_UnreadableSubtreeWithZeroConfirmedAssetsInRootIndexesS
 		r2Before["Healthy/deleted_r2.cbz"].ID)
 	if missingR1 != 0 || missingR2 != 1 {
 		t.Fatalf("asset.missing counts = (r1=%d, r2=%d), want (0, 1)", missingR1, missingR2)
+	}
+
+	// Repeated pass must keep Outside/unobserved.cbz protected because NewInR1/added_r1.cbz was withheld.
+	jobID2, err := scanner.TriggerScan(ctx, jobService, lib.ID, scanner.TriggerScanOptions{MaxAttempts: 3})
+	if err != nil {
+		t.Fatalf("TriggerScan combined #2: %v", err)
+	}
+	if claimed, err := runner.ClaimAndRunNext(ctx, domain.JobKindScan); err != nil || !claimed {
+		t.Fatalf("ClaimAndRunNext combined #2 = (%v, %v)", claimed, err)
+	}
+	gotJob2, err := jobRepo.GetJobByID(ctx, jobID2)
+	if err != nil || gotJob2.State != domain.JobStateSucceeded || gotJob2.Attempts != 1 {
+		t.Fatalf("combined job #2 = (%+v, %v), want (SUCCEEDED, 1)", gotJob2, err)
+	}
+	for _, a := range listAssetsForRoot(ctx, t, transactor, r1.ID) {
+		if a.MissingSince != nil {
+			t.Fatalf("repeated pass must keep r1 asset %q protected, got %+v", a.RelPathDisplay, a)
+		}
 	}
 
 	// Verify stale-root re-check is still enforced before removals in a combined scoped-failure pass.
@@ -1905,4 +1923,159 @@ func TestScanModuleRunner_ThrottledCancelProbeBoundedQueriesAndStopWithinInterva
 				queries, runElapsed, maxAllowed)
 		}
 	})
+}
+
+func TestScanModuleRunner_GuardedRootDiagnosticCheckpointAndCancellation(t *testing.T) {
+	t.Parallel()
+	db, transactor := setupIndexerTestDB(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
+	defer cancel()
+
+	base := t.TempDir()
+	r1Dir := filepath.Join(base, "r1")
+	r2Dir := filepath.Join(base, "r2")
+	marker1 := filepath.Join(r1Dir, scanner.RootMarkerFilename)
+	makeBook := func(series, num, payload string) []byte {
+		return buildDeterministicZip(t, "",
+			zipEntry{name: "ComicInfo.xml", data: []byte(`<ComicInfo><Series>` + series + `</Series><Number>` + num + `</Number></ComicInfo>`), method: zip.Deflate},
+			zipEntry{name: "001.jpg", data: []byte(payload), method: zip.Store},
+		)
+	}
+	writeDiskFile(t, marker1, nil)
+	writeDiskFile(t, filepath.Join(r1Dir, "old1.cbz"), makeBook("G", "1", "job-g-old1"))
+	writeDiskFile(t, filepath.Join(r2Dir, "keep2.cbz"), makeBook("H", "1", "job-h-keep2"))
+
+	lib, roots := seedLibrary(t, transactor, "Guarded Job Diag Lib", nil, []byte(r1Dir), []byte(r2Dir))
+	r1, r2 := roots[0], roots[1]
+
+	logHandler := &scanLogHandler{}
+	var cancelOnce atomic.Bool
+	var jobIDToCancel atomic.Value
+	adminPrincipal := &domain.Principal{
+		User:        domain.User{ID: "admin-1", Username: "admin"},
+		Permissions: []domain.Permission{domain.PermissionJobsReadAll, domain.PermissionJobsCancelAll},
+	}
+
+	var jobService *jobs.Service
+	sc := mustScanner(t, transactor, scanner.Options{
+		Logger: slog.New(logHandler),
+		ReadDir: func(rawDir []byte) ([]os.DirEntry, error) {
+			if string(rawDir) == r1Dir && cancelOnce.CompareAndSwap(true, false) {
+				if id, ok := jobIDToCancel.Load().(string); ok && id != "" {
+					_, _ = jobService.CancelJob(ctx, adminPrincipal, id)
+				}
+			}
+			return os.ReadDir(string(rawDir))
+		},
+	})
+	var runner *jobs.Runner
+	var jobRepo *postgres.JobRepository
+	runner, jobRepo, jobService = newScanRunner(t, db, sc, scanner.ModuleOptions{
+		Workers:             1,
+		CancelCheckInterval: time.Nanosecond,
+	}, jobs.RunnerOptions{})
+
+	// Baseline scan.
+	baseJobID, err := scanner.TriggerScan(ctx, jobService, lib.ID, scanner.TriggerScanOptions{})
+	if err != nil {
+		t.Fatalf("TriggerScan baseline: %v", err)
+	}
+	if claimed, err := runner.ClaimAndRunNext(ctx, domain.JobKindScan); err != nil || !claimed {
+		t.Fatalf("ClaimAndRunNext baseline = (%v, %v)", claimed, err)
+	}
+	if got, err := jobRepo.GetJobByID(ctx, baseJobID); err != nil || got.State != domain.JobStateSucceeded {
+		t.Fatalf("baseline job = (%+v, %v)", got, err)
+	}
+
+	// Replace r1 and add a new file to healthy r2.
+	if err := os.Remove(filepath.Join(r1Dir, "old1.cbz")); err != nil {
+		t.Fatal(err)
+	}
+	writeDiskFile(t, filepath.Join(r1Dir, "new1.cbz"), makeBook("GNew", "1", "job-g-new1"))
+	writeDiskFile(t, filepath.Join(r2Dir, "new2.cbz"), makeBook("H", "2", "job-h-new2"))
+
+	// Guarded job completes SUCCEEDED on attempt 1 with actionable checkpoint and warn log.
+	guardedJobID, err := scanner.TriggerScan(ctx, jobService, lib.ID, scanner.TriggerScanOptions{})
+	if err != nil {
+		t.Fatalf("TriggerScan guarded: %v", err)
+	}
+	if claimed, err := runner.ClaimAndRunNext(ctx, domain.JobKindScan); err != nil || !claimed {
+		t.Fatalf("ClaimAndRunNext guarded = (%v, %v)", claimed, err)
+	}
+	gotGuarded, err := jobRepo.GetJobByID(ctx, guardedJobID)
+	if err != nil || gotGuarded.State != domain.JobStateSucceeded || gotGuarded.Attempts != 1 {
+		t.Fatalf("guarded job = (%+v, %v), want (SUCCEEDED, 1)", gotGuarded, err)
+	}
+	var cp struct {
+		Status       string `json:"status"`
+		GuardedRoots []struct {
+			LibraryRootID     string `json:"library_root_id"`
+			ConfirmationToken string `json:"confirmation_token"`
+			MarkerStatus      string `json:"marker_status"`
+		} `json:"guarded_roots"`
+	}
+	if err := json.Unmarshal(gotGuarded.Checkpoint, &cp); err != nil {
+		t.Fatalf("unmarshal checkpoint %s: %v", gotGuarded.Checkpoint, err)
+	}
+	if cp.Status != "guarded_roots_withheld" || len(cp.GuardedRoots) != 1 || cp.GuardedRoots[0].LibraryRootID != r1.ID || cp.GuardedRoots[0].MarkerStatus != scanner.MarkerStatusBlank {
+		t.Fatalf("unexpected guarded checkpoint: %+v", cp)
+	}
+	token := cp.GuardedRoots[0].ConfirmationToken
+
+	logHandler.mu.Lock()
+	var sawWarn bool
+	for _, rec := range logHandler.records {
+		if rec.Level == slog.LevelWarn && rec.Attrs["library_root_id"] == r1.ID && rec.Attrs["confirmation_token"] == token {
+			sawWarn = true
+		}
+	}
+	logHandler.mu.Unlock()
+	if !sawWarn {
+		t.Fatalf("expected Warn diagnostic carrying exact confirmation_token %q", token)
+	}
+	if got := listAssetsForRoot(ctx, t, transactor, r2.ID); len(got) != 2 {
+		t.Fatalf("healthy r2 should have indexed new2.cbz, got %d", len(got))
+	}
+	if got := listAssetsForRoot(ctx, t, transactor, r1.ID); len(got) != 1 || !got[0].IsAvailable() {
+		t.Fatalf("guarded r1 should keep old1 active and withhold new1, got %+v", got)
+	}
+
+	// Valid marker placed, but job cancelled during run -> CANCELLED and zero confirmed removals.
+	writeDiskFile(t, marker1, []byte(token+"\n"))
+	cancelJobID, err := scanner.TriggerScan(ctx, jobService, lib.ID, scanner.TriggerScanOptions{})
+	if err != nil {
+		t.Fatalf("TriggerScan cancelled: %v", err)
+	}
+	jobIDToCancel.Store(cancelJobID)
+	cancelOnce.Store(true)
+	if claimed, err := runner.ClaimAndRunNext(ctx, domain.JobKindScan); err != nil || !claimed {
+		t.Fatalf("ClaimAndRunNext cancelled = (%v, %v)", claimed, err)
+	}
+	gotCanc, err := jobRepo.GetJobByID(ctx, cancelJobID)
+	if err != nil || gotCanc.State != domain.JobStateCancelled {
+		t.Fatalf("cancelled job = (%+v, %v), want CANCELLED", gotCanc, err)
+	}
+	if got := listAssetsForRoot(ctx, t, transactor, r1.ID); len(got) != 1 || !got[0].IsAvailable() {
+		t.Fatalf("cancelled confirmed scan must not mutate r1, got %+v", got)
+	}
+	if string(gotCanc.Checkpoint) != "{}" && len(gotCanc.Checkpoint) != 0 {
+		t.Fatalf("cancelled scan must not save diagnostic checkpoint, got %s", gotCanc.Checkpoint)
+	}
+
+	// Subsequent uncancelled scan with the exact token reconciles r1 cleanly.
+	confJobID, err := scanner.TriggerScan(ctx, jobService, lib.ID, scanner.TriggerScanOptions{})
+	if err != nil {
+		t.Fatalf("TriggerScan confirmed: %v", err)
+	}
+	if claimed, err := runner.ClaimAndRunNext(ctx, domain.JobKindScan); err != nil || !claimed {
+		t.Fatalf("ClaimAndRunNext confirmed = (%v, %v)", claimed, err)
+	}
+	gotConf, err := jobRepo.GetJobByID(ctx, confJobID)
+	if err != nil || gotConf.State != domain.JobStateSucceeded {
+		t.Fatalf("confirmed job = (%+v, %v), want SUCCEEDED", gotConf, err)
+	}
+	r1After := listAssetsForRoot(ctx, t, transactor, r1.ID)
+	if len(r1After) != 2 {
+		t.Fatalf("r1 after confirmed job = %d, want 2 (old1 missing + new1 active)", len(r1After))
+	}
 }

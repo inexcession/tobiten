@@ -2421,3 +2421,172 @@ func TestScanSSECollector_ToleratesDelayedAuthorizedProgressAndRejectsHiddenOrOu
 		}
 	})
 }
+
+func TestRunDaemonScanJob_GuardedRootIsolationAndTokenConfirmation(t *testing.T) {
+	dt := newDaemonTest(t, 25*time.Second)
+
+	base := t.TempDir()
+	root1Dir := filepath.Join(base, "r1")
+	root2Dir := filepath.Join(base, "r2")
+	marker1 := filepath.Join(root1Dir, scanner.RootMarkerFilename)
+	old1Path := filepath.Join(root1Dir, "SeriesA/old01.cbz")
+	old2Path := filepath.Join(root1Dir, "SeriesA/old02.cbz")
+	keep2Path := filepath.Join(root2Dir, "SeriesB/keep01.cbz")
+	del2Path := filepath.Join(root2Dir, "SeriesB/del01.cbz")
+	new1Path := filepath.Join(root1Dir, "Replacement/new01.cbz")
+	new2Path := filepath.Join(root2Dir, "SeriesB/new01.cbz")
+	new2SecondPath := filepath.Join(root2Dir, "SeriesB/new02.cbz")
+
+	writeTestFile(t, marker1, nil)
+	writeTestFile(t, old1Path, buildTestCBZ(t, "SeriesA", "Old 1", "1"))
+	writeTestFile(t, old2Path, buildTestCBZ(t, "SeriesA", "Old 2", "2"))
+	writeTestFile(t, keep2Path, buildTestCBZ(t, "SeriesB", "Keep 1", "1"))
+	writeTestFile(t, del2Path, buildTestCBZ(t, "SeriesB", "Del 1", "2"))
+
+	tx := postgres.NewTransactor(dt.db.Pool)
+	var lib domain.Library
+	var r1, r2 domain.LibraryRoot
+	if err := tx.WithTx(dt.ctx, func(st storage.Tx) error {
+		lib = domain.Library{Name: "Daemon Guarded Root Lib", Mode: domain.LibraryModeVirtual}
+		if err := st.Libraries().CreateLibrary(dt.ctx, &lib); err != nil {
+			return err
+		}
+		for i, dir := range []string{root1Dir, root2Dir} {
+			rp, err := domain.NewRootPathIdentity([]byte(dir))
+			if err != nil {
+				return err
+			}
+			root := domain.LibraryRoot{LibraryID: lib.ID, Path: rp, State: domain.LibraryRootStateOnline}
+			if err := st.Libraries().CreateLibraryRoot(dt.ctx, &root); err != nil {
+				return err
+			}
+			if i == 0 {
+				r1 = root
+			} else {
+				r2 = root
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed two-root library: %v", err)
+	}
+
+	jobRepo := postgres.NewJobRepository(dt.db.Pool)
+	dt.serve(func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, _ *app.Services) error {
+		ds := *dt.ds
+		triggerAndWait := func(label string) *domain.Job {
+			jobID, err := ds.triggerScan(serveCtx, lib.ID, scanner.TriggerScanOptions{})
+			if err != nil {
+				t.Fatalf("%s trigger: %v", label, err)
+			}
+			j := waitDaemonJobState(serveCtx, t, jobRepo, jobID, domain.JobStateSucceeded)
+			if j.Attempts != 1 {
+				t.Fatalf("%s job attempts = %d, want 1", label, j.Attempts)
+			}
+			return j
+		}
+
+		// Baseline scan indexes both roots cleanly.
+		triggerAndWait("baseline")
+		if got := testdb.QueryVal[int](serveCtx, t, dt.db, `SELECT COUNT(*) FROM media_assets WHERE library_root_id IN ($1, $2)`, r1.ID, r2.ID); got != 4 {
+			t.Fatalf("baseline asset count = %d, want 4", got)
+		}
+
+		// Replace all catalogued content of r1 with a new unverified file; mutate healthy r2.
+		if err := os.Remove(old1Path); err != nil {
+			return err
+		}
+		if err := os.Remove(old2Path); err != nil {
+			return err
+		}
+		if err := os.Remove(del2Path); err != nil {
+			return err
+		}
+		writeTestFile(t, new1Path, buildTestCBZ(t, "Replacement", "New 1", "1"))
+		writeTestFile(t, new2Path, buildTestCBZ(t, "SeriesB", "New 1", "3"))
+
+		// Pass 1 & 2: r1 stays guarded without retrying forever; healthy r2 progresses each pass.
+		j1 := triggerAndWait("guarded pass 1")
+		var cp struct {
+			Status       string `json:"status"`
+			GuardedRoots []struct {
+				LibraryRootID        string `json:"library_root_id"`
+				ProposedRemovalCount int    `json:"proposed_removal_count"`
+				MarkerStatus         string `json:"marker_status"`
+				ConfirmationToken    string `json:"confirmation_token"`
+			} `json:"guarded_roots"`
+		}
+		if err := json.Unmarshal(j1.Checkpoint, &cp); err != nil {
+			return fmt.Errorf("decode guarded checkpoint: %w (raw=%s)", err, j1.Checkpoint)
+		}
+		if cp.Status != "guarded_roots_withheld" || len(cp.GuardedRoots) != 1 || cp.GuardedRoots[0].LibraryRootID != r1.ID || cp.GuardedRoots[0].ProposedRemovalCount != 2 {
+			return fmt.Errorf("unexpected guarded checkpoint: %+v", cp)
+		}
+		token := cp.GuardedRoots[0].ConfirmationToken
+		if !strings.HasPrefix(token, scanner.RemovalConfirmationVersion+" "+r1.ID+" ") {
+			return fmt.Errorf("unexpected confirmation token %q", token)
+		}
+
+		writeTestFile(t, new2SecondPath, buildTestCBZ(t, "SeriesB", "New 2", "4"))
+		triggerAndWait("guarded pass 2")
+
+		// r1 must still have only the 2 active original assets (new1 withheld).
+		r1Active := testdb.QueryVal[int](serveCtx, t, dt.db, `SELECT COUNT(*) FROM media_assets WHERE library_root_id = $1 AND missing_since IS NULL`, r1.ID)
+		r1Total := testdb.QueryVal[int](serveCtx, t, dt.db, `SELECT COUNT(*) FROM media_assets WHERE library_root_id = $1`, r1.ID)
+		if r1Active != 2 || r1Total != 2 {
+			return fmt.Errorf("r1 assets after repeated guarded passes = (active=%d, total=%d), want (2, 2)", r1Active, r1Total)
+		}
+		// Healthy r2 must have indexed both new files and marked del2 missing.
+		r2Active := testdb.QueryVal[int](serveCtx, t, dt.db, `SELECT COUNT(*) FROM media_assets WHERE library_root_id = $1 AND missing_since IS NULL`, r2.ID)
+		r2Missing := testdb.QueryVal[int](serveCtx, t, dt.db, `SELECT COUNT(*) FROM media_assets WHERE library_root_id = $1 AND missing_since IS NOT NULL`, r2.ID)
+		if r2Active != 3 || r2Missing != 1 {
+			return fmt.Errorf("r2 assets after repeated guarded passes = (active=%d, missing=%d), want (3, 1)", r2Active, r2Missing)
+		}
+
+		// Symlink marker pointing to valid token file must be refused.
+		tokenTarget := filepath.Join(base, "token-target")
+		writeTestFile(t, tokenTarget, []byte(token+"\n"))
+		if err := os.Remove(marker1); err != nil {
+			return err
+		}
+		if err := os.Symlink(tokenTarget, marker1); err != nil {
+			return err
+		}
+		jSym := triggerAndWait("symlink marker pass")
+		if r1Active := testdb.QueryVal[int](serveCtx, t, dt.db, `SELECT COUNT(*) FROM media_assets WHERE library_root_id = $1 AND missing_since IS NULL`, r1.ID); r1Active != 2 {
+			return fmt.Errorf("symlink marker wrongly confirmed removals: r1Active=%d", r1Active)
+		}
+		var symCP struct {
+			GuardedRoots []struct {
+				MarkerStatus string `json:"marker_status"`
+			} `json:"guarded_roots"`
+		}
+		if err := json.Unmarshal(jSym.Checkpoint, &symCP); err != nil {
+			return fmt.Errorf("decode symlink checkpoint: %w (raw=%s)", err, jSym.Checkpoint)
+		}
+		if len(symCP.GuardedRoots) != 1 || symCP.GuardedRoots[0].MarkerStatus != scanner.MarkerStatusSymlink {
+			return fmt.Errorf("expected symlink marker_status in checkpoint, got %s", jSym.Checkpoint)
+		}
+
+		// Exact regular marker confirms soft-missing for r1 and allows new1 indexing without mutating the marker.
+		if err := os.Remove(marker1); err != nil {
+			return err
+		}
+		markerBytes := []byte(token + "\n")
+		writeTestFile(t, marker1, markerBytes)
+		jConf := triggerAndWait("confirmed pass")
+		if len(jConf.Checkpoint) != 0 && string(jConf.Checkpoint) != "{}" {
+			return fmt.Errorf("expected empty checkpoint after confirmed pass, got %s", jConf.Checkpoint)
+		}
+		r1MissingAfter := testdb.QueryVal[int](serveCtx, t, dt.db, `SELECT COUNT(*) FROM media_assets WHERE library_root_id = $1 AND missing_since IS NOT NULL`, r1.ID)
+		r1ActiveAfter := testdb.QueryVal[int](serveCtx, t, dt.db, `SELECT COUNT(*) FROM media_assets WHERE library_root_id = $1 AND missing_since IS NULL`, r1.ID)
+		if r1MissingAfter != 2 || r1ActiveAfter != 1 {
+			return fmt.Errorf("r1 after confirmation = (active=%d, missing=%d), want (1, 2)", r1ActiveAfter, r1MissingAfter)
+		}
+		gotMarker, err := os.ReadFile(marker1)
+		if err != nil || string(gotMarker) != string(markerBytes) {
+			return fmt.Errorf("marker mutated after confirmed scan: (%q, %v)", gotMarker, err)
+		}
+		return nil
+	})
+}

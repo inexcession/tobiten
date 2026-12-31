@@ -299,6 +299,42 @@ func decodeScanJobPayload(raw json.RawMessage) (ScanJobPayload, error) {
 	return payload, nil
 }
 
+type scanGuardedRootCheckpoint struct {
+	LibraryRootID        string `json:"library_root_id"`
+	RootPath             string `json:"root_path"`
+	ProposedRemovalCount int    `json:"proposed_removal_count"`
+	MarkerFile           string `json:"marker_file"`
+	MarkerStatus         string `json:"marker_status"`
+	ConfirmationToken    string `json:"confirmation_token"`
+	Reason               string `json:"reason"`
+	Error                string `json:"error,omitempty"`
+}
+
+type scanJobCheckpoint struct {
+	Status       string                      `json:"status"`
+	GuardedRoots []scanGuardedRootCheckpoint `json:"guarded_roots"`
+}
+
+func buildGuardedRootsCheckpoint(guarded []RootGuardDiagnostic) scanJobCheckpoint {
+	items := make([]scanGuardedRootCheckpoint, 0, len(guarded))
+	for _, g := range guarded {
+		items = append(items, scanGuardedRootCheckpoint{
+			LibraryRootID:        g.LibraryRootID,
+			RootPath:             g.RootPath.Display,
+			ProposedRemovalCount: g.ProposedRemovalCount,
+			MarkerFile:           RootMarkerFilename,
+			MarkerStatus:         g.MarkerStatus,
+			ConfirmationToken:    g.ConfirmationToken,
+			Reason:               "zero_confirmed_known_assets",
+			Error:                formatSafeDiagnosticError(g.Err),
+		})
+	}
+	return scanJobCheckpoint{
+		Status:       "guarded_roots_withheld",
+		GuardedRoots: items,
+	}
+}
+
 func (m *Module) handleScanJob(ctx context.Context, exec *jobs.Execution) error {
 	payload, err := decodeScanJobPayload(exec.Job().Payload)
 	if err != nil {
@@ -326,7 +362,7 @@ func (m *Module) handleScanJob(ctx context.Context, exec *jobs.Execution) error 
 		}
 		return err
 	}
-	if !res.Offline && !res.Complete && !res.ApplyRemovals && len(res.IncompletePrefixes) == 0 {
+	if !res.Offline && !res.Complete && !res.ApplyRemovals && len(res.IncompletePrefixes) == 0 && len(res.GuardedRoots) == 0 {
 		return fmt.Errorf("%w: library %q", ErrIncompleteWalk, payload.LibraryID)
 	}
 	cancelled, cancelErr := exec.CheckCancelled(ctx)
@@ -335,6 +371,11 @@ func (m *Module) handleScanJob(ctx context.Context, exec *jobs.Execution) error 
 	}
 	if cancelled {
 		return jobs.ErrJobCancelled
+	}
+	if len(res.GuardedRoots) > 0 {
+		if err := exec.SaveCheckpointValue(ctx, buildGuardedRootsCheckpoint(res.GuardedRoots)); err != nil {
+			return err
+		}
 	}
 	return nil
 }
