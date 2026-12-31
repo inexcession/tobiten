@@ -3306,3 +3306,61 @@ func TestMissing_DocumentTimeoutSkippedOnlyKnownPDFHoldsAmbiguousNewAsset(t *tes
 		t.Fatalf("slow.pdf must stay protected by zero-confirmed guard: %+v", gotSlow)
 	}
 }
+
+func TestMissing_RenameDirectoryIntoAndOutOfTemporarySuffixPreservesIdentity(t *testing.T) {
+	_, transactor := setupIndexerTestDB(t)
+	ctx := context.Background()
+
+	rootDir := filepath.Join(t.TempDir(), "root")
+	cbz := buildDeterministicZip(t, "", zipEntry{name: "001.jpg", data: []byte("unique-temp-folder-move"), method: zip.Store})
+	plainDir := filepath.Join(rootDir, "SeriesPlain")
+	writeDiskFile(t, filepath.Join(plainDir, "v01.cbz"), cbz)
+	writeDiskFile(t, filepath.Join(plainDir, "downloading.part"), cbz)
+
+	lib, roots := seedLibrary(t, transactor, "Temp Folder Rename Lib", nil, []byte(rootDir))
+	root := roots[0]
+	sc := mustScanner(t, transactor, scanner.Options{})
+
+	res1, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{})
+	if err != nil || !res1.Complete || res1.IndexedCount != 1 || res1.MissingCount != 0 {
+		t.Fatalf("initial scan = (%+v, %v), want 1 indexed", res1, err)
+	}
+	assets1 := listAssetsForRoot(ctx, t, transactor, root.ID)
+	if len(assets1) != 1 {
+		t.Fatalf("initial assets = %+v, want 1", assets1)
+	}
+	origID := assets1[0].ID
+	origVolID := assets1[0].VolumeID
+
+	steps := []struct {
+		dirName string
+		wantRel string
+	}{
+		{dirName: "SeriesPlain ~Subtitle~", wantRel: "SeriesPlain ~Subtitle~/v01.cbz"},
+		{dirName: "SeriesPlain.part", wantRel: "SeriesPlain.part/v01.cbz"},
+		{dirName: "~$SeriesPlain", wantRel: "~$SeriesPlain/v01.cbz"},
+		{dirName: "SeriesPlain", wantRel: "SeriesPlain/v01.cbz"},
+	}
+
+	curDir := plainDir
+	for _, st := range steps {
+		nextDir := filepath.Join(rootDir, st.dirName)
+		if err := os.Rename(curDir, nextDir); err != nil {
+			t.Fatalf("Rename(%s -> %s): %v", curDir, nextDir, err)
+		}
+		curDir = nextDir
+
+		res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{})
+		if err != nil || !res.Complete || res.MovedCount != 1 || res.IndexedCount != 0 || res.MissingCount != 0 || res.RetiredCount != 0 {
+			t.Fatalf("scan after rename to %q = (%+v, %v), want moved=1 indexed=0 missing=0 retired=0", st.dirName, res, err)
+		}
+		assets := listAssetsForRoot(ctx, t, transactor, root.ID)
+		if len(assets) != 1 {
+			t.Fatalf("assets after rename to %q = %+v, want 1", st.dirName, assets)
+		}
+		got := assets[0]
+		if got.ID != origID || got.VolumeID != origVolID || string(got.RelPathBytes) != st.wantRel || !got.IsAvailable() {
+			t.Fatalf("asset after rename to %q = %+v, want ID=%s Vol=%s Rel=%q available", st.dirName, got, origID, origVolID, st.wantRel)
+		}
+	}
+}

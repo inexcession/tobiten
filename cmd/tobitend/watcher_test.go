@@ -761,3 +761,154 @@ func TestRunDaemon_LocalFSNotifyWatcherTriggersScanReleasesWatchesAndStopsCleanl
 		time.Sleep(5 * time.Millisecond)
 	}
 }
+
+func TestRunDaemon_LocalFSNotifyWatcherIndexesAndRenamesTemporaryNamedFolder(t *testing.T) {
+	dt := newDaemonTest(t, 20*time.Second)
+
+	rootDir := filepath.Join(t.TempDir(), "local-tempdirs")
+	tildeDir := filepath.Join(rootDir, "Higurashi ~Onikakushi-hen~")
+	partDir := filepath.Join(rootDir, "Series.part")
+	dollarDir := filepath.Join(rootDir, "~$Drafts")
+	reservedDir := filepath.Join(rootDir, ".tobiten-tmp-1")
+
+	writeTestFile(t, filepath.Join(tildeDir, "Vol01.cbz"), buildTestCBZ(t, "Higurashi", "One", "1"))
+	writeTestFile(t, filepath.Join(partDir, "Vol02.cbz"), buildTestCBZ(t, "PartSeries", "Two", "2"))
+	writeTestFile(t, filepath.Join(dollarDir, "Vol03.cbz"), buildTestCBZ(t, "DollarSeries", "Three", "3"))
+	writeTestFile(t, filepath.Join(partDir, "partial.cbz.part"), buildTestCBZ(t, "Ignored", "Part", "9"))
+	writeTestFile(t, filepath.Join(reservedDir, "ignored.cbz"), buildTestCBZ(t, "Ignored", "Reserved", "8"))
+
+	lib, root := seedTestLibrary(dt.ctx, t, dt.db.Pool, "Temp-Named Folder Library", rootDir)
+
+	var activeWatcher atomic.Pointer[scanner.Watcher]
+	dt.deps.newDaemonWatcher = func(pool *pgxpool.Pool, _ *config.Config, ds *daemonServices) (*scanner.Watcher, error) {
+		w, err := scanner.NewWatcher(scanner.WatcherOptions{
+			Roots:          postgres.NewLibraryRepository(pool),
+			Trigger:        ds.jobs,
+			PollInterval:   time.Hour,
+			DebounceWindow: 35 * time.Millisecond,
+			Logger:         slog.Default(),
+		})
+		if err == nil {
+			activeWatcher.Store(w)
+		}
+		return w, err
+	}
+
+	jobRepo := postgres.NewJobRepository(dt.db.Pool)
+	kindScan := domain.JobKindScan
+	waitForScanCount := func(ctx context.Context, want int) ([]domain.Job, error) {
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			jobs, err := jobRepo.ListJobs(ctx, storage.JobFilter{Kind: &kindScan})
+			if err != nil {
+				return nil, err
+			}
+			if len(jobs) == want && jobs[0].State == domain.JobStateSucceeded {
+				return jobs, nil
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		jobs, _ := jobRepo.ListJobs(ctx, storage.JobFilter{Kind: &kindScan})
+		return jobs, fmt.Errorf("timed out waiting for %d SUCCEEDED SCAN jobs, got %+v", want, jobs)
+	}
+
+	dt.serve(func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, _ *app.Services) error {
+		w := activeWatcher.Load()
+		if w == nil {
+			return errors.New("expected active daemon watcher")
+		}
+
+		waitDeadline := time.Now().Add(3 * time.Second)
+		for {
+			st, ok := w.RootStatus(root.ID)
+			if ok && st.Mode == scanner.WatchModeOS {
+				break
+			}
+			if time.Now().After(waitDeadline) {
+				return fmt.Errorf("timed out waiting for WatchModeOS (st=%+v ok=%v)", st, ok)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+
+		watched := w.WatchedPaths()
+		for _, wantDir := range []string{rootDir, tildeDir, partDir, dollarDir} {
+			if !slices.Contains(watched, wantDir) {
+				return fmt.Errorf("WatchedPaths %v missing %q", watched, wantDir)
+			}
+		}
+		if slices.Contains(watched, reservedDir) {
+			return fmt.Errorf("WatchedPaths %v unexpectedly includes reserved %q", watched, reservedDir)
+		}
+
+		// Trigger durable SCAN via real FSNotify event inside trailing-tilde folder.
+		writeTestFile(t, filepath.Join(tildeDir, "Vol04.cbz"), buildTestCBZ(t, "Higurashi", "Four", "4"))
+		if _, err := waitForScanCount(serveCtx, 1); err != nil {
+			return err
+		}
+
+		if count := testdb.QueryVal[int](serveCtx, t, dt.db, `SELECT COUNT(*) FROM media_assets WHERE library_root_id = $1`, root.ID); count != 4 {
+			return fmt.Errorf("indexed media_assets = %d, want 4", count)
+		}
+		origAssetID := testdb.QueryVal[string](serveCtx, t, dt.db,
+			`SELECT id FROM media_assets WHERE library_root_id = $1 AND rel_path_display = $2`,
+			root.ID, "Series.part/Vol02.cbz")
+		origVolumeID := testdb.QueryVal[string](serveCtx, t, dt.db,
+			`SELECT volume_id FROM media_assets WHERE id = $1`, origAssetID)
+
+		// Temporary regular file must not trigger a new SCAN job.
+		writeTestFile(t, filepath.Join(partDir, "temp.cbz.tmp"), buildTestCBZ(t, "Temp", "Skip", "0"))
+		time.Sleep(100 * time.Millisecond)
+		jobsAfterTemp, err := jobRepo.ListJobs(serveCtx, storage.JobFilter{Kind: &kindScan})
+		if err != nil {
+			return err
+		}
+		if len(jobsAfterTemp) != 1 {
+			return fmt.Errorf("temp regular file triggered SCAN: got %d jobs, want 1", len(jobsAfterTemp))
+		}
+
+		// Rename Series.part -> Series ~Renamed~ and verify real watch-triggered SCAN preserves IDs.
+		renamedDir := filepath.Join(rootDir, "Series ~Renamed~")
+		if err := os.Rename(partDir, renamedDir); err != nil {
+			return fmt.Errorf("Rename Series.part -> Series ~Renamed~: %w", err)
+		}
+		if _, err := waitForScanCount(serveCtx, 2); err != nil {
+			return err
+		}
+		gotAssetID := testdb.QueryVal[string](serveCtx, t, dt.db,
+			`SELECT id FROM media_assets WHERE library_root_id = $1 AND rel_path_display = $2`,
+			root.ID, "Series ~Renamed~/Vol02.cbz")
+		gotVolumeID := testdb.QueryVal[string](serveCtx, t, dt.db,
+			`SELECT volume_id FROM media_assets WHERE id = $1`, gotAssetID)
+		if gotAssetID != origAssetID || gotVolumeID != origVolumeID {
+			return fmt.Errorf("rename lost identity: got (asset=%s vol=%s), want (asset=%s vol=%s)",
+				gotAssetID, gotVolumeID, origAssetID, origVolumeID)
+		}
+		if missingCount := testdb.QueryVal[int](serveCtx, t, dt.db,
+			`SELECT COUNT(*) FROM media_assets WHERE library_root_id = $1 AND (missing_since IS NOT NULL OR retired_at IS NOT NULL)`,
+			root.ID); missingCount != 0 {
+			return fmt.Errorf("unexpected missing/retired assets after rename: %d", missingCount)
+		}
+		if volCount := testdb.QueryVal[int](serveCtx, t, dt.db, `SELECT COUNT(*) FROM volumes WHERE library_id = $1`, lib.ID); volCount != 4 {
+			return fmt.Errorf("volumes after rename = %d, want 4", volCount)
+		}
+
+		// Rename back out of temp suffix -> SeriesClean.
+		cleanDir := filepath.Join(rootDir, "SeriesClean")
+		if err := os.Rename(renamedDir, cleanDir); err != nil {
+			return fmt.Errorf("Rename Series ~Renamed~ -> SeriesClean: %w", err)
+		}
+		if _, err := waitForScanCount(serveCtx, 3); err != nil {
+			return err
+		}
+		finalAssetID := testdb.QueryVal[string](serveCtx, t, dt.db,
+			`SELECT id FROM media_assets WHERE library_root_id = $1 AND rel_path_display = $2`,
+			root.ID, "SeriesClean/Vol02.cbz")
+		finalVolumeID := testdb.QueryVal[string](serveCtx, t, dt.db,
+			`SELECT volume_id FROM media_assets WHERE id = $1`, finalAssetID)
+		if finalAssetID != origAssetID || finalVolumeID != origVolumeID {
+			return fmt.Errorf("rename to clean lost identity: got (asset=%s vol=%s), want (asset=%s vol=%s)",
+				finalAssetID, finalVolumeID, origAssetID, origVolumeID)
+		}
+		return nil
+	})
+}

@@ -588,13 +588,16 @@ func checkDirEntryForFile(
 	if isRoot && bytes.Equal(nameBytes, []byte(RootMarkerFilename)) {
 		return isMarkerFile(absChild, entryType, probe), nil
 	}
-	if isHiddenName(nameBytes) || isTemporaryName(nameBytes) {
+	if isHiddenOrReservedName(nameBytes) {
 		return false, nil
 	}
 
 	needsFollow := entryType&os.ModeSymlink != 0 || entryType == 0
 	if !needsFollow && !entryType.IsDir() {
 		if !entryType.IsRegular() {
+			return false, nil
+		}
+		if isTemporaryFileName(nameBytes) {
 			return false, nil
 		}
 		if !probe.customStat {
@@ -607,6 +610,9 @@ func checkDirEntryForFile(
 		return false, ctx.Err()
 	}
 	if info.Mode().IsRegular() {
+		if isTemporaryFileName(nameBytes) {
+			return false, nil
+		}
 		return true, nil
 	}
 	if info.IsDir() {

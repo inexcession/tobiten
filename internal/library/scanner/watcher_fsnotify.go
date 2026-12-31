@@ -393,7 +393,7 @@ func (f *fsnotifyOSWatcher) visitInitialEntry(
 	de os.DirEntry,
 ) error {
 	nameBytes := []byte(de.Name())
-	if isTemporaryName(nameBytes) || isHiddenName(nameBytes) {
+	if isHiddenOrReservedName(nameBytes) {
 		return nil
 	}
 
@@ -428,8 +428,13 @@ func (f *fsnotifyOSWatcher) visitInitialEntry(
 		nextAncestry := append(slices.Clone(ancestry), info)
 		return f.watchInitialDir(ctx, h, rootID, candidate, absChild, nextAncestry)
 	}
-	if info.Mode().IsRegular() && isSymlinkEntry(absChild, entryType) {
-		return f.watchInitialFileSymlink(h, rootID, candidate, string(absChild))
+	if info.Mode().IsRegular() {
+		if isTemporaryFileName(nameBytes) {
+			return nil
+		}
+		if isSymlinkEntry(absChild, entryType) {
+			return f.watchInitialFileSymlink(h, rootID, candidate, string(absChild))
+		}
 	}
 	return nil
 }
@@ -676,15 +681,7 @@ func (f *fsnotifyOSWatcher) handleChildPathEvent(h fsnotifyHandle, rootID, evPat
 			return
 		}
 		if info.Mode().IsRegular() {
-			if wasFileLink || isSymlinkPath(evPath) {
-				if watchErr := f.watchRuntimeFileSymlink(h, rootID, evPath); watchErr != nil {
-					f.emitRepair(rootID)
-					return
-				}
-			}
-			if op&(fsnotify.Create|fsnotify.Write|fsnotify.Remove|fsnotify.Rename|fsnotify.Chmod) != 0 {
-				f.emitChange(rootID)
-			}
+			f.handleChildRegularFileEvent(h, rootID, evPath, op, wasFileLink)
 		}
 		return
 	}
@@ -692,6 +689,30 @@ func (f *fsnotifyOSWatcher) handleChildPathEvent(h fsnotifyHandle, rootID, evPat
 	f.removeWatchedPrefix(h, rootID, evPath)
 	if isSymlinkPath(evPath) {
 		f.recordDanglingRuntimeSymlink(h, rootID, evPath)
+	}
+	if op&(fsnotify.Create|fsnotify.Write|fsnotify.Remove|fsnotify.Rename|fsnotify.Chmod) != 0 {
+		f.emitChange(rootID)
+	}
+}
+
+func (f *fsnotifyOSWatcher) handleChildRegularFileEvent(
+	h fsnotifyHandle,
+	rootID string,
+	evPath string,
+	op fsnotify.Op,
+	wasFileLink bool,
+) {
+	if isTemporaryFileName(baseNameBytes(evPath)) {
+		if wasFileLink {
+			f.removeWatchedFileSymlink(h, rootID, evPath)
+		}
+		return
+	}
+	if wasFileLink || isSymlinkPath(evPath) {
+		if watchErr := f.watchRuntimeFileSymlink(h, rootID, evPath); watchErr != nil {
+			f.emitRepair(rootID)
+			return
+		}
 	}
 	if op&(fsnotify.Create|fsnotify.Write|fsnotify.Remove|fsnotify.Rename|fsnotify.Chmod) != 0 {
 		f.emitChange(rootID)
@@ -785,7 +806,7 @@ func (f *fsnotifyOSWatcher) visitRuntimeDirEntry(
 	de os.DirEntry,
 ) (bool, error) {
 	nameBytes := []byte(de.Name())
-	if isTemporaryName(nameBytes) || isHiddenName(nameBytes) {
+	if isHiddenOrReservedName(nameBytes) {
 		return false, nil
 	}
 
@@ -793,7 +814,7 @@ func (f *fsnotifyOSWatcher) visitRuntimeDirEntry(
 	needsFollow := entryType&os.ModeSymlink != 0 || entryType == 0
 	if !needsFollow && !f.customStat {
 		if entryType.IsRegular() {
-			return true, nil
+			return !isTemporaryFileName(nameBytes), nil
 		}
 		if !entryType.IsDir() {
 			return false, nil
@@ -803,13 +824,7 @@ func (f *fsnotifyOSWatcher) visitRuntimeDirEntry(
 	absChild := paths.JoinDirEntry(absDir, nameBytes)
 	info, err := f.resolveDirEntryInfo(absChild, de, needsFollow)
 	if err != nil {
-		if isTransientDisappearance(err) || (needsFollow && classifyStatError(err) != SkipReasonUnreadable) {
-			if needsFollow && isSymlinkEntry(absChild, entryType) {
-				_, _ = f.stageRuntimeWatch(rootID, string(absChild), false, true, false)
-			}
-			return false, nil
-		}
-		return false, err
+		return f.handleRuntimeStatError(rootID, absChild, entryType, needsFollow, err)
 	}
 	if info.IsDir() {
 		if hasSameFile(ancestry, info) {
@@ -819,14 +834,43 @@ func (f *fsnotifyOSWatcher) visitRuntimeDirEntry(
 		return f.watchRuntimeDirTree(h, rootID, absChild, nextAncestry)
 	}
 	if info.Mode().IsRegular() {
-		if isSymlinkEntry(absChild, entryType) {
-			if err := f.watchRuntimeFileSymlink(h, rootID, string(absChild)); err != nil {
-				return true, err
-			}
-		}
-		return true, nil
+		return f.handleRuntimeRegularEntry(h, rootID, absChild, nameBytes, entryType)
 	}
 	return false, nil
+}
+
+func (f *fsnotifyOSWatcher) handleRuntimeStatError(
+	rootID string,
+	absChild []byte,
+	entryType fs.FileMode,
+	needsFollow bool,
+	err error,
+) (bool, error) {
+	if isTransientDisappearance(err) || (needsFollow && classifyStatError(err) != SkipReasonUnreadable) {
+		if needsFollow && isSymlinkEntry(absChild, entryType) {
+			_, _ = f.stageRuntimeWatch(rootID, string(absChild), false, true, false)
+		}
+		return false, nil
+	}
+	return false, err
+}
+
+func (f *fsnotifyOSWatcher) handleRuntimeRegularEntry(
+	h fsnotifyHandle,
+	rootID string,
+	absChild []byte,
+	nameBytes []byte,
+	entryType fs.FileMode,
+) (bool, error) {
+	if isTemporaryFileName(nameBytes) {
+		return false, nil
+	}
+	if isSymlinkEntry(absChild, entryType) {
+		if err := f.watchRuntimeFileSymlink(h, rootID, string(absChild)); err != nil {
+			return true, err
+		}
+	}
+	return true, nil
 }
 
 func (f *fsnotifyOSWatcher) watchRuntimeFileSymlink(h fsnotifyHandle, rootID, linkPath string) error {
@@ -1067,12 +1111,18 @@ func classifyWatchRelPath(rel string) watchRelClass {
 		if seg == "" {
 			return watchRelIgnored
 		}
-		segBytes := []byte(seg)
-		if isHiddenName(segBytes) || isTemporaryName(segBytes) {
+		if isHiddenOrReservedName([]byte(seg)) {
 			return watchRelIgnored
 		}
 	}
 	return watchRelNormal
+}
+
+func baseNameBytes(path string) []byte {
+	if idx := strings.LastIndexByte(path, '/'); idx >= 0 {
+		return []byte(path[idx+1:])
+	}
+	return []byte(path)
 }
 
 func trimTrailingSlashesString(s string) string {

@@ -3249,3 +3249,415 @@ func TestWatcher_PollingChangesWhileWatchRetryIsTransient(t *testing.T) {
 	}
 	waitForWatchedPathsContain(t, w, dir)
 }
+
+func TestWatcher_PollSnapshotIncludesTemporaryNamedDirectoriesAndIgnoresTempFiles(t *testing.T) {
+	dir := t.TempDir()
+	extDir := t.TempDir()
+	extFile := filepath.Join(t.TempDir(), "real.cbz")
+	writeWatcherFile(t, extFile, []byte("real"), time.Time{})
+	writeWatcherFile(t, filepath.Join(extDir, "linked.cbz"), []byte("linked"), time.Time{})
+
+	writeWatcherFile(t, filepath.Join(dir, "Higurashi ~Onikakushi-hen~", "v01.cbz"), []byte("v1"), time.Time{})
+	writeWatcherFile(t, filepath.Join(dir, "Series.part", "v01.cbz"), []byte("v1"), time.Time{})
+	writeWatcherFile(t, filepath.Join(dir, "~$Drafts", "v01.cbz"), []byte("v1"), time.Time{})
+	writeWatcherFile(t, filepath.Join(dir, "Series.part", "wip.part"), []byte("tmp"), time.Time{})
+	writeWatcherFile(t, filepath.Join(dir, ".hidden~", "ignored.cbz"), []byte("hidden"), time.Time{})
+	writeWatcherFile(t, filepath.Join(dir, ".tobiten-tmp-1", "ignored.cbz"), []byte("reserved"), time.Time{})
+	if err := os.Symlink(extDir, filepath.Join(dir, "Alias.part")); err != nil {
+		t.Fatalf("Symlink Alias.part: %v", err)
+	}
+
+	root := makeWatcherTestRoot(t, "lib-poll-tempdirs", "root-poll-tempdirs", dir)
+	trig := &recordedTrigger{}
+
+	var (
+		failMu     sync.Mutex
+		failTarget string
+	)
+	w, err := NewWatcher(WatcherOptions{
+		StaticRoots:    []domain.LibraryRoot{root},
+		Trigger:        trig,
+		PollInterval:   time.Hour,
+		DebounceWindow: 20 * time.Millisecond,
+		MountDetector: MountDetectorFunc(func([]byte) (mount.FilesystemInfo, error) {
+			return mount.FilesystemInfo{Type: "nfs", IsNetwork: true}, nil
+		}),
+		Stat: func(rawPath []byte) (os.FileInfo, error) {
+			failMu.Lock()
+			ft := failTarget
+			failMu.Unlock()
+			if ft != "" && string(rawPath) == ft {
+				return nil, syscall.ENOENT
+			}
+			return os.Stat(string(rawPath))
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewWatcher: %v", err)
+	}
+	t.Cleanup(w.Stop)
+
+	wr, ok := w.initWatchedRoot(t.Context(), root)
+	if !ok {
+		t.Fatal("initWatchedRoot returned false")
+	}
+	if w.pollWatchedRoot(t.Context(), wr) {
+		t.Fatal("initial poll baseline reported change")
+	}
+	for _, wantKey := range []string{
+		"Higurashi ~Onikakushi-hen~/v01.cbz",
+		"Series.part/v01.cbz",
+		"~$Drafts/v01.cbz",
+		"Alias.part/linked.cbz",
+	} {
+		if _, ok := wr.snapshot.entries[wantKey]; !ok {
+			t.Errorf("baseline snapshot missing %q", wantKey)
+		}
+	}
+	for _, unwantedKey := range []string{
+		"Series.part/wip.part",
+		".hidden~/ignored.cbz",
+		".tobiten-tmp-1/ignored.cbz",
+	} {
+		if _, ok := wr.snapshot.entries[unwantedKey]; ok {
+			t.Errorf("baseline snapshot unexpectedly included %q", unwantedKey)
+		}
+	}
+
+	// Temp regular files, temp-named file symlink, and hidden/reserved entries must not trigger change.
+	writeWatcherFile(t, filepath.Join(dir, "Series.part", "dl.tmp"), []byte("tmp"), time.Time{})
+	writeWatcherFile(t, filepath.Join(dir, "Higurashi ~Onikakushi-hen~", "bak~"), []byte("bak"), time.Time{})
+	writeWatcherFile(t, filepath.Join(dir, "~$Drafts", "~$temp.cbz"), []byte("tmp"), time.Time{})
+	writeWatcherFile(t, filepath.Join(dir, ".hidden~", "new.cbz"), []byte("hidden"), time.Time{})
+	writeWatcherFile(t, filepath.Join(dir, ".tobiten-tmp-1", "new.cbz"), []byte("reserved"), time.Time{})
+	if err := os.Symlink(extFile, filepath.Join(dir, "TempLink.part")); err != nil {
+		t.Fatalf("Symlink TempLink.part: %v", err)
+	}
+	if w.pollWatchedRoot(t.Context(), wr) {
+		t.Fatal("temp regular files, file alias, or hidden/reserved entries triggered poll change")
+	}
+
+	// Legitimate file added inside temp-suffixed dir must trigger change.
+	writeWatcherFile(t, filepath.Join(dir, "Series.part", "v02.cbz"), []byte("v2"), time.Time{})
+	if !w.pollWatchedRoot(t.Context(), wr) {
+		t.Fatal("poll missed valid file added inside Series.part")
+	}
+
+	// Nested temp-suffixed dir must trigger change.
+	writeWatcherFile(t, filepath.Join(dir, "Higurashi ~Onikakushi-hen~", "nested~", "v02.cbz"), []byte("v2"), time.Time{})
+	if !w.pollWatchedRoot(t.Context(), wr) {
+		t.Fatal("poll missed valid file added inside nested tilde dir")
+	}
+
+	// Vanished/unreadable target with temp suffix must be observed conservatively.
+	gonePath := filepath.Join(dir, "Gone.part")
+	writeWatcherFile(t, gonePath, []byte("tmp"), time.Time{})
+	failMu.Lock()
+	failTarget = gonePath
+	failMu.Unlock()
+	if !w.pollWatchedRoot(t.Context(), wr) {
+		t.Fatal("poll suppressed vanished/unreadable Gone.part")
+	}
+}
+
+func TestWatcher_FSNotifyTemporaryNamedDirectoriesAliasesAndVanishedTargets(t *testing.T) {
+	dir := t.TempDir()
+	extDir1 := t.TempDir()
+	extDir2 := t.TempDir()
+	extFile := filepath.Join(t.TempDir(), "real.cbz")
+	writeWatcherFile(t, extFile, []byte("real"), time.Time{})
+	writeWatcherFile(t, filepath.Join(extDir1, "linked1.cbz"), []byte("l1"), time.Time{})
+	writeWatcherFile(t, filepath.Join(extDir2, "linked2.cbz"), []byte("l2"), time.Time{})
+
+	tildeDir := filepath.Join(dir, "Higurashi ~Onikakushi-hen~")
+	partDir := filepath.Join(dir, "Series.part")
+	dollarDir := filepath.Join(dir, "~$Drafts")
+	plainDir := filepath.Join(dir, "PlainDir")
+	aliasDir := filepath.Join(dir, "Alias.part")
+	hiddenDir := filepath.Join(dir, ".hidden~")
+	reservedDir := filepath.Join(dir, ".tobiten-tmp-1")
+
+	writeWatcherFile(t, filepath.Join(tildeDir, "v01.cbz"), []byte("v1"), time.Time{})
+	writeWatcherFile(t, filepath.Join(partDir, "v01.cbz"), []byte("v1"), time.Time{})
+	writeWatcherFile(t, filepath.Join(dollarDir, "v01.cbz"), []byte("v1"), time.Time{})
+	writeWatcherFile(t, filepath.Join(plainDir, "v01.cbz"), []byte("v1"), time.Time{})
+	writeWatcherFile(t, filepath.Join(hiddenDir, "ignored.cbz"), []byte("hidden"), time.Time{})
+	writeWatcherFile(t, filepath.Join(reservedDir, "ignored.cbz"), []byte("reserved"), time.Time{})
+	if err := os.Symlink(extDir1, aliasDir); err != nil {
+		t.Fatalf("Symlink Alias.part: %v", err)
+	}
+
+	root := makeWatcherTestRoot(t, "lib-os-tempdirs", "root-os-tempdirs", dir)
+	trig := &recordedTrigger{}
+	w := startWatcher(t, WatcherOptions{
+		StaticRoots:    []domain.LibraryRoot{root},
+		Trigger:        trig,
+		PollInterval:   time.Hour,
+		DebounceWindow: 35 * time.Millisecond,
+	})
+
+	waitForOSWatchedRoot(t, w, root.ID)
+	watched := w.WatchedPaths()
+	for _, wantDir := range []string{dir, tildeDir, partDir, dollarDir, plainDir, aliasDir} {
+		if !slices.Contains(watched, wantDir) {
+			t.Errorf("initial WatchedPaths %v missing %q", watched, wantDir)
+		}
+	}
+	for _, excluded := range []string{hiddenDir, reservedDir} {
+		if slices.Contains(watched, excluded) {
+			t.Errorf("initial WatchedPaths %v unexpectedly included %q", watched, excluded)
+		}
+	}
+
+	// Temporary regular files and temp-named file symlink inside watched dirs trigger zero scans.
+	writeWatcherFile(t, filepath.Join(partDir, "dl.cbz.tmp"), []byte("tmp"), time.Time{})
+	writeWatcherFile(t, filepath.Join(partDir, "dl.part"), []byte("tmp"), time.Time{})
+	writeWatcherFile(t, filepath.Join(tildeDir, "bak.cbz~"), []byte("tmp"), time.Time{})
+	writeWatcherFile(t, filepath.Join(dollarDir, "~$doc.cbz"), []byte("tmp"), time.Time{})
+	if err := os.Symlink(extFile, filepath.Join(partDir, "LinkFile.part")); err != nil {
+		t.Fatalf("Symlink LinkFile.part: %v", err)
+	}
+	time.Sleep(80 * time.Millisecond)
+	if got := len(trig.snapshot()); got != 0 {
+		t.Fatalf("temp regular files or temp file symlink triggered %d scans, want 0", got)
+	}
+
+	// Nested temp-named directory creation watches the subdir and triggers scan.
+	nestedTempDir := filepath.Join(partDir, "Arc ~One~")
+	writeWatcherFile(t, filepath.Join(nestedTempDir, "v02.cbz"), []byte("v2"), time.Time{})
+	waitForTriggerCount(t, trig, 1)
+	waitForWatchedPathsContain(t, w, nestedTempDir)
+	time.Sleep(55 * time.Millisecond)
+
+	// Valid file added inside trailing-tilde directory triggers scan.
+	writeWatcherFile(t, filepath.Join(tildeDir, "v02.cbz"), []byte("v2"), time.Time{})
+	waitForTriggerCount(t, trig, 2)
+	time.Sleep(55 * time.Millisecond)
+
+	// Renaming a directory into a temp suffix watches the renamed folder and triggers scan.
+	renamedPartDir := filepath.Join(dir, "PlainDir.part")
+	if err := os.Rename(plainDir, renamedPartDir); err != nil {
+		t.Fatalf("Rename PlainDir -> PlainDir.part: %v", err)
+	}
+	waitForTriggerCount(t, trig, 3)
+	waitForWatchedPathsContain(t, w, renamedPartDir)
+	time.Sleep(55 * time.Millisecond)
+
+	// Runtime directory symlink alias with trailing tilde is watched and triggers scan.
+	newAliasDir := filepath.Join(dir, "NewAlias~")
+	if err := os.Symlink(extDir2, newAliasDir); err != nil {
+		t.Fatalf("Symlink NewAlias~: %v", err)
+	}
+	waitForTriggerCount(t, trig, 4)
+	waitForWatchedPathsContain(t, w, newAliasDir)
+}
+
+func TestWatcher_FSNotifyRuntimeEventClassificationAndVanishedTargets(t *testing.T) {
+	dir := t.TempDir()
+	extDir := t.TempDir()
+	extFile := filepath.Join(t.TempDir(), "real.cbz")
+	writeWatcherFile(t, extFile, []byte("real"), time.Time{})
+	writeWatcherFile(t, filepath.Join(extDir, "inside.cbz"), []byte("ok"), time.Time{})
+
+	partDir := filepath.Join(dir, "Series.part")
+	tempReg := filepath.Join(partDir, "file.part")
+	tempTilde := filepath.Join(partDir, "file~")
+	tempDollar := filepath.Join(partDir, "~$file.cbz")
+	tempLink := filepath.Join(partDir, "link.tmp")
+	validCBZ := filepath.Join(partDir, "v01.cbz")
+
+	writeWatcherFile(t, tempReg, []byte("tmp"), time.Time{})
+	writeWatcherFile(t, tempTilde, []byte("tmp"), time.Time{})
+	writeWatcherFile(t, tempDollar, []byte("tmp"), time.Time{})
+	writeWatcherFile(t, validCBZ, []byte("v1"), time.Time{})
+	if err := os.Symlink(extFile, tempLink); err != nil {
+		t.Fatalf("Symlink link.tmp: %v", err)
+	}
+
+	var (
+		mu      sync.Mutex
+		changes []string
+		repairs []string
+	)
+	reset := func() {
+		mu.Lock()
+		changes = nil
+		repairs = nil
+		mu.Unlock()
+	}
+	gotChanges := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(changes)
+	}
+
+	h := &depthTestHandle{paths: make(map[string]bool)}
+	w := newFSNotifyOSWatcher(fsnotifyOSWatcherOptions{
+		newHandle: func() (fsnotifyHandle, error) { return h, nil },
+		readDir:   func(raw []byte) ([]os.DirEntry, error) { return os.ReadDir(string(raw)) },
+		stat:      func(raw []byte) (os.FileInfo, error) { return os.Stat(string(raw)) },
+		logger:    slog.Default(),
+		onChange: func(rootID string) {
+			mu.Lock()
+			changes = append(changes, rootID)
+			mu.Unlock()
+		},
+		onRepair: func(rootID string) {
+			mu.Lock()
+			repairs = append(repairs, rootID)
+			mu.Unlock()
+		},
+		onOverflow: func() {},
+	})
+	root := makeWatcherTestRoot(t, "lib-rt", "root-rt", dir)
+	if err := w.AddRootContext(t.Context(), root); err != nil {
+		t.Fatalf("AddRootContext: %v", err)
+	}
+
+	// Regular temp files and temp-named file symlink: Create/Write suppressed.
+	for _, p := range []string{tempReg, tempTilde, tempDollar, tempLink} {
+		reset()
+		w.handleEvent(h, fsnotify.Event{Name: p, Op: fsnotify.Create | fsnotify.Write})
+		if gotChanges() != 0 {
+			t.Errorf("existing temp regular %q emitted change, want suppressed", p)
+		}
+	}
+
+	// Hidden and reserved ancestors: even Remove/Rename of vanished target suppressed.
+	for _, p := range []string{
+		filepath.Join(dir, ".hidden", "gone.part"),
+		filepath.Join(dir, ".tobiten-tmp-1", "gone.cbz"),
+		filepath.Join(dir, "__MACOSX", "Series~"),
+	} {
+		reset()
+		w.handleEvent(h, fsnotify.Event{Name: p, Op: fsnotify.Remove})
+		if gotChanges() != 0 {
+			t.Errorf("hidden/reserved path %q emitted change, want suppressed", p)
+		}
+	}
+
+	// Vanished/unknown event targets with temp suffix/prefix: conservatively notify.
+	for _, p := range []string{
+		filepath.Join(partDir, "gone.part"),
+		filepath.Join(dir, "Gone~"),
+		filepath.Join(dir, "~$Gone"),
+	} {
+		reset()
+		w.handleEvent(h, fsnotify.Event{Name: p, Op: fsnotify.Remove})
+		if gotChanges() != 1 {
+			t.Errorf("vanished path %q changes=%d, want 1", p, gotChanges())
+		}
+		reset()
+		w.handleEvent(h, fsnotify.Event{Name: p, Op: fsnotify.Rename})
+		if gotChanges() != 1 {
+			t.Errorf("renamed vanished path %q changes=%d, want 1", p, gotChanges())
+		}
+	}
+
+	// Valid file inside temp-suffixed dir notifies.
+	reset()
+	w.handleEvent(h, fsnotify.Event{Name: validCBZ, Op: fsnotify.Write})
+	if gotChanges() != 1 {
+		t.Errorf("valid file %q changes=%d, want 1", validCBZ, gotChanges())
+	}
+
+	// Runtime creation of symlink dir with temp suffix watches and notifies.
+	newAlias := filepath.Join(dir, "NewAlias.part")
+	if err := os.Symlink(extDir, newAlias); err != nil {
+		t.Fatalf("Symlink NewAlias.part: %v", err)
+	}
+	reset()
+	w.handleEvent(h, fsnotify.Event{Name: newAlias, Op: fsnotify.Create})
+	if gotChanges() != 1 || !h.paths[newAlias] {
+		t.Errorf("NewAlias.part create: changes=%d watched=%v, want 1 and true", gotChanges(), h.paths[newAlias])
+	}
+
+	// Invalid UTF-8 raw bytes directory ending in .part notifies and preserves watch path.
+	rawRoot := "/raw/root"
+	badSub := rawRoot + "/Series\xff.part"
+	badFile := badSub + "/v01.cbz"
+	now := time.Unix(1700000000, 0).UTC()
+	hRaw := &depthTestHandle{paths: make(map[string]bool)}
+	wRaw := newFSNotifyOSWatcher(fsnotifyOSWatcherOptions{
+		newHandle: func() (fsnotifyHandle, error) { return hRaw, nil },
+		readDir: func(raw []byte) ([]os.DirEntry, error) {
+			switch string(raw) {
+			case rawRoot:
+				return []os.DirEntry{}, nil
+			case badSub:
+				return []os.DirEntry{watcherSyntheticDirEntry{name: "v01.cbz", mode: 0, size: 10, mtime: now}}, nil
+			default:
+				return nil, os.ErrNotExist
+			}
+		},
+		stat: func(raw []byte) (os.FileInfo, error) {
+			switch string(raw) {
+			case rawRoot:
+				return watcherSyntheticFileInfo{name: "root", mode: fs.ModeDir | 0o755, mtime: now, id: 1}, nil
+			case badSub:
+				return watcherSyntheticFileInfo{name: "Series\xff.part", mode: fs.ModeDir | 0o755, mtime: now, id: 2}, nil
+			case badFile:
+				return watcherSyntheticFileInfo{name: "v01.cbz", mode: 0o644, size: 10, mtime: now, id: 3}, nil
+			default:
+				return nil, os.ErrNotExist
+			}
+		},
+		logger: slog.Default(),
+		onChange: func(rootID string) {
+			mu.Lock()
+			changes = append(changes, rootID)
+			mu.Unlock()
+		},
+		onRepair: func(rootID string) {
+			mu.Lock()
+			repairs = append(repairs, rootID)
+			mu.Unlock()
+		},
+		onOverflow: func() {},
+	})
+	rawRootPath, err := domain.NewRootPathIdentity([]byte(rawRoot))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := wRaw.AddRootContext(t.Context(), domain.LibraryRoot{ID: "root-raw", LibraryID: "lib-raw", Path: rawRootPath}); err != nil {
+		t.Fatalf("AddRootContext raw: %v", err)
+	}
+	reset()
+	wRaw.handleEvent(hRaw, fsnotify.Event{Name: badSub, Op: fsnotify.Create})
+	if gotChanges() != 1 || !hRaw.paths[badSub] {
+		t.Errorf("invalid UTF-8 badSub create: changes=%d watched=%v, want 1 and true", gotChanges(), hRaw.paths[badSub])
+	}
+	if len(repairs) != 0 {
+		t.Errorf("unexpected repairs: %v", repairs)
+	}
+}
+
+type watcherSyntheticFileInfo struct {
+	name  string
+	mode  fs.FileMode
+	size  int64
+	mtime time.Time
+	id    uint64
+}
+
+func (f watcherSyntheticFileInfo) Name() string       { return f.name }
+func (f watcherSyntheticFileInfo) Size() int64        { return f.size }
+func (f watcherSyntheticFileInfo) Mode() fs.FileMode  { return f.mode }
+func (f watcherSyntheticFileInfo) ModTime() time.Time { return f.mtime }
+func (f watcherSyntheticFileInfo) IsDir() bool        { return f.mode.IsDir() }
+func (f watcherSyntheticFileInfo) Sys() any           { return f.id }
+
+type watcherSyntheticDirEntry struct {
+	name  string
+	mode  fs.FileMode
+	size  int64
+	mtime time.Time
+	id    uint64
+}
+
+func (d watcherSyntheticDirEntry) Name() string      { return d.name }
+func (d watcherSyntheticDirEntry) IsDir() bool       { return d.mode.IsDir() }
+func (d watcherSyntheticDirEntry) Type() fs.FileMode { return d.mode.Type() }
+func (d watcherSyntheticDirEntry) Info() (fs.FileInfo, error) {
+	return watcherSyntheticFileInfo(d), nil
+}

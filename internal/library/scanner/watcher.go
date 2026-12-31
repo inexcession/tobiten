@@ -1254,7 +1254,7 @@ func (w *Watcher) visitSnapshotEntry(
 		}
 		return nil
 	}
-	if isTemporaryName(nameBytes) || isHiddenName(nameBytes) {
+	if isHiddenOrReservedName(nameBytes) {
 		return nil
 	}
 
@@ -1312,6 +1312,9 @@ func (w *Watcher) visitSnapshotEntry(
 	}
 
 	if info.Mode().IsRegular() {
+		if isTemporaryFileName(nameBytes) {
+			return nil
+		}
 		out[relKey] = pollEntry{
 			size:  info.Size(),
 			mtime: info.ModTime().UTC(),

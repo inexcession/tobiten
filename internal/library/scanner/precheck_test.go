@@ -1212,3 +1212,99 @@ func TestPreCheckLibrary_DirectoryDepthBoundaryAndRecovery(t *testing.T) {
 		t.Fatalf("boundary recovery: result=%+v error=%v opened=%v", res, err, opened)
 	}
 }
+
+func TestPreCheckLibrary_TemporaryNamedDirectoriesAndAliasesKeepRootOnline(t *testing.T) {
+	_, transactor := setupIndexerTestDB(t)
+	ctx := context.Background()
+	sc := mustScanner(t, transactor, scanner.Options{})
+
+	extDir := t.TempDir()
+	writeDiskFile(t, filepath.Join(extDir, "linked.cbz"), []byte("cbz"))
+	extFile := filepath.Join(t.TempDir(), "real.cbz")
+	writeDiskFile(t, extFile, []byte("cbz"))
+
+	onlineCases := []struct {
+		name  string
+		setup func(root string)
+	}{
+		{
+			name: "trailing tilde dir",
+			setup: func(root string) {
+				writeDiskFile(t, filepath.Join(root, "Higurashi ~Onikakushi-hen~", "v01.cbz"), []byte("cbz"))
+			},
+		},
+		{
+			name: "part suffix dir",
+			setup: func(root string) {
+				writeDiskFile(t, filepath.Join(root, "Series.part", "v01.cbz"), []byte("cbz"))
+			},
+		},
+		{
+			name: "leading tilde-dollar dir",
+			setup: func(root string) {
+				writeDiskFile(t, filepath.Join(root, "~$Drafts", "v01.cbz"), []byte("cbz"))
+			},
+		},
+		{
+			name: "followed dir symlink with temp suffix",
+			setup: func(root string) {
+				mustSymlink(t, extDir, filepath.Join(root, "Alias.part"))
+			},
+		},
+	}
+	for _, tc := range onlineCases {
+		t.Run("online_"+tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			tc.setup(root)
+			lib, _ := seedLibrary(t, transactor, "Online "+tc.name, nil, []byte(root))
+			res, err := sc.PreCheckLibrary(ctx, lib.ID, scanner.PreCheckOptions{})
+			if err != nil || !res.ShouldScan || res.State != domain.LibraryRootStateOnline {
+				t.Fatalf("PreCheckLibrary(%s) = (%+v, %v), want online", tc.name, res, err)
+			}
+		})
+	}
+
+	offlineCases := []struct {
+		name  string
+		setup func(root string)
+	}{
+		{
+			name: "only temp regular files inside temp-named dir",
+			setup: func(root string) {
+				writeDiskFile(t, filepath.Join(root, "Series.part", "dl.tmp"), []byte("tmp"))
+				writeDiskFile(t, filepath.Join(root, "Series.part", "wip.part"), []byte("tmp"))
+				writeDiskFile(t, filepath.Join(root, "Series.part", "bak~"), []byte("tmp"))
+				writeDiskFile(t, filepath.Join(root, "Series.part", "~$doc.cbz"), []byte("tmp"))
+			},
+		},
+		{
+			name: "followed symlink to regular file with temp suffix",
+			setup: func(root string) {
+				mustSymlink(t, extFile, filepath.Join(root, "AliasFile.part"))
+			},
+		},
+		{
+			name: "only reserved tobiten temp dir",
+			setup: func(root string) {
+				writeDiskFile(t, filepath.Join(root, ".tobiten-tmp-1", "v01.cbz"), []byte("cbz"))
+			},
+		},
+		{
+			name: "only hidden temp-named dir",
+			setup: func(root string) {
+				writeDiskFile(t, filepath.Join(root, ".hidden~", "v01.cbz"), []byte("cbz"))
+			},
+		},
+	}
+	for _, tc := range offlineCases {
+		t.Run("offline_"+tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			tc.setup(root)
+			lib, _ := seedLibrary(t, transactor, "Offline "+tc.name, nil, []byte(root))
+			res, err := sc.PreCheckLibrary(ctx, lib.ID, scanner.PreCheckOptions{})
+			if err != nil || res.ShouldScan || len(res.Roots) != 1 || !errors.Is(res.Roots[0].Err, scanner.ErrRootEmpty) {
+				t.Fatalf("PreCheckLibrary(%s) = (%+v, %v), want ErrRootEmpty", tc.name, res, err)
+			}
+		})
+	}
+}

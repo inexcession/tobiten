@@ -574,7 +574,7 @@ func (rt *walkRuntime) visitEntry(
 	entryType := de.Type()
 	isDirHint := entryType.IsDir()
 
-	if isTemporaryName(nameBytes) {
+	if isReservedTempName(nameBytes) {
 		return emitSkipped(ctx, resultsCh, SkippedEntry{
 			RelPath: relID,
 			IsDir:   isDirHint,
@@ -595,6 +595,12 @@ func (rt *walkRuntime) visitEntry(
 			return emitSkipped(ctx, resultsCh, SkippedEntry{
 				RelPath: relID,
 				Reason:  SkipReasonNonRegular,
+			})
+		}
+		if isTemporaryFileName(nameBytes) {
+			return emitSkipped(ctx, resultsCh, SkippedEntry{
+				RelPath: relID,
+				Reason:  SkipReasonTemporary,
 			})
 		}
 		if !hasEligibleArchiveSuffix(nameBytes, rt.eligibleSuffixes) {
@@ -669,6 +675,12 @@ func (rt *walkRuntime) dispatchResolved(
 		return emitSkipped(ctx, resultsCh, SkippedEntry{
 			RelPath: relID,
 			Reason:  SkipReasonNonRegular,
+		})
+	}
+	if isTemporaryFileName(nameBytes) {
+		return emitSkipped(ctx, resultsCh, SkippedEntry{
+			RelPath: relID,
+			Reason:  SkipReasonTemporary,
 		})
 	}
 	if !hasEligibleArchiveSuffix(nameBytes, rt.eligibleSuffixes) {
@@ -1285,6 +1297,14 @@ func isHiddenName(name []byte) bool {
 	return name[0] == '.' || bytes.Equal(name, []byte("__MACOSX"))
 }
 
+func isReservedTempName(name []byte) bool {
+	return bytes.HasPrefix(name, []byte(".tobiten-tmp-"))
+}
+
+func isHiddenOrReservedName(name []byte) bool {
+	return isHiddenName(name) || isReservedTempName(name)
+}
+
 var tempSuffixes = [][]byte{
 	[]byte(".tmp"),
 	[]byte(".part"),
@@ -1295,11 +1315,11 @@ var tempSuffixes = [][]byte{
 	[]byte(".swx"),
 }
 
-func isTemporaryName(name []byte) bool {
+func isTemporaryFileName(name []byte) bool {
 	if len(name) == 0 {
 		return false
 	}
-	if bytes.HasPrefix(name, []byte(".tobiten-tmp-")) || bytes.HasPrefix(name, []byte("~$")) {
+	if bytes.HasPrefix(name, []byte("~$")) {
 		return true
 	}
 	if name[len(name)-1] == '~' {

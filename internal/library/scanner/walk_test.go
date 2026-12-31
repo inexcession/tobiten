@@ -1904,3 +1904,210 @@ func TestWalkRoot_DirectoryDepthSymlinkAndCancellation(t *testing.T) {
 		t.Fatalf("cancellation: %+v, %v", res, err)
 	}
 }
+
+func TestWalkRoot_TemporaryNamesAllowedForDirectoriesAndFollowedAliases(t *testing.T) {
+	cbzBytes := buildDeterministicZip(t, "", zipEntry{name: "001.jpg", data: []byte("page"), method: zip.Store})
+
+	t.Run("directories and followed dir alias eligible while temp regular files and hidden/reserved excluded", func(t *testing.T) {
+		root := t.TempDir()
+		extDir := t.TempDir()
+		extFile := filepath.Join(t.TempDir(), "real.cbz")
+		writeDiskFile(t, extFile, cbzBytes)
+		writeDiskFile(t, filepath.Join(extDir, "linked.cbz"), cbzBytes)
+
+		// Legitimate directories using trailing ~, leading ~$, and temporary suffixes.
+		expectedInspected := []string{
+			"Higurashi ~Onikakushi-hen~/v01.cbz",
+			"Re Zero ~Starting Life in Another World~/v01.cbz",
+			"Series.part/v01.cbz",
+			"~$Drafts/v01.cbz",
+			"Backup.TMP/v01.cbz",
+			"Outer.part/Inner~/v01.cbz",
+			"Alias.part/linked.cbz",
+		}
+		for _, rel := range expectedInspected {
+			if rel == "Alias.part/linked.cbz" {
+				continue
+			}
+			writeDiskFile(t, filepath.Join(root, filepath.FromSlash(rel)), cbzBytes)
+		}
+		mustSymlink(t, extDir, filepath.Join(root, "Alias.part"))
+		mustSymlink(t, extFile, filepath.Join(root, "AliasFile.part"))
+
+		// Temporary regular files inside legitimate temp-named directories.
+		expectedTempSkipped := []string{
+			"Higurashi ~Onikakushi-hen~/dl.cbz.tmp",
+			"Series.part/part.part",
+			"~$Drafts/~$wip.cbz",
+			"Backup.TMP/old.cbz~",
+			"Series.part/dl.crdownload",
+			"Series.part/dl.partial",
+			"Series.part/dl.download",
+			"Series.part/dl.swp",
+			"Series.part/dl.swx",
+			"AliasFile.part",
+			".tobiten-tmp-job9",
+		}
+		for _, rel := range expectedTempSkipped {
+			if rel == "AliasFile.part" || rel == ".tobiten-tmp-job9" {
+				continue
+			}
+			writeDiskFile(t, filepath.Join(root, filepath.FromSlash(rel)), cbzBytes)
+		}
+
+		// Hidden and Tobiten-reserved directories remain excluded.
+		writeDiskFile(t, filepath.Join(root, ".hidden~", "ignored.cbz"), cbzBytes)
+		writeDiskFile(t, filepath.Join(root, "__MACOSX", "ignored.cbz"), cbzBytes)
+		writeDiskFile(t, filepath.Join(root, ".tobiten-tmp-job9", "ignored.cbz"), cbzBytes)
+
+		res, err := scanner.WalkRoot(context.Background(), []byte(root), scanner.WalkOptions{})
+		if err != nil {
+			t.Fatalf("WalkRoot: %v", err)
+		}
+		if !res.Complete {
+			t.Fatalf("expected Complete=true, got %+v", res)
+		}
+
+		inspected := inspectedMap(res)
+		if len(inspected) != len(expectedInspected) {
+			t.Fatalf("inspected (%d) = %v, want %v", len(inspected), inspected, expectedInspected)
+		}
+		for _, want := range expectedInspected {
+			if _, ok := inspected[want]; !ok {
+				t.Errorf("missing inspected %q", want)
+			}
+		}
+
+		skipped := skippedMap(res)
+		for _, want := range expectedTempSkipped {
+			sk, ok := skipped[want]
+			if !ok {
+				t.Errorf("missing skipped %q", want)
+				continue
+			}
+			if sk.Reason != scanner.SkipReasonTemporary {
+				t.Errorf("skipped[%q].Reason = %q, want %q", want, sk.Reason, scanner.SkipReasonTemporary)
+			}
+		}
+		for _, wantHidden := range []string{".hidden~", "__MACOSX"} {
+			sk, ok := skipped[wantHidden]
+			if !ok || sk.Reason != scanner.SkipReasonHidden {
+				t.Errorf("skipped[%q] = (%+v, %v), want hidden", wantHidden, sk, ok)
+			}
+		}
+		for _, forbidden := range []string{".hidden~/ignored.cbz", "__MACOSX/ignored.cbz", ".tobiten-tmp-job9/ignored.cbz"} {
+			if _, ok := inspected[forbidden]; ok {
+				t.Errorf("unexpectedly inspected %q", forbidden)
+			}
+			if _, ok := skipped[forbidden]; ok {
+				t.Errorf("unexpectedly descended into %q", forbidden)
+			}
+		}
+	})
+
+	t.Run("broken symlink with temp suffix protects known asset prefix", func(t *testing.T) {
+		root := t.TempDir()
+		writeDiskFile(t, filepath.Join(root, "Series.part", "ok.cbz"), cbzBytes)
+		mustSymlink(t, filepath.Join(root, "does-not-exist"), filepath.Join(root, "Dangling.part"))
+
+		res, err := scanner.WalkRoot(context.Background(), []byte(root), scanner.WalkOptions{
+			KnownPaths: []string{"Dangling.part/known.cbz"},
+		})
+		if err != nil {
+			t.Fatalf("WalkRoot: %v", err)
+		}
+		if res.Complete {
+			t.Fatalf("expected Complete=false for dangling known prefix, got %+v", res)
+		}
+		if len(res.IncompletePrefixes) != 1 ||
+			string(res.IncompletePrefixes[0].RelPath.Bytes) != "Dangling.part" ||
+			res.IncompletePrefixes[0].Reason != scanner.SkipReasonBrokenSymlink {
+			t.Fatalf("IncompletePrefixes = %+v, want Dangling.part broken_symlink", res.IncompletePrefixes)
+		}
+		if _, ok := inspectedMap(res)["Series.part/ok.cbz"]; !ok {
+			t.Fatalf("expected healthy sibling Series.part/ok.cbz inspected, got %+v", res.Files)
+		}
+	})
+
+	t.Run("invalid UTF-8 temp-suffixed directory preserves raw bytes", func(t *testing.T) {
+		fakeRoot := []byte("/synthetic/root")
+		badDirName := string([]byte{'S', 'e', 'r', 0xff, '.', 'p', 'a', 'r', 't'})
+		badFileName := string([]byte{'v', '0', '1', 0x80, '.', 'c', 'b', 'z'})
+		tempFileName := string([]byte{'w', 'i', 'p', 0x80, '.', 'p', 'a', 'r', 't'})
+		now := time.Unix(1700000000, 0).UTC()
+
+		res, err := scanner.WalkRoot(context.Background(), fakeRoot, scanner.WalkOptions{
+			ReadDir: func(rawDir []byte) ([]os.DirEntry, error) {
+				switch string(rawDir) {
+				case "/synthetic/root":
+					return []os.DirEntry{syntheticDirEntry{name: badDirName, mode: fs.ModeDir, mtime: now}}, nil
+				case string(append([]byte("/synthetic/root/"), []byte(badDirName)...)):
+					return []os.DirEntry{
+						syntheticDirEntry{name: badFileName, mode: 0, size: int64(len(cbzBytes)), mtime: now},
+						syntheticDirEntry{name: tempFileName, mode: 0, size: int64(len(cbzBytes)), mtime: now},
+					}, nil
+				default:
+					return nil, os.ErrNotExist
+				}
+			},
+			Stat: func(rawPath []byte) (os.FileInfo, error) {
+				switch string(rawPath) {
+				case "/synthetic/root":
+					return syntheticFileInfo{name: "root", mode: fs.ModeDir | 0o755, mtime: now, id: 1}, nil
+				case string(append([]byte("/synthetic/root/"), []byte(badDirName)...)):
+					return syntheticFileInfo{name: badDirName, mode: fs.ModeDir | 0o755, mtime: now, id: 2}, nil
+				case string(append(append([]byte("/synthetic/root/"), []byte(badDirName)...), append([]byte{'/'}, []byte(tempFileName)...)...)):
+					return syntheticFileInfo{name: tempFileName, mode: 0o644, size: int64(len(cbzBytes)), mtime: now, id: 4}, nil
+				default:
+					return syntheticFileInfo{name: badFileName, mode: 0o644, size: int64(len(cbzBytes)), mtime: now, id: 3}, nil
+				}
+			},
+			Open: func(_ context.Context, _ []byte) (scanner.ReadAtCloser, error) {
+				return &bytesReadAtCloser{Reader: bytes.NewReader(cbzBytes)}, nil
+			},
+		})
+		if err != nil || !res.Complete || len(res.Files) != 1 {
+			t.Fatalf("synthetic invalid UTF-8 temp-suffixed dir = (%+v, %v)", res, err)
+		}
+		wantRel := append(append([]byte(badDirName), '/'), []byte(badFileName)...)
+		if !bytes.Equal(res.Files[0].RelPath.Bytes, wantRel) {
+			t.Fatalf("RelPath.Bytes = %q, want %q", res.Files[0].RelPath.Bytes, wantRel)
+		}
+		if res.SkippedByReason[scanner.SkipReasonTemporary] != 1 {
+			t.Fatalf("expected temp sibling skipped, got %+v", res.SkippedByReason)
+		}
+	})
+
+	t.Run("on-disk invalid UTF-8 temp-suffixed directory", func(t *testing.T) {
+		if runtime.GOOS != "linux" {
+			t.Log("testing raw invalid UTF-8 directory on non-Linux; skipping only if filesystem rejects bytes")
+		}
+		root := []byte(t.TempDir())
+		dirName := []byte{'S', 'e', 'r', 0xff, '.', 'p', 'a', 'r', 't'}
+		dirRaw, err := paths.JoinRootRelative(root, dirName)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(string(dirRaw), 0o700); err != nil {
+			if runtime.GOOS != "linux" && (errors.Is(err, syscall.EILSEQ) || errors.Is(err, syscall.EINVAL)) {
+				t.Skipf("filesystem rejected invalid UTF-8 directory (%v)", err)
+			}
+			t.Fatalf("Mkdir invalid UTF-8 dir: %v", err)
+		}
+		rel := append(append([]byte{}, dirName...), []byte("/v01.cbz")...)
+		fileRaw, err := paths.JoinRootRelative(root, rel)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(string(fileRaw), cbzBytes, 0o600); err != nil {
+			if runtime.GOOS != "linux" && (errors.Is(err, syscall.EILSEQ) || errors.Is(err, syscall.EINVAL)) {
+				t.Skipf("filesystem rejected invalid UTF-8 file (%v)", err)
+			}
+			t.Fatalf("WriteFile invalid UTF-8 file: %v", err)
+		}
+		res, err := scanner.WalkRoot(context.Background(), root, scanner.WalkOptions{})
+		if err != nil || !res.Complete || len(res.Files) != 1 || !bytes.Equal(res.Files[0].RelPath.Bytes, rel) {
+			t.Fatalf("on-disk invalid UTF-8 temp-suffixed dir = (%+v, %v)", res, err)
+		}
+	})
+}
