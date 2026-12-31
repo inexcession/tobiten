@@ -21,9 +21,12 @@
 3. **`decode50.go`**:
    - Adds `maxRAR5FilterBlockSize = 4 << 20` (4 MiB, matching the reference UnRAR 7.3.3 `unpack.hpp:24` / `unpack50.cpp:200` per-block limit) and exported sentinel `ErrFilterBlockTooLarge`.
    - Rejects negative (32-bit overflow) or over-limit filter block lengths immediately after `readFilter5Data`, before queueing or scratch allocation.
-4. **Focused regression tests**:
+4. **`archive15.go`** (M2-T21.7, AUD-007):
+   - Checks `len(data) < 2` and returns `ErrCorruptBlockHeader` before reading `data.uint16()` in `blockHeader15.checkCRC()` for `blockOldService`, matching the existing `blockComment` length guard.
+5. **Focused regression tests**:
    - `ppm_limit_test.go`: exact 128 MiB accepted by header gate (fails on truncated range data without model allocation), 129 MiB and 256 MiB rejected with `ErrPPMModelTooLarge` without allocation, and equal-size `subAllocator` reuse.
    - `filter_limit_test.go`: exact 4 MiB accepted, 4 MiB + 1 and `0xffffffff` rejected with `ErrFilterBlockTooLarge` with zero queued filters and nil buffer.
+   - `archive15_test.go`: synthetic RAR4 `blockOldService` headers (0-byte and 1-byte) return `ErrCorruptBlockHeader` without panicking, matching the synthetic RAR4 provenance note in `internal/container/rar/testdata/README.md` (RAR 7.12 dropped RAR4 archive creation); valid 2-byte `subtypeUnixOwner` continues to skip CRC and non-matching subtype still verifies CRC.
 
 ## Updating Against Upstream
 
@@ -32,6 +35,6 @@
 3. Reapply the bounded PPMd, state-reuse, and RAR5 filter block checks above.
 4. Update provenance checksums here and root `go.mod`/`go.sum`.
 5. Run:
+   - `(cd third_party/rardecode && go vet ./... && go test -v -race -count=1 ./...)`
    - `(cd third_party/rardecode && CGO_ENABLED=0 go test -mod=readonly -count=1 ./...)`
-   - `(cd third_party/rardecode && go test -mod=readonly -race -count=1 ./...)`
-   - Root container tests and `make fmt-check tidy-check`
+   - Root container tests and `make fmt-check tidy-check test-nested`

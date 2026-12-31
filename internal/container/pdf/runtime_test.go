@@ -842,3 +842,38 @@ func TestRuntimeSharedCompilationCacheOwnership(t *testing.T) {
 		t.Fatalf("rt2.Inspect PageCount = %d, want 3", info.PageCount)
 	}
 }
+
+type panicOnNthErrContext struct {
+	context.Context
+	panicAt int
+	calls   atomic.Int32
+}
+
+func (c *panicOnNthErrContext) Err() error {
+	if int(c.calls.Add(1)) == c.panicAt {
+		panic("synthetic context.Err panic")
+	}
+	return c.Context.Err()
+}
+
+func TestRuntime_EncodeRenderedImagePanicReleasesBudget(t *testing.T) {
+	budget, err := NewResultBudget(1 << 20)
+	if err != nil {
+		t.Fatalf("NewResultBudget: %v", err)
+	}
+	img := image.NewRGBA(image.Rect(0, 0, 16, 16))
+	// encodeRenderedImage calls ctx.Err() before copy, before encode, and after encode (call 3).
+	ctx := &panicOnNthErrContext{Context: context.Background(), panicAt: 3}
+
+	var recovered any
+	func() {
+		defer func() { recovered = recover() }()
+		_, _, _ = encodeRenderedImage(ctx, img, RenderFormatPNG, 0, 1<<20, budget)
+	}()
+	if recovered == nil {
+		t.Fatal("expected panic from context.Err() after budgeted encode")
+	}
+	if inUse := budget.InUse(); inUse != 0 {
+		t.Fatalf("budget leaked %d bytes after panic in encodeRenderedImage", inUse)
+	}
+}

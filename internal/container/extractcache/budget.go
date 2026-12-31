@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"math"
 	"sync"
+
+	"github.com/inexcession/tobiten/internal/container"
 )
 
 // MBToBytes converts a non-negative MiB limit to bytes with overflow checking.
@@ -195,10 +197,7 @@ func (b *Budget) removeIfUnpinned(key Key) error {
 	evictFn := b.evictFn
 	b.mu.Unlock()
 
-	var evictErr error
-	if evictFn != nil {
-		evictErr = evictFn(key)
-	}
+	evictErr := b.callEvictSafely(key, evictFn)
 
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -209,7 +208,7 @@ func (b *Budget) removeIfUnpinned(key Key) error {
 			if errors.Is(evictErr, ErrInvalidRoot) {
 				return evictErr
 			}
-			return fmt.Errorf("%w: remove generation %s: %v", ErrCapacity, key, evictErr)
+			return fmt.Errorf("%w: remove generation %s: %w", ErrCapacity, key, evictErr)
 		}
 		b.committedBytes -= cur.diskBytes
 		b.order.Remove(cur.elem)
@@ -220,9 +219,21 @@ func (b *Budget) removeIfUnpinned(key Key) error {
 		if errors.Is(evictErr, ErrInvalidRoot) {
 			return evictErr
 		}
-		return fmt.Errorf("%w: remove generation %s: %v", ErrCapacity, key, evictErr)
+		return fmt.Errorf("%w: remove generation %s: %w", ErrCapacity, key, evictErr)
 	}
 	return nil
+}
+
+func (b *Budget) callEvictSafely(key Key, evictFn func(Key) error) (evictErr error) {
+	if evictFn == nil {
+		return nil
+	}
+	defer func() {
+		if rec := recover(); rec != nil {
+			evictErr = container.RecoverWorkerPanic("extractcache.budget", rec)
+		}
+	}()
+	return evictFn(key)
 }
 
 // TryPin atomically pins a committed generation that is not currently being
@@ -485,21 +496,21 @@ func (b *Budget) ensureFreeLocked(need int64) error {
 		evictFn := b.evictFn
 
 		b.mu.Unlock()
-		var evictErr error
-		if evictFn != nil {
-			evictErr = evictFn(victimKey)
-		}
+		evictErr := b.callEvictSafely(victimKey, evictFn)
 		b.mu.Lock()
 		delete(b.evictingKeys, victimKey)
 
 		cur, ok := b.entries[victimKey]
 		if !ok {
+			if evictErr != nil {
+				return fmt.Errorf("%w: evict generation %s: %w", ErrCapacity, victimKey, evictErr)
+			}
 			continue
 		}
 		cur.evicting = false
 		if evictErr != nil {
 			// Deletion did not succeed: keep bytes accounted and stop failing on the same victim.
-			return fmt.Errorf("%w: evict generation %s: %v", ErrCapacity, victimKey, evictErr)
+			return fmt.Errorf("%w: evict generation %s: %w", ErrCapacity, victimKey, evictErr)
 		}
 		b.committedBytes -= cur.diskBytes
 		b.order.Remove(cur.elem)

@@ -9,6 +9,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/inexcession/tobiten/internal/container"
 )
 
 const (
@@ -246,11 +248,18 @@ func (b *budgetedBuffer) growTo(needed int64) error {
 	if err != nil {
 		return err
 	}
+	committed := false
+	defer func() {
+		if !committed {
+			b.budget.release(newCap)
+		}
+	}()
 	grown := make([]byte, len(b.data), int(newCap))
 	copy(grown, b.data)
 	oldReserved := b.reserved
 	b.data = grown
 	b.reserved = newCap
+	committed = true
 	if oldReserved > 0 {
 		b.budget.release(oldReserved)
 	}
@@ -269,11 +278,18 @@ func (b *budgetedBuffer) shrinkIfFits() {
 	if err := b.budget.reserve(exact); err != nil {
 		return
 	}
+	committed := false
+	defer func() {
+		if !committed {
+			b.budget.release(exact)
+		}
+	}()
 	trimmed := make([]byte, len(b.data))
 	copy(trimmed, b.data)
 	oldReserved := b.reserved
 	b.data = trimmed
 	b.reserved = exact
+	committed = true
 	b.budget.release(oldReserved)
 }
 
@@ -1223,9 +1239,19 @@ func (p *Pool) runWorker(genCtx context.Context) {
 		if task == nil {
 			return
 		}
-		res, err := task.run(jobCtx, p.budget)
+		res, err := p.runTaskSafely(jobCtx, task)
 		p.completeTask(genCtx, jobCtx, task, jobCancel, res, err)
 	}
+}
+
+func (p *Pool) runTaskSafely(jobCtx context.Context, task *poolTask) (res PoolResult, err error) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			res = PoolResult{}
+			err = container.RecoverWorkerPanic("pdf", rec)
+		}
+	}()
+	return task.run(jobCtx, p.budget)
 }
 
 func (p *Pool) nextTask(genCtx context.Context) (*poolTask, context.Context, context.CancelFunc) {

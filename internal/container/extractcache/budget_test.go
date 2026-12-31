@@ -209,3 +209,90 @@ func TestReviewReducedBudgetRetainsMostRecent(t *testing.T) {
 		t.Fatalf("order2 = %v, want [%s %s]", order, newest, middle)
 	}
 }
+
+func TestBudget_EvictionPanicRestoresLockFlagsAndBytes(t *testing.T) {
+	k1 := testKey(t, "evict-panic-1")
+	k2 := testKey(t, "evict-panic-2")
+
+	var panicEvict bool
+	b, err := NewBudget(100, func(Key) error {
+		if panicEvict {
+			panic("synthetic eviction panic")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("NewBudget: %v", err)
+	}
+
+	r1, err := b.BeginReservation(k1, 60)
+	if err != nil {
+		t.Fatalf("BeginReservation k1: %v", err)
+	}
+	p1, err := r1.CommitAndPin(60)
+	if err != nil {
+		t.Fatalf("CommitAndPin k1: %v", err)
+	}
+	p1.Release()
+
+	// Panic during ensureFreeLocked via BeginReservation.
+	panicEvict = true
+	if _, err := b.BeginReservation(k2, 60); !errors.Is(err, ErrCapacity) || !errors.Is(err, container.ErrWorkerPanic) {
+		t.Fatalf("BeginReservation panic err = %v, want ErrCapacity+ErrWorkerPanic", err)
+	}
+	if u := b.Usage(); u.CommittedBytes != 60 || u.ReservedBytes != 0 || u.EntryCount != 1 {
+		t.Fatalf("usage after BeginReservation eviction panic = %+v", u)
+	}
+	if b.isEvicting(k1) {
+		t.Fatal("k1 stuck in evictingKeys after BeginReservation panic")
+	}
+	pin, ok := b.TryPin(k1)
+	if !ok {
+		t.Fatal("k1 stuck with entry.evicting=true after BeginReservation panic")
+	}
+	pin.Release()
+
+	// Panic during ensureFreeLocked via Reserve.
+	r2, err := b.BeginReservation(k2, 20)
+	if err != nil {
+		t.Fatalf("BeginReservation k2(20): %v", err)
+	}
+	if err := r2.Reserve(40); !errors.Is(err, ErrCapacity) || !errors.Is(err, container.ErrWorkerPanic) {
+		t.Fatalf("Reserve panic err = %v, want ErrCapacity+ErrWorkerPanic", err)
+	}
+	if b.isEvicting(k1) {
+		t.Fatal("k1 stuck in evictingKeys after Reserve panic")
+	}
+	if u := b.Usage(); u.CommittedBytes != 60 || u.ReservedBytes != 20 {
+		t.Fatalf("usage after Reserve eviction panic = %+v", u)
+	}
+
+	// Panic during ensureFreeLocked via CommitAndPin.
+	if _, err := r2.CommitAndPin(60); !errors.Is(err, ErrCapacity) || !errors.Is(err, container.ErrWorkerPanic) {
+		t.Fatalf("CommitAndPin panic err = %v, want ErrCapacity+ErrWorkerPanic", err)
+	}
+	if b.isEvicting(k1) {
+		t.Fatal("k1 stuck in evictingKeys after CommitAndPin panic")
+	}
+	r2.Release()
+
+	// Panic during removeIfUnpinned.
+	if err := b.removeIfUnpinned(k1); !errors.Is(err, ErrCapacity) || !errors.Is(err, container.ErrWorkerPanic) {
+		t.Fatalf("removeIfUnpinned panic err = %v, want ErrCapacity+ErrWorkerPanic", err)
+	}
+	if b.isEvicting(k1) {
+		t.Fatal("k1 stuck in evictingKeys after removeIfUnpinned panic")
+	}
+	if u := b.Usage(); u.CommittedBytes != 60 || u.EntryCount != 1 {
+		t.Fatalf("usage after removeIfUnpinned panic = %+v", u)
+	}
+
+	// Recovery: once evictFn stops panicking, normal eviction and removal succeed.
+	panicEvict = false
+	if err := b.removeIfUnpinned(k1); err != nil {
+		t.Fatalf("retry removeIfUnpinned: %v", err)
+	}
+	if u := b.Usage(); u.CommittedBytes != 0 || u.ReservedBytes != 0 || u.EntryCount != 0 {
+		t.Fatalf("final usage = %+v, want all zero", u)
+	}
+}

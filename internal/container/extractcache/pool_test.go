@@ -7,6 +7,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/inexcession/tobiten/internal/container"
 )
 
 func waitForWaiters(t *testing.T, p *Pool, key Key, want int) {
@@ -507,4 +509,98 @@ func TestPool_ShutdownReleasesLateWorkerBasePin(t *testing.T) {
 	if u := budget.Usage(); u.PinnedCount != 0 {
 		t.Fatalf("PinnedCount after late shutdown completion = %d, want 0", u.PinnedCount)
 	}
+}
+
+func TestPool_WorkerPanicContainedCoalescedAndHealthyRetry(t *testing.T) {
+	t.Run("coalesced waiters receive panic error and worker stays healthy", func(t *testing.T) {
+		p, err := NewPool(PoolOptions{Workers: 1, WaitTimeout: 2 * time.Second})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := p.Start(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		defer p.Stop()
+
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		key := testKey(t, "extract-panic")
+
+		const nWaiters = 3
+		errCh := make(chan error, nWaiters)
+		var wg sync.WaitGroup
+		for range nWaiters {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_, pin, acqErr := p.Acquire(context.Background(), key, 2*time.Second, func(context.Context) (PoolResult, error) {
+					close(entered)
+					<-release
+					panic("synthetic extract pool panic")
+				})
+				if pin != nil {
+					pin.Release()
+					t.Error("expected nil pin on panic")
+				}
+				errCh <- acqErr
+			}()
+		}
+		<-entered
+		waitForWaiters(t, p, key, nWaiters)
+		close(release)
+		wg.Wait()
+		close(errCh)
+
+		for acqErr := range errCh {
+			if !errors.Is(acqErr, container.ErrWorkerPanic) {
+				t.Fatalf("waiter err = %v, want container.ErrWorkerPanic", acqErr)
+			}
+		}
+
+		// Follow-up job on same worker succeeds.
+		okKey := testKey(t, "extract-ok")
+		_, pin, err := p.Acquire(context.Background(), okKey, 2*time.Second, func(context.Context) (PoolResult, error) {
+			return PoolResult{Info: GenerationInfo{Key: okKey}}, nil
+		})
+		if err != nil {
+			t.Fatalf("healthy follow-up err = %v", err)
+		}
+		if pin != nil {
+			pin.Release()
+		}
+	})
+
+	t.Run("shutdown takes precedence over panic", func(t *testing.T) {
+		p, err := NewPool(PoolOptions{Workers: 1, WaitTimeout: 2 * time.Second})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := p.Start(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		key := testKey(t, "extract-panic-stop")
+		errCh := make(chan error, 1)
+		go func() {
+			_, _, acqErr := p.Acquire(context.Background(), key, 2*time.Second, func(context.Context) (PoolResult, error) {
+				close(entered)
+				<-release
+				panic("panic during stop")
+			})
+			errCh <- acqErr
+		}()
+		<-entered
+		stopDone := make(chan struct{})
+		go func() {
+			p.Stop()
+			close(stopDone)
+		}()
+		if acqErr := <-errCh; !errors.Is(acqErr, ErrShutdown) {
+			t.Fatalf("shutdown err = %v, want ErrShutdown", acqErr)
+		}
+		close(release)
+		<-stopDone
+	})
 }

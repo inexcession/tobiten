@@ -352,6 +352,12 @@ func (l *DecoderLimiter) InspectDirect(ctx context.Context, format Format, ra io
 		}
 		return DirectMetadata{}, openErr
 	}
+	rClosed := false
+	defer func() {
+		if !rClosed {
+			_ = r.Close()
+		}
+	}()
 	comicInfo, hasComicInfo := r.ComicInfo()
 	meta := DirectMetadata{
 		Format:       r.Format(),
@@ -361,6 +367,7 @@ func (l *DecoderLimiter) InspectDirect(ctx context.Context, format Format, ra io
 		HasComicInfo: hasComicInfo,
 		Diagnostics:  r.Diagnostics(),
 	}
+	rClosed = true
 	closeErr := r.Close()
 	if err := errors.Join(ctx.Err(), closeErr); err != nil {
 		return DirectMetadata{}, err
@@ -398,7 +405,14 @@ func (l *DecoderLimiter) OpenMember(ctx context.Context, format Format, ra io.Re
 		}
 		return nil, openErr
 	}
+	rClosed := false
+	defer func() {
+		if !owned && !rClosed {
+			_ = r.Close()
+		}
+	}()
 	if err := ctx.Err(); err != nil {
+		rClosed = true
 		return nil, errors.Join(err, r.Close())
 	}
 	rc, err := r.Open(index)
@@ -408,10 +422,19 @@ func (l *DecoderLimiter) OpenMember(ctx context.Context, format Format, ra io.Re
 		if rc != nil {
 			rcCloseErr = rc.Close()
 		}
+		rClosed = true
 		return nil, errors.Join(openErr, rcCloseErr, r.Close())
 	}
+	rcClosed := false
+	defer func() {
+		if !owned && !rcClosed {
+			_ = rc.Close()
+		}
+	}()
 	if err := ctx.Err(); err != nil {
+		rcClosed = true
 		rcCloseErr := rc.Close()
+		rClosed = true
 		readerCloseErr := r.Close()
 		return nil, errors.Join(err, rcCloseErr, readerCloseErr)
 	}
@@ -463,7 +486,7 @@ func (s *admittedMemberStream) Read(p []byte) (int, error) {
 	return s.rc.Read(p)
 }
 
-func (s *admittedMemberStream) Close() error {
+func (s *admittedMemberStream) Close() (closeErr error) {
 	s.mu.Lock()
 	if s.closed {
 		err := s.closeErr
@@ -484,7 +507,6 @@ func (s *admittedMemberStream) Close() error {
 	}
 	s.mu.Unlock()
 
-	var closeErr error
 	defer func() {
 		s.permit.release()
 		s.mu.Lock()
@@ -493,9 +515,12 @@ func (s *admittedMemberStream) Close() error {
 		s.readDone.Broadcast()
 		s.mu.Unlock()
 	}()
-	rcErr := s.rc.Close()
-	readerErr := s.reader.Close()
-	closeErr = errors.Join(rcErr, readerErr)
+	var rcErr, readerErr error
+	defer func() {
+		readerErr = s.reader.Close()
+		closeErr = errors.Join(rcErr, readerErr)
+	}()
+	rcErr = s.rc.Close()
 	return closeErr
 }
 

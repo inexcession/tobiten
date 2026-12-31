@@ -192,7 +192,14 @@ func (s *Service) executeOwnedSource(
 		if src == nil {
 			return PoolResult{}, ErrSourceRequired
 		}
+		closed := false
+		defer func() {
+			if !closed {
+				_ = src.Close()
+			}
+		}()
 		res, workErr := work(jobCtx, src)
+		closed = true
 		closeErr := src.Close()
 		if err := combineJobErr(workErr, closeErr); err != nil {
 			return PoolResult{}, err
@@ -347,7 +354,22 @@ func (s *Service) RenderPage(ctx context.Context, revision string, req RenderReq
 		if src == nil {
 			return PoolResult{}, ErrSourceRequired
 		}
-		out, buf, renderErr := s.runtime.renderWithBudget(jobCtx, src, src.Size(), normReq, budget)
+		closed := false
+		defer func() {
+			if !closed {
+				_ = src.Close()
+			}
+		}()
+		var buf *budgetedBuffer
+		defer func() {
+			buf.release()
+		}()
+		var (
+			out       RenderedOutput
+			renderErr error
+		)
+		out, buf, renderErr = s.runtime.renderWithBudget(jobCtx, src, src.Size(), normReq, budget)
+		closed = true
 		closeErr := src.Close()
 		if err := combineJobErr(renderErr, closeErr); err != nil {
 			buf.release()

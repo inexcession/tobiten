@@ -1,4 +1,4 @@
-.PHONY: all build check fmt fmt-check tidy-check vet lint sqlc-diff sqlc-generate test upgrade-test clean
+.PHONY: all build check fmt fmt-check tidy-check vet lint sqlc-diff sqlc-generate test test-nested upgrade-test clean
 
 BIN_DIR := bin
 BINARY := $(BIN_DIR)/tobitend
@@ -14,7 +14,7 @@ build:
 	@mkdir -p $(BIN_DIR)
 	$(GO) build -o $(BINARY) $(CMD_DIR)
 
-check: fmt-check tidy-check vet lint sqlc-diff test
+check: fmt-check tidy-check vet lint sqlc-diff test test-nested
 
 fmt:
 	$(GO) fmt ./...
@@ -50,6 +50,12 @@ sqlc-generate:
 test:
 	@echo "Running tests..."
 	$(GO) test -v -race ./...
+
+test-nested:
+	@echo "=== Nested module: third_party/rardecode ==="
+	@cd third_party/rardecode && $(GO) vet ./... && $(GO) test -v -race -count=1 ./...
+	@echo "=== Nested module: third_party/sevenzip ==="
+	@cd third_party/sevenzip && $(GO) vet ./... && $(GO) test -v -race -count=1 ./...
 
 upgrade-test:
 	@echo "Running database upgrade tests..."

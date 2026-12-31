@@ -9,6 +9,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/inexcession/tobiten/internal/container"
 )
 
 type ownedTestSource struct {
@@ -696,6 +698,133 @@ func TestServiceActiveBudgetGrowthOverlap(t *testing.T) {
 		}
 		if unread.reads.Load() != 0 {
 			t.Fatalf("expired unstarted CountPagesBorrowed read borrowed source %d times", unread.reads.Load())
+		}
+	})
+}
+
+type panicOwnedSource struct {
+	reader       *bytes.Reader
+	size         int64
+	panicOnSize  bool
+	panicOnClose bool
+	closes       atomic.Int32
+}
+
+func (s *panicOwnedSource) ReadAt(p []byte, off int64) (int, error) {
+	return s.reader.ReadAt(p, off)
+}
+
+func (s *panicOwnedSource) Size() int64 {
+	if s.panicOnSize {
+		panic("synthetic source.Size panic")
+	}
+	return s.size
+}
+
+func (s *panicOwnedSource) Close() error {
+	s.closes.Add(1)
+	if s.panicOnClose {
+		panic("synthetic source.Close panic")
+	}
+	return nil
+}
+
+func TestService_OwnedSourceAndBufferPanicCleanup(t *testing.T) {
+	data := buildMultiStripePDF()
+	svc, err := NewService(ServiceOptions{
+		Pool: PoolOptions{Workers: 1, WaitTimeout: 30 * time.Second, JobTimeout: DefaultJobTimeout},
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	if err := svc.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() {
+		if stopErr := svc.Stop(); stopErr != nil {
+			t.Fatalf("Stop: %v", stopErr)
+		}
+	}()
+	warmTestRuntime(t, svc)
+
+	t.Run("CountPages panic in Size closes owned source", func(t *testing.T) {
+		src := &panicOwnedSource{reader: bytes.NewReader(data), size: int64(len(data)), panicOnSize: true}
+		_, err := svc.CountPages(context.Background(), "rev-size-panic", func(context.Context) (Source, error) {
+			return src, nil
+		})
+		if !errors.Is(err, container.ErrWorkerPanic) {
+			t.Fatalf("CountPages err = %v, want container.ErrWorkerPanic", err)
+		}
+		if src.closes.Load() != 1 {
+			t.Fatalf("src closes = %d, want 1", src.closes.Load())
+		}
+	})
+
+	t.Run("RenderPage panic in Size closes owned source without budget leak", func(t *testing.T) {
+		src := &panicOwnedSource{reader: bytes.NewReader(data), size: int64(len(data)), panicOnSize: true}
+		lease, err := svc.RenderPage(context.Background(), "rev-render-size-panic", RenderRequest{
+			PageIndex: 0,
+			MaxWidth:  128,
+			MaxHeight: 128,
+			Format:    RenderFormatPNG,
+		}, func(context.Context) (Source, error) {
+			return src, nil
+		})
+		if lease != nil {
+			lease.Release()
+			t.Fatal("expected nil lease on panic")
+		}
+		if !errors.Is(err, container.ErrWorkerPanic) {
+			t.Fatalf("RenderPage err = %v, want container.ErrWorkerPanic", err)
+		}
+		if src.closes.Load() != 1 {
+			t.Fatalf("src closes = %d, want 1", src.closes.Load())
+		}
+		if inUse := svc.Pool().Budget().InUse(); inUse != 0 {
+			t.Fatalf("budget leaked %d bytes", inUse)
+		}
+	})
+
+	t.Run("RenderPage panic in Close after budgeted render releases buffer", func(t *testing.T) {
+		src := &panicOwnedSource{reader: bytes.NewReader(data), size: int64(len(data)), panicOnClose: true}
+		lease, err := svc.RenderPage(context.Background(), "rev-render-close-panic", RenderRequest{
+			PageIndex: 0,
+			MaxWidth:  128,
+			MaxHeight: 128,
+			Format:    RenderFormatPNG,
+		}, func(context.Context) (Source, error) {
+			return src, nil
+		})
+		if lease != nil {
+			lease.Release()
+			t.Fatal("expected nil lease on Close panic")
+		}
+		if !errors.Is(err, container.ErrWorkerPanic) {
+			t.Fatalf("RenderPage err = %v, want container.ErrWorkerPanic", err)
+		}
+		if src.closes.Load() != 1 {
+			t.Fatalf("src closes = %d, want 1 (no double close)", src.closes.Load())
+		}
+		if inUse := svc.Pool().Budget().InUse(); inUse != 0 {
+			t.Fatalf("budget leaked %d bytes after Close panic", inUse)
+		}
+	})
+
+	t.Run("healthy retry succeeds after panics", func(t *testing.T) {
+		lease, err := svc.RenderPage(context.Background(), "rev-render-healthy", RenderRequest{
+			PageIndex: 0,
+			MaxWidth:  128,
+			MaxHeight: 128,
+			Format:    RenderFormatPNG,
+		}, func(context.Context) (Source, error) {
+			return newOwnedTestSource(data), nil
+		})
+		if err != nil {
+			t.Fatalf("healthy RenderPage err = %v", err)
+		}
+		defer lease.Release()
+		if lease.Size() <= 0 {
+			t.Fatalf("expected non-empty rendered output, got %d", lease.Size())
 		}
 	})
 }

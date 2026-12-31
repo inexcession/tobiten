@@ -11,6 +11,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/inexcession/tobiten/internal/container"
 )
 
 func TestPoolConfigDefaultsAndValidation(t *testing.T) {
@@ -1396,4 +1398,176 @@ func TestPoolExecuteAdmission_PendingCallerAbsoluteDeadline(t *testing.T) {
 			t.Fatalf("expired scanner caller misclassified as per-document timeout: err=%v", err)
 		}
 	})
+}
+
+func TestPool_WorkerPanicContainedCoalescedAndHealthyRetry(t *testing.T) {
+	t.Run("coalesced waiters receive panic error and worker stays healthy", func(t *testing.T) {
+		p, err := NewPool(PoolOptions{Workers: 1, WaitTimeout: 2 * time.Second, JobTimeout: 5 * time.Second})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := p.Start(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		defer p.Stop()
+
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		key := WorkKey{Kind: WorkKindRender, Revision: "rev-panic", PageIndex: 0}
+
+		const nWaiters = 3
+		errCh := make(chan error, nWaiters)
+		var wg sync.WaitGroup
+		for range nWaiters {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_, execErr := p.Execute(context.Background(), key, 2*time.Second, false, func(context.Context, *ResultBudget) (PoolResult, error) {
+					close(entered)
+					<-release
+					panic("synthetic pdf worker panic")
+				})
+				errCh <- execErr
+			}()
+		}
+		<-entered
+		waitForPDFWaiters(t, p, nWaiters)
+		close(release)
+		wg.Wait()
+		close(errCh)
+
+		for execErr := range errCh {
+			if !errors.Is(execErr, container.ErrWorkerPanic) {
+				t.Fatalf("waiter err = %v, want container.ErrWorkerPanic", execErr)
+			}
+		}
+
+		res, err := p.Execute(context.Background(), WorkKey{Kind: WorkKindCount, Revision: "rev-ok", PageIndex: -1}, 2*time.Second, false,
+			func(context.Context, *ResultBudget) (PoolResult, error) {
+				return PoolResult{PageCount: 7}, nil
+			})
+		if err != nil || res.PageCount != 7 {
+			t.Fatalf("healthy retry = (%+v, %v), want pageCount=7", res, err)
+		}
+		st := p.Stats()
+		if st.Active != 0 || st.Waiting != 0 || st.RetainedBytes != 0 || st.TotalFailed != 1 || st.TotalCompleted != 1 {
+			t.Fatalf("unexpected stats: %+v", st)
+		}
+	})
+
+	t.Run("borrowed waiter blocks until unwind and deadline takes precedence", func(t *testing.T) {
+		p, err := NewPool(PoolOptions{Workers: 1, WaitTimeout: 2 * time.Second, JobTimeout: 40 * time.Millisecond})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := p.Start(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		defer p.Stop()
+
+		var unwound atomic.Bool
+		_, err = p.ExecuteAdmission(context.Background(), WorkKey{Kind: WorkKindCount, PageIndex: -1}, time.Second, true,
+			func(jobCtx context.Context, _ *ResultBudget) (PoolResult, error) {
+				defer unwound.Store(true)
+				<-jobCtx.Done()
+				panic("panic after deadline")
+			})
+		if !unwound.Load() {
+			t.Fatal("borrowed ExecuteAdmission returned before panic unwind completed")
+		}
+		if !errors.Is(err, ErrDocumentTimeout) || errors.Is(err, container.ErrWorkerPanic) {
+			t.Fatalf("deadline precedence err = %v, want ErrDocumentTimeout", err)
+		}
+	})
+
+	t.Run("shutdown takes precedence over panic", func(t *testing.T) {
+		p, err := NewPool(PoolOptions{Workers: 1, WaitTimeout: 2 * time.Second, JobTimeout: 5 * time.Second})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := p.Start(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		errCh := make(chan error, 1)
+		go func() {
+			_, execErr := p.Execute(context.Background(), WorkKey{Kind: WorkKindCount, Revision: "rev-stop", PageIndex: -1}, 2*time.Second, true,
+				func(context.Context, *ResultBudget) (PoolResult, error) {
+					close(entered)
+					<-release
+					panic("panic during shutdown")
+				})
+			errCh <- execErr
+		}()
+		<-entered
+		stopDone := make(chan struct{})
+		go func() {
+			p.Stop()
+			close(stopDone)
+		}()
+		waitForPDFStats(t, p, func(st PoolStats) bool { return st.Active == 1 }, "wait active")
+		close(release)
+		<-stopDone
+		if err := <-errCh; !errors.Is(err, ErrShutdown) {
+			t.Fatalf("shutdown precedence err = %v, want ErrShutdown", err)
+		}
+	})
+
+	t.Run("panic after all waiters detached keeps worker healthy", func(t *testing.T) {
+		p, err := NewPool(PoolOptions{Workers: 1, WaitTimeout: 2 * time.Second, JobTimeout: 5 * time.Second})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := p.Start(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		defer p.Stop()
+
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		ctx, cancel := context.WithCancel(context.Background())
+		errCh := make(chan error, 1)
+		go func() {
+			_, execErr := p.Execute(ctx, WorkKey{Kind: WorkKindCount, Revision: "rev-detach", PageIndex: -1}, 2*time.Second, false,
+				func(context.Context, *ResultBudget) (PoolResult, error) {
+					close(entered)
+					<-release
+					panic("detached panic")
+				})
+			errCh <- execErr
+		}()
+		<-entered
+		cancel()
+		if err := <-errCh; !errors.Is(err, context.Canceled) {
+			t.Fatalf("detached err = %v, want context.Canceled", err)
+		}
+		close(release)
+
+		res, err := p.Execute(context.Background(), WorkKey{Kind: WorkKindCount, Revision: "rev-after-detach", PageIndex: -1}, 2*time.Second, false,
+			func(context.Context, *ResultBudget) (PoolResult, error) {
+				return PoolResult{PageCount: 3}, nil
+			})
+		if err != nil || res.PageCount != 3 {
+			t.Fatalf("follow-up after detached panic = (%+v, %v), want pageCount=3", res, err)
+		}
+	})
+}
+
+func waitForPDFWaiters(t *testing.T, p *Pool, want int) {
+	t.Helper()
+	waitForPDFStats(t, p, func(st PoolStats) bool { return st.Waiting == want }, fmt.Sprintf("waiters=%d", want))
+}
+
+func waitForPDFStats(t *testing.T, p *Pool, pred func(PoolStats) bool, msg string) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if pred(p.Stats()) {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s; stats=%+v", msg, p.Stats())
 }

@@ -7,6 +7,8 @@ import (
 	"math"
 	"sync"
 	"time"
+
+	"github.com/inexcession/tobiten/internal/container"
 )
 
 const (
@@ -335,12 +337,22 @@ func (p *Pool) runWorker(genCtx context.Context) {
 		if task == nil {
 			return
 		}
-		res, err := task.run(genCtx)
+		res, err := p.runTaskSafely(genCtx, task)
 		if genCtx.Err() != nil && err != nil && !errors.Is(err, ErrShutdown) {
 			err = ErrShutdown
 		}
 		p.completeTask(task, res, err)
 	}
+}
+
+func (p *Pool) runTaskSafely(genCtx context.Context, task *poolTask) (res PoolResult, err error) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			res = PoolResult{}
+			err = container.RecoverWorkerPanic("extractcache", rec)
+		}
+	}()
+	return task.run(genCtx)
 }
 
 func (p *Pool) nextTask() *poolTask {

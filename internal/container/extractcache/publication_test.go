@@ -234,3 +234,119 @@ func TestPublication_SameDirOrderAndInjectedFailures(t *testing.T) {
 		}
 	})
 }
+
+type panicReader struct{}
+
+func (panicReader) Read([]byte) (int, error) {
+	panic("synthetic member read panic")
+}
+
+func TestPublication_PanicDuringMemberReadAndManifestWriteCleansUp(t *testing.T) {
+	rev, err := ComputeRevision(t.Context(), "cbr", bytes.NewReader([]byte("panic-pub")), 9)
+	if err != nil {
+		t.Fatalf("ComputeRevision: %v", err)
+	}
+	key, _ := rev.Key()
+
+	t.Run("member read panic closes file and removes partial member", func(t *testing.T) {
+		rootDir := filepath.Join(t.TempDir(), "extract")
+		store, err := OpenStore(rootDir)
+		if err != nil {
+			t.Fatalf("OpenStore: %v", err)
+		}
+		defer func() { _ = store.Close() }()
+
+		var closed, removed int
+		orig := store.ops
+		store.ops.closeFile = func(f *os.File) error {
+			if filepath.Base(f.Name()) == "0" {
+				closed++
+			}
+			return orig.closeFile(f)
+		}
+		store.ops.remove = func(root *os.Root, name string) error {
+			if strings.HasSuffix(name, "/"+membersDirName+"/0") {
+				removed++
+			}
+			return orig.remove(root, name)
+		}
+
+		st, err := store.BeginStage(t.Context(), rev)
+		if err != nil {
+			t.Fatalf("BeginStage: %v", err)
+		}
+		var rec any
+		func() {
+			defer func() { rec = recover() }()
+			_, _ = st.WriteMember(t.Context(), container.Entry{Index: 0, NameBytes: []byte("a.png"), Size: 4}, panicReader{}, nil)
+		}()
+		if rec == nil {
+			t.Fatal("expected panic from member reader")
+		}
+		if closed != 1 || removed != 1 {
+			t.Fatalf("closed=%d removed=%d, want 1 and 1", closed, removed)
+		}
+		if err := st.Abort(); err != nil {
+			t.Fatalf("Abort after panic: %v", err)
+		}
+		if _, err := store.Open(t.Context(), key); !errors.Is(err, ErrCacheMiss) {
+			t.Fatalf("Open err = %v, want ErrCacheMiss", err)
+		}
+	})
+
+	t.Run("manifest write panic closes file and removes partial manifest", func(t *testing.T) {
+		rootDir := filepath.Join(t.TempDir(), "extract")
+		store, err := OpenStore(rootDir)
+		if err != nil {
+			t.Fatalf("OpenStore: %v", err)
+		}
+		defer func() { _ = store.Close() }()
+
+		st, err := store.BeginStage(t.Context(), rev)
+		if err != nil {
+			t.Fatalf("BeginStage: %v", err)
+		}
+		if _, err := st.WriteMember(t.Context(), container.Entry{Index: 0, NameBytes: []byte("a.png"), Size: 4}, strings.NewReader("data"), nil); err != nil {
+			t.Fatalf("WriteMember: %v", err)
+		}
+
+		var closed, removed int
+		orig := store.ops
+		store.ops.write = func(f *os.File, p []byte) (int, error) {
+			if filepath.Base(f.Name()) == manifestFileName {
+				panic("synthetic manifest write panic")
+			}
+			return orig.write(f, p)
+		}
+		store.ops.closeFile = func(f *os.File) error {
+			if filepath.Base(f.Name()) == manifestFileName {
+				closed++
+			}
+			return orig.closeFile(f)
+		}
+		store.ops.remove = func(root *os.Root, name string) error {
+			if strings.HasSuffix(name, "/"+manifestFileName) {
+				removed++
+			}
+			return orig.remove(root, name)
+		}
+
+		var rec any
+		func() {
+			defer func() { rec = recover() }()
+			_, _ = st.Commit(t.Context(), nil)
+		}()
+		if rec == nil {
+			t.Fatal("expected panic from manifest write")
+		}
+		if closed != 1 || removed != 1 {
+			t.Fatalf("manifest closed=%d removed=%d, want 1 and 1", closed, removed)
+		}
+		if err := st.Abort(); err != nil {
+			t.Fatalf("Abort after manifest panic: %v", err)
+		}
+		if _, err := store.Open(t.Context(), key); !errors.Is(err, ErrCacheMiss) {
+			t.Fatalf("Open err = %v, want ErrCacheMiss", err)
+		}
+	})
+}

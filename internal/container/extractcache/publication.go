@@ -41,6 +41,7 @@ type StagedGeneration struct {
 	members      []ManifestMember
 	entries      []container.Entry
 	payloadBytes int64
+	diskBytes    int64
 	copyBuf      []byte
 }
 
@@ -172,29 +173,34 @@ func (g *StagedGeneration) writeExactFile(ctx context.Context, fileRel string, w
 		return "", fmt.Errorf("extractcache: create staged member %q: %w", fileRel, err)
 	}
 	closed := false
+	committed := false
 	cleanup := func() {
+		defer func() {
+			_ = g.store.ops.remove(g.store.root, fileRel)
+		}()
 		if !closed {
-			_ = g.store.ops.closeFile(f)
 			closed = true
+			_ = g.store.ops.closeFile(f)
 		}
-		_ = g.store.ops.remove(g.store.root, fileRel)
 	}
+	defer func() {
+		if !committed {
+			cleanup()
+		}
+	}()
 
 	h := xxh3.New()
 	var written int64
 	for {
 		if err := ctx.Err(); err != nil {
-			cleanup()
 			return "", err
 		}
 		n, rerr := r.Read(g.copyBuf)
 		if n > 0 {
 			if int64(n) > wantSize-written {
-				cleanup()
 				return "", fmt.Errorf("%w: member stream exceeded declared size %d", container.ErrCorrupt, wantSize)
 			}
 			if err := g.writeAll(f, g.copyBuf[:n]); err != nil {
-				cleanup()
 				return "", fmt.Errorf("extractcache: write staged member: %w", err)
 			}
 			_, _ = h.Write(g.copyBuf[:n])
@@ -204,24 +210,20 @@ func (g *StagedGeneration) writeExactFile(ctx context.Context, fileRel string, w
 			break
 		}
 		if rerr != nil {
-			cleanup()
 			return "", rerr
 		}
 	}
 	if written != wantSize {
-		cleanup()
 		return "", fmt.Errorf("%w: short member write (%d of %d bytes)", container.ErrCorrupt, written, wantSize)
 	}
 	if err := g.store.ops.syncFile(f); err != nil {
-		cleanup()
 		return "", fmt.Errorf("extractcache: sync staged member: %w", err)
 	}
+	closed = true
 	if err := g.store.ops.closeFile(f); err != nil {
-		closed = true
-		_ = g.store.ops.remove(g.store.root, fileRel)
 		return "", fmt.Errorf("extractcache: close staged member: %w", err)
 	}
-	closed = true
+	committed = true
 	return SourceDigest(h.Sum128().Bytes()).String(), nil
 }
 
@@ -298,6 +300,7 @@ func (g *StagedGeneration) Commit(
 	g.closed = true
 	g.renamed = true
 	g.cleaned = true
+	g.diskBytes = g.payloadBytes + manifestBytes
 	modTime := g.finalModTime()
 	entries := make([]container.Entry, len(g.entries))
 	for i, e := range g.entries {
@@ -324,27 +327,32 @@ func (g *StagedGeneration) writeManifest(data []byte) error {
 		return fmt.Errorf("extractcache: create staged manifest: %w", err)
 	}
 	closed := false
+	committed := false
 	cleanup := func() {
+		defer func() {
+			_ = g.store.ops.remove(g.store.root, manifestRel)
+		}()
 		if !closed {
-			_ = g.store.ops.closeFile(f)
 			closed = true
+			_ = g.store.ops.closeFile(f)
 		}
-		_ = g.store.ops.remove(g.store.root, manifestRel)
 	}
+	defer func() {
+		if !committed {
+			cleanup()
+		}
+	}()
 	if err := g.writeAll(f, data); err != nil {
-		cleanup()
 		return fmt.Errorf("extractcache: write staged manifest: %w", err)
 	}
 	if err := g.store.ops.syncFile(f); err != nil {
-		cleanup()
 		return fmt.Errorf("extractcache: sync staged manifest: %w", err)
 	}
+	closed = true
 	if err := g.store.ops.closeFile(f); err != nil {
-		closed = true
-		_ = g.store.ops.remove(g.store.root, manifestRel)
 		return fmt.Errorf("extractcache: close staged manifest: %w", err)
 	}
-	closed = true
+	committed = true
 	return nil
 }
 
@@ -360,6 +368,15 @@ func (g *StagedGeneration) wasRenamed() bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return g.renamed
+}
+
+func (g *StagedGeneration) committedDiskBytes() (int64, bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if !g.renamed {
+		return 0, false
+	}
+	return g.diskBytes, true
 }
 
 // Abort removes the staging directory if Commit has not already renamed it.

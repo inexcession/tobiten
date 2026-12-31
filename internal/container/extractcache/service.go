@@ -261,7 +261,19 @@ func (s *Service) reclaimOrphans() {
 	s.stateMu.Unlock()
 
 	var remaining []orphanEntry
-	for _, o := range pending {
+	processed := 0
+	defer func() {
+		if processed < len(pending) {
+			remaining = append(remaining, pending[processed:]...)
+		}
+		if len(remaining) > 0 {
+			s.stateMu.Lock()
+			s.orphans = append(remaining, s.orphans...)
+			s.stateMu.Unlock()
+		}
+	}()
+	for i, o := range pending {
+		processed = i
 		var err error
 		if o.stage != nil {
 			err = o.stage.Abort()
@@ -270,19 +282,24 @@ func (s *Service) reclaimOrphans() {
 		}
 		if err != nil {
 			remaining = append(remaining, o)
+			processed = i + 1
 			continue
 		}
+		processed = i + 1
 		o.res.Release()
-	}
-	if len(remaining) > 0 {
-		s.stateMu.Lock()
-		s.orphans = append(remaining, s.orphans...)
-		s.stateMu.Unlock()
 	}
 }
 
 func (s *Service) abortAndAccount(stage *StagedGeneration, res *Reservation, origErr error) error {
+	panicked := true
+	defer func() {
+		if panicked {
+			// stage.Abort panicked: keep staged bytes conservatively accounted.
+			s.addOrphan(orphanEntry{stage: stage, res: res})
+		}
+	}()
 	abortErr := stage.Abort()
+	panicked = false
 	if abortErr == nil {
 		res.Release()
 		return origErr
@@ -290,6 +307,21 @@ func (s *Service) abortAndAccount(stage *StagedGeneration, res *Reservation, ori
 	// Keep staged bytes conservatively accounted until cleanup or restart succeeds.
 	s.addOrphan(orphanEntry{stage: stage, res: res})
 	return errors.Join(origErr, abortErr)
+}
+
+func (s *Service) finalizeUnfinishedStage(key Key, stage *StagedGeneration, res *Reservation) {
+	if stage.wasRenamed() {
+		s.markParentSyncPending(key)
+		if diskBytes, ok := stage.committedDiskBytes(); ok {
+			if pin, cErr := res.CommitAndPin(diskBytes); cErr == nil {
+				pin.Release()
+				return
+			}
+		}
+		s.addOrphan(orphanEntry{key: key, res: res})
+		return
+	}
+	_ = s.abortAndAccount(stage, res, nil)
 }
 
 // Reconcile cleans owned incomplete stages on startup, validates existing
@@ -401,15 +433,20 @@ func (s *Service) Acquire(ctx context.Context, req AcquireRequest) (*Lease, erro
 	if err != nil {
 		return nil, err
 	}
+	transferred := false
+	defer func() {
+		if !transferred {
+			pin.Release()
+		}
+	}()
 	if err := validateCaller(ctx, rev, req.ValidateSource); err != nil {
-		pin.Release()
 		return nil, err
 	}
 	if err := s.pool.checkOpen(); err != nil {
-		pin.Release()
 		return nil, err
 	}
 	s.store.TouchAccess(key, s.now())
+	transferred = true
 	return newLease(s.store, info, pin), nil
 }
 
@@ -447,12 +484,16 @@ func (s *Service) tryWarmHit(
 	if !ok {
 		return nil, false, nil
 	}
+	transferred := false
+	defer func() {
+		if !transferred {
+			pin.Release()
+		}
+	}()
 	if err := validateCaller(ctx, rev, validateFn); err != nil {
-		pin.Release()
 		return nil, false, err
 	}
 	if err := s.flushParentSync(key); err != nil {
-		pin.Release()
 		if errors.Is(err, ErrCacheMiss) {
 			return nil, false, nil
 		}
@@ -460,21 +501,19 @@ func (s *Service) tryWarmHit(
 	}
 	info, err := s.store.Open(ctx, key)
 	if err != nil {
-		pin.Release()
 		if errors.Is(err, ErrCacheMiss) {
 			return nil, false, nil
 		}
 		return nil, false, err
 	}
 	if info.Revision != rev {
-		pin.Release()
 		return nil, false, fmt.Errorf("%w: cached revision mismatch", ErrStaleSource)
 	}
 	if err := s.pool.checkOpen(); err != nil {
-		pin.Release()
 		return nil, false, err
 	}
 	s.store.TouchAccess(key, s.now())
+	transferred = true
 	return newLease(s.store, info, pin), true, nil
 }
 
@@ -527,6 +566,12 @@ func (s *Service) runColdJob(
 		res.Release()
 		return PoolResult{}, err
 	}
+	stageHandled := false
+	defer func() {
+		if !stageHandled {
+			s.finalizeUnfinishedStage(key, stage, res)
+		}
+	}()
 
 	visitErr := visit(jobCtx, handle, size, maxBytes, func(entry container.Entry, r io.Reader) error {
 		_, werr := stage.WriteMember(jobCtx, entry, r, res.Reserve)
@@ -536,16 +581,19 @@ func (s *Service) runColdJob(
 		if errors.Is(visitErr, container.ErrExtractionLimit) && !errors.Is(visitErr, ErrExtractionLimit) {
 			visitErr = &LimitError{Reason: "archive_exceeds_budget", Limit: maxBytes, Err: visitErr}
 		}
+		stageHandled = true
 		return PoolResult{}, s.abortAndAccount(stage, res, visitErr)
 	}
 
 	if err := s.validateBeforePublish(jobCtx, rev, handle, size, initialInfo, validateFn); err != nil {
+		stageHandled = true
 		return PoolResult{}, s.abortAndAccount(stage, res, err)
 	}
 
 	genInfo, err := stage.Commit(jobCtx, res.Reserve)
 	if err != nil {
 		if stage.wasRenamed() {
+			stageHandled = true
 			s.markParentSyncPending(key)
 			pin, cErr := res.CommitAndPin(genInfo.DiskBytes)
 			if cErr != nil {
@@ -555,8 +603,10 @@ func (s *Service) runColdJob(
 			pin.Release()
 			return PoolResult{}, err
 		}
+		stageHandled = true
 		return PoolResult{}, s.abortAndAccount(stage, res, err)
 	}
+	stageHandled = true
 	pin, err := res.CommitAndPin(genInfo.DiskBytes)
 	if err != nil {
 		s.markParentSyncPending(key)
@@ -572,8 +622,13 @@ func (s *Service) checkOrRepairExisting(jobCtx context.Context, key Key, rev Rev
 	if !ok {
 		return PoolResult{}, false, nil
 	}
+	transferred := false
+	defer func() {
+		if !transferred {
+			pin.Release()
+		}
+	}()
 	if err := s.flushParentSync(key); err != nil {
-		pin.Release()
 		if errors.Is(err, ErrCacheMiss) {
 			return PoolResult{}, false, s.budget.removeIfUnpinned(key)
 		}
@@ -581,8 +636,10 @@ func (s *Service) checkOrRepairExisting(jobCtx context.Context, key Key, rev Rev
 	}
 	info, err := s.store.Open(jobCtx, key)
 	if err == nil && info.Revision == rev {
+		transferred = true
 		return PoolResult{Info: info, Pin: pin}, true, nil
 	}
+	transferred = true
 	pin.Release()
 	if err != nil && !errors.Is(err, ErrCacheMiss) {
 		return PoolResult{}, false, err

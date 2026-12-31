@@ -1055,3 +1055,120 @@ func TestAdmissionCleanupErrorsPreservedOnFailureAndCancel(t *testing.T) {
 		t.Fatalf("healthy follow-up failed: %v", err)
 	}
 }
+
+type panicAdmissionReader struct {
+	fakeAdmissionReader
+	panicEntries bool
+	panicOpen    bool
+	closed       atomic.Int32
+}
+
+func (r *panicAdmissionReader) Entries() []container.Entry {
+	if r.panicEntries {
+		panic("synthetic Entries panic")
+	}
+	return r.fakeAdmissionReader.Entries()
+}
+
+func (r *panicAdmissionReader) Open(index int) (io.ReadCloser, error) {
+	if r.panicOpen {
+		panic("synthetic Open panic")
+	}
+	return r.fakeAdmissionReader.Open(index)
+}
+
+func (r *panicAdmissionReader) Close() error {
+	r.closed.Add(1)
+	return r.fakeAdmissionReader.Close()
+}
+
+type panicCloseStream struct {
+	fakeAdmissionStream
+	panicClose bool
+}
+
+func (s *panicCloseStream) Close() error {
+	if s.panicClose {
+		panic("synthetic stream Close panic")
+	}
+	return s.fakeAdmissionStream.Close()
+}
+
+func TestDecoderLimiter_PanicClosesResourcesAndReleasesPermit(t *testing.T) {
+	lim, err := container.NewDecoderLimiter(container.DecoderLimiterConfig{Capacity: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := bytes.NewReader([]byte("payload"))
+
+	t.Run("InspectDirect closes reader on panic", func(t *testing.T) {
+		r := &panicAdmissionReader{panicEntries: true}
+		f := container.Format{
+			Name: "panic-inspect",
+			Open: func(io.ReaderAt, int64) (container.ContainerReader, error) { return r, nil },
+		}
+		var rec any
+		func() {
+			defer func() { rec = recover() }()
+			_, _ = lim.InspectDirect(context.Background(), f, src, 7)
+		}()
+		if rec == nil || r.closed.Load() != 1 {
+			t.Fatalf("rec=%v closed=%d, want panic and closed=1", rec, r.closed.Load())
+		}
+		if st := lim.Stats(); st.Active != 0 || st.Retained != 0 {
+			t.Fatalf("permit leaked: %+v", st)
+		}
+	})
+
+	t.Run("OpenMember closes reader on Open panic", func(t *testing.T) {
+		r := &panicAdmissionReader{panicOpen: true}
+		f := container.Format{
+			Name: "panic-open",
+			Open: func(io.ReaderAt, int64) (container.ContainerReader, error) { return r, nil },
+		}
+		var rec any
+		func() {
+			defer func() { rec = recover() }()
+			_, _ = lim.OpenMember(context.Background(), f, src, 7, 0)
+		}()
+		if rec == nil || r.closed.Load() != 1 {
+			t.Fatalf("rec=%v closed=%d, want panic and closed=1", rec, r.closed.Load())
+		}
+		if st := lim.Stats(); st.Active != 0 || st.Retained != 0 {
+			t.Fatalf("permit leaked: %+v", st)
+		}
+	})
+
+	t.Run("stream Close closes reader and releases permit on rc.Close panic", func(t *testing.T) {
+		stream := &panicCloseStream{panicClose: true}
+		r := &panicAdmissionReader{
+			fakeAdmissionReader: fakeAdmissionReader{
+				openFn: func(int) (io.ReadCloser, error) { return stream, nil },
+			},
+		}
+		f := container.Format{
+			Name: "panic-stream-close",
+			Open: func(io.ReaderAt, int64) (container.ContainerReader, error) { return r, nil },
+		}
+		rc, err := lim.OpenMember(context.Background(), f, src, 7, 0)
+		if err != nil {
+			t.Fatalf("OpenMember: %v", err)
+		}
+		var rec any
+		func() {
+			defer func() { rec = recover() }()
+			_ = rc.Close()
+		}()
+		if rec == nil || r.closed.Load() != 1 {
+			t.Fatalf("rec=%v closed=%d, want panic and closed=1", rec, r.closed.Load())
+		}
+		if st := lim.Stats(); st.Active != 0 || st.Retained != 0 {
+			t.Fatalf("permit leaked: %+v", st)
+		}
+	})
+
+	healthyFmt := newFakeAdmissionFormat("healthy", nil, nil, nil, nil, nil, nil)
+	if _, err := lim.InspectDirect(context.Background(), healthyFmt, src, 7); err != nil {
+		t.Fatalf("healthy follow-up failed: %v", err)
+	}
+}

@@ -127,6 +127,11 @@ jobs:
           pattern="$(IFS='|'; printf '%s' "${selected[*]}")"
           go test -v -race -run "^($pattern)$" ./cmd/tobitend
 
+      - name: Run vendored decoder vet and race tests
+        if: matrix.suite == 'packages'
+        shell: bash
+        run: make test-nested
+
       - name: Build binary
         if: matrix.suite == 'packages'
         run: make build

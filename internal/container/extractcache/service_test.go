@@ -7,7 +7,11 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/inexcession/tobiten/internal/config"
 	"github.com/inexcession/tobiten/internal/container"
@@ -733,4 +737,288 @@ func TestReviewStartupInvalidGenerationCleanupFailureBlocksAdmission(t *testing.
 		t.Fatalf("cold Acquire after invalid-gen cleanup retry: %v", err)
 	}
 	_ = l2.Close()
+}
+
+type panicAfterBytesReader struct {
+	prefix []byte
+	sent   bool
+}
+
+func (r *panicAfterBytesReader) Read(p []byte) (int, error) {
+	if !r.sent {
+		r.sent = true
+		return copy(p, r.prefix), nil
+	}
+	panic("synthetic mid-member read panic")
+}
+
+func TestService_ColdJobPanicCleanupAndPostRenameAccounting(t *testing.T) {
+	t.Run("member read panic cleans stage closes handle wakes coalesced waiters and allows retry", func(t *testing.T) {
+		rootDir := filepath.Join(t.TempDir(), "extract")
+		svc, err := NewService(Options{RootDir: rootDir, MaxBytes: 1 << 20, Workers: 1, WaitTimeout: 2 * time.Second})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := svc.Reconcile(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.Start(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = svc.Close() }()
+
+		src := []byte("cold-panic-source")
+		rev, err := ComputeRevision(t.Context(), "cbr", bytes.NewReader(src), int64(len(src)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		key, _ := rev.Key()
+
+		var opened atomic.Int32
+		var closes atomic.Int32
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		openFn := func(ctx context.Context) (SourceHandle, int64, error) {
+			if err := ctx.Err(); err != nil {
+				return nil, 0, err
+			}
+			opened.Add(1)
+			return &trackingMemHandle{Reader: bytes.NewReader(src), closes: &closes}, int64(len(src)), nil
+		}
+		panicVisit := func(_ context.Context, _ io.ReaderAt, _ int64, _ int64, visit container.MemberVisitor) error {
+			close(entered)
+			<-release
+			return visit(container.Entry{Index: 0, NameBytes: []byte("001.png"), Size: 16}, &panicAfterBytesReader{prefix: []byte("part")})
+		}
+
+		const nWaiters = 2
+		errCh := make(chan error, nWaiters)
+		var wg sync.WaitGroup
+		for range nWaiters {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				l, acqErr := svc.Acquire(t.Context(), AcquireRequest{Revision: rev, OpenSource: openFn, Visit: panicVisit})
+				if l != nil {
+					_ = l.Close()
+					t.Error("expected nil lease on panic")
+				}
+				errCh <- acqErr
+			}()
+		}
+		<-entered
+		waitForWaiters(t, svc.Pool(), key, nWaiters)
+		close(release)
+		wg.Wait()
+		close(errCh)
+
+		for acqErr := range errCh {
+			if !errors.Is(acqErr, container.ErrWorkerPanic) {
+				t.Fatalf("waiter err = %v, want container.ErrWorkerPanic", acqErr)
+			}
+		}
+		if closes.Load() != opened.Load() {
+			t.Fatalf("handle leak: opened=%d closes=%d", opened.Load(), closes.Load())
+		}
+		if u := svc.Budget().Usage(); u.ReservedBytes != 0 || u.CommittedBytes != 0 || u.PinnedCount != 0 {
+			t.Fatalf("budget leak after cold job panic: %+v", u)
+		}
+
+		// Healthy retry succeeds.
+		okVisit := func(_ context.Context, _ io.ReaderAt, _ int64, _ int64, visit container.MemberVisitor) error {
+			return visit(container.Entry{Index: 0, NameBytes: []byte("001.png"), Size: 4}, bytes.NewReader([]byte("page")))
+		}
+		l, err := svc.Acquire(t.Context(), AcquireRequest{Revision: rev, OpenSource: openFn, Visit: okVisit})
+		if err != nil {
+			t.Fatalf("healthy retry Acquire: %v", err)
+		}
+		_ = l.Close()
+		if u := svc.Budget().Usage(); u.ReservedBytes != 0 || u.PinnedCount != 0 || u.CommittedBytes == 0 {
+			t.Fatalf("unexpected usage after healthy retry: %+v", u)
+		}
+	})
+
+	t.Run("parent sync panic after rename accounts committed bytes and marks pending sync", func(t *testing.T) {
+		rootDir := filepath.Join(t.TempDir(), "extract")
+		svc, err := NewService(Options{RootDir: rootDir, MaxBytes: 1 << 20, Workers: 1, WaitTimeout: 2 * time.Second})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := svc.Reconcile(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.Start(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = svc.Close() }()
+
+		src := []byte("post-rename-panic")
+		rev, err := ComputeRevision(t.Context(), "cbr", bytes.NewReader(src), int64(len(src)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		key, _ := rev.Key()
+
+		var panicSync atomic.Bool
+		panicSync.Store(true)
+		origSyncDir := svc.Store().ops.syncDir
+		svc.Store().ops.syncDir = func(root *os.Root, name string) error {
+			if panicSync.Load() && name == generationParentRel(key) {
+				panic("synthetic parent syncDir panic")
+			}
+			return origSyncDir(root, name)
+		}
+
+		visit := func(_ context.Context, _ io.ReaderAt, _ int64, _ int64, v container.MemberVisitor) error {
+			return v(container.Entry{Index: 0, NameBytes: []byte("001.png"), Size: 4}, bytes.NewReader([]byte("page")))
+		}
+		l, err := svc.Acquire(t.Context(), AcquireRequest{Revision: rev, OpenSource: newMemOpener(src), Visit: visit})
+		if l != nil {
+			_ = l.Close()
+			t.Fatal("expected nil lease on parent sync panic")
+		}
+		if !errors.Is(err, container.ErrWorkerPanic) {
+			t.Fatalf("Acquire err = %v, want container.ErrWorkerPanic", err)
+		}
+		if !svc.isParentSyncPending(key) {
+			t.Fatal("expected pendingParentSync to be marked true after post-rename panic")
+		}
+		if u := svc.Budget().Usage(); u.CommittedBytes <= 0 || u.ReservedBytes != 0 || u.PinnedCount != 0 {
+			t.Fatalf("unexpected accounting after post-rename panic: %+v", u)
+		}
+
+		// Recovery: next Acquire flushes parent sync and succeeds.
+		panicSync.Store(false)
+		l2, err := svc.Acquire(t.Context(), AcquireRequest{Revision: rev, OpenSource: newMemOpener(src), Visit: visit})
+		if err != nil {
+			t.Fatalf("follow-up Acquire after parent sync panic: %v", err)
+		}
+		_ = l2.Close()
+		if svc.isParentSyncPending(key) {
+			t.Fatal("expected pendingParentSync to be cleared after flush")
+		}
+	})
+
+	t.Run("abort panic retains orphan bytes and reclaimOrphans preserves remaining entries", func(t *testing.T) {
+		rootDir := filepath.Join(t.TempDir(), "extract")
+		svc, err := NewService(Options{RootDir: rootDir, MaxBytes: 1 << 20, Workers: 1, WaitTimeout: 2 * time.Second})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := svc.Reconcile(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.Start(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = svc.Close() }()
+
+		src1 := []byte("orphan-stage-1")
+		src2 := []byte("orphan-stage-2")
+		rev1, err := ComputeRevision(t.Context(), "cbr", bytes.NewReader(src1), int64(len(src1)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		rev2, err := ComputeRevision(t.Context(), "cbr", bytes.NewReader(src2), int64(len(src2)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		k1, _ := rev1.Key()
+		k2, _ := rev2.Key()
+		res1, err := svc.Budget().BeginReservation(k1, 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res2, err := svc.Budget().BeginReservation(k2, 200)
+		if err != nil {
+			t.Fatal(err)
+		}
+		st1, err := svc.Store().BeginStage(t.Context(), rev1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		st2, err := svc.Store().BeginStage(t.Context(), rev2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		svc.addOrphan(orphanEntry{stage: st1, res: res1})
+		svc.addOrphan(orphanEntry{stage: st2, res: res2})
+
+		var panicRemove atomic.Bool
+		panicRemove.Store(true)
+		origRemoveAll := svc.Store().ops.removeAll
+		svc.Store().ops.removeAll = func(root *os.Root, name string) error {
+			if panicRemove.Load() && strings.Contains(name, string(k1)) {
+				panic("synthetic orphan removeAll panic")
+			}
+			return origRemoveAll(root, name)
+		}
+
+		// Direct panic inside reclaimOrphans must not drop st1 or st2.
+		var rec any
+		func() {
+			defer func() { rec = recover() }()
+			svc.reclaimOrphans()
+		}()
+		if rec == nil {
+			t.Fatal("expected panic from reclaimOrphans on st1")
+		}
+		svc.stateMu.Lock()
+		remainingOrphans := len(svc.orphans)
+		svc.stateMu.Unlock()
+		if remainingOrphans != 2 {
+			t.Fatalf("orphans dropped on panic: got %d, want 2", remainingOrphans)
+		}
+		if u := svc.Budget().Usage(); u.ReservedBytes != 300 {
+			t.Fatalf("orphan bytes dropped on reclaimOrphans panic: %+v", u)
+		}
+
+		src := []byte("abort-panic-source")
+		rev, err := ComputeRevision(t.Context(), "cbr", bytes.NewReader(src), int64(len(src)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		key, _ := rev.Key()
+		res3, err := svc.Budget().BeginReservation(key, 50)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stage, err := svc.Store().BeginStage(t.Context(), rev)
+		if err != nil {
+			t.Fatal(err)
+		}
+		svc.Store().ops.removeAll = func(root *os.Root, name string) error {
+			if panicRemove.Load() && strings.Contains(name, stageDirPrefix) {
+				panic("synthetic stage abort panic")
+			}
+			return origRemoveAll(root, name)
+		}
+		var abortRec any
+		func() {
+			defer func() { abortRec = recover() }()
+			_ = svc.abortAndAccount(stage, res3, errors.New("visit failed"))
+		}()
+		if abortRec == nil {
+			t.Fatal("expected panic from abortAndAccount")
+		}
+		if u := svc.Budget().Usage(); u.ReservedBytes != 350 {
+			t.Fatalf("staged bytes dropped on abort panic: %+v, want 350", u)
+		}
+		svc.Store().ops.removeAll = origRemoveAll
+		panicRemove.Store(false)
+		svc.reclaimOrphans()
+		if u := svc.Budget().Usage(); u.ReservedBytes != 0 {
+			t.Fatalf("expected all orphans reclaimed, got %+v", u)
+		}
+	})
+}
+
+type trackingMemHandle struct {
+	*bytes.Reader
+	closes *atomic.Int32
+}
+
+func (m *trackingMemHandle) Close() error {
+	m.closes.Add(1)
+	return nil
 }

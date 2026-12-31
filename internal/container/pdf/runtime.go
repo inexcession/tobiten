@@ -562,26 +562,27 @@ func (r *Runtime) renderWithBudget(ctx context.Context, ra io.ReaderAt, size int
 	}
 
 	var (
-		out RenderedOutput
-		buf *budgetedBuffer
+		out         RenderedOutput
+		buf         *budgetedBuffer
+		transferred bool
 	)
+	defer func() {
+		if !transferred && buf != nil {
+			buf.release()
+		}
+	}()
 	err = r.withDocument(ctx, "render", ra, size, func(inst pdfium.Pdfium, _ requests.OpenDocument, docResp *responsesOpenDoc, docFS *documentFS) error {
 		var renderErr error
 		out, buf, renderErr = r.renderDocument(ctx, inst, docResp.Document, docFS, normReq, budget)
 		return renderErr
 	})
 	if err != nil {
-		if buf != nil {
-			buf.release()
-		}
 		return RenderedOutput{}, nil, err
 	}
 	if err := ctx.Err(); err != nil {
-		if buf != nil {
-			buf.release()
-		}
 		return RenderedOutput{}, nil, err
 	}
+	transferred = true
 	return out, buf, nil
 }
 
@@ -855,12 +856,18 @@ func encodeRenderedImage(ctx context.Context, src image.Image, format RenderForm
 		return nil, nil, err
 	}
 	var (
-		w      io.Writer
-		capped *cappedBuffer
-		bb     *budgetedBuffer
+		w           io.Writer
+		capped      *cappedBuffer
+		bb          *budgetedBuffer
+		transferred bool
 	)
 	if budget != nil {
 		bb = newBudgetedBuffer(budget, maxBytes)
+		defer func() {
+			if !transferred {
+				bb.release()
+			}
+		}()
 		w = bb
 	} else {
 		capped = &cappedBuffer{maxBytes: maxBytes}
@@ -873,22 +880,17 @@ func encodeRenderedImage(ctx context.Context, src image.Image, format RenderForm
 		err = jpeg.Encode(w, copied, &jpeg.Options{Quality: quality})
 	}
 	if err != nil {
-		if bb != nil {
-			bb.release()
-		}
 		if errors.Is(err, ErrOutputLimit) || errors.Is(err, ErrResultBudgetExceeded) {
 			return nil, nil, err
 		}
 		return nil, nil, fmt.Errorf("%w: encode %s: %v", ErrCorruptPDF, format, err)
 	}
 	if err := ctx.Err(); err != nil {
-		if bb != nil {
-			bb.release()
-		}
 		return nil, nil, err
 	}
 	if bb != nil {
 		bb.shrinkIfFits()
+		transferred = true
 		return bb.data, bb, nil
 	}
 	return capped.buf.Bytes(), nil, nil
