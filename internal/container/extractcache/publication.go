@@ -197,6 +197,20 @@ func (g *StagedGeneration) WriteMember(
 	return cloned.Size, nil
 }
 
+// closeOwnedFile retains the concrete *os.File across ops.closeFile so a panic
+// or failed callback cannot leave the underlying descriptor open.
+func (g *StagedGeneration) closeOwnedFile(f *os.File) (err error) {
+	closed := false
+	defer func() {
+		if !closed {
+			_ = f.Close()
+		}
+	}()
+	err = g.store.ops.closeFile(f)
+	closed = err == nil
+	return err
+}
+
 func (g *StagedGeneration) writeExactFile(ctx context.Context, fileRel string, wantSize int64, r io.Reader) (string, error) {
 	f, err := g.store.ops.openWrite(g.store.root, fileRel, filePerm)
 	if err != nil {
@@ -210,7 +224,7 @@ func (g *StagedGeneration) writeExactFile(ctx context.Context, fileRel string, w
 		}()
 		if !closed {
 			closed = true
-			_ = g.store.ops.closeFile(f)
+			_ = g.closeOwnedFile(f)
 		}
 	}
 	defer func() {
@@ -250,7 +264,7 @@ func (g *StagedGeneration) writeExactFile(ctx context.Context, fileRel string, w
 		return "", fmt.Errorf("extractcache: sync staged member: %w", err)
 	}
 	closed = true
-	if err := g.store.ops.closeFile(f); err != nil {
+	if err := g.closeOwnedFile(f); err != nil {
 		return "", fmt.Errorf("extractcache: close staged member: %w", err)
 	}
 	committed = true
@@ -370,7 +384,7 @@ func (g *StagedGeneration) writeManifest(data []byte) error {
 		}()
 		if !closed {
 			closed = true
-			_ = g.store.ops.closeFile(f)
+			_ = g.closeOwnedFile(f)
 		}
 	}
 	defer func() {
@@ -385,7 +399,7 @@ func (g *StagedGeneration) writeManifest(data []byte) error {
 		return fmt.Errorf("extractcache: sync staged manifest: %w", err)
 	}
 	closed = true
-	if err := g.store.ops.closeFile(f); err != nil {
+	if err := g.closeOwnedFile(f); err != nil {
 		return fmt.Errorf("extractcache: close staged manifest: %w", err)
 	}
 	committed = true
@@ -474,7 +488,7 @@ func (g *StagedGeneration) finalManifestMatchesLocked() bool {
 	if err != nil {
 		return false
 	}
-	defer func() { _ = g.store.ops.closeFile(f) }()
+	defer func() { _ = g.closeOwnedFile(f) }()
 	data, err := io.ReadAll(io.LimitReader(f, maxManifestBytes+1))
 	if err != nil || int64(len(data)) > maxManifestBytes {
 		return false

@@ -1474,18 +1474,28 @@ func TestService_Attempt3OwnershipRegressions(t *testing.T) {
 		}
 		var panicClose atomic.Bool
 		panicClose.Store(true)
+		var held *os.File
 		svc.Store().ops.closeFile = func(f *os.File) error {
 			if panicClose.Load() && filepath.Base(f.Name()) == manifestFileName {
 				// Only panic when reading the published generation (not during writeManifest).
 				if strings.Contains(f.Name(), string(key)) && !strings.Contains(f.Name(), stageDirPrefix) {
+					held = f
 					panic("synthetic manifest closeFile panic during resolution")
 				}
 			}
 			return origClose(f)
 		}
+		t.Cleanup(func() {
+			if held != nil {
+				_ = held.Close()
+			}
+		})
 		l, err := svc.Acquire(t.Context(), AcquireRequest{Revision: rev, OpenSource: newMemOpener(src), Visit: visit})
-		if l != nil || !errors.Is(err, container.ErrWorkerPanic) {
-			t.Fatalf("lease=%v err=%v", l, err)
+		if l != nil || !errors.Is(err, container.ErrWorkerPanic) || held == nil {
+			t.Fatalf("lease=%v err=%v held=%v", l, err, held)
+		}
+		if _, statErr := held.Stat(); !errors.Is(statErr, os.ErrClosed) {
+			t.Fatalf("recovery manifest file left open on closeFile panic: stat err=%v", statErr)
 		}
 		panicClose.Store(false)
 		svc.Store().ops.closeFile = origClose
@@ -1495,8 +1505,49 @@ func TestService_Attempt3OwnershipRegressions(t *testing.T) {
 			t.Fatal(err)
 		}
 		svc.reclaimOrphans()
+		if _, statErr := held.Stat(); !errors.Is(statErr, os.ErrClosed) {
+			t.Fatalf("recovery manifest file still open after reclaim: stat err=%v", statErr)
+		}
 		if u := svc.Budget().Usage(); u.CommittedBytes != info.DiskBytes || u.ReservedBytes != 0 || u.PinnedCount != 0 {
 			t.Fatalf("reclaim after normal Commit error + closeFile panic failed: disk=%d usage=%+v", info.DiskBytes, u)
+		}
+	})
+
+	t.Run("staged member and manifest closeFile panic close actual files", func(t *testing.T) {
+		for _, target := range []string{"member", "manifest"} {
+			t.Run(target, func(t *testing.T) {
+				svc, rev, src, visit := newAttempt2Fixture(t)
+				origClose := svc.Store().ops.closeFile
+				var held *os.File
+				var calls atomic.Int32
+				svc.Store().ops.closeFile = func(f *os.File) error {
+					isManifest := filepath.Base(f.Name()) == manifestFileName
+					if strings.Contains(f.Name(), stageDirPrefix) && ((target == "manifest" && isManifest) || (target == "member" && !isManifest)) {
+						calls.Add(1)
+						held = f
+						panic("synthetic staged closeFile panic before close")
+					}
+					return origClose(f)
+				}
+				t.Cleanup(func() {
+					if held != nil {
+						_ = held.Close()
+					}
+				})
+				l, err := svc.Acquire(t.Context(), AcquireRequest{Revision: rev, OpenSource: newMemOpener(src), Visit: visit})
+				if l != nil || !errors.Is(err, container.ErrWorkerPanic) || held == nil {
+					t.Fatalf("lease=%v err=%v held=%v", l, err, held)
+				}
+				if calls.Load() != 1 {
+					t.Fatalf("closeFile calls = %d, want 1", calls.Load())
+				}
+				if _, statErr := held.Stat(); !errors.Is(statErr, os.ErrClosed) {
+					t.Fatalf("staged %s file left open on closeFile panic: stat err=%v", target, statErr)
+				}
+				if u := svc.Budget().Usage(); u.CommittedBytes != 0 || u.ReservedBytes != 0 || u.PinnedCount != 0 {
+					t.Fatalf("unexpected retained usage after staged %s close panic: %+v", target, u)
+				}
+			})
 		}
 	})
 }

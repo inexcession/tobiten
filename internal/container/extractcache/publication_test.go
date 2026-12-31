@@ -496,3 +496,97 @@ func TestPublication_DirectBeginStagePanicAndResolveRenameStatus(t *testing.T) {
 		}
 	})
 }
+
+func TestPublication_CloseOwnedFileFallback(t *testing.T) {
+	openTemp := func(t *testing.T) (*StagedGeneration, *os.File) {
+		t.Helper()
+		store, err := OpenStore(filepath.Join(t.TempDir(), "extract"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = store.Close() })
+		f, err := os.CreateTemp(t.TempDir(), "owned-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = f.Close() })
+		return &StagedGeneration{store: store}, f
+	}
+
+	t.Run("panic before actual close closes file and propagates panic", func(t *testing.T) {
+		g, f := openTemp(t)
+		var calls int
+		g.store.ops.closeFile = func(*os.File) error {
+			calls++
+			panic("before close")
+		}
+		var rec any
+		func() {
+			defer func() { rec = recover() }()
+			_ = g.closeOwnedFile(f)
+		}()
+		if rec == nil || calls != 1 {
+			t.Fatalf("rec=%v calls=%d, want panic and 1 call", rec, calls)
+		}
+		if _, err := f.Stat(); !errors.Is(err, os.ErrClosed) {
+			t.Fatalf("expected file closed on pre-close panic, stat err=%v", err)
+		}
+	})
+
+	t.Run("panic after actual close propagates panic without failing", func(t *testing.T) {
+		g, f := openTemp(t)
+		var calls int
+		origClose := g.store.ops.closeFile
+		g.store.ops.closeFile = func(file *os.File) error {
+			calls++
+			if err := origClose(file); err != nil {
+				return err
+			}
+			panic("after close")
+		}
+		var rec any
+		func() {
+			defer func() { rec = recover() }()
+			_ = g.closeOwnedFile(f)
+		}()
+		if rec == nil || calls != 1 {
+			t.Fatalf("rec=%v calls=%d, want panic and 1 call", rec, calls)
+		}
+		if _, err := f.Stat(); !errors.Is(err, os.ErrClosed) {
+			t.Fatalf("expected file closed on post-close panic, stat err=%v", err)
+		}
+	})
+
+	t.Run("normal error without closing still closes file and preserves error", func(t *testing.T) {
+		g, f := openTemp(t)
+		sentinel := errors.New("callback close error")
+		var calls int
+		g.store.ops.closeFile = func(*os.File) error {
+			calls++
+			return sentinel
+		}
+		err := g.closeOwnedFile(f)
+		if !errors.Is(err, sentinel) || calls != 1 {
+			t.Fatalf("err=%v calls=%d, want sentinel and 1 call", err, calls)
+		}
+		if _, err := f.Stat(); !errors.Is(err, os.ErrClosed) {
+			t.Fatalf("expected file closed on callback error, stat err=%v", err)
+		}
+	})
+
+	t.Run("normal success invokes callback once and closes file", func(t *testing.T) {
+		g, f := openTemp(t)
+		var calls int
+		origClose := g.store.ops.closeFile
+		g.store.ops.closeFile = func(file *os.File) error {
+			calls++
+			return origClose(file)
+		}
+		if err := g.closeOwnedFile(f); err != nil || calls != 1 {
+			t.Fatalf("err=%v calls=%d, want nil and 1 call", err, calls)
+		}
+		if _, err := f.Stat(); !errors.Is(err, os.ErrClosed) {
+			t.Fatalf("expected file closed on success, stat err=%v", err)
+		}
+	})
+}
