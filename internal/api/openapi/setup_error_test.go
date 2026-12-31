@@ -3,9 +3,11 @@ package openapi
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/inexcession/tobiten/internal/app"
@@ -18,6 +20,22 @@ func (s failingSetup) IsSetupSealed(context.Context) (bool, error) { return fals
 func (s failingSetup) SetupInitialAdmin(context.Context, app.SetupAdminRequest) (*domain.User, error) {
 	return nil, s.createErr
 }
+
+type sealedSetup struct{ createCalls atomic.Int64 }
+
+func (s *sealedSetup) IsSetupSealed(context.Context) (bool, error) { return true, nil }
+func (s *sealedSetup) SetupInitialAdmin(context.Context, app.SetupAdminRequest) (*domain.User, error) {
+	s.createCalls.Add(1)
+	return nil, app.ErrSetupSealed
+}
+
+type errOnReadBody struct{ reads atomic.Int64 }
+
+func (b *errOnReadBody) Read([]byte) (int, error) {
+	b.reads.Add(1)
+	return 0, errors.New("body must not be read")
+}
+func (b *errOnReadBody) Close() error { return nil }
 
 func TestSetupPublicErrors(t *testing.T) {
 	private := errors.New("postgres://operator:secret@internal:5432/database SQL private detail")
@@ -43,4 +61,22 @@ func TestSetupPublicErrors(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("sealed returns 403 before reading body", func(t *testing.T) {
+		svc := &sealedSetup{}
+		body := &errOnReadBody{}
+		handler := NewModule(&app.Services{Setup: svc}).RouteMounts()[0].Handler
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/setup", io.NopCloser(body))
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden || strings.TrimSpace(rec.Body.String()) != `{"error":"first-run setup is permanently sealed"}` {
+			t.Fatalf("response=%d %s", rec.Code, rec.Body.String())
+		}
+		if body.reads.Load() != 0 {
+			t.Fatalf("sealed setup read request body %d times", body.reads.Load())
+		}
+		if svc.createCalls.Load() != 0 {
+			t.Fatalf("sealed setup called SetupInitialAdmin %d times", svc.createCalls.Load())
+		}
+	})
 }

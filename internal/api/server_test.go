@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -13,6 +14,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -2052,4 +2054,183 @@ func TestServer_GracefulShutdown_AbortsBlockedSSEWriteWhileOrdinaryInFlightCompl
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for srv.Run to finish cleanly")
 	}
+}
+
+type aud001SessionSpy struct {
+	calls atomic.Int64
+}
+
+func (s *aud001SessionSpy) Login(_ context.Context, _ app.LoginRequest) (*app.LoginResult, error) {
+	s.calls.Add(1)
+	return nil, app.ErrUnauthorized
+}
+
+type aud001SetupSpy struct {
+	sealed      atomic.Bool
+	createCalls atomic.Int64
+}
+
+func (s *aud001SetupSpy) IsSetupSealed(context.Context) (bool, error) {
+	return s.sealed.Load(), nil
+}
+
+func (s *aud001SetupSpy) SetupInitialAdmin(_ context.Context, req app.SetupAdminRequest) (*domain.User, error) {
+	s.createCalls.Add(1)
+	return &domain.User{ID: "u-1", Username: req.Username}, nil
+}
+
+func TestServer_PublicAuthBodyLimitsAndDeadline(t *testing.T) {
+	sessionSpy := &aud001SessionSpy{}
+	setupSpy := &aud001SetupSpy{}
+	reg := module.NewRegistry()
+	if err := reg.Register(openapi.NewModule(&app.Services{Session: sessionSpy, Setup: setupSpy})); err != nil {
+		t.Fatalf("register openapi: %v", err)
+	}
+	srv, err := NewServer(ServerOptions{
+		Config:   &config.Config{Host: "127.0.0.1", Port: 0},
+		Registry: reg,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	if srv.httpServer.ReadTimeout != 0 || srv.httpServer.WriteTimeout != 0 {
+		t.Fatalf("unexpected listener-wide timeouts: ReadTimeout=%v WriteTimeout=%v", srv.httpServer.ReadTimeout, srv.httpServer.WriteTimeout)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = srv.Run(ctx) }()
+
+	// 1. Oversized login (streaming large synthetic body) is rejected with 413 and zero service calls.
+	t.Run("oversized login returns 413 without reaching service", func(t *testing.T) {
+		overBody := `{"username":"x","password":"` + strings.Repeat("A", 128<<10) + `"}`
+		req, err := http.NewRequest(http.MethodPost, srv.URL()+"/api/v1/auth/login", strings.NewReader(overBody))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		client := &http.Client{Timeout: 3 * time.Second}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("POST login: %v", err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusRequestEntityTooLarge {
+			t.Fatalf("status=%d want=413", resp.StatusCode)
+		}
+		if !resp.Close {
+			t.Fatalf("expected Connection: close on 413 login response")
+		}
+		if sessionSpy.calls.Load() != 0 {
+			t.Fatalf("Session.Login called %d times on oversized body", sessionSpy.calls.Load())
+		}
+	})
+
+	// 2. Oversized unsealed setup is rejected with 413 and zero SetupInitialAdmin calls.
+	t.Run("oversized setup returns 413 without reaching service", func(t *testing.T) {
+		overBody := `{"setup_token":"tok","username":"x","password":"` + strings.Repeat("A", 16<<10) + `"}`
+		req, err := http.NewRequest(http.MethodPost, srv.URL()+"/api/v1/auth/setup", strings.NewReader(overBody))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		client := &http.Client{Timeout: 3 * time.Second}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("POST setup: %v", err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusRequestEntityTooLarge {
+			t.Fatalf("status=%d want=413", resp.StatusCode)
+		}
+		if !resp.Close {
+			t.Fatalf("expected Connection: close on 413 setup response")
+		}
+		if setupSpy.createCalls.Load() != 0 {
+			t.Fatalf("SetupInitialAdmin called %d times on oversized body", setupSpy.createCalls.Load())
+		}
+	})
+
+	// 3. Real default 10s body-read deadline fires on both login and setup over TCP (concurrently).
+	t.Run("stalled login and setup hit default 10s read deadline and return 408", func(t *testing.T) {
+		type res struct {
+			path    string
+			status  int
+			elapsed time.Duration
+			err     error
+		}
+		results := make(chan res, 2)
+		for _, path := range []string{"/api/v1/auth/login", "/api/v1/auth/setup"} {
+			go func(p string) {
+				conn, dialErr := net.Dial("tcp", srv.Addr())
+				if dialErr != nil {
+					results <- res{path: p, err: dialErr}
+					return
+				}
+				defer conn.Close()
+				start := time.Now()
+				_, writeErr := io.WriteString(conn, "POST "+p+" HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 1073741824\r\n\r\n{\"username\":\"x\",\"password\":\"")
+				if writeErr != nil {
+					results <- res{path: p, err: writeErr}
+					return
+				}
+				if err := conn.SetReadDeadline(time.Now().Add(12 * time.Second)); err != nil {
+					results <- res{path: p, err: err}
+					return
+				}
+				br := bufio.NewReader(conn)
+				resp, readErr := http.ReadResponse(br, &http.Request{Method: http.MethodPost})
+				if readErr != nil {
+					results <- res{path: p, err: readErr}
+					return
+				}
+				_ = resp.Body.Close()
+				if !resp.Close {
+					results <- res{path: p, err: errors.New("expected Connection: close header")}
+					return
+				}
+				results <- res{path: p, status: resp.StatusCode, elapsed: time.Since(start)}
+			}(path)
+		}
+		for range 2 {
+			r := <-results
+			if r.err != nil {
+				t.Fatalf("%s error: %v", r.path, r.err)
+			}
+			if r.status != http.StatusRequestTimeout {
+				t.Fatalf("%s status=%d want=408", r.path, r.status)
+			}
+			if r.elapsed < 9*time.Second || r.elapsed > 11500*time.Millisecond {
+				t.Fatalf("%s elapsed=%v want ~10s", r.path, r.elapsed)
+			}
+		}
+		if sessionSpy.calls.Load() != 0 || setupSpy.createCalls.Load() != 0 {
+			t.Fatalf("stalled bodies reached services: login=%d setup=%d", sessionSpy.calls.Load(), setupSpy.createCalls.Load())
+		}
+	})
+
+	// 4. Sealed setup returns 403 immediately over TCP before reading oversized/stalled body.
+	t.Run("sealed setup returns 403 immediately on stalled huge body", func(t *testing.T) {
+		setupSpy.sealed.Store(true)
+		conn, err := net.Dial("tcp", srv.Addr())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		start := time.Now()
+		_, _ = io.WriteString(conn, "POST /api/v1/auth/setup HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 1073741824\r\n\r\n{\"x\":")
+		_ = conn.SetReadDeadline(time.Now().Add(1 * time.Second))
+		br := bufio.NewReader(conn)
+		resp, readErr := http.ReadResponse(br, &http.Request{Method: http.MethodPost})
+		if readErr != nil {
+			t.Fatalf("read response: %v", readErr)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("status=%d want=403", resp.StatusCode)
+		}
+		if time.Since(start) > 500*time.Millisecond {
+			t.Fatalf("sealed setup delayed: %v", time.Since(start))
+		}
+	})
 }

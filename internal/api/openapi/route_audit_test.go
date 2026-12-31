@@ -598,6 +598,58 @@ func TestNativeRouteAudit_DetectsMutations(t *testing.T) {
 				doc.Paths["/api/v1/series/{id}/metadata"]["patch"] = op
 			},
 		},
+		{
+			name: "missing 413 status on authLogin",
+			mutate: func(doc *openapi.Document) {
+				op := doc.Paths["/api/v1/auth/login"]["post"]
+				delete(op.Responses, "413")
+				doc.Paths["/api/v1/auth/login"]["post"] = op
+			},
+		},
+		{
+			name: "missing 408 status on authLogin",
+			mutate: func(doc *openapi.Document) {
+				op := doc.Paths["/api/v1/auth/login"]["post"]
+				delete(op.Responses, "408")
+				doc.Paths["/api/v1/auth/login"]["post"] = op
+			},
+		},
+		{
+			name: "missing 413 status on authSetup",
+			mutate: func(doc *openapi.Document) {
+				op := doc.Paths["/api/v1/auth/setup"]["post"]
+				delete(op.Responses, "413")
+				doc.Paths["/api/v1/auth/setup"]["post"] = op
+			},
+		},
+		{
+			name: "missing 408 status on authSetup",
+			mutate: func(doc *openapi.Document) {
+				op := doc.Paths["/api/v1/auth/setup"]["post"]
+				delete(op.Responses, "408")
+				doc.Paths["/api/v1/auth/setup"]["post"] = op
+			},
+		},
+		{
+			name: "authLogin 413 media type drift",
+			mutate: func(doc *openapi.Document) {
+				op := doc.Paths["/api/v1/auth/login"]["post"]
+				resp := op.Responses["413"]
+				resp.Content = map[string]openapi.MediaTypeObject{"text/plain": {Schema: &openapi.Schema{Type: "string"}}}
+				op.Responses["413"] = resp
+				doc.Paths["/api/v1/auth/login"]["post"] = op
+			},
+		},
+		{
+			name: "authSetup 408 media type drift",
+			mutate: func(doc *openapi.Document) {
+				op := doc.Paths["/api/v1/auth/setup"]["post"]
+				resp := op.Responses["408"]
+				resp.Content = map[string]openapi.MediaTypeObject{"text/plain": {Schema: &openapi.Schema{Type: "string"}}}
+				op.Responses["408"] = resp
+				doc.Paths["/api/v1/auth/setup"]["post"] = op
+			},
+		},
 	}
 
 	for _, tc := range cases {

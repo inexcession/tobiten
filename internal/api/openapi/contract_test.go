@@ -216,6 +216,20 @@ func TestBuildDocument_OpenAPI31SchemasAndMediaTypes(t *testing.T) {
 	if sec := doc.Paths["/api/v1/auth/setup"]["post"].Security; len(sec) != 0 {
 		t.Errorf("setup security = %#v, want empty array", sec)
 	}
+	for _, p := range []string{"/api/v1/auth/login", "/api/v1/auth/setup"} {
+		op := doc.Paths[p]["post"]
+		for _, code := range []string{"408", "413"} {
+			resp, ok := op.Responses[code]
+			if !ok {
+				t.Errorf("%s missing status %s", p, code)
+				continue
+			}
+			mt, ok := resp.Content["application/json"]
+			if !ok || mt.Schema == nil || mt.Schema.Ref != "#/components/schemas/ErrorResponse" {
+				t.Errorf("%s %s missing application/json ErrorResponse schema: %#v", p, code, mt)
+			}
+		}
+	}
 	if sec := doc.Paths["/api/v1/admin/system/diagnostics"]["get"].Security; len(sec) != 4 {
 		t.Errorf("diagnostics security len = %d, want 4", len(sec))
 	}

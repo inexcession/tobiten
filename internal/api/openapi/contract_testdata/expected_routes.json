@@ -39,11 +39,13 @@
       "visibility_rule": "",
       "csrf_for_cookie_mutations": false,
       "parameters": [],
-      "statuses": ["200", "400", "401", "429", "500", "503"],
+      "statuses": ["200", "400", "401", "408", "413", "429", "500", "503"],
       "response_media_types": {
         "200": ["application/json"],
         "400": ["application/json"],
         "401": ["application/json"],
+        "408": ["application/json"],
+        "413": ["application/json"],
         "429": ["application/json"],
         "500": ["application/json"],
         "503": ["application/json"]
@@ -62,12 +64,14 @@
       "visibility_rule": "",
       "csrf_for_cookie_mutations": false,
       "parameters": [],
-      "statuses": ["201", "400", "401", "403", "500", "503"],
+      "statuses": ["201", "400", "401", "403", "408", "413", "500", "503"],
       "response_media_types": {
         "201": ["application/json"],
         "400": ["application/json"],
         "401": ["application/json"],
         "403": ["application/json"],
+        "408": ["application/json"],
+        "413": ["application/json"],
         "500": ["application/json"],
         "503": ["application/json"]
       },

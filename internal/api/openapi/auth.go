@@ -1,15 +1,127 @@
 package openapi
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"net"
 	"net/http"
+	"os"
 	"strings"
+	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/inexcession/tobiten/internal/api/middleware"
 	"github.com/inexcession/tobiten/internal/app"
 )
+
+const (
+	// maxPublicAuthBodyBytes caps total JSON wire bytes for unauthenticated login and setup requests.
+	maxPublicAuthBodyBytes = 16 << 10
+	// defaultPublicAuthBodyReadTimeout bounds the absolute body-read duration on public auth routes.
+	defaultPublicAuthBodyReadTimeout = 10 * time.Second
+)
+
+// publicAuthBodyReadTimeoutNanos allows package tests to inject a shorter body-read deadline.
+var publicAuthBodyReadTimeoutNanos atomic.Int64
+
+func publicAuthBodyReadTimeout() time.Duration {
+	if ns := publicAuthBodyReadTimeoutNanos.Load(); ns > 0 {
+		return time.Duration(ns)
+	}
+	return defaultPublicAuthBodyReadTimeout
+}
+
+// innermostResponseWriter unwraps middleware wrappers so http.MaxBytesReader
+// receives the underlying *net/http.response and can call its unexported
+// requestTooLarge hook on overflow.
+func innermostResponseWriter(w http.ResponseWriter) http.ResponseWriter {
+	type unwrapper interface {
+		Unwrap() http.ResponseWriter
+	}
+	cur := w
+	for range 16 {
+		u, ok := cur.(unwrapper)
+		if !ok {
+			return cur
+		}
+		next := u.Unwrap()
+		if next == nil {
+			return cur
+		}
+		cur = next
+	}
+	return cur
+}
+
+func isReadTimeoutError(err error) bool {
+	if errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
+func abortPublicAuthBody(w http.ResponseWriter, rc *http.ResponseController, body io.ReadCloser) {
+	w.Header().Set("Connection", "close")
+	if rc != nil {
+		// Expire the read deadline so net/http's finishRequest body close cannot block or drain indefinitely.
+		_ = ignoreUnsupportedErr(rc.SetReadDeadline(time.Unix(1, 0)))
+	}
+	if body != nil {
+		_ = body.Close()
+	}
+}
+
+func decodePublicAuthJSONBody(w http.ResponseWriter, r *http.Request, dst any) (status int, msg string, ok bool) {
+	body := r.Body
+	if body == nil {
+		body = http.NoBody
+	}
+	rc := http.NewResponseController(w)
+	deadline := time.Now().Add(publicAuthBodyReadTimeout())
+	if err := ignoreUnsupportedErr(rc.SetReadDeadline(deadline)); err != nil {
+		abortPublicAuthBody(w, rc, body)
+		if isReadTimeoutError(err) {
+			return http.StatusRequestTimeout, "request body read timeout", false
+		}
+		return http.StatusBadRequest, "invalid request body", false
+	}
+
+	limited := http.MaxBytesReader(innermostResponseWriter(w), body, maxPublicAuthBodyBytes)
+	raw, err := io.ReadAll(limited)
+	if err != nil {
+		abortPublicAuthBody(w, rc, body)
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			return http.StatusRequestEntityTooLarge, "request body too large", false
+		}
+		if isReadTimeoutError(err) {
+			return http.StatusRequestTimeout, "request body read timeout", false
+		}
+		return http.StatusBadRequest, "invalid request body", false
+	}
+
+	if err := ignoreUnsupportedErr(rc.SetReadDeadline(time.Time{})); err != nil {
+		// Do not return a connection to the keep-alive pool with a stale deadline.
+		w.Header().Set("Connection", "close")
+	}
+
+	if !utf8.Valid(raw) {
+		return http.StatusBadRequest, "invalid request body", false
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if err := dec.Decode(dst); err != nil {
+		return http.StatusBadRequest, "invalid request body", false
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return http.StatusBadRequest, "invalid request body", false
+	}
+	return 0, "", true
+}
 
 type loginRequest struct {
 	Username string `json:"username"`
@@ -58,8 +170,8 @@ func (m *Module) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req loginRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+	if status, msg, ok := decodePublicAuthJSONBody(w, r, &req); !ok {
+		writeError(w, status, msg)
 		return
 	}
 
@@ -167,8 +279,8 @@ func (m *Module) handleSetup(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req app.SetupAdminRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+	if status, msg, ok := decodePublicAuthJSONBody(w, r, &req); !ok {
+		writeError(w, status, msg)
 		return
 	}
 
