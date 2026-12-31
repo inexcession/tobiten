@@ -3917,3 +3917,131 @@ func TestWatcher_RealLocalFSNotifyTempNamedAliasBecomesDirectoryAndAddsChild(t *
 		t.Fatalf("WatchedPaths after Stop = %v, want empty", got)
 	}
 }
+
+func TestWatcher_TempAliasTransitionsBetweenInitialWatchAndBaseline(t *testing.T) {
+	writeCBZ := func(name string) {
+		var data bytes.Buffer
+		zw := zip.NewWriter(&data)
+		f, err := zw.Create("001.jpg")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.Write([]byte("page")); err != nil {
+			t.Fatal(err)
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		writeWatcherFile(t, name, data.Bytes(), time.Time{})
+	}
+
+	t.Run("transition before initial baseline queues one debounced scan", func(t *testing.T) {
+		ctx := t.Context()
+		dir := t.TempDir()
+		external := filepath.Join(t.TempDir(), "target")
+		writeWatcherFile(t, external, []byte("temporary regular file"), time.Time{})
+		writeCBZ(filepath.Join(dir, "keep.cbz"))
+		link := filepath.Join(dir, "Series.part")
+		if err := os.Symlink(external, link); err != nil {
+			t.Fatal(err)
+		}
+		root := makeWatcherTestRoot(t, "lib-init-transition", "root-init-transition", dir)
+		h := &depthTestHandle{paths: make(map[string]bool)}
+		transitioned := false
+		w, err := NewWatcher(WatcherOptions{
+			StaticRoots: []domain.LibraryRoot{root},
+			Trigger:     &recordedTrigger{},
+			MountDetector: MountDetectorFunc(func([]byte) (mount.FilesystemInfo, error) {
+				return mount.FilesystemInfo{Type: "local", DeviceID: "device-1"}, nil
+			}),
+			newFSNotify: func() (fsnotifyHandle, error) { return h, nil },
+			Stat: func(raw []byte) (os.FileInfo, error) {
+				info, statErr := os.Stat(string(raw))
+				if string(raw) == link && statErr == nil && !transitioned && info.Mode().IsRegular() {
+					transitioned = true
+					if err := os.Remove(external); err != nil {
+						t.Fatal(err)
+					}
+					writeCBZ(filepath.Join(external, "v01.cbz"))
+				}
+				return info, statErr
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer w.Stop()
+		defer func() { _ = w.osWatcher.Close() }()
+
+		pending := make(map[string]*pendingScan)
+		w.pollStep(ctx, pending)
+		if !transitioned {
+			t.Fatal("fixture did not replace external target between initial watch and baseline")
+		}
+		if !w.rootHasFileSymlinks(root.ID) {
+			t.Fatal("alias must retain polling fallback")
+		}
+		status, ok := w.RootStatus(root.ID)
+		if !ok || status.Mode != WatchModeOS {
+			t.Fatalf("expected OS-watched root: %+v %v", status, ok)
+		}
+		if len(pending) != 1 || pending[root.LibraryID] == nil {
+			t.Fatalf("expected single pending dirty scan from initial baseline transition, got %+v", pending)
+		}
+
+		// Subsequent unchanged poll must not re-dirty the library.
+		clear(pending)
+		w.pollStep(ctx, pending)
+		if len(pending) != 0 {
+			t.Fatalf("unchanged follow-up poll unexpectedly dirtied library: %+v", pending)
+		}
+
+		// Further nested addition continues to be detected.
+		writeCBZ(filepath.Join(external, "nested~", "v02.cbz"))
+		w.pollStep(ctx, pending)
+		if _, dirty := pending[root.LibraryID]; !dirty {
+			t.Fatal("nested content added after initial transition was not detected")
+		}
+	})
+
+	t.Run("unchanged regular temp alias initial baseline and updates stay quiet", func(t *testing.T) {
+		ctx := t.Context()
+		dir := t.TempDir()
+		external := filepath.Join(t.TempDir(), "target")
+		writeWatcherFile(t, external, []byte("temporary regular file"), time.Time{})
+		writeCBZ(filepath.Join(dir, "keep.cbz"))
+		link := filepath.Join(dir, "Series.part")
+		if err := os.Symlink(external, link); err != nil {
+			t.Fatal(err)
+		}
+		root := makeWatcherTestRoot(t, "lib-init-quiet", "root-init-quiet", dir)
+		h := &depthTestHandle{paths: make(map[string]bool)}
+		w, err := NewWatcher(WatcherOptions{
+			StaticRoots: []domain.LibraryRoot{root},
+			Trigger:     &recordedTrigger{},
+			MountDetector: MountDetectorFunc(func([]byte) (mount.FilesystemInfo, error) {
+				return mount.FilesystemInfo{Type: "local", DeviceID: "device-1"}, nil
+			}),
+			newFSNotify: func() (fsnotifyHandle, error) { return h, nil },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer w.Stop()
+		defer func() { _ = w.osWatcher.Close() }()
+
+		pending := make(map[string]*pendingScan)
+		w.pollStep(ctx, pending)
+		if len(pending) != 0 {
+			t.Fatalf("unchanged initial baseline with regular temp alias dirtied library: %+v", pending)
+		}
+		if !w.rootHasFileSymlinks(root.ID) {
+			t.Fatal("expected temp alias poll tracking retained after quiet baseline")
+		}
+		writeWatcherFile(t, external, []byte("still regular temp file"), time.Time{})
+		w.pollStep(ctx, pending)
+		if len(pending) != 0 {
+			t.Fatalf("regular temp target update dirtied library: %+v", pending)
+		}
+	})
+}

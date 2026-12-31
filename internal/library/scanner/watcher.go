@@ -884,7 +884,9 @@ func (w *Watcher) syncAndBaseline(ctx context.Context, pending map[string]*pendi
 		}
 		baselined[wr.root.ID] = true
 		if (wr.mode == WatchModePoll || w.rootHasFileSymlinks(wr.root.ID)) && !wr.hasBaseline {
-			_ = w.pollWatchedRoot(ctx, wr)
+			if w.pollWatchedRoot(ctx, wr) {
+				markLibraryDirty(pending, wr.root.LibraryID, w.clock.Now().Add(w.debounceWindow))
+			}
 		}
 	}
 	return baselined
