@@ -610,7 +610,7 @@ func (s *PageService) OpenVolumePage(
 		return s.openPDFVolumePage(ctx, file, pageNumber, opts.IfNoneMatch)
 	}
 	if usesArchiveOpener(file.Format) {
-		return s.openArchiveVolumePage(ctx, file, pageNumber, convert, opts.IfNoneMatch)
+		return s.openArchiveVolumePage(ctx, file, pageNumber, convert, opts.IfNoneMatch, opts.HeadOnly)
 	}
 
 	f, cr, modTime, err := s.openVerifiedArchive(ctx, file)
@@ -629,7 +629,7 @@ func (s *PageService) OpenVolumePage(
 	}
 	entry := pages[pageNumber-1]
 
-	stream, err := s.buildPageStream(ctx, file, entry, pageNumber, convert, opts.IfNoneMatch, modTime, f, cr)
+	stream, err := s.buildPageStream(ctx, file, entry, pageNumber, convert, opts.IfNoneMatch, opts.HeadOnly, modTime, f, cr)
 	if err != nil {
 		closeAll()
 		return nil, err
@@ -661,6 +661,7 @@ func (s *PageService) buildPageStream(
 	pageNumber int,
 	convert string,
 	ifNoneMatch string,
+	headOnly bool,
 	modTime time.Time,
 	f PageReadAtCloser,
 	cr container.ContainerReader,
@@ -708,47 +709,23 @@ func (s *PageService) buildPageStream(
 		_ = rc.Close()
 		_ = cr.Close()
 		_ = f.Close()
+		return s.convertPageStream(ctx, file, entry, pageNumber, convert, etag, modTime, sp.codec, preflightBudget)
+	}
 
-		key := pageConvertKey{
-			assetID:         file.AssetID,
-			digestKind:      file.DigestKind,
-			digest:          file.Digest,
-			fileSize:        file.FileSize,
-			modTimeUnixNano: modTime.UTC().UnixNano(),
-			pageNumber:      pageNumber,
-			targetFormat:    convert,
-		}
-		res, convErr := s.runBoundedConversion(ctx, key, func(workerCtx context.Context) (pageConvertResult, error) {
-			var (
-				pngBytes []byte
-				w, h     int
-				err      error
-			)
-			if s.convertFunc != nil {
-				pngBytes, w, h, err = s.convertFunc(workerCtx, file, pageNumber, sp.codec, preflightBudget)
-			} else {
-				pngBytes, w, h, err = s.convertVolumePageFromDisk(workerCtx, file, pageNumber, sp.codec, preflightBudget)
-			}
-			if err != nil {
-				return pageConvertResult{}, err
-			}
-			return pageConvertResult{data: pngBytes, width: w, height: h}, nil
-		})
-		if convErr != nil {
-			return nil, convErr
-		}
-		w, h := res.width, res.height
+	if headOnly {
+		_ = rc.Close()
+		_ = cr.Close()
+		_ = f.Close()
 		return &app.PageStream{
 			AssetID:    file.AssetID,
 			PageNumber: pageNumber,
 			FileName:   entry.Name,
-			MediaType:  tobitenimage.CodecPNG.ContentType(),
-			Width:      &w,
-			Height:     &h,
-			SizeBytes:  int64(len(res.data)),
+			MediaType:  sp.mediaType,
+			Width:      sp.width,
+			Height:     sp.height,
+			SizeBytes:  entry.Size,
 			ETag:       etag,
-			Converted:  true,
-			Body:       io.NopCloser(bytes.NewReader(res.data)),
+			Converted:  false,
 		}, nil
 	}
 
@@ -768,6 +745,59 @@ func (s *PageService) buildPageStream(
 			cr: cr,
 			f:  f,
 		},
+	}, nil
+}
+
+func (s *PageService) convertPageStream(
+	ctx context.Context,
+	file *storage.AuthorizedAssetFile,
+	entry container.Entry,
+	pageNumber int,
+	convert, etag string,
+	modTime time.Time,
+	codec string,
+	preflightBudget int64,
+) (*app.PageStream, error) {
+	key := pageConvertKey{
+		assetID:         file.AssetID,
+		digestKind:      file.DigestKind,
+		digest:          file.Digest,
+		fileSize:        file.FileSize,
+		modTimeUnixNano: modTime.UTC().UnixNano(),
+		pageNumber:      pageNumber,
+		targetFormat:    convert,
+	}
+	res, convErr := s.runBoundedConversion(ctx, key, func(workerCtx context.Context) (pageConvertResult, error) {
+		var (
+			pngBytes []byte
+			w, h     int
+			err      error
+		)
+		if s.convertFunc != nil {
+			pngBytes, w, h, err = s.convertFunc(workerCtx, file, pageNumber, codec, preflightBudget)
+		} else {
+			pngBytes, w, h, err = s.convertVolumePageFromDisk(workerCtx, file, pageNumber, codec, preflightBudget)
+		}
+		if err != nil {
+			return pageConvertResult{}, err
+		}
+		return pageConvertResult{data: pngBytes, width: w, height: h}, nil
+	})
+	if convErr != nil {
+		return nil, convErr
+	}
+	w, h := res.width, res.height
+	return &app.PageStream{
+		AssetID:    file.AssetID,
+		PageNumber: pageNumber,
+		FileName:   entry.Name,
+		MediaType:  tobitenimage.CodecPNG.ContentType(),
+		Width:      &w,
+		Height:     &h,
+		SizeBytes:  int64(len(res.data)),
+		ETag:       etag,
+		Converted:  true,
+		Body:       io.NopCloser(bytes.NewReader(res.data)),
 	}, nil
 }
 
@@ -923,6 +953,7 @@ func (s *PageService) openArchiveVolumePage(
 	pageNumber int,
 	convert string,
 	ifNoneMatch string,
+	headOnly bool,
 ) (*app.PageStream, error) {
 	if s.archiveOpener == nil {
 		return nil, fmt.Errorf("%w: %w: archive opener not configured for %s", app.ErrNotFound, container.ErrUnsupported, file.Format)
@@ -948,7 +979,7 @@ func (s *PageService) openArchiveVolumePage(
 	if err != nil {
 		return nil, classifyArchiveOpenerError(err)
 	}
-	return s.buildArchivePageStream(ctx, file, selected, pageNumber, expectedRev, extractKey, convert, ifNoneMatch, stream)
+	return s.buildArchivePageStream(ctx, file, selected, pageNumber, expectedRev, extractKey, convert, ifNoneMatch, headOnly, stream)
 }
 
 func (s *PageService) buildArchivePageStream(
@@ -960,6 +991,7 @@ func (s *PageService) buildArchivePageStream(
 	extractKey extractcache.Key,
 	convert string,
 	ifNoneMatch string,
+	headOnly bool,
 	stream *ArchiveMemberStream,
 ) (*app.PageStream, error) {
 	closeStream := true
@@ -1027,6 +1059,25 @@ func (s *PageService) buildArchivePageStream(
 			return nil, classifyArchiveOpenerError(closeErr)
 		}
 		return s.buildConvertedArchivePageStream(ctx, file, selected, pageNumber, expectedRev, extractKey, convert, sp.codec, etag, preflightBudget)
+	}
+
+	if headOnly && !needsConversion {
+		closeErr := stream.Close()
+		closeStream = false
+		if closeErr != nil {
+			return nil, classifyArchiveOpenerError(closeErr)
+		}
+		return &app.PageStream{
+			AssetID:    file.AssetID,
+			PageNumber: pageNumber,
+			FileName:   selected.Entry.Name,
+			MediaType:  sp.mediaType,
+			Width:      sp.width,
+			Height:     sp.height,
+			SizeBytes:  selected.Entry.Size,
+			ETag:       etag,
+			Converted:  false,
+		}, nil
 	}
 
 	closeStream = false

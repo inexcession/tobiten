@@ -719,15 +719,33 @@ func (v *Volume) SelectPreferredAsset(locatorAssetID string, isEligible func(Med
 	return best, true
 }
 
+// IsLocatorEligibleAsset reports whether an asset of format, pageCount, and digest
+// can hold a recorded reading locator (ADR-0018 S4/S5). Image/PDF formats require a
+// positive page count and valid current digest; reflowable EPUB is eligible with a
+// valid current digest even when pageCount is zero.
+func IsLocatorEligibleAsset(format MediaFormat, pageCount int, digest *LocatorDigest) bool {
+	if digest == nil || digest.Validate() != nil {
+		return false
+	}
+	switch format {
+	case MediaFormatCBZ, MediaFormatCBR, MediaFormatCB7, MediaFormatPDF:
+		return pageCount > 0
+	case MediaFormatEPUB:
+		return true
+	default:
+		return false
+	}
+}
+
 // SelectServedAsset returns the highest-ranked eligible asset usable for locator
-// binding (PageCount > 0 and valid CurrentDigest), falling back to the highest-ranked
-// eligible asset when no asset has both pages and a current digest.
+// binding via IsLocatorEligibleAsset, falling back to the highest-ranked eligible
+// asset when no asset is locator-eligible.
 func (v *Volume) SelectServedAsset(locatorAssetID string, isEligible func(MediaAsset) bool) (*MediaAsset, bool) {
 	if isEligible == nil {
 		return nil, false
 	}
 	if chosen, ok := v.SelectPreferredAsset(locatorAssetID, func(a MediaAsset) bool {
-		return isEligible(a) && a.PageCount > 0 && a.ResolvedDigest != nil && a.ResolvedDigest.Validate() == nil
+		return isEligible(a) && IsLocatorEligibleAsset(a.Format, a.PageCount, a.ResolvedDigest)
 	}); ok && chosen != nil {
 		return chosen, true
 	}

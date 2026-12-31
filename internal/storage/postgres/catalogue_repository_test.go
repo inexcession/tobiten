@@ -17,6 +17,7 @@ import (
 	"github.com/inexcession/tobiten/internal/domain"
 	"github.com/inexcession/tobiten/internal/storage"
 	"github.com/inexcession/tobiten/internal/storage/postgres"
+	"github.com/inexcession/tobiten/internal/testdb"
 )
 
 type catalogueEnforcementCtx struct {
@@ -646,6 +647,31 @@ func enforceListVolumesPaged(t *testing.T, ec *catalogueEnforcementCtx) {
 
 func enforceCountSeriesVolumes(t *testing.T, ec *catalogueEnforcementCtx) {
 	allSeries := []string{ec.cat.sKids, ec.cat.sClean, ec.cat.sNSFW}
+
+	// Seed valid current digests on trackable assets in sKids and sClean so CountSeriesVolumes
+	// agrees with primary-filtered volume listings under format-aware locator eligibility.
+	digestAssets := []string{ec.cat.aKidsClean, ec.cat.aInClean, ec.cat.aInKidsAndClean, ec.cat.aAllowedInHiddenVol}
+	var seededDigestAssets []string
+	for _, aid := range digestAssets {
+		var exists bool
+		if err := ec.cat.tdb.QueryRow(ec.ctx, `SELECT EXISTS (SELECT 1 FROM asset_digests WHERE asset_id = $1 AND is_current = TRUE)`, aid).Scan(&exists); err != nil {
+			t.Fatalf("check asset_digests %s: %v", aid, err)
+		}
+		if exists {
+			continue
+		}
+		if _, err := ec.cat.tdb.Exec(ec.ctx, `
+			INSERT INTO asset_digests (asset_id, kind, value, is_current, reason, recorded_at)
+			VALUES ($1, 'XXH3_64_PARTIAL', '1234567890abcdef', true, 'SCAN', NOW())`, aid); err != nil {
+			t.Fatalf("seed asset_digests %s: %v", aid, err)
+		}
+		seededDigestAssets = append(seededDigestAssets, aid)
+	}
+	t.Cleanup(func() {
+		for _, aid := range seededDigestAssets {
+			_, _ = ec.cat.tdb.Exec(context.Background(), `DELETE FROM asset_digests WHERE asset_id = $1 AND value = '1234567890abcdef'`, aid)
+		}
+	})
 
 	// Nil principal and label-required role with zero policies fail closed (no rows returned).
 	for _, tc := range []struct {
@@ -2655,5 +2681,200 @@ func TestCatalogueRepository_AssetDiagnosticsAuthorization(t *testing.T) {
 	if locHiddenDTO.Diagnostics != nil || locHiddenDTO.AssetCount != 0 || !locHiddenDTO.IsMissing {
 		t.Fatalf("reader locator hidden-only diagnostics = %+v (assets=%d missing=%v), want nil/0/true",
 			locHiddenDTO.Diagnostics, locHiddenDTO.AssetCount, locHiddenDTO.IsMissing)
+	}
+}
+
+func TestCatalogueRepository_FormatAwareServedAssetAgreement(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	db := testdb.NewMigrated(t)
+	userRepo := postgres.NewUserRepository(db.Pool)
+	labelRepo := postgres.NewLabelRepository(db.Pool)
+	repo := postgres.NewCatalogueRepository(db.Pool)
+	catUser := createSeededTestUser(ctx, t, userRepo, "fmt-elig-reader")
+	readerRole := domain.BuiltInRoles()[2] // Reader
+	reader := domain.NewPrincipal(*catUser, []domain.Role{readerRole}, domain.CredentialKindPassword, "c-fmt-elig", nil)
+	scope := storage.CatalogueReadScope{Principal: reader}
+
+	t0 := time.Date(2026, 2, 1, 12, 0, 0, 0, time.UTC)
+	mustExec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := db.Exec(ctx, query, args...); err != nil {
+			t.Fatalf("exec %q: %v", query, err)
+		}
+	}
+	mustExec(`INSERT INTO libraries (id, name, mode, resolver_chain, metadata_precedence, default_cover_policy, created_at)
+		VALUES ('lib-fe', 'Mixed', 'VIRTUAL', ARRAY['metadata','folder','filename'], 'EMBEDDED_OVER_ONLINE', 'FIRST', $1)`, t0)
+	mustExec(`INSERT INTO library_roots (id, library_id, path_bytes, path_display, state)
+		VALUES ('root-fe', 'lib-fe', convert_to('/mixed', 'UTF8'), '/mixed', 'ONLINE')`)
+	mustExec(`INSERT INTO series (id, library_id, title, title_sort, status, genres, tags, created_at, updated_at)
+		VALUES ('ser-fe', 'lib-fe', 'Mixed Series', 'mixed series', 'ONGOING', ARRAY[]::text[], ARRAY[]::text[], $1, $1)`, t0)
+	mustExec(`INSERT INTO series (id, library_id, title, title_sort, status, genres, tags, created_at, updated_at)
+		VALUES ('ser-fe-sec', 'lib-fe', 'Secondary Series', 'secondary series', 'ONGOING', ARRAY[]::text[], ARRAY[]::text[], $1, $1)`, t0)
+
+	if err := labelRepo.CreateLabel(ctx, &domain.Label{ID: "lbl-fe-restr", Scope: domain.LabelScopeServer, Name: "fe-restrict"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := labelRepo.SetUserLabelPolicy(ctx, &domain.UserLabelPolicy{UserID: catUser.ID, LabelID: "lbl-fe-restr", Effect: domain.PolicyEffectRestrict}); err != nil {
+		t.Fatal(err)
+	}
+
+	insertVol := func(id string, pos float64, primarySeries string) {
+		mustExec(`INSERT INTO volumes (id, library_id, kind, number, title, created_at, updated_at)
+			VALUES ($1, 'lib-fe', 'VOLUME', $2, $1, $3, $3)`, id, pos, t0)
+		if primarySeries != "" {
+			mustExec(`INSERT INTO series_memberships (series_id, volume_id, is_primary, kind, position, source)
+				VALUES ($1, $2, TRUE, 'VOLUME', $3, 'RESOLVER')`, primarySeries, id, pos)
+		}
+	}
+	insertAsset := func(id, volID, format string, pages int, digest string, created time.Time) {
+		rel := id
+		mustExec(`INSERT INTO media_assets (id, volume_id, library_root_id, rel_path_bytes, rel_path_display, rel_path_match, file_size, file_mtime, format, page_count, created_at, updated_at)
+			VALUES ($1, $2, 'root-fe', convert_to($3, 'UTF8'), $3, lower($3), 1024, $4, $5, $6, $4, $4)`,
+			id, volID, rel, created, format, pages)
+		if digest != "" {
+			mustExec(`INSERT INTO asset_digests (asset_id, kind, value, is_current, reason, recorded_at)
+				VALUES ($1, 'XXH3_64_PARTIAL', $2, TRUE, 'SCAN', $3)`, id, digest, created)
+		}
+	}
+
+	// 1. EPUB-only zero-page volume with valid digest -> eligible & counted.
+	insertVol("vol-fe-epub", 1, "ser-fe")
+	insertAsset("ast-fe-epub", "vol-fe-epub", "EPUB", 0, "00000000000000e1", t0)
+
+	// 2. CBZ + zero-page EPUB sibling; EPUB is oldest -> EPUB wins both Go and SQL.
+	insertVol("vol-fe-mix-old", 2, "ser-fe")
+	insertAsset("ast-fe-mix-epub", "vol-fe-mix-old", "EPUB", 0, "00000000000000e2", t0)
+	insertAsset("ast-fe-mix-cbz", "vol-fe-mix-old", "CBZ", 12, "00000000000000c2", t0.Add(time.Minute))
+
+	// 3. Equal-timestamp tie-break uses ID ascending across EPUB/CBZ.
+	insertVol("vol-fe-tie", 3, "ser-fe")
+	insertAsset("ast-fe-tie-a", "vol-fe-tie", "EPUB", 0, "00000000000000e3", t0)
+	insertAsset("ast-fe-tie-b", "vol-fe-tie", "CBZ", 8, "00000000000000c3", t0)
+
+	// 4. Manual preference on zero-page EPUB beats older CBZ; restricting preferred falls back to CBZ.
+	insertVol("vol-fe-pref", 4, "ser-fe")
+	insertAsset("ast-fe-pref-cbz", "vol-fe-pref", "CBZ", 15, "00000000000000c4", t0)
+	insertAsset("ast-fe-pref-epub", "vol-fe-pref", "EPUB", 0, "00000000000000e4", t0.Add(time.Minute))
+	mustExec(`UPDATE volumes SET preferred_asset_id = 'ast-fe-pref-epub' WHERE id = 'vol-fe-pref'`)
+
+	// 5. Locator on zero-page EPUB beats older CBZ.
+	insertVol("vol-fe-loc", 5, "ser-fe")
+	insertAsset("ast-fe-loc-cbz", "vol-fe-loc", "CBZ", 20, "00000000000000c5", t0)
+	insertAsset("ast-fe-loc-epub", "vol-fe-loc", "EPUB", 0, "00000000000000e5", t0.Add(time.Minute))
+	mustExec(`INSERT INTO reading_progress (user_id, volume_id, locator, total_progression, source, completed, updated_at)
+		VALUES ($1, 'vol-fe-loc', $2, 0.25, 'REST', FALSE, $3)`,
+		catUser.ID, `{"type":"text","href":"ch1.xhtml","progression":0,"asset_id":"ast-fe-loc-epub","asset_digest":{"kind":"XXH3_64_PARTIAL","value":"00000000000000e5"}}`, t0)
+
+	// 6. Negative controls: excluded from CountSeriesVolumes and ListSeriesTrackerBooks.
+	insertVol("vol-fe-cbz-zero", 6, "ser-fe")
+	insertAsset("ast-fe-cbz-zero", "vol-fe-cbz-zero", "CBZ", 0, "00000000000000c6", t0)
+
+	insertVol("vol-fe-epub-nodig", 7, "ser-fe")
+	insertAsset("ast-fe-epub-nodig", "vol-fe-epub-nodig", "EPUB", 0, "", t0)
+
+	insertVol("vol-fe-epub-blankdig", 8, "ser-fe")
+	insertAsset("ast-fe-epub-blankdig", "vol-fe-epub-blankdig", "EPUB", 0, "   ", t0)
+
+	insertVol("vol-fe-restr-only", 9, "ser-fe")
+	insertAsset("ast-fe-restr-only", "vol-fe-restr-only", "EPUB", 0, "00000000000000e9", t0)
+	if err := labelRepo.AssignItemLabel(ctx, &domain.ItemLabel{LabelID: "lbl-fe-restr", ItemType: domain.ItemTypeAsset, ItemID: "ast-fe-restr-only"}); err != nil {
+		t.Fatal(err)
+	}
+
+	insertVol("vol-fe-missing", 10, "ser-fe") // zero assets = truly missing
+
+	// Secondary membership must NOT inflate ser-fe-sec counts.
+	mustExec(`INSERT INTO series_memberships (series_id, volume_id, is_primary, kind, position, source)
+		VALUES ('ser-fe-sec', 'vol-fe-epub', FALSE, 'SUB_SERIES', 1, 'METADATA')`)
+
+	// Standalone volume with zero-page valid-digest EPUB (preferred) and older digest-less CBZ -> lateral sort selects EPUB display name.
+	insertVol("vol-fe-st", 1, "")
+	insertAsset("ast-fe-st-cbz-nodig", "vol-fe-st", "CBZ", 10, "", t0)
+	insertAsset("ast-fe-st-epub", "vol-fe-st", "EPUB", 0, "00000000000000ea", t0.Add(time.Minute))
+	mustExec(`UPDATE volumes SET title = NULL WHERE id = 'vol-fe-st'`)
+
+	// Check CountSeriesVolumes == ListSeriesTrackerBooks count (5 eligible primary volumes).
+	counts, err := repo.CountSeriesVolumes(ctx, scope, []string{"ser-fe", "ser-fe-sec"})
+	if err != nil {
+		t.Fatalf("CountSeriesVolumes: %v", err)
+	}
+	snap, err := repo.ListSeriesTrackerBooks(ctx, scope, "ser-fe")
+	if err != nil {
+		t.Fatalf("ListSeriesTrackerBooks: %v", err)
+	}
+	if counts["ser-fe"].Total != 5 || int64(len(snap.Books)) != 5 {
+		t.Fatalf("counts[ser-fe]=%+v tracker=%d, want 5", counts["ser-fe"], len(snap.Books))
+	}
+	if counts["ser-fe-sec"].Total != 0 {
+		t.Fatalf("secondary-only ser-fe-sec count = %d, want 0", counts["ser-fe-sec"].Total)
+	}
+
+	// Verify SelectServedAsset (Go) agrees with SelectPreferredAssetFileForVolume (repo) on every volume.
+	wantSelected := map[string]string{
+		"vol-fe-epub":    "ast-fe-epub",
+		"vol-fe-mix-old": "ast-fe-mix-epub",
+		"vol-fe-tie":     "ast-fe-tie-a",
+		"vol-fe-pref":    "ast-fe-pref-epub",
+		"vol-fe-loc":     "ast-fe-loc-epub",
+		"vol-fe-st":      "ast-fe-st-epub",
+	}
+	for vid, wantAsset := range wantSelected {
+		vol, err := repo.GetVolumeByID(ctx, scope, vid)
+		if err != nil {
+			t.Fatalf("GetVolumeByID(%s): %v", vid, err)
+		}
+		goChosen, ok := vol.SelectServedAsset(vol.LocatorAssetID, func(a domain.MediaAsset) bool { return a.IsAvailable() && !a.Trashed })
+		if !ok || goChosen.ID != wantAsset {
+			t.Fatalf("%s: Go SelectServedAsset = (%+v, %v), want %s", vid, goChosen, ok, wantAsset)
+		}
+		repoChosen, err := repo.SelectPreferredAssetFileForVolume(ctx, scope, vid)
+		if err != nil || repoChosen.AssetID != wantAsset {
+			t.Fatalf("%s: repo SelectPreferredAssetFileForVolume = (%+v, %v), want %s", vid, repoChosen, err, wantAsset)
+		}
+	}
+
+	// Standalone lateral sort must pick ast-fe-st-epub (title derived from rel_path_display).
+	seriesPage, err := repo.ListSeriesPaged(ctx, scope, storage.SeriesReadFilter{
+		LibraryID:          "lib-fe",
+		IncludeStandalones: true,
+		Limit:              20,
+	})
+	if err != nil {
+		t.Fatalf("ListSeriesPaged(IncludeStandalones): %v", err)
+	}
+	var sawStandalone bool
+	for _, s := range seriesPage.Items {
+		if s.ID == "vol-fe-st" {
+			sawStandalone = true
+			if s.Title != "ast-fe-st-epub" {
+				t.Fatalf("standalone lateral sort title = %q, want ast-fe-st-epub", s.Title)
+			}
+		}
+	}
+	if !sawStandalone {
+		t.Fatalf("missing standalone vol-fe-st in %+v", seriesPage.Items)
+	}
+
+	// Restricted-only vs truly missing distinction with ExcludeRestrictedOnly=true.
+	vis, err := repo.ListVolumes(ctx, scope, storage.VolumeReadFilter{
+		IDs:                   []string{"vol-fe-restr-only", "vol-fe-missing"},
+		ExcludeRestrictedOnly: true,
+	})
+	if err != nil {
+		t.Fatalf("ListVolumes(ExcludeRestrictedOnly): %v", err)
+	}
+	if len(vis) != 1 || vis[0].ID != "vol-fe-missing" {
+		t.Fatalf("ExcludeRestrictedOnly = %+v, want only [vol-fe-missing]", vis)
+	}
+
+	// Restricting preferred EPUB falls back to permitted CBZ sibling.
+	if err := labelRepo.AssignItemLabel(ctx, &domain.ItemLabel{LabelID: "lbl-fe-restr", ItemType: domain.ItemTypeAsset, ItemID: "ast-fe-pref-epub"}); err != nil {
+		t.Fatal(err)
+	}
+	fb, err := repo.SelectPreferredAssetFileForVolume(ctx, scope, "vol-fe-pref")
+	if err != nil || fb.AssetID != "ast-fe-pref-cbz" {
+		t.Fatalf("restricted preferred fallback = (%+v, %v), want ast-fe-pref-cbz", fb, err)
 	}
 }

@@ -708,3 +708,56 @@ func TestPageService_Tier1PreservesJXLAndAVIFBytesAndRejectsConversion(t *testin
 		}
 	}
 }
+
+func TestPageService_HeadOnlyRevalidatesAndReturnsMetadataWithoutBody(t *testing.T) {
+	jpg := makeTestJPEGBytes(t, 32, 24)
+	file := buildTestPageFixture(t, []struct {
+		name      string
+		data      []byte
+		encrypted bool
+	}{
+		{"001.jpg", jpg, false},
+	})
+	svc, err := NewPageService(stubPageReadTx{file: file}, PageServiceOptions{})
+	if err != nil {
+		t.Fatalf("NewPageService: %v", err)
+	}
+
+	getStream, err := svc.OpenVolumePage(context.Background(), testPagePrincipal(), "vol-1", 1, app.PageReadOptions{})
+	if err != nil {
+		t.Fatalf("GET OpenVolumePage: %v", err)
+	}
+	_ = getStream.Body.Close()
+
+	headStream, err := svc.OpenVolumePage(context.Background(), testPagePrincipal(), "vol-1", 1, app.PageReadOptions{HeadOnly: true})
+	if err != nil {
+		t.Fatalf("HEAD OpenVolumePage: %v", err)
+	}
+	if headStream.Body != nil {
+		_ = headStream.Body.Close()
+		t.Fatal("HEAD OpenVolumePage must return nil Body when no conversion is needed")
+	}
+	if headStream.ETag != getStream.ETag || headStream.MediaType != getStream.MediaType ||
+		headStream.SizeBytes != getStream.SizeBytes ||
+		headStream.Width == nil || getStream.Width == nil || *headStream.Width != *getStream.Width ||
+		headStream.Height == nil || getStream.Height == nil || *headStream.Height != *getStream.Height {
+		t.Fatalf("HEAD metadata mismatch: head=%+v get=%+v", headStream, getStream)
+	}
+
+	notMod, err := svc.OpenVolumePage(context.Background(), testPagePrincipal(), "vol-1", 1, app.PageReadOptions{
+		IfNoneMatch: getStream.ETag,
+		HeadOnly:    true,
+	})
+	if err != nil || !notMod.NotModified || notMod.Body != nil {
+		t.Fatalf("HEAD 304 = (%+v, %v), want NotModified with nil Body", notMod, err)
+	}
+
+	// Mutating the file on disk must fail HEAD revalidation.
+	fullPath := filepath.Join(string(file.RootPathBytes), string(file.RelPathBytes))
+	if err := os.WriteFile(fullPath, []byte("corrupted"), 0o600); err != nil {
+		t.Fatalf("mutate fixture: %v", err)
+	}
+	if _, err := svc.OpenVolumePage(context.Background(), testPagePrincipal(), "vol-1", 1, app.PageReadOptions{HeadOnly: true}); !errors.Is(err, app.ErrNotFound) {
+		t.Fatalf("HEAD stale source = %v, want ErrNotFound", err)
+	}
+}

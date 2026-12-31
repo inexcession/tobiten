@@ -267,6 +267,72 @@ func FractionForPage(page, pageCount int) float64 {
 	return float64(page) / float64(pageCount-1)
 }
 
+// TextPositionForFraction maps a total progression fraction in [0.0, 1.0] onto an
+// ordered slice of spine paths, returning the target href/path and intra-item
+// progression in [0.0, 1.0]. Returns ok=false when spinePaths is empty.
+func TextPositionForFraction(spinePaths []string, fraction float64) (href string, progression float64, ok bool) {
+	n := len(spinePaths)
+	if n == 0 {
+		return "", 0, false
+	}
+	if math.IsNaN(fraction) || fraction <= 0.0 {
+		return spinePaths[0], 0.0, true
+	}
+	if fraction >= 1.0 {
+		return spinePaths[n-1], 1.0, true
+	}
+	if n == 1 {
+		return spinePaths[0], fraction, true
+	}
+	scaled := fraction * float64(n)
+	idx := int(math.Floor(scaled))
+	if idx >= n {
+		return spinePaths[n-1], 1.0, true
+	}
+	if idx < 0 {
+		return spinePaths[0], 0.0, true
+	}
+	prog := scaled - float64(idx)
+	if prog < 0.0 {
+		prog = 0.0
+	} else if prog > 1.0 {
+		prog = 1.0
+	}
+	return spinePaths[idx], prog, true
+}
+
+// FractionForTextPosition computes the approximate total progression in [0.0, 1.0]
+// corresponding to a 0-based spineIndex within spineCount items and intra-item
+// progression in [0.0, 1.0].
+func FractionForTextPosition(spineIndex, spineCount int, progression float64) float64 {
+	if spineCount <= 0 {
+		return 0.0
+	}
+	prog := progression
+	if math.IsNaN(prog) || prog < 0.0 {
+		prog = 0.0
+	} else if prog > 1.0 {
+		prog = 1.0
+	}
+	if spineCount == 1 {
+		return prog
+	}
+	if spineIndex < 0 {
+		return 0.0
+	}
+	if spineIndex >= spineCount {
+		return 1.0
+	}
+	total := (float64(spineIndex) + prog) / float64(spineCount)
+	if total < 0.0 {
+		return 0.0
+	}
+	if total > 1.0 {
+		return 1.0
+	}
+	return total
+}
+
 // CloneLocator returns a deep copy of l with all pointer fields cloned.
 func CloneLocator(l Locator) Locator {
 	out := l

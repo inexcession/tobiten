@@ -189,6 +189,18 @@ type AuthorizedAssetFile struct {
 	RetiredAt       *time.Time
 }
 
+// IsLocatorEligible reports whether this authorized asset file is available and
+// eligible to hold a reading locator per domain.IsLocatorEligibleAsset.
+func (f AuthorizedAssetFile) IsLocatorEligible() bool {
+	if f.MissingSince != nil || f.RetiredAt != nil {
+		return false
+	}
+	return domain.IsLocatorEligibleAsset(f.Format, f.PageCount, &domain.LocatorDigest{
+		Kind:  f.DigestKind,
+		Value: f.Digest,
+	})
+}
+
 // SeriesCoverCursor identifies a volume's position in a series' FIRST sort
 // order so batched cover lookups resume without ordinal drift across snapshots.
 type SeriesCoverCursor struct {

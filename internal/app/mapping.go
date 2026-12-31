@@ -170,7 +170,7 @@ func VolumeFromDomain(v domain.Volume) Volume {
 
 	var readProgress *ReadingProgress
 	if v.ReadingProgress != nil {
-		readProgress = projectVolumeReadingProgress(v.ReadingProgress, selectedAssetID, selectedAssetDigest, pageCount)
+		readProgress = projectVolumeReadingProgress(v.ReadingProgress, selectedAssetID, selectedAssetDigest, domain.MediaFormat(selectedFormat), pageCount)
 	}
 
 	memberships := make([]SeriesMembership, 0, len(v.Memberships))
@@ -224,21 +224,60 @@ func VolumeFromDomain(v domain.Volume) Volume {
 	}
 }
 
-func projectVolumeReadingProgress(rp *domain.ReadingProgress, selectedAssetID string, selectedAssetDigest *domain.LocatorDigest, pageCount int) *ReadingProgress {
-	resolvedPage, _ := domain.ResolvePageProgressForAsset(rp, selectedAssetID, selectedAssetDigest, pageCount)
+func projectVolumeReadingProgress(rp *domain.ReadingProgress, selectedAssetID string, selectedAssetDigest *domain.LocatorDigest, selectedFormat domain.MediaFormat, pageCount int) *ReadingProgress {
 	var device string
 	if rp.Device != nil {
 		device = *rp.Device
 	}
-	loc := Locator{
-		Type: string(domain.LocatorTypePage),
-		Page: resolvedPage,
-	}
-	if selectedAssetID != "" && pageCount > 0 {
-		loc.AssetID = selectedAssetID
-		loc.PageCount = pageCount
+	var loc Locator
+	switch {
+	case selectedFormat == domain.MediaFormatEPUB && selectedAssetID != "" && domain.IsLocatorEligibleAsset(selectedFormat, pageCount, selectedAssetDigest):
+		if rp.Locator.ValidateRecorded() == nil &&
+			rp.Locator.Type == domain.LocatorTypeText &&
+			rp.Locator.MatchesAsset(selectedAssetID, &domain.AssetDigest{
+				Kind:  selectedAssetDigest.Kind,
+				Value: selectedAssetDigest.Value,
+			}) {
+			loc = LocatorFromDomain(rp.Locator)
+		} else {
+			prog := 0.0
+			if domain.IsValidProgression(rp.TotalProgression) {
+				prog = rp.TotalProgression
+			}
+			loc = Locator{
+				Type:        string(domain.LocatorTypeText),
+				AssetID:     selectedAssetID,
+				AssetDigest: selectedAssetDigest.String(),
+				Progression: prog,
+			}
+		}
+	case selectedAssetID != "" && pageCount > 0:
+		resolvedPage, _ := domain.ResolvePageProgressForAsset(rp, selectedAssetID, selectedAssetDigest, pageCount)
+		loc = Locator{
+			Type:      string(domain.LocatorTypePage),
+			Page:      resolvedPage,
+			AssetID:   selectedAssetID,
+			PageCount: pageCount,
+		}
 		if selectedAssetDigest != nil && selectedAssetDigest.Validate() == nil {
 			loc.AssetDigest = selectedAssetDigest.String()
+		}
+	default:
+		if rp.Locator.Type == domain.LocatorTypeText {
+			prog := 0.0
+			if domain.IsValidProgression(rp.TotalProgression) {
+				prog = rp.TotalProgression
+			}
+			loc = Locator{
+				Type:        string(domain.LocatorTypeText),
+				Progression: prog,
+			}
+		} else {
+			resolvedPage, _ := domain.ResolvePageProgressForAsset(rp, "", nil, 0)
+			loc = Locator{
+				Type: string(domain.LocatorTypePage),
+				Page: resolvedPage,
+			}
 		}
 	}
 	return &ReadingProgress{

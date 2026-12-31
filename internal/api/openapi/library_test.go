@@ -125,6 +125,29 @@ func (r *recordingLibraryService) GetSeries(_ context.Context, _ *domain.Princip
 
 func (r *recordingLibraryService) ListVolumes(_ context.Context, _ *domain.Principal, filter app.VolumeFilter) (*app.VolumePage, error) {
 	r.lastVolumeFilter = filter
+	if r.notFound {
+		return &app.VolumePage{Items: []app.Volume{}, Limit: app.DefaultLibraryPageLimit}, nil
+	}
+	if len(filter.IDs) == 1 {
+		r.lastGetVolumeID = filter.IDs[0]
+		return &app.VolumePage{
+			Items: []app.Volume{
+				{
+					ID:        filter.IDs[0],
+					LibraryID: "lib-1",
+					Kind:      "VOLUME",
+					SeriesID:  nil,
+					Diagnostics: &app.VolumeDiagnostics{
+						AssetID:      "ast-solid-1",
+						ImageCodecs:  []string{"jxl", "avif"},
+						SolidArchive: true,
+					},
+				},
+			},
+			TotalCount: 1,
+			Limit:      1,
+		}, nil
+	}
 	return &app.VolumePage{
 		Items: []app.Volume{
 			{ID: "vol-standalone", LibraryID: "lib-1", Kind: "VOLUME", SeriesID: nil, Diagnostics: nil, IsMissing: true},
@@ -272,8 +295,19 @@ func TestLibraryReadRoutes_QueryValidationJSONContractAndHEAD(t *testing.T) {
 		if !strings.Contains(rec.Body.String(), `"series_id":null`) {
 			t.Fatalf("expected explicit null series_id in JSON, got %s", rec.Body.String())
 		}
-		if !reflect.DeepEqual(recSvc.lastVolumeFilter, app.VolumeFilter{LibraryID: "lib-1", SeriesID: "ser-1", Search: "vol", Limit: 10, Offset: 5}) {
+		if !reflect.DeepEqual(recSvc.lastVolumeFilter, app.VolumeFilter{LibraryID: "lib-1", SeriesID: "ser-1", Search: "vol", ExcludeRestrictedOnly: true, Limit: 10, Offset: 5}) {
 			t.Fatalf("unexpected VolumeFilter forwarded: %+v", recSvc.lastVolumeFilter)
+		}
+
+		getVolReq := httptest.NewRequest(http.MethodGet, "/api/v1/volumes/vol-direct", nil)
+		getVolReq = getVolReq.WithContext(domain.ContextWithPrincipal(getVolReq.Context(), reader))
+		getVolRec := httptest.NewRecorder()
+		mod.router.ServeHTTP(getVolRec, getVolReq)
+		if getVolRec.Code != http.StatusOK {
+			t.Fatalf("GET /api/v1/volumes/vol-direct = %d, want 200 (body=%s)", getVolRec.Code, getVolRec.Body.String())
+		}
+		if !reflect.DeepEqual(recSvc.lastVolumeFilter, app.VolumeFilter{IDs: []string{"vol-direct"}, ExcludeRestrictedOnly: true, Limit: 1}) {
+			t.Fatalf("unexpected direct VolumeFilter forwarded: %+v", recSvc.lastVolumeFilter)
 		}
 
 		headReq := httptest.NewRequest(http.MethodHead, "/api/v1/volumes", nil)

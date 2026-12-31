@@ -205,11 +205,12 @@ func (m *Module) handleListVolumes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	page, err := svc.ListVolumes(r.Context(), p, app.VolumeFilter{
-		LibraryID: libraryID,
-		SeriesID:  seriesID,
-		Search:    search,
-		Limit:     limit,
-		Offset:    offset,
+		LibraryID:             libraryID,
+		SeriesID:              seriesID,
+		Search:                search,
+		ExcludeRestrictedOnly: true,
+		Limit:                 limit,
+		Offset:                offset,
 	})
 	if err != nil {
 		middleware.WriteAppError(w, r, err)
@@ -228,12 +229,20 @@ func (m *Module) handleGetVolume(w http.ResponseWriter, r *http.Request) {
 		middleware.WriteAppError(w, r, err)
 		return
 	}
-	vol, err := svc.GetVolume(r.Context(), p, id)
+	page, err := svc.ListVolumes(r.Context(), p, app.VolumeFilter{
+		IDs:                   []string{id},
+		ExcludeRestrictedOnly: true,
+		Limit:                 1,
+	})
 	if err != nil {
 		middleware.WriteAppError(w, r, err)
 		return
 	}
-	writeLibraryJSON(w, r, vol)
+	if len(page.Items) == 0 {
+		middleware.WriteAppError(w, r, app.ErrNotFound)
+		return
+	}
+	writeLibraryJSON(w, r, &page.Items[0])
 }
 
 func (m *Module) preparePrincipalPermission(w http.ResponseWriter, r *http.Request, perm domain.Permission) (*domain.Principal, bool) {

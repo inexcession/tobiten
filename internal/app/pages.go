@@ -18,10 +18,11 @@ type PageEntry struct {
 	SizeBytes int64  `json:"size_bytes"`
 }
 
-// PageReadOptions controls optional format conversion and conditional revalidation for page reads.
+// PageReadOptions controls optional format conversion, conditional revalidation, and HEAD optimization for page reads.
 type PageReadOptions struct {
 	Convert     string
 	IfNoneMatch string
+	HeadOnly    bool
 }
 
 // PageStream holds an opened, authorized page stream and metadata for delivery.

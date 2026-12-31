@@ -131,6 +131,38 @@ func TestReadingProgressRepository_UpsertAndLock(t *testing.T) {
 		if deletedAgain {
 			t.Fatalf("expected repeated DeleteReadingProgress to return false")
 		}
+
+		// Text locator with zero progression, zero total_progression, and CFI round-trips verbatim.
+		cfi := "epubcfi(/6/4!/2/1:0)"
+		textRP := &domain.ReadingProgress{
+			UserID:           user.ID,
+			VolumeID:         "vol-rp1",
+			Locator:          domain.NewTextLocator("OEBPS/ch01.xhtml", 0.0, &cfi, "ast-epub-1", digest),
+			TotalProgression: 0.0,
+			Device:           &device,
+			Source:           "REST",
+			Completed:        false,
+			UpdatedAt:        now.Add(2 * time.Minute),
+		}
+		if err := rpRepo.UpsertReadingProgress(ctx, textRP); err != nil {
+			return err
+		}
+		catRepo := postgres.NewCatalogueRepository(db.Pool)
+		loaded, err := catRepo.GetReadingProgress(ctx, storage.CatalogueReadScope{
+			Principal: domain.NewPrincipal(*user, []domain.Role{domain.BuiltInRoles()[0]}, domain.CredentialKindPassword, "cred-rp", nil),
+		}, "vol-rp1")
+		if err != nil {
+			return err
+		}
+		if loaded.Locator.Type != domain.LocatorTypeText ||
+			loaded.Locator.Href != "OEBPS/ch01.xhtml" ||
+			loaded.Locator.Progression == nil || *loaded.Locator.Progression != 0.0 ||
+			loaded.Locator.CFI == nil || *loaded.Locator.CFI != cfi ||
+			loaded.TotalProgression != 0.0 ||
+			loaded.Locator.AssetID != "ast-epub-1" ||
+			loaded.Locator.AssetDigest == nil || *loaded.Locator.AssetDigest != *digest {
+			t.Fatalf("text locator round-trip mismatch: %+v (loc=%+v)", loaded, loaded.Locator)
+		}
 		return nil
 	}); err != nil {
 		t.Fatalf("tx failed: %v", err)

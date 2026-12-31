@@ -2398,6 +2398,43 @@ func TestKomgaBookReadProgress_Contract(t *testing.T) {
 		}
 	}
 
+	// Text locator on EPUB projects to protocol page 1 (completion/resume marker, not an image-page claim).
+	lib.volumes[0].SelectedAssetFormat = "EPUB"
+	lib.volumes[0].PageCount = 0
+	lib.volumes[0].ReadProgress = &app.ReadingProgress{
+		UserID:           "u-reader",
+		VolumeID:         lib.volumes[0].ID,
+		Completed:        false,
+		TotalProgression: 0.45,
+		Locator: app.Locator{
+			Type:        "text",
+			Href:        "OEBPS/ch2.xhtml",
+			Progression: 0.5,
+			AssetID:     "ast-epub",
+		},
+		Device:    "koreader",
+		Source:    "REST",
+		UpdatedAt: ts,
+	}
+	epubBookReq := httptest.NewRequest(http.MethodGet, "/komga/api/v1/books/"+lib.volumes[0].ID, nil)
+	epubBookReq.Header.Set("Authorization", basicHeader())
+	epubBookRec := httptest.NewRecorder()
+	h.ServeHTTP(epubBookRec, epubBookReq)
+	if epubBookRec.Code != http.StatusOK {
+		t.Fatalf("GET epub book with text progress = %d, body=%s", epubBookRec.Code, epubBookRec.Body.String())
+	}
+	var epubBook map[string]any
+	if err := json.Unmarshal(epubBookRec.Body.Bytes(), &epubBook); err != nil {
+		t.Fatalf("unmarshal epub book: %v", err)
+	}
+	epubRP, ok := epubBook["readProgress"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected epub readProgress object, got %#v", epubBook["readProgress"])
+	}
+	if int(epubRP["page"].(float64)) != 1 || epubRP["completed"] != false || epubRP["deviceName"] != "koreader" {
+		t.Fatalf("unexpected epub readProgress DTO: %+v", epubRP)
+	}
+
 	bookNullReq := httptest.NewRequest(http.MethodGet, "/komga/api/v1/books/"+lib.volumes[1].ID, nil)
 	bookNullReq.Header.Set("Authorization", basicHeader())
 	bookNullRec := httptest.NewRecorder()

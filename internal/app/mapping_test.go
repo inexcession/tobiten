@@ -216,6 +216,94 @@ func TestLocatorAppMappingRoundTrip(t *testing.T) {
 			t.Fatalf("expected page 0 preserved, got %v", got.Page)
 		}
 	})
+
+	t.Run("MarshalJSON preserves zero page and zero progression", func(t *testing.T) {
+		pageRaw, err := json.Marshal(Locator{Type: "page", Page: 0, PageCount: 10, AssetID: "a1"})
+		if err != nil {
+			t.Fatalf("marshal page locator: %v", err)
+		}
+		if !strings.Contains(string(pageRaw), `"page":0`) || strings.Contains(string(pageRaw), `"progression"`) || strings.Contains(string(pageRaw), `"href"`) {
+			t.Fatalf("unexpected page JSON: %s", pageRaw)
+		}
+
+		textRaw, err := json.Marshal(Locator{Type: "text", Href: "OEBPS/ch1.xhtml", Progression: 0.0, AssetID: "a2"})
+		if err != nil {
+			t.Fatalf("marshal text locator: %v", err)
+		}
+		if !strings.Contains(string(textRaw), `"progression":0`) || strings.Contains(string(textRaw), `"page"`) || strings.Contains(string(textRaw), `"page_count"`) {
+			t.Fatalf("unexpected text JSON: %s", textRaw)
+		}
+	})
+}
+
+func TestVolumeFromDomain_EPUBTextProgressProjection(t *testing.T) {
+	t0 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	d1 := &domain.LocatorDigest{Kind: domain.DigestKindXXH364Partial, Value: "1111111111111111"}
+	d2 := &domain.LocatorDigest{Kind: domain.DigestKindXXH364Partial, Value: "2222222222222222"}
+	cfi := "epubcfi(/6/4!/2/1:0)"
+
+	epubAsset := domain.MediaAsset{
+		ID: "ast-epub", VolumeID: "vol-epub", LibraryRootID: "r1",
+		RelPathBytes: []byte("book.epub"), RelPathDisplay: "book.epub",
+		Format: domain.MediaFormatEPUB, PageCount: 0, ResolvedDigest: d1, CreatedAt: t0,
+	}
+	cbzAsset := domain.MediaAsset{
+		ID: "ast-cbz", VolumeID: "vol-epub", LibraryRootID: "r1",
+		RelPathBytes: []byte("book.cbz"), RelPathDisplay: "book.cbz",
+		Format: domain.MediaFormatCBZ, PageCount: 20, ResolvedDigest: d2, CreatedAt: t0.Add(time.Minute),
+	}
+
+	// Same-asset/same-revision text locator is preserved verbatim (including href, progression, CFI).
+	vol := domain.Volume{
+		ID: "vol-epub", LibraryID: "lib-1", Kind: domain.VolumeKindVolume,
+		Assets: []domain.MediaAsset{epubAsset, cbzAsset},
+		ReadingProgress: &domain.ReadingProgress{
+			UserID: "u1", VolumeID: "vol-epub", Source: "REST", TotalProgression: 0.4, UpdatedAt: t0,
+			Locator: domain.NewTextLocator("OEBPS/ch2.xhtml", 0.25, &cfi, "ast-epub", d1),
+		},
+	}
+	dto := VolumeFromDomain(vol)
+	if dto.SelectedAssetFormat != "EPUB" || dto.ReadProgress == nil {
+		t.Fatalf("expected EPUB selected with progress, got fmt=%q rp=%+v", dto.SelectedAssetFormat, dto.ReadProgress)
+	}
+	if dto.ReadProgress.Locator.Type != "text" || dto.ReadProgress.Locator.AssetID != "ast-epub" ||
+		dto.ReadProgress.Locator.Href != "OEBPS/ch2.xhtml" || dto.ReadProgress.Locator.Progression != 0.25 ||
+		dto.ReadProgress.Locator.CFI == nil || *dto.ReadProgress.Locator.CFI != cfi {
+		t.Fatalf("expected exact text locator preserved, got %+v", dto.ReadProgress.Locator)
+	}
+
+	// Stale digest on EPUB produces metadata-only text locator with cleared href and CFI.
+	vol.ReadingProgress.Locator = domain.NewTextLocator("OEBPS/old.xhtml", 0.8, &cfi, "ast-epub", d2)
+	dtoStale := VolumeFromDomain(vol)
+	if dtoStale.ReadProgress.Locator.Type != "text" || dtoStale.ReadProgress.Locator.AssetID != "ast-epub" ||
+		dtoStale.ReadProgress.Locator.Href != "" || dtoStale.ReadProgress.Locator.CFI != nil ||
+		dtoStale.ReadProgress.Locator.Progression != 0.4 {
+		t.Fatalf("expected metadata-only text projection without href/CFI, got %+v", dtoStale.ReadProgress.Locator)
+	}
+
+	// Page locator projected onto EPUB sibling becomes metadata-only text locator without href/CFI.
+	vol.ReadingProgress.Locator = domain.NewPageLocator(8, 20, "ast-cbz", d2)
+	dtoCross := VolumeFromDomain(vol)
+	if dtoCross.ReadProgress.Locator.Type != "text" || dtoCross.ReadProgress.Locator.AssetID != "ast-epub" ||
+		dtoCross.ReadProgress.Locator.Href != "" || dtoCross.ReadProgress.Locator.CFI != nil ||
+		dtoCross.ReadProgress.Locator.Progression != 0.4 {
+		t.Fatalf("expected cross-format text projection without href/CFI, got %+v", dtoCross.ReadProgress.Locator)
+	}
+
+	// No eligible selected asset hides stored asset_id/digest/href/cfi.
+	volNoAsset := domain.Volume{
+		ID: "vol-epub", LibraryID: "lib-1", Kind: domain.VolumeKindVolume,
+		ReadingProgress: &domain.ReadingProgress{
+			UserID: "u1", VolumeID: "vol-epub", Source: "REST", TotalProgression: 0.3, UpdatedAt: t0,
+			Locator: domain.NewTextLocator("OEBPS/secret.xhtml", 0.5, &cfi, "ast-hidden", d1),
+		},
+	}
+	dtoHidden := VolumeFromDomain(volNoAsset)
+	if dtoHidden.ReadProgress.Locator.Type != "text" || dtoHidden.ReadProgress.Locator.AssetID != "" ||
+		dtoHidden.ReadProgress.Locator.AssetDigest != "" || dtoHidden.ReadProgress.Locator.Href != "" ||
+		dtoHidden.ReadProgress.Locator.CFI != nil || dtoHidden.ReadProgress.Locator.Progression != 0.3 {
+		t.Fatalf("hidden asset leaked in projection: %+v", dtoHidden.ReadProgress.Locator)
+	}
 }
 
 func TestReadingProgressAndJobInfoMappings(t *testing.T) {

@@ -819,3 +819,108 @@ func TestAssetCompatibilityDiagnosticsSnapshotAndJSON(t *testing.T) {
 		t.Fatalf("empty snapshot JSON = %s", emptyRaw)
 	}
 }
+
+func TestIsLocatorEligibleAssetAndSelectServedAsset(t *testing.T) {
+	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	validDigest := &LocatorDigest{Kind: DigestKindXXH364Partial, Value: "0123456789abcdef"}
+	blankDigest := &LocatorDigest{Kind: DigestKindXXH364Partial, Value: "   "}
+
+	eligCases := []struct {
+		name      string
+		format    MediaFormat
+		pageCount int
+		digest    *LocatorDigest
+		want      bool
+	}{
+		{"cbz positive pages valid digest", MediaFormatCBZ, 10, validDigest, true},
+		{"cbr positive pages valid digest", MediaFormatCBR, 10, validDigest, true},
+		{"cb7 positive pages valid digest", MediaFormatCB7, 1, validDigest, true},
+		{"pdf positive pages valid digest", MediaFormatPDF, 5, validDigest, true},
+		{"cbz zero pages", MediaFormatCBZ, 0, validDigest, false},
+		{"pdf zero pages", MediaFormatPDF, 0, validDigest, false},
+		{"cbz nil digest", MediaFormatCBZ, 10, nil, false},
+		{"cbz blank digest", MediaFormatCBZ, 10, blankDigest, false},
+		{"epub zero pages valid digest", MediaFormatEPUB, 0, validDigest, true},
+		{"epub positive pages valid digest", MediaFormatEPUB, 5, validDigest, true},
+		{"epub nil digest", MediaFormatEPUB, 0, nil, false},
+		{"epub blank digest", MediaFormatEPUB, 0, blankDigest, false},
+		{"unknown format", MediaFormat("UNKNOWN"), 10, validDigest, false},
+	}
+	for _, tc := range eligCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsLocatorEligibleAsset(tc.format, tc.pageCount, tc.digest); got != tc.want {
+				t.Fatalf("IsLocatorEligibleAsset(%q, %d, %+v) = %v, want %v", tc.format, tc.pageCount, tc.digest, got, tc.want)
+			}
+		})
+	}
+
+	makeAsset := func(id string, format MediaFormat, pages int, digest *LocatorDigest, created time.Time) MediaAsset {
+		return MediaAsset{
+			ID:             id,
+			VolumeID:       "vol-1",
+			LibraryRootID:  "root-1",
+			RelPathBytes:   []byte(id),
+			RelPathDisplay: id,
+			RelPathMatch:   id,
+			Format:         format,
+			PageCount:      pages,
+			ResolvedDigest: digest,
+			CreatedAt:      created,
+		}
+	}
+
+	epubOld := makeAsset("a-epub", MediaFormatEPUB, 0, validDigest, t0)
+	cbzNew := makeAsset("b-cbz", MediaFormatCBZ, 12, validDigest, t0.Add(time.Minute))
+	cbzNoDig := makeAsset("c-nodig", MediaFormatCBZ, 12, nil, t0.Add(-time.Minute))
+	epubNoDig := makeAsset("d-epub-nodig", MediaFormatEPUB, 0, nil, t0.Add(-2*time.Minute))
+	allowAll := func(MediaAsset) bool { return true }
+
+	// Oldest eligible EPUB with zero pages beats newer CBZ sibling.
+	v := Volume{ID: "vol-1", Assets: []MediaAsset{cbzNew, epubOld}}
+	if got, ok := v.SelectServedAsset("", allowAll); !ok || got.ID != "a-epub" {
+		t.Fatalf("oldest EPUB should win, got (%+v, %v)", got, ok)
+	}
+
+	// Explicit manual preference on zero-page valid-digest EPUB beats CBZ sibling.
+	prefEPUB := "a-epub"
+	v = Volume{ID: "vol-1", PreferredAssetID: &prefEPUB, Assets: []MediaAsset{cbzNew, epubOld}}
+	if got, ok := v.SelectServedAsset("", allowAll); !ok || got.ID != "a-epub" {
+		t.Fatalf("preferred EPUB should win, got (%+v, %v)", got, ok)
+	}
+
+	// Locator on zero-page valid-digest EPUB beats older CBZ sibling.
+	cbzOld := makeAsset("0-cbz", MediaFormatCBZ, 20, validDigest, t0.Add(-time.Hour))
+	v = Volume{ID: "vol-1", Assets: []MediaAsset{cbzOld, epubOld}}
+	if got, ok := v.SelectServedAsset("a-epub", allowAll); !ok || got.ID != "a-epub" {
+		t.Fatalf("locator EPUB should win, got (%+v, %v)", got, ok)
+	}
+
+	// Restricted/trashed preferred EPUB falls back to permitted CBZ sibling.
+	v = Volume{ID: "vol-1", PreferredAssetID: &prefEPUB, Assets: []MediaAsset{epubOld, cbzNew}}
+	if got, ok := v.SelectServedAsset("", func(a MediaAsset) bool { return a.ID != "a-epub" }); !ok || got.ID != "b-cbz" {
+		t.Fatalf("restricted preferred EPUB should fall back to b-cbz, got (%+v, %v)", got, ok)
+	}
+
+	// Tie-break on equal CreatedAt uses ID ascending.
+	epubTieA := makeAsset("a-tie", MediaFormatEPUB, 0, validDigest, t0)
+	cbzTieB := makeAsset("b-tie", MediaFormatCBZ, 10, validDigest, t0)
+	v = Volume{ID: "vol-1", Assets: []MediaAsset{cbzTieB, epubTieA}}
+	if got, ok := v.SelectServedAsset("", allowAll); !ok || got.ID != "a-tie" {
+		t.Fatalf("equal timestamp tie should pick a-tie, got (%+v, %v)", got, ok)
+	}
+
+	// Locator-eligible EPUB beats older digest-less CBZ/EPUB.
+	v = Volume{ID: "vol-1", Assets: []MediaAsset{epubNoDig, cbzNoDig, epubOld}}
+	if got, ok := v.SelectServedAsset("d-epub-nodig", allowAll); !ok || got.ID != "a-epub" {
+		t.Fatalf("locator-eligible EPUB should beat digest-less siblings, got (%+v, %v)", got, ok)
+	}
+
+	// Non-eligible fallback retains preferred -> locator -> oldest order for display/file acquisition.
+	v = Volume{ID: "vol-1", Assets: []MediaAsset{epubNoDig, cbzNoDig}}
+	if got, ok := v.SelectServedAsset("c-nodig", allowAll); !ok || got.ID != "c-nodig" {
+		t.Fatalf("fallback should respect locator c-nodig, got (%+v, %v)", got, ok)
+	}
+	if got, ok := v.SelectServedAsset("", allowAll); !ok || got.ID != "d-epub-nodig" {
+		t.Fatalf("fallback should pick oldest d-epub-nodig, got (%+v, %v)", got, ok)
+	}
+}

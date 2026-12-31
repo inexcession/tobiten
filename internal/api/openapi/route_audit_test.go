@@ -704,7 +704,7 @@ func (s *staticThumbnailCuration) PurgeTrash(context.Context, *domain.Principal,
 }
 
 func instantiateRoutePath(path string) string {
-	r := strings.NewReplacer("{job_id}", "job-1", "{root_id}", "root-1", "{id}", "item-1")
+	r := strings.NewReplacer("{job_id}", "job-1", "{root_id}", "root-1", "{id}", "item-1", "{page}", "1", "{index}", "0")
 	return r.Replace(path)
 }
 
@@ -789,6 +789,9 @@ func TestNativeRouteAudit_MountedRouter(t *testing.T) {
 		}
 
 		wrongMethod := http.MethodPut
+		if r.Method == http.MethodPut || r.Path == "/api/v1/volumes/{id}/progress" {
+			wrongMethod = http.MethodPatch
+		}
 		wrongAnon, _ := doReq(wrongMethod, target, false)
 		if wrongAnon.StatusCode != http.StatusUnauthorized {
 			t.Errorf("anonymous %s %s status = %d, want 401", wrongMethod, target, wrongAnon.StatusCode)

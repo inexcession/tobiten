@@ -1371,3 +1371,337 @@ func TestReadingService_MultiBookWatermarkSerializesReopenedVolume(t *testing.T)
 		t.Fatalf("retry emitted duplicate events: total=%d, want 4", totalEvs)
 	}
 }
+
+type fakeEPUBSpineResolver struct {
+	mu    sync.Mutex
+	calls int
+	meta  map[string]*EPUBSpineMetadata
+	err   error
+	errBy map[string]error
+}
+
+func (f *fakeEPUBSpineResolver) LoadVerifiedSpine(_ context.Context, file *storage.AuthorizedAssetFile) (*EPUBSpineMetadata, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	if f.errBy != nil {
+		if err, ok := f.errBy[file.AssetID]; ok {
+			return nil, err
+		}
+	}
+	if f.err != nil {
+		return nil, f.err
+	}
+	if m, ok := f.meta[file.AssetID]; ok {
+		return m, nil
+	}
+	return nil, app.ErrNotFound
+}
+
+func TestReadingService_EPUBFormatAwareEligibilityAndTextHelpers(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0).UTC()
+	epub := storage.AuthorizedAssetFile{
+		AssetID: "asset-epub", VolumeID: "vol-1", Format: domain.MediaFormatEPUB,
+		DigestKind: domain.DigestKindXXH364Partial, Digest: "00000000deadbeef",
+		PageCount: 0,
+	}
+	cbz := storage.AuthorizedAssetFile{
+		AssetID: "asset-cbz", VolumeID: "vol-1", Format: domain.MediaFormatCBZ,
+		DigestKind: domain.DigestKindXXH364Partial, Digest: "00000000cafef00d",
+		PageCount: 10,
+	}
+	spines := map[epubRevisionKey]*EPUBSpineMetadata{
+		makeEPUBRevisionKey(epub): {
+			AssetID: epub.AssetID, DigestKind: epub.DigestKind, Digest: epub.Digest,
+			Items: []EPUBSpineAnchor{
+				{Path: "OEBPS/cover.xhtml", Href: "cover.xhtml", Linear: false},
+				{Path: "OEBPS/ch1.xhtml", Href: "ch1.xhtml", Linear: true},
+				{Path: "OEBPS/ch2.xhtml", Href: "ch2.xhtml", Linear: true},
+			},
+		},
+	}
+
+	// Inverted L05-02: EPUB-only volume accepts completion-only write and watermark using linear spine.
+	rp, edited, err := applyCompletionOnlyUpdate("user-1", "vol-1", nil, []storage.AuthorizedAssetFile{epub}, true, "KOMGA", "", now, spines)
+	if err != nil || !edited {
+		t.Fatalf("EPUB-only completion = (edited=%v, err=%v), want true, nil", edited, err)
+	}
+	if rp.Locator.Type != domain.LocatorTypeText || rp.Locator.AssetID != "asset-epub" || rp.Locator.Href != "OEBPS/ch2.xhtml" || rp.Locator.Progression == nil || *rp.Locator.Progression != 1.0 || rp.TotalProgression != 1.0 {
+		t.Fatalf("EPUB-only completion locator mismatch: %+v (prog=%v)", rp.Locator, rp.TotalProgression)
+	}
+
+	// Page update on EPUB-only volume is rejected as ErrConflict.
+	if _, _, err := applyPageUpdate("user-1", "vol-1", nil, []storage.AuthorizedAssetFile{epub}, 0, nil, "KOMGA", "", now); !errors.Is(err, app.ErrConflict) {
+		t.Fatalf("page update on EPUB = %v, want ErrConflict", err)
+	}
+
+	// Watermark state succeeds on EPUB-only volume.
+	wmLoc, wmProg, ok := buildCompletedWatermarkState(nil, []storage.AuthorizedAssetFile{epub}, spines)
+	if !ok || wmLoc.Type != domain.LocatorTypeText || wmLoc.Href != "OEBPS/ch2.xhtml" || wmProg != 1.0 {
+		t.Fatalf("EPUB watermark state = (%+v, %v, %v)", wmLoc, wmProg, ok)
+	}
+
+	// Ranked-first EPUB stays selected over CBZ sibling for completion and text readback.
+	ranked := []storage.AuthorizedAssetFile{epub, cbz}
+	rpRanked, edited, err := applyCompletionOnlyUpdate("user-1", "vol-1", nil, ranked, true, "REST", "", now, spines)
+	if err != nil || !edited || rpRanked.Locator.AssetID != "asset-epub" || rpRanked.Locator.Type != domain.LocatorTypeText {
+		t.Fatalf("ranked EPUB completion = (%+v, %v, %v)", rpRanked, edited, err)
+	}
+	cfi := "epubcfi(/6/4!/2/1:0)"
+	stored := domain.ReadingProgress{
+		UserID: "user-1", VolumeID: "vol-1", Source: "REST", TotalProgression: 0.5, UpdatedAt: now,
+		Locator: domain.NewTextLocator("OEBPS/ch1.xhtml", 0.25, &cfi, "asset-epub",
+			&domain.LocatorDigest{Kind: domain.DigestKindXXH364Partial, Value: "00000000deadbeef"}),
+	}
+	out := projectProgressForFilesWithSpines(stored, ranked, spines)
+	if out.Locator.Type != domain.LocatorTypeText || out.Locator.AssetID != "asset-epub" || out.Locator.Href != "OEBPS/ch1.xhtml" || out.Locator.CFI == nil || *out.Locator.CFI != cfi {
+		t.Fatalf("stored text locator mutated on readback: %+v", out.Locator)
+	}
+
+	// Cross-format CBZ -> EPUB clears stale CFI and picks linear spine anchor via total_progression.
+	pageStored := domain.ReadingProgress{
+		UserID: "user-1", VolumeID: "vol-1", Source: "REST", TotalProgression: 0.5, UpdatedAt: now,
+		Locator: domain.NewPageLocator(5, 10, "asset-cbz",
+			&domain.LocatorDigest{Kind: domain.DigestKindXXH364Partial, Value: "00000000cafef00d"}),
+	}
+	translated := projectProgressForFilesWithSpines(pageStored, ranked, spines)
+	if translated.Locator.Type != domain.LocatorTypeText || translated.Locator.AssetID != "asset-epub" || translated.Locator.Href != "OEBPS/ch2.xhtml" || translated.Locator.CFI != nil || translated.Locator.Progression == nil || *translated.Locator.Progression != 0.0 {
+		t.Fatalf("CBZ->EPUB translation mismatch: %+v", translated.Locator)
+	}
+
+	// MarkAsUnread event payload emits text for EPUB (with anchor when available, no href when unavailable)
+	// and hides asset metadata when no usable asset exists.
+	evEPUB := buildUnreadEventLocator(&stored, []storage.AuthorizedAssetFile{epub}, spines)
+	if evEPUB.Type != domain.LocatorTypeText || evEPUB.Href != "OEBPS/ch1.xhtml" || evEPUB.AssetID != "asset-epub" || evEPUB.Progression == nil || *evEPUB.Progression != 0.0 {
+		t.Fatalf("unread EPUB event locator = %+v", evEPUB)
+	}
+	evEPUBNoSpine := buildUnreadEventLocator(&stored, []storage.AuthorizedAssetFile{epub}, nil)
+	if evEPUBNoSpine.Type != domain.LocatorTypeText || evEPUBNoSpine.Href != "" || evEPUBNoSpine.AssetID != "asset-epub" {
+		t.Fatalf("unread EPUB no-spine event locator = %+v", evEPUBNoSpine)
+	}
+	evHidden := buildUnreadEventLocator(&stored, nil, nil)
+	if evHidden.Type != domain.LocatorTypeText || evHidden.AssetID != "" || evHidden.AssetDigest != nil || evHidden.Href != "" || evHidden.CFI != nil {
+		t.Fatalf("unread hidden event locator leaked data: %+v", evHidden)
+	}
+}
+
+func TestReadingService_MixedEPUBAndCBZPostgresRoundTripAndWatermark(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	db := testdb.NewMigrated(t)
+	userRepo := postgres.NewUserRepository(db.Pool)
+	now := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+	u := &domain.User{ID: "u-mx-reader", Username: "mixed-epub-reader", CreatedAt: now, UpdatedAt: now}
+	if err := userRepo.CreateUser(ctx, u); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	p := domain.NewPrincipal(*u, []domain.Role{domain.BuiltInRoles()[2]}, domain.CredentialKindPassword, "c-mix", nil)
+
+	mustExec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := db.Exec(ctx, query, args...); err != nil {
+			t.Fatalf("exec %q: %v", query, err)
+		}
+	}
+	mustExec(`INSERT INTO libraries (id, name, mode, resolver_chain, metadata_precedence, default_cover_policy, created_at)
+		VALUES ('lib-mx', 'Mixed', 'VIRTUAL', ARRAY['metadata','folder','filename'], 'EMBEDDED_OVER_ONLINE', 'FIRST', $1)`, now)
+	mustExec(`INSERT INTO library_roots (id, library_id, path_bytes, path_display, state)
+		VALUES ('root-mx', 'lib-mx', convert_to('/mixed', 'UTF8'), '/mixed', 'ONLINE')`)
+	mustExec(`INSERT INTO series (id, library_id, title, title_sort, status, genres, tags, created_at, updated_at)
+		VALUES ('ser-mx', 'lib-mx', 'Mixed Series', 'mixed series', 'ONGOING', ARRAY[]::text[], ARRAY[]::text[], $1, $1)`, now)
+	mustExec(`INSERT INTO labels (id, scope, name) VALUES ('lbl-mx-r', 'SERVER', 'mx-restrict')`)
+	mustExec(`INSERT INTO user_label_policies (user_id, label_id, effect) VALUES ($1, 'lbl-mx-r', 'RESTRICT')`, u.ID)
+
+	// Volume 1: CBZ (10 pages)
+	mustExec(`INSERT INTO volumes (id, library_id, kind, number, title, page_count, created_at, updated_at)
+		VALUES ('vol-mx-cbz', 'lib-mx', 'VOLUME', 1, 'CBZ Vol', 10, $1, $1)`, now)
+	mustExec(`INSERT INTO series_memberships (series_id, volume_id, is_primary, kind, position, source)
+		VALUES ('ser-mx', 'vol-mx-cbz', TRUE, 'VOLUME', 1, 'RESOLVER')`)
+	mustExec(`INSERT INTO media_assets (id, volume_id, library_root_id, rel_path_bytes, rel_path_display, rel_path_match, file_size, file_mtime, format, page_count, created_at, updated_at)
+		VALUES ('ast-mx-cbz', 'vol-mx-cbz', 'root-mx', convert_to('v1.cbz', 'UTF8'), 'v1.cbz', 'v1.cbz', 1024, $1, 'CBZ', 10, $1, $1)`, now)
+	mustExec(`INSERT INTO asset_digests (asset_id, kind, value, is_current, reason, recorded_at)
+		VALUES ('ast-mx-cbz', 'XXH3_64_PARTIAL', '00000000cafef00d', TRUE, 'SCAN', $1)`, now)
+
+	// Volume 2: zero-page EPUB (valid digest)
+	mustExec(`INSERT INTO volumes (id, library_id, kind, number, title, page_count, created_at, updated_at)
+		VALUES ('vol-mx-epub', 'lib-mx', 'VOLUME', 2, 'EPUB Vol', 0, $1, $1)`, now)
+	mustExec(`INSERT INTO series_memberships (series_id, volume_id, is_primary, kind, position, source)
+		VALUES ('ser-mx', 'vol-mx-epub', TRUE, 'VOLUME', 2, 'RESOLVER')`)
+	mustExec(`INSERT INTO media_assets (id, volume_id, library_root_id, rel_path_bytes, rel_path_display, rel_path_match, file_size, file_mtime, format, page_count, created_at, updated_at)
+		VALUES ('ast-mx-epub', 'vol-mx-epub', 'root-mx', convert_to('v2.epub', 'UTF8'), 'v2.epub', 'v2.epub', 2048, $1, 'EPUB', 0, $1, $1)`, now)
+	mustExec(`INSERT INTO asset_digests (asset_id, kind, value, is_current, reason, recorded_at)
+		VALUES ('ast-mx-epub', 'XXH3_64_PARTIAL', '00000000deadbeef', TRUE, 'SCAN', $1)`, now)
+
+	// Volume 3: restricted-only volume with an existing progress row (must stay hidden on GetProgress).
+	mustExec(`INSERT INTO volumes (id, library_id, kind, number, title, page_count, created_at, updated_at)
+		VALUES ('vol-mx-restr', 'lib-mx', 'VOLUME', 3, 'Restricted Vol', 10, $1, $1)`, now)
+	mustExec(`INSERT INTO media_assets (id, volume_id, library_root_id, rel_path_bytes, rel_path_display, rel_path_match, file_size, file_mtime, format, page_count, created_at, updated_at)
+		VALUES ('ast-mx-restr', 'vol-mx-restr', 'root-mx', convert_to('v3.cbz', 'UTF8'), 'v3.cbz', 'v3.cbz', 512, $1, 'CBZ', 10, $1, $1)`, now)
+	mustExec(`INSERT INTO item_labels (label_id, item_type, item_id) VALUES ('lbl-mx-r', 'ASSET', 'ast-mx-restr')`)
+	mustExec(`INSERT INTO reading_progress (user_id, volume_id, locator, total_progression, source, completed, updated_at)
+		VALUES ($1, 'vol-mx-restr', '{"type":"page","page":2,"page_count":10,"asset_id":"ast-mx-restr","asset_digest":{"kind":"XXH3_64_PARTIAL","value":"00000000bbbbbbbb"}}', 0.2, 'REST', FALSE, $2)`, u.ID, now)
+
+	resolver := &fakeEPUBSpineResolver{
+		meta: map[string]*EPUBSpineMetadata{
+			"ast-mx-epub": {
+				AssetID: "ast-mx-epub", DigestKind: domain.DigestKindXXH364Partial, Digest: "00000000deadbeef",
+				Items: []EPUBSpineAnchor{
+					{Path: "OEBPS/nav.xhtml", Href: "nav.xhtml", Linear: false},
+					{Path: "OEBPS/ch1.xhtml", Href: "ch1.xhtml", Linear: true},
+					{Path: "OEBPS/ch2.xhtml", Href: "ch2.xhtml", Linear: true},
+				},
+			},
+		},
+	}
+	tx := postgres.NewTransactor(db.Pool)
+	svc, err := NewReadingService(tx, tx, ReadingServiceOptions{
+		Now:       func() time.Time { return now },
+		EPUBSpine: resolver,
+	})
+	if err != nil {
+		t.Fatalf("NewReadingService: %v", err)
+	}
+
+	// Restricted-only volume returns ErrNotFound even though progress exists.
+	if _, err := svc.GetProgress(ctx, p, "vol-mx-restr"); !errors.Is(err, app.ErrNotFound) {
+		t.Fatalf("restricted-only GetProgress = %v, want ErrNotFound", err)
+	}
+
+	// Summary counts agree with CountSeriesVolumes (1 CBZ + 1 zero-page EPUB = 2).
+	catRepo := postgres.NewCatalogueRepository(db.Pool)
+	counts, err := catRepo.CountSeriesVolumes(ctx, storage.CatalogueReadScope{Principal: p}, []string{"ser-mx"})
+	if err != nil {
+		t.Fatalf("CountSeriesVolumes: %v", err)
+	}
+	summary, err := svc.GetSeriesProgressSummary(ctx, p, "ser-mx")
+	if err != nil {
+		t.Fatalf("GetSeriesProgressSummary: %v", err)
+	}
+	if counts["ser-mx"].Total != 2 || summary.BooksCount != 2 || summary.BooksUnreadCount != 2 {
+		t.Fatalf("counts=%+v summary=%+v, want 2 total unread", counts["ser-mx"], summary)
+	}
+
+	// Save exact zero-progression text locator with CFI on EPUB; verify round-trip.
+	cfi := "epubcfi(/6/4!/2/1:0)"
+	tFalse := false
+	gotZero, err := svc.UpdateProgress(ctx, p, app.UpdateProgressRequest{
+		VolumeID:            "vol-mx-epub",
+		Completed:           &tFalse,
+		TotalProgression:    0.0,
+		TotalProgressionSet: true,
+		Locator: app.Locator{
+			Type:        "text",
+			Href:        "OEBPS/ch1.xhtml",
+			Progression: 0.0,
+			CFI:         &cfi,
+			AssetID:     "ast-mx-epub",
+			AssetDigest: "XXH3_64_PARTIAL:00000000deadbeef",
+		},
+		Source: "REST",
+	})
+	if err != nil {
+		t.Fatalf("UpdateProgress EPUB zero: %v", err)
+	}
+	if gotZero.Locator.Type != "text" || gotZero.Locator.Href != "OEBPS/ch1.xhtml" ||
+		gotZero.Locator.Progression != 0.0 || gotZero.TotalProgression != 0.0 ||
+		gotZero.Locator.CFI == nil || *gotZero.Locator.CFI != cfi || gotZero.Completed {
+		t.Fatalf("unexpected EPUB zero progress: %+v", gotZero)
+	}
+
+	// Reject wrong asset_id, wrong digest, wrong kind, and unknown href.
+	if _, err := svc.UpdateProgress(ctx, p, app.UpdateProgressRequest{
+		VolumeID: "vol-mx-epub",
+		Locator:  app.Locator{Type: "text", Href: "OEBPS/ch1.xhtml", AssetID: "ast-mx-cbz"},
+	}); !errors.Is(err, app.ErrConflict) {
+		t.Fatalf("wrong asset_id = %v, want ErrConflict", err)
+	}
+	if _, err := svc.UpdateProgress(ctx, p, app.UpdateProgressRequest{
+		VolumeID: "vol-mx-epub",
+		Locator:  app.Locator{Type: "text", Href: "OEBPS/ch1.xhtml", AssetDigest: "XXH3_64_PARTIAL:0000000000000000"},
+	}); !errors.Is(err, app.ErrConflict) {
+		t.Fatalf("stale asset_digest = %v, want ErrConflict", err)
+	}
+	if _, err := svc.UpdateProgress(ctx, p, app.UpdateProgressRequest{
+		VolumeID: "vol-mx-epub",
+		Locator:  app.Locator{Type: "page", Page: 0},
+	}); !errors.Is(err, app.ErrConflict) {
+		t.Fatalf("page locator on EPUB = %v, want ErrConflict", err)
+	}
+	if _, err := svc.UpdateProgress(ctx, p, app.UpdateProgressRequest{
+		VolumeID: "vol-mx-epub",
+		Locator:  app.Locator{Type: "text", Href: "OEBPS/nonexistent.xhtml"},
+	}); !errors.Is(err, app.ErrInvalidInput) {
+		t.Fatalf("unknown href = %v, want ErrInvalidInput", err)
+	}
+
+	// Exact same-revision GetProgress must NOT read the EPUB file again.
+	callsBefore := resolver.calls
+	if _, err := svc.GetProgress(ctx, p, "vol-mx-epub"); err != nil {
+		t.Fatalf("GetProgress exact EPUB: %v", err)
+	}
+	if resolver.calls != callsBefore {
+		t.Fatalf("exact GetProgress invoked spine resolver (%d -> %d)", callsBefore, resolver.calls)
+	}
+
+	// Record CBZ resume position at page 3 (out of 10).
+	if _, err := svc.UpdateProgress(ctx, p, app.UpdateProgressRequest{
+		VolumeID: "vol-mx-cbz",
+		Locator:  app.Locator{Type: "page", Page: 3},
+		Source:   "REST",
+	}); err != nil {
+		t.Fatalf("UpdateProgress CBZ page 3: %v", err)
+	}
+
+	// High watermark completes BOTH CBZ and EPUB while preserving exact prior resume positions.
+	if err := svc.ApplySeriesWatermark(ctx, p, app.ApplySeriesWatermarkRequest{
+		SeriesID:               "ser-mx",
+		LastBookNumberSortRead: 2,
+		Source:                 "KOMGA",
+	}); err != nil {
+		t.Fatalf("ApplySeriesWatermark mixed: %v", err)
+	}
+	summaryAfter, err := svc.GetSeriesProgressSummary(ctx, p, "ser-mx")
+	if err != nil {
+		t.Fatalf("GetSeriesProgressSummary after watermark: %v", err)
+	}
+	if summaryAfter.BooksCount != 2 || summaryAfter.BooksReadCount != 2 || summaryAfter.LastReadContinuousNumberSort != 2 {
+		t.Fatalf("summary after watermark = %+v, want 2/2 read, continuous=2", summaryAfter)
+	}
+	epubAfter, err := svc.GetProgress(ctx, p, "vol-mx-epub")
+	if err != nil || !epubAfter.Completed || epubAfter.Locator.Href != "OEBPS/ch1.xhtml" || epubAfter.Locator.Progression != 0.0 || epubAfter.Locator.CFI == nil || *epubAfter.Locator.CFI != cfi {
+		t.Fatalf("EPUB resume position not preserved after watermark: (%+v, %v)", epubAfter, err)
+	}
+	cbzAfter, err := svc.GetProgress(ctx, p, "vol-mx-cbz")
+	if err != nil || !cbzAfter.Completed || cbzAfter.Locator.Page != 3 {
+		t.Fatalf("CBZ resume position not preserved after watermark: (%+v, %v)", cbzAfter, err)
+	}
+
+	// Revision bump + spine resolver failure leaves old progress untouched and returns error.
+	mustExec(`UPDATE asset_digests SET is_current = FALSE WHERE asset_id = 'ast-mx-epub'`)
+	mustExec(`INSERT INTO asset_digests (asset_id, kind, value, is_current, reason, recorded_at)
+		VALUES ('ast-mx-epub', 'XXH3_64_PARTIAL', '00000000eeeeeeee', TRUE, 'REPACK', $1)`, now.Add(time.Minute))
+	resolver.err = errors.New("spine read boom")
+	if _, err := svc.GetProgress(ctx, p, "vol-mx-epub"); err == nil {
+		t.Fatal("expected error when spine resolver fails on changed revision")
+	}
+
+	// MarkAsUnread deletes row and emits text event without inventing an href when spine is unavailable.
+	if err := svc.MarkAsUnreadWithSource(ctx, p, "vol-mx-epub", "REST"); err != nil {
+		t.Fatalf("MarkAsUnreadWithSource EPUB: %v", err)
+	}
+	if _, err := svc.GetProgress(ctx, p, "vol-mx-epub"); !errors.Is(err, app.ErrNotFound) {
+		t.Fatalf("GetProgress after unread = %v, want ErrNotFound", err)
+	}
+	var unreadPayload domain.ProgressUpdatedPayloadV1
+	var rawUnread []byte
+	if err := db.QueryRow(ctx, `SELECT payload FROM domain_events WHERE kind = 'progress.updated' AND aggregate_id = 'vol-mx-epub' ORDER BY id DESC LIMIT 1`).Scan(&rawUnread); err != nil {
+		t.Fatalf("query unread event: %v", err)
+	}
+	if err := json.Unmarshal(rawUnread, &unreadPayload); err != nil {
+		t.Fatalf("unmarshal unread event: %v", err)
+	}
+	if unreadPayload.Completed || unreadPayload.TotalProgression != 0.0 || unreadPayload.Locator.Type != domain.LocatorTypeText || unreadPayload.Locator.Href != "" {
+		t.Fatalf("unexpected unread EPUB event payload: %+v", unreadPayload)
+	}
+}

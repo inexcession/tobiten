@@ -175,6 +175,7 @@ func componentSchemas() map[string]*Schema {
 	addLibrarySchemas(out)
 	addCatalogueSchemas(out)
 	addMetadataSchemas(out)
+	addMediaAndProgressSchemas(out)
 	addEPUBSchemas(out)
 	return out
 }
@@ -573,6 +574,113 @@ func volumeLockKeyEnums() []string {
 		"external_ids", "memberships", "number", "release_date", "summary", "title",
 	}
 }
+
+func addMediaAndProgressSchemas(out map[string]*Schema) {
+	zero := 0
+	one := 1
+	out["VolumePageEntry"] = objectSchema(map[string]*Schema{
+		"number":     {Type: "integer", Minimum: &one},
+		"file_name":  strSchema(),
+		"media_type": strSchema(),
+		"width":      nullableIntSchema(),
+		"height":     nullableIntSchema(),
+		"size_bytes": int64Schema(),
+		"url":        strSchema(),
+	}, "number", "file_name", "media_type", "width", "height", "size_bytes", "url")
+	out["VolumePageManifest"] = objectSchema(map[string]*Schema{
+		"volume_id": strSchema(),
+		"pages":     {Type: "array", Items: schemaRef("VolumePageEntry")},
+	}, "volume_id", "pages")
+
+	out["PageLocator"] = objectSchema(map[string]*Schema{
+		"type":         {Type: "string", Enum: []string{"page"}},
+		"page":         {Type: "integer", Minimum: &zero},
+		"page_count":   {Type: "integer", Minimum: &one},
+		"asset_id":     nonEmptyStrSchema(),
+		"asset_digest": nonEmptyStrSchema(),
+	}, "type", "page")
+	out["TextLocator"] = objectSchema(map[string]*Schema{
+		"type":         {Type: "string", Enum: []string{"text"}},
+		"href":         nonEmptyStrSchema(),
+		"progression":  numberSchema(),
+		"cfi":          nullableNonEmptyStrSchema(),
+		"asset_id":     nonEmptyStrSchema(),
+		"asset_digest": nonEmptyStrSchema(),
+	}, "type", "progression")
+	out["ReadingLocator"] = &Schema{
+		OneOf: []*Schema{
+			schemaRef("PageLocator"),
+			schemaRef("TextLocator"),
+		},
+	}
+	out["ReadingProgress"] = objectSchema(map[string]*Schema{
+		"user_id":           strSchema(),
+		"volume_id":         strSchema(),
+		"completed":         boolSchema(),
+		"total_progression": numberSchema(),
+		"locator":           schemaRef("ReadingLocator"),
+		"device":            strSchema(),
+		"source":            strSchema(),
+		"updated_at":        dateTimeSchema(),
+	}, "user_id", "volume_id", "completed", "total_progression", "locator", "updated_at")
+
+	out["PageLocatorInput"] = objectSchema(map[string]*Schema{
+		"type":         {Type: "string", Enum: []string{"page"}},
+		"page":         {Type: "integer", Minimum: &zero},
+		"page_count":   {Type: "integer", Minimum: &one},
+		"asset_id":     nonEmptyStrSchema(),
+		"asset_digest": nonEmptyStrSchema(),
+	}, "type", "page")
+	out["TextLocatorInput"] = objectSchema(map[string]*Schema{
+		"type":         {Type: "string", Enum: []string{"text"}},
+		"href":         nonEmptyStrSchema(),
+		"progression":  numberSchema(),
+		"cfi":          nullableNonEmptyStrSchema(),
+		"asset_id":     nonEmptyStrSchema(),
+		"asset_digest": nonEmptyStrSchema(),
+	}, "type", "href", "progression")
+	out["ReadingLocatorInput"] = &Schema{
+		OneOf: []*Schema{
+			schemaRef("PageLocatorInput"),
+			schemaRef("TextLocatorInput"),
+		},
+	}
+	out["UpdateReadingProgressRequest"] = &Schema{
+		Type: "object",
+		Properties: map[string]*Schema{
+			"completed":         nullableBoolSchema(),
+			"total_progression": nullableNumberSchema(),
+			"locator":           nullableRef("ReadingLocatorInput"),
+			"device":            nullableStrSchema(),
+		},
+		AdditionalProperties: boolPtr(false),
+		OneOf: []*Schema{
+			{
+				Required: []string{"locator", "completed"},
+				Properties: map[string]*Schema{
+					"locator":   schemaRef("ReadingLocatorInput"),
+					"completed": boolSchema(),
+				},
+			},
+			{
+				Required: []string{"locator"},
+				Properties: map[string]*Schema{
+					"locator":   schemaRef("ReadingLocatorInput"),
+					"completed": nullSchema(),
+				},
+			},
+			{
+				Required: []string{"completed"},
+				Properties: map[string]*Schema{
+					"completed": boolSchema(),
+					"locator":   nullSchema(),
+				},
+			},
+		},
+	}
+}
+
+func boolPtr(v bool) *bool { return &v }
 
 func addEPUBSchemas(out map[string]*Schema) {
 	strMap := &Schema{Type: "object", AdditionalProperties: strSchema()}

@@ -1218,19 +1218,33 @@ func listAuthorizedAssetItemsByVolumeIDs[T any](
 	return byVol, nil
 }
 
-// CountSeriesVolumes returns authorized, available (non-missing, non-restricted-out) volume counts
-// and per-user reading progress rollups for the given series IDs through primary memberships only
-// (matching Komga's single-series book assignment rule, KOMGA-ADAPTER §4) in a single guarded snapshot query.
+// locatorEligibleAssetSQL mirrors domain.IsLocatorEligibleAsset for guarded SQL
+// queries across CountSeriesVolumes, ListSeriesTrackerBooks, and standalone
+// lateral served-file selection.
+func locatorEligibleAssetSQL(assetAlias, digestAlias string) string {
+	return fmt.Sprintf(
+		"(((%s.format IN ('CBZ', 'CBR', 'CB7', 'PDF') AND %s.page_count > 0) OR %s.format = 'EPUB') AND EXISTS (SELECT 1 FROM asset_digests %s WHERE %s.asset_id = %s.id AND %s.is_current = TRUE AND btrim(%s.kind) <> '' AND btrim(%s.value) <> ''))",
+		assetAlias, assetAlias, assetAlias,
+		digestAlias, digestAlias, assetAlias, digestAlias, digestAlias, digestAlias,
+	)
+}
+
+// CountSeriesVolumes returns authorized, available (non-missing, non-restricted-out,
+// non-trashed, locator-eligible) volume counts and per-user reading progress rollups
+// for the given series IDs through primary memberships only (matching Komga's
+// single-series book assignment rule, KOMGA-ADAPTER §4) in a single guarded snapshot query.
 func (r *CatalogueRepository) CountSeriesVolumes(ctx context.Context, scope storage.CatalogueReadScope, seriesIDs []string) (map[string]storage.SeriesBookCounts, error) {
 	out := make(map[string]storage.SeriesBookCounts)
 	if len(seriesIDs) == 0 {
 		return out, nil
 	}
-	pred, err := r.loadPredicate(ctx, scope)
+	readableScope := scope
+	readableScope.IncludeTrashed = false
+	pred, err := r.loadPredicate(ctx, readableScope)
 	if err != nil {
 		return nil, err
 	}
-	userID := principalUserID(scope)
+	userID := principalUserID(readableScope)
 	args := []any{seriesIDs, userID}
 	assetFrag, err := pred.AssetFragment("a_cnt", len(args)+1)
 	if err != nil {
@@ -1249,7 +1263,7 @@ func (r *CatalogueRepository) CountSeriesVolumes(ctx context.Context, scope stor
 		whereParts: []string{
 			"sm.series_id = ANY($1::text[])",
 			"sm.is_primary = TRUE",
-			fmt.Sprintf("EXISTS (SELECT 1 FROM media_assets a_cnt WHERE a_cnt.volume_id = v.id AND a_cnt.missing_since IS NULL AND a_cnt.retired_at IS NULL AND (%s))", assetFrag.SQL),
+			fmt.Sprintf("EXISTS (SELECT 1 FROM media_assets a_cnt WHERE a_cnt.volume_id = v.id AND a_cnt.missing_since IS NULL AND a_cnt.retired_at IS NULL AND %s AND (%s))", locatorEligibleAssetSQL("a_cnt", "d_cnt"), assetFrag.SQL),
 		},
 		args: args,
 		predicates: []predicateClause{
@@ -1318,8 +1332,7 @@ func (r *CatalogueRepository) SelectPreferredAssetFileForVolume(ctx context.Cont
 		return nil, storage.ErrNotFound
 	}
 	for i := range files {
-		d := domain.LocatorDigest{Kind: files[i].DigestKind, Value: files[i].Digest}
-		if files[i].PageCount > 0 && d.Validate() == nil {
+		if files[i].IsLocatorEligible() {
 			chosen := files[i]
 			return &chosen, nil
 		}
@@ -1786,7 +1799,7 @@ func (r *CatalogueRepository) ListSeriesTrackerBooks(ctx context.Context, scope 
 		whereParts: []string{
 			"sm.series_id = $1",
 			"sm.is_primary = TRUE",
-			fmt.Sprintf("EXISTS (SELECT 1 FROM media_assets a_trk WHERE a_trk.volume_id = v.id AND a_trk.missing_since IS NULL AND a_trk.retired_at IS NULL AND a_trk.page_count > 0 AND EXISTS (SELECT 1 FROM asset_digests d_trk WHERE d_trk.asset_id = a_trk.id AND d_trk.is_current = TRUE AND btrim(d_trk.kind) <> '' AND btrim(d_trk.value) <> '') AND (%s))", assetFrag.SQL),
+			fmt.Sprintf("EXISTS (SELECT 1 FROM media_assets a_trk WHERE a_trk.volume_id = v.id AND a_trk.missing_since IS NULL AND a_trk.retired_at IS NULL AND %s AND (%s))", locatorEligibleAssetSQL("a_trk", "d_trk"), assetFrag.SQL),
 		},
 		args: args,
 		predicates: []predicateClause{
@@ -2194,13 +2207,7 @@ func buildSeriesWithStandalonesQuerySpec(pred *LabelPredicate, userID string, fi
 			  AND a_sel.retired_at IS NULL
 			  AND (%s)
 			ORDER BY
-				(a_sel.page_count > 0 AND EXISTS (
-					SELECT 1 FROM asset_digests d_sel
-					WHERE d_sel.asset_id = a_sel.id
-					  AND d_sel.is_current = TRUE
-					  AND btrim(d_sel.kind) <> ''
-					  AND btrim(d_sel.value) <> ''
-				)) DESC,
+				%s DESC,
 				COALESCE(a_sel.id = NULLIF(v.preferred_asset_id, ''), FALSE) DESC,
 				COALESCE(a_sel.id = NULLIF(rp_st.locator->>'asset_id', ''), FALSE) DESC,
 				a_sel.created_at ASC,
@@ -2213,7 +2220,7 @@ func buildSeriesWithStandalonesQuerySpec(pred *LabelPredicate, userID string, fi
 				NULLIF(regexp_replace(regexp_replace(a_sel.rel_path_display, '^.*/', ''), '\.[Cc][Bb][Zz]$', ''), ''),
 				'Book ' || COALESCE(v.number::text, '1')
 			) AS proj_title
-		) st_meta`, assetFrag.SQL)
+		) st_meta`, assetFrag.SQL, locatorEligibleAssetSQL("a_sel", "d_sel"))
 
 	return &guardedQuerySpec{
 		selectFrom: selectSeriesUnionColumns,

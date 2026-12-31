@@ -3,6 +3,7 @@ package domain
 import (
 	"encoding/json"
 	"errors"
+	"math"
 	"reflect"
 	"strings"
 	"testing"
@@ -270,4 +271,76 @@ func TestReadingProgressValidate(t *testing.T) {
 			t.Fatalf("expected ErrEmptyProgressSource, got %v", noSource.Validate())
 		}
 	})
+}
+
+func TestTextPositionAndFractionMapping(t *testing.T) {
+	if href, prog, ok := TextPositionForFraction(nil, 0.5); ok || href != "" || prog != 0 {
+		t.Fatalf("empty spine = (%q, %v, %v), want empty false", href, prog, ok)
+	}
+	if got := FractionForTextPosition(0, 0, 0.5); got != 0 {
+		t.Fatalf("zero spineCount fraction = %v, want 0", got)
+	}
+
+	single := []string{"OEBPS/only.xhtml"}
+	for _, tc := range []struct {
+		frac float64
+		want float64
+	}{
+		{-0.5, 0.0},
+		{0.0, 0.0},
+		{0.35, 0.35},
+		{1.0, 1.0},
+		{1.5, 1.0},
+	} {
+		href, prog, ok := TextPositionForFraction(single, tc.frac)
+		if !ok || href != "OEBPS/only.xhtml" || math.Abs(prog-tc.want) > 1e-9 {
+			t.Fatalf("single spine(%v) = (%q, %v, %v), want %v", tc.frac, href, prog, ok, tc.want)
+		}
+		if rt := FractionForTextPosition(0, len(single), prog); math.Abs(rt-tc.want) > 1e-9 {
+			t.Fatalf("single round-trip(%v) = %v, want %v", prog, rt, tc.want)
+		}
+	}
+
+	multi := []string{"ch1.xhtml", "ch2.xhtml", "ch3.xhtml", "ch4.xhtml"}
+	cases := []struct {
+		frac     float64
+		wantHref string
+		wantProg float64
+	}{
+		{-1.0, "ch1.xhtml", 0.0},
+		{0.0, "ch1.xhtml", 0.0},
+		{0.125, "ch1.xhtml", 0.5},
+		{0.25, "ch2.xhtml", 0.0},
+		{0.5, "ch3.xhtml", 0.0},
+		{0.875, "ch4.xhtml", 0.5},
+		{1.0, "ch4.xhtml", 1.0},
+		{2.0, "ch4.xhtml", 1.0},
+		{math.NaN(), "ch1.xhtml", 0.0},
+	}
+	for _, tc := range cases {
+		href, prog, ok := TextPositionForFraction(multi, tc.frac)
+		if !ok || href != tc.wantHref || math.Abs(prog-tc.wantProg) > 1e-9 {
+			t.Fatalf("multi spine(%v) = (%q, %v, %v), want (%q, %v, true)", tc.frac, href, prog, ok, tc.wantHref, tc.wantProg)
+		}
+	}
+
+	// Verify approximate round-trip over interior samples.
+	for i, href := range multi {
+		for _, p := range []float64{0.0, 0.25, 0.5, 0.75} {
+			frac := FractionForTextPosition(i, len(multi), p)
+			gotHref, gotProg, ok := TextPositionForFraction(multi, frac)
+			if !ok || gotHref != href || math.Abs(gotProg-p) > 1e-9 {
+				t.Fatalf("round-trip idx=%d p=%v -> frac=%v -> (%q, %v, %v)", i, p, frac, gotHref, gotProg, ok)
+			}
+		}
+	}
+	if got := FractionForTextPosition(3, 4, 1.0); got != 1.0 {
+		t.Fatalf("last item prog=1.0 -> %v, want 1.0", got)
+	}
+	if got := FractionForTextPosition(-1, 4, 0.5); got != 0.0 {
+		t.Fatalf("negative index -> %v, want 0.0", got)
+	}
+	if got := FractionForTextPosition(10, 4, 0.5); got != 1.0 {
+		t.Fatalf("overflow index -> %v, want 1.0", got)
+	}
 }

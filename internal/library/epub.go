@@ -162,6 +162,75 @@ func (s *EPUBService) openVerifiedEPUB(
 	return f, er, size, modTime, nil
 }
 
+// EPUBSpineAnchor describes one verified EPUB spine entry path and linearity.
+type EPUBSpineAnchor struct {
+	Path   string
+	Href   string
+	Linear bool
+}
+
+// EPUBSpineMetadata holds verified spine entries bound to one authorized EPUB revision.
+type EPUBSpineMetadata struct {
+	AssetID    string
+	DigestKind domain.DigestKind
+	Digest     string
+	Items      []EPUBSpineAnchor
+}
+
+// EPUBSpineResolver loads verified spine anchors for an authorized EPUB asset file.
+type EPUBSpineResolver interface {
+	LoadVerifiedSpine(ctx context.Context, file *storage.AuthorizedAssetFile) (*EPUBSpineMetadata, error)
+}
+
+var _ EPUBSpineResolver = (*EPUBService)(nil)
+
+// LoadVerifiedSpine opens and source-verifies file, reads its OPF spine items,
+// and closes the archive handle before returning.
+func (s *EPUBService) LoadVerifiedSpine(
+	ctx context.Context,
+	file *storage.AuthorizedAssetFile,
+) (*EPUBSpineMetadata, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if file == nil {
+		return nil, app.ErrNotFound
+	}
+	if file.Format != domain.MediaFormatEPUB {
+		return nil, fmt.Errorf("%w: volume %q selected asset is %s, not EPUB", app.ErrUnsupportedMediaType, file.VolumeID, file.Format)
+	}
+	f, er, _, _, err := s.openVerifiedEPUB(ctx, file)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		_ = er.Close()
+		_ = f.Close()
+	}()
+
+	spine := er.Spine()
+	if len(spine.Items) == 0 {
+		return nil, fmt.Errorf("%w: epub has empty spine", app.ErrNotFound)
+	}
+	items := make([]EPUBSpineAnchor, len(spine.Items))
+	for i, si := range spine.Items {
+		items[i] = EPUBSpineAnchor{
+			Path:   si.Path,
+			Href:   si.Href,
+			Linear: si.Linear,
+		}
+	}
+	return &EPUBSpineMetadata{
+		AssetID:    file.AssetID,
+		DigestKind: file.DigestKind,
+		Digest:     file.Digest,
+		Items:      items,
+	}, nil
+}
+
 // GetPublication returns the validated package metadata, manifest, and spine
 // for the authorized EPUB volume.
 func (s *EPUBService) GetPublication(

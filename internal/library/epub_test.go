@@ -298,3 +298,52 @@ func TestEPUBService_DecodedMemberVsIncomingURIAndStaleETag(t *testing.T) {
 		t.Fatalf("stale resource If-None-Match = %v, want ErrNotFound", err)
 	}
 }
+
+func TestEPUBService_LoadVerifiedSpine(t *testing.T) {
+	ctx := context.Background()
+	_, file := loadNestedEPUBFixture(t, t.TempDir(), "spine.epub")
+	svc, err := NewEPUBService(stubPageReadTx{file: file}, EPUBServiceOptions{})
+	if err != nil {
+		t.Fatalf("NewEPUBService: %v", err)
+	}
+
+	meta, err := svc.LoadVerifiedSpine(ctx, file)
+	if err != nil {
+		t.Fatalf("LoadVerifiedSpine: %v", err)
+	}
+	if meta.AssetID != file.AssetID || meta.Digest != file.Digest || len(meta.Items) == 0 {
+		t.Fatalf("unexpected spine metadata: %+v", meta)
+	}
+	if meta.Items[0].Path == "" && meta.Items[0].Href == "" {
+		t.Fatalf("expected non-empty spine anchor, got %+v", meta.Items[0])
+	}
+
+	// Non-EPUB format rejected with ErrUnsupportedMediaType.
+	cbz := *file
+	cbz.Format = domain.MediaFormatCBZ
+	if _, err := svc.LoadVerifiedSpine(ctx, &cbz); !errors.Is(err, app.ErrUnsupportedMediaType) {
+		t.Fatalf("non-EPUB LoadVerifiedSpine = %v, want ErrUnsupportedMediaType", err)
+	}
+
+	// Offline root returns ErrServiceBusy.
+	offline := *file
+	offline.RootState = string(domain.LibraryRootStateOffline)
+	if _, err := svc.LoadVerifiedSpine(ctx, &offline); !errors.Is(err, app.ErrServiceBusy) {
+		t.Fatalf("offline LoadVerifiedSpine = %v, want ErrServiceBusy", err)
+	}
+
+	// Stale digest returns ErrNotFound.
+	stale := *file
+	stale.Digest = "0000000000000000"
+	if _, err := svc.LoadVerifiedSpine(ctx, &stale); !errors.Is(err, app.ErrNotFound) {
+		t.Fatalf("stale digest LoadVerifiedSpine = %v, want ErrNotFound", err)
+	}
+
+	// Missing file returns ErrNotFound.
+	missing := *file
+	missing.RelPathBytes = []byte("gone.epub")
+	missing.RelPathDisplay = "gone.epub"
+	if _, err := svc.LoadVerifiedSpine(ctx, &missing); !errors.Is(err, app.ErrNotFound) {
+		t.Fatalf("missing file LoadVerifiedSpine = %v, want ErrNotFound", err)
+	}
+}

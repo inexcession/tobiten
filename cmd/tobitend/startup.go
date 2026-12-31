@@ -1412,7 +1412,9 @@ func newDaemonCatalogueServices(
 	if err != nil {
 		return nil, nil, nil, nil, nil, err
 	}
-	readingService, err := library.NewReadingService(transactor, transactor, library.ReadingServiceOptions{})
+	readingService, err := library.NewReadingService(transactor, transactor, library.ReadingServiceOptions{
+		EPUBSpine: epubService,
+	})
 	if err != nil {
 		return nil, nil, nil, nil, nil, err
 	}

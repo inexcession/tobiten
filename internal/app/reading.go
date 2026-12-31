@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"time"
 
 	"github.com/inexcession/tobiten/internal/domain"
@@ -19,6 +20,46 @@ type Locator struct {
 	CFI         *string `json:"cfi,omitempty"`
 }
 
+// MarshalJSON preserves zero-valued numeric positions (page 0, progression 0.0)
+// and emits only fields valid for the locator's declared type.
+func (l Locator) MarshalJSON() ([]byte, error) {
+	switch l.Type {
+	case string(domain.LocatorTypePage):
+		return json.Marshal(struct {
+			Type        string `json:"type"`
+			Page        int    `json:"page"`
+			PageCount   int    `json:"page_count,omitempty"`
+			AssetID     string `json:"asset_id,omitempty"`
+			AssetDigest string `json:"asset_digest,omitempty"`
+		}{
+			Type:        l.Type,
+			Page:        l.Page,
+			PageCount:   l.PageCount,
+			AssetID:     l.AssetID,
+			AssetDigest: l.AssetDigest,
+		})
+	case string(domain.LocatorTypeText):
+		return json.Marshal(struct {
+			Type        string  `json:"type"`
+			AssetID     string  `json:"asset_id,omitempty"`
+			AssetDigest string  `json:"asset_digest,omitempty"`
+			Href        string  `json:"href,omitempty"`
+			Progression float64 `json:"progression"`
+			CFI         *string `json:"cfi,omitempty"`
+		}{
+			Type:        l.Type,
+			AssetID:     l.AssetID,
+			AssetDigest: l.AssetDigest,
+			Href:        l.Href,
+			Progression: l.Progression,
+			CFI:         l.CFI,
+		})
+	default:
+		type locatorAlias Locator
+		return json.Marshal(locatorAlias(l))
+	}
+}
+
 // ReadingProgress represents the recorded reading state for a (user, volume) pair (ADR-0018 S4).
 type ReadingProgress struct {
 	UserID           string    `json:"user_id"`
@@ -33,12 +74,13 @@ type ReadingProgress struct {
 
 // UpdateProgressRequest defines parameters for updating reading progress.
 type UpdateProgressRequest struct {
-	VolumeID         string  `json:"volume_id"`
-	Completed        *bool   `json:"completed,omitempty"`
-	TotalProgression float64 `json:"total_progression"`
-	Locator          Locator `json:"locator"`
-	Device           string  `json:"device,omitempty"`
-	Source           string  `json:"source,omitempty"`
+	VolumeID            string  `json:"volume_id"`
+	Completed           *bool   `json:"completed,omitempty"`
+	TotalProgression    float64 `json:"total_progression"`
+	TotalProgressionSet bool    `json:"-"`
+	Locator             Locator `json:"locator"`
+	Device              string  `json:"device,omitempty"`
+	Source              string  `json:"source,omitempty"`
 }
 
 // SeriesProgressSummary holds authorized book counts and the continuous tracker watermark

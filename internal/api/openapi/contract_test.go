@@ -785,3 +785,82 @@ func TestMetadataSchemas_MatchMountedHandlers(t *testing.T) {
 		}
 	}
 }
+
+func TestMediaAndProgressSchemas_ConformToGeneratedOpenAPI(t *testing.T) {
+	doc, err := NewModule(nil).MarshalOpenAPI()
+	if err != nil {
+		t.Fatalf("MarshalOpenAPI: %v", err)
+	}
+	var rootDoc map[string]any
+	if err := json.Unmarshal(doc, &rootDoc); err != nil {
+		t.Fatalf("unmarshal OpenAPI doc: %v", err)
+	}
+	components := rootDoc["components"].(map[string]any)["schemas"].(map[string]any)
+	putSchema := extractRequestSchema(t, rootDoc, "/api/v1/volumes/{id}/progress", http.MethodPut)
+
+	for _, tc := range []struct {
+		name      string
+		body      string
+		wantValid bool
+	}{
+		{"completion only true", `{"completed":true}`, true},
+		{"completion only false", `{"completed":false}`, true},
+		{"completion only with null locator", `{"completed":true,"locator":null}`, true},
+		{"page 0 only", `{"locator":{"type":"page","page":0}}`, true},
+		{"page 0 with null completed", `{"locator":{"type":"page","page":0},"completed":null}`, true},
+		{"page 0 with completed", `{"locator":{"type":"page","page":0},"completed":false,"total_progression":0}`, true},
+		{"text 0 with completed and cfi", `{"locator":{"type":"text","href":"ch1.xhtml","progression":0,"cfi":"epubcfi(/6/4)"},"completed":false,"total_progression":0}`, true},
+		{"text 0 with null cfi", `{"locator":{"type":"text","href":"ch1.xhtml","progression":0,"cfi":null}}`, true},
+		{"both null rejected", `{"completed":null,"locator":null}`, false},
+		{"empty body rejected", `{}`, false},
+		{"device only rejected", `{"device":"phone"}`, false},
+		{"unknown field rejected", `{"completed":true,"extra":1}`, false},
+		{"page missing page rejected", `{"locator":{"type":"page"}}`, false},
+		{"text missing href rejected", `{"locator":{"type":"text","progression":0}}`, false},
+		{"text missing progression rejected", `{"locator":{"type":"text","href":"ch1.xhtml"}}`, false},
+		{"mixed page and text rejected", `{"locator":{"type":"page","page":0,"href":"ch1.xhtml"}}`, false},
+	} {
+		t.Run("put/"+tc.name, func(t *testing.T) {
+			var inst any
+			if err := json.Unmarshal([]byte(tc.body), &inst); err != nil {
+				t.Fatalf("unmarshal %s: %v", tc.body, err)
+			}
+			gotErr := validateJSONAgainstSchema(rootDoc, putSchema, inst)
+			if tc.wantValid && gotErr != nil {
+				t.Errorf("schema rejected valid %s: %v", tc.body, gotErr)
+			}
+			if !tc.wantValid && gotErr == nil {
+				t.Errorf("schema accepted invalid %s", tc.body)
+			}
+		})
+	}
+
+	// Verify ReadingProgress and VolumePageManifest response schemas validate representative zero-valued payloads.
+	rpSchema := components["ReadingProgress"].(map[string]any)
+	for _, sample := range []string{
+		`{"user_id":"u1","volume_id":"v1","completed":false,"total_progression":0,"locator":{"type":"page","page":0,"page_count":10,"asset_id":"a1","asset_digest":"XXH3_64_PARTIAL:deadbeef"},"source":"REST","updated_at":"2026-12-31T00:00:00Z"}`,
+		`{"user_id":"u1","volume_id":"v1","completed":false,"total_progression":0,"locator":{"type":"text","href":"ch1.xhtml","progression":0,"asset_id":"a2","asset_digest":"XXH3_64_PARTIAL:cafebabe"},"source":"REST","updated_at":"2026-12-31T00:00:00Z"}`,
+	} {
+		var inst any
+		if err := json.Unmarshal([]byte(sample), &inst); err != nil {
+			t.Fatalf("unmarshal sample: %v", err)
+		}
+		if err := validateJSONAgainstSchema(rootDoc, rpSchema, inst); err != nil {
+			t.Errorf("ReadingProgress schema rejected %s: %v", sample, err)
+		}
+	}
+
+	manSchema := components["VolumePageManifest"].(map[string]any)
+	for _, sample := range []string{
+		`{"volume_id":"v1","pages":[]}`,
+		`{"volume_id":"v1","pages":[{"number":1,"file_name":"001.jpg","media_type":"image/jpeg","width":800,"height":1200,"size_bytes":42,"url":"/api/v1/volumes/v1/pages/1"}]}`,
+	} {
+		var inst any
+		if err := json.Unmarshal([]byte(sample), &inst); err != nil {
+			t.Fatalf("unmarshal manifest sample: %v", err)
+		}
+		if err := validateJSONAgainstSchema(rootDoc, manSchema, inst); err != nil {
+			t.Errorf("VolumePageManifest schema rejected %s: %v", sample, err)
+		}
+	}
+}

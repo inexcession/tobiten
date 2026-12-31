@@ -714,7 +714,10 @@ func volumeProgressToDTO(rp *app.ReadingProgress) *ReadProgressDto {
 	if rp == nil {
 		return nil
 	}
-	page := max(rp.Locator.Page+1, 1)
+	page := 1
+	if rp.Locator.Type != string(domain.LocatorTypeText) {
+		page = max(rp.Locator.Page+1, 1)
+	}
 	ts := formatTimestamp(rp.UpdatedAt)
 	return &ReadProgressDto{
 		Page:         page,

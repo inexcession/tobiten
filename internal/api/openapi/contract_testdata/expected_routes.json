@@ -1,6 +1,6 @@
 {
-  "explicit_count": 27,
-  "derived_head_count": 17,
+  "explicit_count": 33,
+  "derived_head_count": 21,
   "security_schemes": {
     "basicAuth": {
       "type": "http",
@@ -408,6 +408,206 @@
         "206": ["Accept-Ranges", "Cache-Control", "Content-Length", "Content-Range", "ETag"],
         "304": ["Cache-Control", "ETag"],
         "416": ["Content-Range"]
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/volumes/{id}/pages",
+      "operation_id": "listVolumePages",
+      "public": false,
+      "all_current_permissions": false,
+      "required_permissions": ["library:read"],
+      "visibility_rule": "resource_visibility",
+      "csrf_for_cookie_mutations": false,
+      "parameters": [
+        { "name": "id", "in": "path", "required": true }
+      ],
+      "statuses": ["200", "400", "401", "403", "404", "503"],
+      "response_media_types": {
+        "200": ["application/json"],
+        "400": ["application/json"],
+        "401": ["application/json"],
+        "403": ["application/json"],
+        "404": ["application/json"],
+        "503": ["application/json"]
+      },
+      "response_headers": {
+        "200": ["Cache-Control"]
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/volumes/{id}/pages/{page}",
+      "operation_id": "getVolumePage",
+      "public": false,
+      "all_current_permissions": false,
+      "required_permissions": ["library:read"],
+      "visibility_rule": "resource_visibility",
+      "csrf_for_cookie_mutations": false,
+      "parameters": [
+        { "name": "id", "in": "path", "required": true },
+        { "name": "page", "in": "path", "required": true },
+        { "name": "convert", "in": "query", "required": false },
+        { "name": "If-None-Match", "in": "header", "required": false }
+      ],
+      "statuses": ["200", "304", "400", "401", "403", "404", "415", "500", "503"],
+      "response_media_types": {
+        "200": [
+          "application/octet-stream",
+          "image/avif",
+          "image/bmp",
+          "image/gif",
+          "image/jpeg",
+          "image/jxl",
+          "image/png",
+          "image/tiff",
+          "image/webp"
+        ],
+        "304": [],
+        "400": ["application/json"],
+        "401": ["application/json"],
+        "403": ["application/json"],
+        "404": ["application/json"],
+        "415": ["application/json"],
+        "500": ["application/json"],
+        "503": ["application/json"]
+      },
+      "response_headers": {
+        "200": ["Cache-Control", "Content-Length", "ETag", "X-Aspect-Ratio", "X-Content-Type-Options", "X-Page-Height", "X-Page-Width"],
+        "304": ["Cache-Control", "ETag", "X-Content-Type-Options"]
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/volumes/{id}/file",
+      "operation_id": "getVolumeFile",
+      "public": false,
+      "all_current_permissions": false,
+      "required_permissions": ["library:read"],
+      "visibility_rule": "resource_visibility",
+      "csrf_for_cookie_mutations": false,
+      "parameters": [
+        { "name": "id", "in": "path", "required": true },
+        { "name": "If-Match", "in": "header", "required": false },
+        { "name": "If-None-Match", "in": "header", "required": false },
+        { "name": "Range", "in": "header", "required": false },
+        { "name": "If-Range", "in": "header", "required": false }
+      ],
+      "statuses": ["200", "206", "304", "400", "401", "403", "404", "412", "416", "500", "503"],
+      "response_media_types": {
+        "200": [
+          "application/epub+zip",
+          "application/octet-stream",
+          "application/pdf",
+          "application/x-7z-compressed",
+          "application/x-rar-compressed",
+          "application/zip"
+        ],
+        "206": [
+          "application/epub+zip",
+          "application/octet-stream",
+          "application/pdf",
+          "application/x-7z-compressed",
+          "application/x-rar-compressed",
+          "application/zip",
+          "multipart/byteranges"
+        ],
+        "304": [],
+        "400": ["application/json"],
+        "401": ["application/json"],
+        "403": ["application/json"],
+        "404": ["application/json"],
+        "412": [],
+        "416": ["text/plain"],
+        "500": ["application/json"],
+        "503": ["application/json"]
+      },
+      "response_headers": {
+        "200": ["Accept-Ranges", "Cache-Control", "Content-Disposition", "Content-Length", "ETag", "X-Content-Type-Options"],
+        "206": ["Accept-Ranges", "Cache-Control", "Content-Disposition", "Content-Length", "Content-Range", "ETag", "X-Content-Type-Options"],
+        "304": ["Cache-Control", "Content-Disposition", "ETag", "X-Content-Type-Options"],
+        "416": ["Content-Range"]
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/volumes/{id}/progress",
+      "operation_id": "getVolumeProgress",
+      "public": false,
+      "all_current_permissions": false,
+      "required_permissions": ["library:read"],
+      "visibility_rule": "resource_visibility",
+      "csrf_for_cookie_mutations": false,
+      "parameters": [
+        { "name": "id", "in": "path", "required": true }
+      ],
+      "statuses": ["200", "400", "401", "403", "404", "409", "503"],
+      "response_media_types": {
+        "200": ["application/json"],
+        "400": ["application/json"],
+        "401": ["application/json"],
+        "403": ["application/json"],
+        "404": ["application/json"],
+        "409": ["application/json"],
+        "503": ["application/json"]
+      },
+      "response_headers": {
+        "200": ["Cache-Control"]
+      }
+    },
+    {
+      "method": "PUT",
+      "path": "/api/v1/volumes/{id}/progress",
+      "operation_id": "putVolumeProgress",
+      "public": false,
+      "all_current_permissions": false,
+      "required_permissions": ["library:read", "progress:write"],
+      "visibility_rule": "resource_visibility",
+      "csrf_for_cookie_mutations": true,
+      "parameters": [
+        { "name": "id", "in": "path", "required": true }
+      ],
+      "statuses": ["200", "204", "400", "401", "403", "404", "409", "413", "503"],
+      "response_media_types": {
+        "200": ["application/json"],
+        "204": [],
+        "400": ["application/json"],
+        "401": ["application/json"],
+        "403": ["application/json"],
+        "404": ["application/json"],
+        "409": ["application/json"],
+        "413": ["application/json"],
+        "503": ["application/json"]
+      },
+      "response_headers": {
+        "200": ["Cache-Control"],
+        "204": ["Cache-Control"]
+      }
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/volumes/{id}/progress",
+      "operation_id": "deleteVolumeProgress",
+      "public": false,
+      "all_current_permissions": false,
+      "required_permissions": ["library:read", "progress:write"],
+      "visibility_rule": "resource_visibility",
+      "csrf_for_cookie_mutations": true,
+      "parameters": [
+        { "name": "id", "in": "path", "required": true }
+      ],
+      "statuses": ["204", "400", "401", "403", "404", "409", "503"],
+      "response_media_types": {
+        "204": [],
+        "400": ["application/json"],
+        "401": ["application/json"],
+        "403": ["application/json"],
+        "404": ["application/json"],
+        "409": ["application/json"],
+        "503": ["application/json"]
+      },
+      "response_headers": {
+        "204": ["Cache-Control"]
       }
     },
     {

@@ -336,6 +336,7 @@ func (m *Module) operations() []Operation {
 
 	ops := append(authOperations(m), jobAndEventOperations(m)...)
 	ops = append(ops, libraryReadOperations(m)...)
+	ops = append(ops, mediaAndProgressOperations(m)...)
 	ops = append(ops, metadataOperations(m)...)
 	ops = append(ops, epubOperations(m)...)
 	ops = append(ops, libraryAdminOperations(m, allPerms)...)
@@ -700,6 +701,286 @@ func volumeReadOperations(m *Module, libReadAccess AccessRule) []Operation {
 			Parameters:  append([]ParameterSpec{pathIDParam("id", "Opaque volume identifier.")}, thumbnailHeaderParams()...),
 			Responses:   thumbnailResponses(),
 			Handler:     m.handleGetVolumeThumbnail,
+		},
+	}
+}
+
+func mediaAndProgressOperations(m *Module) []Operation {
+	return append(mediaOperations(m), progressOperations(m)...)
+}
+
+func mediaOperations(m *Module) []Operation {
+	libReadAccess := AccessRule{
+		RequiredPermissions: []string{string(domain.PermissionLibraryRead)},
+		VisibilityRule:      "resource_visibility",
+		Rule:                "library:read and resource visibility",
+	}
+	return []Operation{
+		listVolumePagesOperation(m, libReadAccess),
+		getVolumePageOperation(m, libReadAccess),
+		getVolumeFileOperation(m, libReadAccess),
+	}
+}
+
+func listVolumePagesOperation(m *Module, libReadAccess AccessRule) Operation {
+	return Operation{
+		ID:          "listVolumePages",
+		Method:      http.MethodGet,
+		Path:        "/api/v1/volumes/{id}/pages",
+		Tag:         "volumes",
+		Summary:     "List volume pages",
+		Description: "Returns the 1-based ordered image page manifest for the selected permitted asset (empty for reflowable EPUB). Passive reads never mutate progress.",
+		Access:      libReadAccess,
+		Parameters:  []ParameterSpec{pathIDParam("id", "Opaque volume identifier.")},
+		Responses:   standardJSONReadResponses("VolumePageManifest", "Ordered 1-based image page manifest."),
+		Handler:     m.handleListVolumePages,
+	}
+}
+
+func getVolumePageOperation(m *Module, libReadAccess AccessRule) Operation {
+	pageStreamHeaders := map[string]HeaderSpec{
+		"Cache-Control":          stringHeader("Set to private, no-cache."),
+		"Content-Length":         stringHeader("Byte length of the page representation when known."),
+		"ETag":                   stringHeader("Entity tag bound to the selected asset revision and page."),
+		"X-Aspect-Ratio":         stringHeader("Width divided by height when dimensions are known."),
+		"X-Content-Type-Options": stringHeader("Set to nosniff."),
+		"X-Page-Height":          stringHeader("Pixel height of the page when known."),
+		"X-Page-Width":           stringHeader("Pixel width of the page when known."),
+	}
+	pageNotModHeaders := map[string]HeaderSpec{
+		"Cache-Control":          stringHeader("Set to private, no-cache."),
+		"ETag":                   stringHeader("Entity tag bound to the selected asset revision and page."),
+		"X-Content-Type-Options": stringHeader("Set to nosniff."),
+	}
+	return Operation{
+		ID:          "getVolumePage",
+		Method:      http.MethodGet,
+		Path:        "/api/v1/volumes/{id}/pages/{page}",
+		Tag:         "volumes",
+		Summary:     "Stream a volume page image",
+		Description: "Streams one 1-based image page from the selected permitted asset (or PNG conversion when requested). Passive reads never mutate progress.",
+		Access:      libReadAccess,
+		Parameters: []ParameterSpec{
+			pathIDParam("id", "Opaque volume identifier."),
+			{
+				Name:        "page",
+				In:          ParamInPath,
+				Required:    true,
+				Description: "One-based image page number.",
+				Schema:      &Schema{Type: "integer", Minimum: intPtr(1)},
+			},
+			queryStringParam("convert", "Optional target image format (only png is supported)."),
+			headerParam("If-None-Match", "Optional ETag validator; match returns 304 Not Modified."),
+		},
+		Responses: []ResponseSpec{
+			{
+				Status:      http.StatusOK,
+				Description: "Page image bytes.",
+				Headers:     pageStreamHeaders,
+				Content: map[string]MediaContent{
+					"application/octet-stream": {Schema: binaryBytesSchema()},
+					"image/avif":               {Schema: binaryBytesSchema()},
+					"image/bmp":                {Schema: binaryBytesSchema()},
+					"image/gif":                {Schema: binaryBytesSchema()},
+					"image/jpeg":               {Schema: binaryBytesSchema()},
+					"image/jxl":                {Schema: binaryBytesSchema()},
+					"image/png":                {Schema: binaryBytesSchema()},
+					"image/tiff":               {Schema: binaryBytesSchema()},
+					"image/webp":               {Schema: binaryBytesSchema()},
+				},
+			},
+			{
+				Status:      http.StatusNotModified,
+				Description: "Page representation matches If-None-Match.",
+				Headers:     pageNotModHeaders,
+			},
+			errorJSONResponse(http.StatusBadRequest, "Invalid volume id, page number, or convert parameter."),
+			errorJSONResponse(http.StatusUnauthorized, "Authentication required."),
+			errorJSONResponse(http.StatusForbidden, "Missing library:read permission."),
+			errorJSONResponse(http.StatusNotFound, "Volume or page not found or not visible."),
+			errorJSONResponse(http.StatusUnsupportedMediaType, "Requested conversion is unsupported for this page."),
+			errorJSONResponse(http.StatusServiceUnavailable, "Page service unavailable, busy, or library root offline."),
+			errorJSONResponse(http.StatusInternalServerError, "Invalid page stream."),
+		},
+		Handler: m.handleGetVolumePage,
+	}
+}
+
+func getVolumeFileOperation(m *Module, libReadAccess AccessRule) Operation {
+	fileMediaContent := map[string]MediaContent{
+		"application/epub+zip":         {Schema: binaryBytesSchema()},
+		"application/octet-stream":     {Schema: binaryBytesSchema()},
+		"application/pdf":              {Schema: binaryBytesSchema()},
+		"application/x-7z-compressed":  {Schema: binaryBytesSchema()},
+		"application/x-rar-compressed": {Schema: binaryBytesSchema()},
+		"application/zip":              {Schema: binaryBytesSchema()},
+	}
+	filePartialContent := map[string]MediaContent{
+		"application/epub+zip":         {Schema: binaryBytesSchema()},
+		"application/octet-stream":     {Schema: binaryBytesSchema()},
+		"application/pdf":              {Schema: binaryBytesSchema()},
+		"application/x-7z-compressed":  {Schema: binaryBytesSchema()},
+		"application/x-rar-compressed": {Schema: binaryBytesSchema()},
+		"application/zip":              {Schema: binaryBytesSchema()},
+		"multipart/byteranges":         {Schema: binaryBytesSchema()},
+	}
+	fileOKHeaders := map[string]HeaderSpec{
+		"Accept-Ranges":          stringHeader("Set to bytes."),
+		"Cache-Control":          stringHeader("Set to private, no-cache."),
+		"Content-Disposition":    stringHeader("Attachment filename for original acquisition."),
+		"Content-Length":         stringHeader("Total byte length of the original file."),
+		"ETag":                   stringHeader("Weak validator for archives/EPUB; strong validator for PDF."),
+		"X-Content-Type-Options": stringHeader("Set to nosniff."),
+	}
+	filePartialHeaders := map[string]HeaderSpec{
+		"Accept-Ranges":          stringHeader("Set to bytes."),
+		"Cache-Control":          stringHeader("Set to private, no-cache."),
+		"Content-Disposition":    stringHeader("Attachment filename for original acquisition."),
+		"Content-Length":         stringHeader("Byte length of the partial response payload."),
+		"Content-Range":          stringHeader("Single-range bounds (bytes <start>-<end>/<size>); omitted for multipart/byteranges."),
+		"ETag":                   stringHeader("Weak validator for archives/EPUB; strong validator for PDF."),
+		"X-Content-Type-Options": stringHeader("Set to nosniff."),
+	}
+	return Operation{
+		ID:          "getVolumeFile",
+		Method:      http.MethodGet,
+		Path:        "/api/v1/volumes/{id}/file",
+		Tag:         "volumes",
+		Summary:     "Download original volume file",
+		Description: "Streams the original container file for the selected permitted asset with HTTP range and conditional semantics. Passive downloads never mutate progress.",
+		Access:      libReadAccess,
+		Parameters:  append([]ParameterSpec{pathIDParam("id", "Opaque volume identifier.")}, thumbnailHeaderParams()...),
+		Responses: []ResponseSpec{
+			{
+				Status:      http.StatusOK,
+				Description: "Original container file bytes.",
+				Headers:     fileOKHeaders,
+				Content:     fileMediaContent,
+			},
+			{
+				Status:      http.StatusPartialContent,
+				Description: "Partial byte range(s) of the original container file.",
+				Headers:     filePartialHeaders,
+				Content:     filePartialContent,
+			},
+			{
+				Status:      http.StatusNotModified,
+				Description: "Original file matches If-None-Match.",
+				Headers: map[string]HeaderSpec{
+					"Cache-Control":          stringHeader("Set to private, no-cache."),
+					"Content-Disposition":    stringHeader("Attachment filename for original acquisition."),
+					"ETag":                   stringHeader("Weak validator for archives/EPUB; strong validator for PDF."),
+					"X-Content-Type-Options": stringHeader("Set to nosniff."),
+				},
+			},
+			errorJSONResponse(http.StatusBadRequest, "Invalid volume identifier."),
+			errorJSONResponse(http.StatusUnauthorized, "Authentication required."),
+			errorJSONResponse(http.StatusForbidden, "Missing library:read permission."),
+			errorJSONResponse(http.StatusNotFound, "Volume or original file not found or not visible."),
+			{
+				Status:      http.StatusPreconditionFailed,
+				Description: "Precondition failed (If-Match did not match current ETag).",
+			},
+			{
+				Status:      http.StatusRequestedRangeNotSatisfiable,
+				Description: "Requested byte range is invalid or does not overlap the original file.",
+				Headers: map[string]HeaderSpec{
+					"Content-Range": stringHeader("Set to bytes */<size> when the requested range does not overlap."),
+				},
+				Content: map[string]MediaContent{
+					"text/plain": {Schema: strSchema()},
+				},
+			},
+			errorJSONResponse(http.StatusServiceUnavailable, "Page service unavailable or library root offline."),
+			errorJSONResponse(http.StatusInternalServerError, "Invalid file stream."),
+		},
+		Handler: m.handleGetVolumeFile,
+	}
+}
+
+func progressOperations(m *Module) []Operation {
+	libReadAccess := AccessRule{
+		RequiredPermissions: []string{string(domain.PermissionLibraryRead)},
+		VisibilityRule:      "resource_visibility",
+		Rule:                "library:read and resource visibility",
+	}
+	progressWriteAccess := AccessRule{
+		RequiredPermissions:    []string{string(domain.PermissionLibraryRead), string(domain.PermissionProgressWrite)},
+		VisibilityRule:         "resource_visibility",
+		Rule:                   "library:read, progress:write and resource visibility",
+		CSRFForCookieMutations: true,
+	}
+	return []Operation{
+		{
+			ID:          "getVolumeProgress",
+			Method:      http.MethodGet,
+			Path:        "/api/v1/volumes/{id}/progress",
+			Tag:         "volumes",
+			Summary:     "Get reading progress for a volume",
+			Description: "Returns the caller's reading progress projected onto the currently served permitted asset without writing state.",
+			Access:      libReadAccess,
+			Parameters:  []ParameterSpec{pathIDParam("id", "Opaque volume identifier.")},
+			Responses: []ResponseSpec{
+				jsonResponse(http.StatusOK, "Current reading progress.", schemaRef("ReadingProgress"), noStoreHeaders()),
+				errorJSONResponse(http.StatusBadRequest, "Invalid volume identifier."),
+				errorJSONResponse(http.StatusUnauthorized, "Authentication required."),
+				errorJSONResponse(http.StatusForbidden, "Missing library:read permission."),
+				errorJSONResponse(http.StatusNotFound, "Volume not visible or no reading progress recorded."),
+				errorJSONResponse(http.StatusConflict, "Reading progress revision mismatch during translation."),
+				errorJSONResponse(http.StatusServiceUnavailable, "Reading service unavailable."),
+			},
+			Handler: m.handleGetVolumeProgress,
+		},
+		{
+			ID:          "putVolumeProgress",
+			Method:      http.MethodPut,
+			Path:        "/api/v1/volumes/{id}/progress",
+			Tag:         "volumes",
+			Summary:     "Update reading progress for a volume",
+			Description: "Records explicit page, text, or completion-only progress for the caller on the selected permitted asset.",
+			Access:      progressWriteAccess,
+			Parameters:  []ParameterSpec{pathIDParam("id", "Opaque volume identifier.")},
+			RequestBody: jsonBody("Typed reading progress update.", schemaRef("UpdateReadingProgressRequest")),
+			Responses: []ResponseSpec{
+				jsonResponse(http.StatusOK, "Recorded reading progress.", schemaRef("ReadingProgress"), noStoreHeaders()),
+				{
+					Status:      http.StatusNoContent,
+					Description: "No-op update left no progress row recorded.",
+					Headers:     noStoreHeaders(),
+				},
+				errorJSONResponse(http.StatusBadRequest, "Invalid volume identifier, locator, or progress payload."),
+				errorJSONResponse(http.StatusUnauthorized, "Authentication required."),
+				errorJSONResponse(http.StatusForbidden, "Missing library:read or progress:write permission or invalid CSRF token."),
+				errorJSONResponse(http.StatusNotFound, "Volume not found or not visible."),
+				errorJSONResponse(http.StatusConflict, "Incompatible locator kind, asset/revision mismatch, or no usable asset."),
+				errorJSONResponse(http.StatusRequestEntityTooLarge, "Request body too large."),
+				errorJSONResponse(http.StatusServiceUnavailable, "Reading service unavailable or EPUB source offline."),
+			},
+			Handler: m.handlePutVolumeProgress,
+		},
+		{
+			ID:          "deleteVolumeProgress",
+			Method:      http.MethodDelete,
+			Path:        "/api/v1/volumes/{id}/progress",
+			Tag:         "volumes",
+			Summary:     "Clear reading progress for a volume",
+			Description: "Idempotently marks a visible volume unread for the caller and emits progress.updated when a row is deleted.",
+			Access:      progressWriteAccess,
+			Parameters:  []ParameterSpec{pathIDParam("id", "Opaque volume identifier.")},
+			Responses: []ResponseSpec{
+				{
+					Status:      http.StatusNoContent,
+					Description: "Progress cleared or already absent.",
+					Headers:     noStoreHeaders(),
+				},
+				errorJSONResponse(http.StatusBadRequest, "Invalid volume identifier."),
+				errorJSONResponse(http.StatusUnauthorized, "Authentication required."),
+				errorJSONResponse(http.StatusForbidden, "Missing library:read or progress:write permission or invalid CSRF token."),
+				errorJSONResponse(http.StatusNotFound, "Volume not found or not visible."),
+				errorJSONResponse(http.StatusConflict, "Concurrent revision change prevented clearing progress."),
+				errorJSONResponse(http.StatusServiceUnavailable, "Reading service unavailable."),
+			},
+			Handler: m.handleDeleteVolumeProgress,
 		},
 	}
 }
