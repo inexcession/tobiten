@@ -17,23 +17,13 @@ import (
 	"github.com/inexcession/tobiten/internal/container"
 	"github.com/inexcession/tobiten/internal/container/cbz"
 	"github.com/inexcession/tobiten/internal/container/pdf"
+	"github.com/inexcession/tobiten/internal/container/pdf/pdftest"
 	"github.com/inexcession/tobiten/internal/domain"
 )
 
 func startTestPDFService(t *testing.T, opts pdf.ServiceOptions) *pdf.Service {
 	t.Helper()
-	svc, err := pdf.NewService(opts)
-	if err != nil {
-		t.Fatalf("pdf.NewService: %v", err)
-	}
-	if err := svc.Start(context.Background()); err != nil {
-		_ = svc.Stop()
-		t.Fatalf("pdf.Service.Start: %v", err)
-	}
-	t.Cleanup(func() {
-		_ = svc.Stop()
-	})
-	return svc
+	return pdftest.StartService(t, opts)
 }
 
 func testPDFRegistry(t *testing.T, svc *pdf.Service) *container.FormatRegistry {
@@ -87,11 +77,6 @@ func TestWalkRoot_PDFOptInNeverCallsFormatOpenAndIsolatesFailures(t *testing.T) 
 	svc := startTestPDFService(t, pdf.ServiceOptions{
 		Pool: pdf.PoolOptions{Workers: 1, WaitTimeout: 10 * time.Second, JobTimeout: 60 * time.Second},
 	})
-	warmCtx, warmCancel := context.WithTimeout(context.Background(), 120*time.Second)
-	defer warmCancel()
-	if err := svc.Runtime().Warm(warmCtx); err != nil {
-		t.Fatalf("pdf warm: %v", err)
-	}
 
 	// Poison Format.Open to prove scanner strictly uses context-aware pdf.NewReader.
 	var openCalled atomic.Bool
@@ -158,11 +143,6 @@ func TestWalkRoot_PDFOptInNeverCallsFormatOpenAndIsolatesFailures(t *testing.T) 
 		Runtime: pdf.RuntimeOptions{MaxPages: 2},
 		Pool:    pdf.PoolOptions{Workers: 1, WaitTimeout: 10 * time.Second, JobTimeout: 60 * time.Second},
 	})
-	limitWarmCtx, limitWarmCancel := context.WithTimeout(context.Background(), 120*time.Second)
-	defer limitWarmCancel()
-	if err := limitSvc.Runtime().Warm(limitWarmCtx); err != nil {
-		t.Fatalf("limitSvc warm: %v", err)
-	}
 	limitRoot := t.TempDir()
 	if err := os.WriteFile(filepath.Join(limitRoot, "over.pdf"), validPDF, 0o600); err != nil {
 		t.Fatal(err)
@@ -298,11 +278,6 @@ func TestWalkRoot_PDFAdmissionAndShutdownIncompleteRetry(t *testing.T) {
 	svc := startTestPDFService(t, pdf.ServiceOptions{
 		Pool: pdf.PoolOptions{Workers: 1, QueueSize: 2, WaitTimeout: 3 * time.Second, JobTimeout: 60 * time.Second},
 	})
-	warmCtx, warmCancel := context.WithTimeout(context.Background(), 120*time.Second)
-	defer warmCancel()
-	if err := svc.Runtime().Warm(warmCtx); err != nil {
-		t.Fatalf("Warm: %v", err)
-	}
 	blockerStarted := make(chan struct{})
 	releaseBlocker := make(chan struct{})
 	var startOnce sync.Once
@@ -395,11 +370,6 @@ func TestWalkRoot_PDFCountOnlyHeavyAndDocumentTimeoutIncomplete(t *testing.T) {
 		},
 		Pool: pdf.PoolOptions{Workers: 1, WaitTimeout: 10 * time.Second, JobTimeout: 60 * time.Second},
 	})
-	warmCtx, warmCancel := context.WithTimeout(context.Background(), 120*time.Second)
-	defer warmCancel()
-	if err := svc.Runtime().Warm(warmCtx); err != nil {
-		t.Fatalf("Warm: %v", err)
-	}
 	opsMu.Lock()
 	ops = nil
 	opsMu.Unlock()
@@ -453,11 +423,6 @@ func TestWalkRoot_PDFCountOnlyHeavyAndDocumentTimeoutIncomplete(t *testing.T) {
 		},
 		Pool: pdf.PoolOptions{Workers: 1, WaitTimeout: 2 * time.Second, JobTimeout: 1500 * time.Millisecond},
 	})
-	tWarmCtx, tWarmCancel := context.WithTimeout(context.Background(), 120*time.Second)
-	defer tWarmCancel()
-	if err := timeoutSvc.Runtime().Warm(tWarmCtx); err != nil {
-		t.Fatalf("timeoutSvc Warm: %v", err)
-	}
 	timeoutRoot := t.TempDir()
 	if err := os.WriteFile(filepath.Join(timeoutRoot, "slow.pdf"), loadScannerPDFFixture(t, "multipage.pdf"), 0o600); err != nil {
 		t.Fatal(err)

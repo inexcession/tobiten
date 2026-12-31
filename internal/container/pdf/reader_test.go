@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -36,23 +38,36 @@ var (
 func getSharedWarmCache(t *testing.T) wazero.CompilationCache {
 	t.Helper()
 	sharedWarmCacheOnce.Do(func() {
-		rt, err := NewRuntime(RuntimeOptions{})
+		var (
+			cache wazero.CompilationCache
+			err   error
+		)
+		if dir := strings.TrimSpace(os.Getenv("TOBITEN_TEST_PDF_CACHE_DIR")); dir != "" {
+			cache, err = wazero.NewCompilationCacheWithDir(dir)
+			if err != nil {
+				sharedWarmCacheErr = err
+				return
+			}
+		} else {
+			cache = wazero.NewCompilationCache()
+		}
+
+		rt, err := NewRuntime(RuntimeOptions{CompilationCache: cache})
 		if err != nil {
+			_ = cache.Close(context.Background())
 			sharedWarmCacheErr = err
 			return
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 		defer cancel()
-		if err := rt.Warm(ctx); err != nil {
-			_ = rt.Close(context.Background())
-			sharedWarmCacheErr = err
+		warmErr := rt.Warm(ctx)
+		_ = rt.Close(context.Background())
+		if warmErr != nil {
+			_ = cache.Close(context.Background())
+			sharedWarmCacheErr = warmErr
 			return
 		}
-		rt.mu.Lock()
-		sharedWarmCache = rt.cache
-		rt.cache = nil
-		rt.closed = true
-		rt.mu.Unlock()
+		sharedWarmCache = cache
 	})
 	if sharedWarmCacheErr != nil {
 		t.Fatalf("warm shared test compilation cache: %v", sharedWarmCacheErr)

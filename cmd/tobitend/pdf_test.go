@@ -26,6 +26,7 @@ import (
 	"github.com/inexcession/tobiten/internal/bootstrap"
 	"github.com/inexcession/tobiten/internal/config"
 	"github.com/inexcession/tobiten/internal/container/pdf"
+	"github.com/inexcession/tobiten/internal/container/pdf/pdftest"
 	"github.com/inexcession/tobiten/internal/domain"
 	tobitenimage "github.com/inexcession/tobiten/internal/image"
 	"github.com/inexcession/tobiten/internal/library/scanner"
@@ -143,6 +144,7 @@ func TestDaemonPDF_EndToEndScanRenderCoverDownloadAndAuth(t *testing.T) {
 	t.Cleanup(setup.Close)
 
 	deps := defaultDaemonDependencies()
+	deps.pdfCompilationCache = pdftest.SharedCompilationCache(t)
 	ds, err := deps.newDaemonServices(db.Pool, cfg, setup, userRepo)
 	if err != nil {
 		t.Fatalf("newDaemonServices: %v", err)
@@ -431,6 +433,7 @@ func TestDaemonPDF_DurableScanRetryAndWatcherIntegration(t *testing.T) {
 
 	var activeWatcher atomic.Pointer[scanner.Watcher]
 	deps := defaultDaemonDependencies() // real 120s production Runtime.Warm
+	deps.pdfCompilationCache = pdftest.SharedCompilationCache(t)
 	dsPtr, _ := captureDaemonAssembly(&deps)
 	deps.newDaemonWatcher = func(pool *pgxpool.Pool, _ *config.Config, ds *daemonServices) (*scanner.Watcher, error) {
 		w, err := scanner.NewWatcher(scanner.WatcherOptions{

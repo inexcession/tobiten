@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/inexcession/tobiten/internal/container"
+	"github.com/tetratelabs/wazero"
 )
 
 func loadFixture(t *testing.T, name string) []byte {
@@ -564,12 +565,16 @@ func buildTestImageHeavyPDF(pages, imgBytes int) []byte {
 
 func TestRuntimeIsolationMemoryCapsAndRecovery(t *testing.T) {
 	multipage := loadFixture(t, "multipage.pdf")
+	sharedCache := getSharedWarmCache(t)
 	phaseCtx := func() (context.Context, context.CancelFunc) {
 		return context.WithTimeout(context.Background(), 120*time.Second)
 	}
 
 	// 1. Host filesystem path denied inside guest.
-	hostRT, err := NewRuntime(RuntimeOptions{VirtualPath: "/etc/passwd"})
+	hostRT, err := NewRuntime(RuntimeOptions{
+		VirtualPath:      "/etc/passwd",
+		CompilationCache: sharedCache,
+	})
 	if err != nil {
 		t.Fatalf("NewRuntime hostRT: %v", err)
 	}
@@ -581,7 +586,10 @@ func TestRuntimeIsolationMemoryCapsAndRecovery(t *testing.T) {
 	}
 
 	// 2. Minimum memory limit refused at instantiation (initial memory is 291 pages).
-	minMemRT, err := NewRuntime(RuntimeOptions{MemoryLimitPages: 1})
+	minMemRT, err := NewRuntime(RuntimeOptions{
+		MemoryLimitPages: 1,
+		CompilationCache: sharedCache,
+	})
 	if err != nil {
 		t.Fatalf("NewRuntime minMemRT: %v", err)
 	}
@@ -593,7 +601,10 @@ func TestRuntimeIsolationMemoryCapsAndRecovery(t *testing.T) {
 	}
 
 	// 3. Runtime memory-growth refusal (cap just above initial 291 pages while requesting a large bitmap).
-	tightMemRT, err := NewRuntime(RuntimeOptions{MemoryLimitPages: 320})
+	tightMemRT, err := NewRuntime(RuntimeOptions{
+		MemoryLimitPages: 320,
+		CompilationCache: sharedCache,
+	})
 	if err != nil {
 		t.Fatalf("NewRuntime tightMemRT: %v", err)
 	}
@@ -611,10 +622,11 @@ func TestRuntimeIsolationMemoryCapsAndRecovery(t *testing.T) {
 
 	// 4. Page count, dimension, pixel, and encoded byte caps.
 	capRT, err := NewRuntime(RuntimeOptions{
-		MaxPages:        5,
-		MaxDimension:    128,
-		MaxPixels:       64 * 64,
-		MaxEncodedBytes: 32,
+		MaxPages:         5,
+		MaxDimension:     128,
+		MaxPixels:        64 * 64,
+		MaxEncodedBytes:  32,
+		CompilationCache: sharedCache,
 	})
 	if err != nil {
 		t.Fatalf("NewRuntime capRT: %v", err)
@@ -643,7 +655,8 @@ func TestRuntimeIsolationMemoryCapsAndRecovery(t *testing.T) {
 	// 5. Real guest cancellation + cleanup hook + healthy retry.
 	var cleanupCount atomic.Int32
 	rt, err := NewRuntime(RuntimeOptions{
-		OnCleanupDone: func(string) { cleanupCount.Add(1) },
+		OnCleanupDone:    func(string) { cleanupCount.Add(1) },
+		CompilationCache: sharedCache,
 	})
 	if err != nil {
 		t.Fatalf("NewRuntime healthy: %v", err)
@@ -717,7 +730,7 @@ func TestRuntimeIsolationMemoryCapsAndRecovery(t *testing.T) {
 
 func TestRuntimeWarm_PrecompilesEmptyFSAndReusesCache(t *testing.T) {
 	var warmStarts, warmCleanups atomic.Int64
-	rt, err := NewRuntime(RuntimeOptions{
+	opts := RuntimeOptions{
 		OnCallStart: func(op string) {
 			if op == "warm" {
 				warmStarts.Add(1)
@@ -728,7 +741,16 @@ func TestRuntimeWarm_PrecompilesEmptyFSAndReusesCache(t *testing.T) {
 				warmCleanups.Add(1)
 			}
 		},
-	})
+	}
+	if dir := strings.TrimSpace(os.Getenv("TOBITEN_TEST_PDF_CACHE_DIR")); dir != "" {
+		diskCache, err := wazero.NewCompilationCacheWithDir(dir)
+		if err != nil {
+			t.Fatalf("NewCompilationCacheWithDir: %v", err)
+		}
+		defer func() { _ = diskCache.Close(context.Background()) }()
+		opts.CompilationCache = diskCache
+	}
+	rt, err := NewRuntime(opts)
 	if err != nil {
 		t.Fatalf("NewRuntime: %v", err)
 	}
@@ -784,5 +806,39 @@ func TestRuntimeWarm_PrecompilesEmptyFSAndReusesCache(t *testing.T) {
 	}
 	if err := rt.Warm(context.Background()); !errors.Is(err, ErrRuntimeClosed) {
 		t.Fatalf("Warm after Close = %v, want ErrRuntimeClosed", err)
+	}
+}
+
+func TestRuntimeSharedCompilationCacheOwnership(t *testing.T) {
+	shared := getSharedWarmCache(t)
+	data := loadFixture(t, "multipage.pdf")
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	rt1, err := NewRuntime(RuntimeOptions{CompilationCache: shared})
+	if err != nil {
+		t.Fatalf("NewRuntime rt1: %v", err)
+	}
+	if err := rt1.Close(ctx); err != nil {
+		t.Fatalf("rt1.Close: %v", err)
+	}
+	if _, err := rt1.Inspect(ctx, bytes.NewReader(data), int64(len(data))); !errors.Is(err, ErrRuntimeClosed) {
+		t.Fatalf("rt1.Inspect after Close = %v, want ErrRuntimeClosed", err)
+	}
+	if err := rt1.Warm(ctx); !errors.Is(err, ErrRuntimeClosed) {
+		t.Fatalf("rt1.Warm after Close = %v, want ErrRuntimeClosed", err)
+	}
+
+	rt2, err := NewRuntime(RuntimeOptions{CompilationCache: shared})
+	if err != nil {
+		t.Fatalf("NewRuntime rt2: %v", err)
+	}
+	defer func() { _ = rt2.Close(context.Background()) }()
+	info, err := rt2.Inspect(ctx, bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		t.Fatalf("rt2.Inspect with caller-owned cache after rt1.Close: %v", err)
+	}
+	if info.PageCount != 3 {
+		t.Fatalf("rt2.Inspect PageCount = %d, want 3", info.PageCount)
 	}
 }

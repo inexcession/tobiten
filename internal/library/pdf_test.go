@@ -23,6 +23,7 @@ import (
 	"github.com/inexcession/tobiten/internal/container"
 	"github.com/inexcession/tobiten/internal/container/extractcache"
 	"github.com/inexcession/tobiten/internal/container/pdf"
+	"github.com/inexcession/tobiten/internal/container/pdf/pdftest"
 	"github.com/inexcession/tobiten/internal/domain"
 	"github.com/inexcession/tobiten/internal/library/scanner"
 	"github.com/inexcession/tobiten/internal/storage"
@@ -39,18 +40,7 @@ func loadLibraryPDFFixture(t *testing.T) []byte {
 
 func startLibraryTestPDFService(t *testing.T, opts pdf.ServiceOptions) *pdf.Service {
 	t.Helper()
-	svc, err := pdf.NewService(opts)
-	if err != nil {
-		t.Fatalf("pdf.NewService: %v", err)
-	}
-	if err := svc.Start(context.Background()); err != nil {
-		_ = svc.Stop()
-		t.Fatalf("pdf.Service.Start: %v", err)
-	}
-	t.Cleanup(func() {
-		_ = svc.Stop()
-	})
-	return svc
+	return pdftest.StartService(t, opts)
 }
 
 func newLibraryTestPDFOpener(t *testing.T, svc *pdf.Service, openFn func(context.Context, []byte) (PageReadAtCloser, error)) (*ArchiveOpener, *container.DecoderLimiter) {
@@ -169,11 +159,6 @@ func TestPDFLeaseReadCloser_CloseWaitsForActiveReadsAndReleasesOnce(t *testing.T
 	svc := startLibraryTestPDFService(t, pdf.ServiceOptions{
 		Pool: pdf.PoolOptions{Workers: 1, WaitTimeout: 10 * time.Second, JobTimeout: 60 * time.Second},
 	})
-	warmCtx, warmCancel := context.WithTimeout(context.Background(), 120*time.Second)
-	defer warmCancel()
-	if err := svc.Runtime().Warm(warmCtx); err != nil {
-		t.Fatalf("Warm: %v", err)
-	}
 	data := loadLibraryPDFFixture(t)
 	lease, err := svc.RenderPage(context.Background(), "lease-test-rev", pdf.RenderRequest{
 		PageIndex: 0,
@@ -277,11 +262,6 @@ func TestPDFPageService_ListRenderConditionalOriginalAndNoDecoderPermit(t *testi
 		},
 		Pool: pdf.PoolOptions{Workers: 2, WaitTimeout: 10 * time.Second, JobTimeout: 60 * time.Second},
 	})
-	warmCtx, warmCancel := context.WithTimeout(context.Background(), 120*time.Second)
-	defer warmCancel()
-	if err := svc.Runtime().Warm(warmCtx); err != nil {
-		t.Fatalf("Warm: %v", err)
-	}
 
 	root := t.TempDir()
 	rawPDF := loadLibraryPDFFixture(t)
@@ -489,11 +469,6 @@ func TestPDFOpener_EqualStatReplacementAndUnauthorizedSubmitNoWork(t *testing.T)
 	svc := startLibraryTestPDFService(t, pdf.ServiceOptions{
 		Pool: pdf.PoolOptions{Workers: 1, WaitTimeout: 10 * time.Second, JobTimeout: 60 * time.Second},
 	})
-	warmCtx, warmCancel := context.WithTimeout(context.Background(), 120*time.Second)
-	defer warmCancel()
-	if err := svc.Runtime().Warm(warmCtx); err != nil {
-		t.Fatalf("Warm: %v", err)
-	}
 
 	pdfA, pdfB := buildEqualStatPDFPair(t)
 	root := t.TempDir()
@@ -611,11 +586,6 @@ func TestPDFVerifiedSourceAndCoalescedCaller(t *testing.T) {
 		},
 		Pool: pdf.PoolOptions{Workers: 2, WaitTimeout: 10 * time.Second, JobTimeout: 60 * time.Second},
 	})
-	warmCtx, warmCancel := context.WithTimeout(context.Background(), 120*time.Second)
-	defer warmCancel()
-	if err := svc.Runtime().Warm(warmCtx); err != nil {
-		t.Fatalf("Warm: %v", err)
-	}
 
 	pdfA, pdfB := buildEqualStatPDFPair(t)
 	root := t.TempDir()
@@ -749,11 +719,6 @@ func TestPDFLeaseReadCloser_ActiveReadBarrier(t *testing.T) {
 	svc := startLibraryTestPDFService(t, pdf.ServiceOptions{
 		Pool: pdf.PoolOptions{Workers: 1, WaitTimeout: 10 * time.Second, JobTimeout: 60 * time.Second},
 	})
-	warmCtx, warmCancel := context.WithTimeout(context.Background(), 120*time.Second)
-	defer warmCancel()
-	if err := svc.Runtime().Warm(warmCtx); err != nil {
-		t.Fatalf("Warm: %v", err)
-	}
 	data := loadLibraryPDFFixture(t)
 	lease, err := svc.RenderPage(context.Background(), "barrier-rev", pdf.RenderRequest{
 		PageIndex: 0,
@@ -929,11 +894,6 @@ func TestPDFPageService_BoundedTransferReleasesLease(t *testing.T) {
 	svc := startLibraryTestPDFService(t, pdf.ServiceOptions{
 		Pool: pdf.PoolOptions{Workers: 1, WaitTimeout: 10 * time.Second, JobTimeout: 60 * time.Second},
 	})
-	warmCtx, warmCancel := context.WithTimeout(context.Background(), 120*time.Second)
-	defer warmCancel()
-	if err := svc.Runtime().Warm(warmCtx); err != nil {
-		t.Fatalf("Warm: %v", err)
-	}
 	data := loadLibraryPDFFixture(t)
 	pages := &pdfTransferPages{svc: svc, data: data}
 	ln := newLibPipeListener()

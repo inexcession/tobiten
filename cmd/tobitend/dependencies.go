@@ -17,6 +17,7 @@ import (
 	"github.com/inexcession/tobiten/internal/storage/embedded"
 	"github.com/inexcession/tobiten/internal/storage/postgres"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/tetratelabs/wazero"
 )
 
 type daemonServeFunc = func(context.Context, *config.Config, *slog.Logger, *app.Services) error
@@ -38,6 +39,7 @@ type daemonDependencies struct {
 	startDaemonWatchers      func(context.Context, *pgxpool.Pool, *config.Config, *daemonServices) (*daemonWatchers, error)
 	stopDaemonWatchers       func(*daemonWatchers)
 	buildDaemonServices      func(*pgxpool.Pool, *config.Config, *bootstrap.Setup, *postgres.UserRepository) (*daemonServices, error)
+	pdfCompilationCache      wazero.CompilationCache
 	warmPDFRuntime           func(context.Context, *pdf.Runtime) error
 	shutdownGrace            time.Duration
 	shutdownGraceSet         bool

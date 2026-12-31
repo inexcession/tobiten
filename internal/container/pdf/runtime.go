@@ -192,6 +192,11 @@ type RuntimeOptions struct {
 	OnCallStart func(op string)
 	// OnCleanupDone is an optional test hook invoked after guest instance and pool close complete.
 	OnCleanupDone func(op string)
+	// CompilationCache optionally injects a caller-owned Wazero CompilationCache
+	// instead of creating a fresh per-runtime cache. When non-nil, Runtime.Close
+	// detaches from the cache without closing it so callers retain ownership of
+	// its lifecycle.
+	CompilationCache wazero.CompilationCache
 }
 
 // Runtime owns a single service-lifetime Wazero CompilationCache and executes
@@ -267,6 +272,12 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 		virtualPath = VirtualDocumentPath
 	}
 
+	cache := opts.CompilationCache
+	sharedCache := cache != nil
+	if cache == nil {
+		cache = wazero.NewCompilationCache()
+	}
+
 	return &Runtime{
 		memoryLimitPages: memPages,
 		maxPages:         maxPages,
@@ -277,7 +288,8 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 		virtualPath:      virtualPath,
 		onCallStart:      opts.OnCallStart,
 		onCleanupDone:    opts.OnCleanupDone,
-		cache:            wazero.NewCompilationCache(),
+		cache:            cache,
+		sharedCache:      sharedCache,
 	}, nil
 }
 

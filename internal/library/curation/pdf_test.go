@@ -16,6 +16,7 @@ import (
 	"github.com/inexcession/tobiten/internal/app"
 	"github.com/inexcession/tobiten/internal/container"
 	"github.com/inexcession/tobiten/internal/container/pdf"
+	"github.com/inexcession/tobiten/internal/container/pdf/pdftest"
 	"github.com/inexcession/tobiten/internal/domain"
 	"github.com/inexcession/tobiten/internal/image"
 	"github.com/inexcession/tobiten/internal/image/purego"
@@ -42,7 +43,7 @@ func (s pdfCoverReadTx) ListAuthorizedVolumeAssetFiles(_ context.Context, _ stor
 
 func TestPDFCover_DirectJPEGSuppressionCacheHitAndTransientBusyNotMemoized(t *testing.T) {
 	var countCalls, inspectCalls atomic.Int64
-	pdfSvc, err := pdf.NewService(pdf.ServiceOptions{
+	pdfSvc := pdftest.StartService(t, pdf.ServiceOptions{
 		Runtime: pdf.RuntimeOptions{
 			OnCallStart: func(op string) {
 				switch op {
@@ -55,20 +56,6 @@ func TestPDFCover_DirectJPEGSuppressionCacheHitAndTransientBusyNotMemoized(t *te
 		},
 		Pool: pdf.PoolOptions{Workers: 1, WaitTimeout: 10 * time.Second, JobTimeout: 60 * time.Second},
 	})
-	if err != nil {
-		t.Fatalf("pdf.NewService: %v", err)
-	}
-	if err := pdfSvc.Start(context.Background()); err != nil {
-		_ = pdfSvc.Stop()
-		t.Fatalf("pdf.Service.Start: %v", err)
-	}
-	t.Cleanup(func() { _ = pdfSvc.Stop() })
-
-	warmCtx, warmCancel := context.WithTimeout(context.Background(), 120*time.Second)
-	defer warmCancel()
-	if err := pdfSvc.Runtime().Warm(warmCtx); err != nil {
-		t.Fatalf("Warm: %v", err)
-	}
 
 	rawPDF, err := os.ReadFile(filepath.Join("..", "..", "container", "pdf", "testdata", "multipage.pdf"))
 	if err != nil {

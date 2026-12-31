@@ -41,6 +41,7 @@ import (
 	"github.com/inexcession/tobiten/internal/storage/postgres/migrations"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/tetratelabs/wazero"
 )
 
 // daemonLockID is separate from the migration lock ("tobitend" in ASCII hex).
@@ -1040,7 +1041,7 @@ func (d daemonDependencies) newDaemonServices(
 	if err != nil {
 		return nil, err
 	}
-	archiveRT, err := newDaemonArchiveRuntime(cfg, filepath.Join(reserved.cache, "extract"))
+	archiveRT, err := newDaemonArchiveRuntimeWithCache(cfg, filepath.Join(reserved.cache, "extract"), d.pdfCompilationCache)
 	if err != nil {
 		return nil, err
 	}
@@ -1220,6 +1221,10 @@ func newDaemonArchiveFormats() (*container.FormatRegistry, error) {
 }
 
 func newDaemonArchiveRuntime(cfg *config.Config, extractDir string) (daemonArchiveRuntime, error) {
+	return newDaemonArchiveRuntimeWithCache(cfg, extractDir, nil)
+}
+
+func newDaemonArchiveRuntimeWithCache(cfg *config.Config, extractDir string, pdfCache wazero.CompilationCache) (daemonArchiveRuntime, error) {
 	formats, err := newDaemonArchiveFormats()
 	if err != nil {
 		return daemonArchiveRuntime{}, err
@@ -1235,6 +1240,9 @@ func newDaemonArchiveRuntime(cfg *config.Config, extractDir string) (daemonArchi
 		}
 	}
 	pdfSvc, err := pdf.NewService(pdf.ServiceOptions{
+		Runtime: pdf.RuntimeOptions{
+			CompilationCache: pdfCache,
+		},
 		Pool: pdf.PoolOptions{
 			Workers:     pdfWorkers,
 			WaitTimeout: pdfWaitTimeout,

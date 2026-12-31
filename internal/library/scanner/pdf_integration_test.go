@@ -27,9 +27,6 @@ func TestPDFScan_PersistEditRenameAndRetrySafety(t *testing.T) {
 	svc := startTestPDFService(t, pdf.ServiceOptions{
 		Pool: pdf.PoolOptions{Workers: 1, WaitTimeout: 10 * time.Second, JobTimeout: 60 * time.Second},
 	})
-	if err := svc.Runtime().Warm(ctx); err != nil {
-		t.Fatalf("Warm: %v", err)
-	}
 	formats := testPDFRegistry(t, svc)
 
 	root := t.TempDir()
@@ -201,13 +198,10 @@ func TestPDFScan_DocumentTimeoutPartialProtectsMovedSiblingsAndRecovers(t *testi
 	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 	defer cancel()
 
-	// Warm one PDF runtime cache and share it across the healthy and short-deadline services.
+	// Share the warmed PDF runtime cache across the healthy and short-deadline services.
 	healthySvc := startTestPDFService(t, pdf.ServiceOptions{
 		Pool: pdf.PoolOptions{Workers: 1, WaitTimeout: 10 * time.Second, JobTimeout: 60 * time.Second},
 	})
-	if err := healthySvc.Runtime().Warm(ctx); err != nil {
-		t.Fatalf("Warm: %v", err)
-	}
 	formats := testPDFRegistry(t, healthySvc)
 
 	base := t.TempDir()
@@ -363,9 +357,6 @@ func TestPDFScan_DocumentTimeoutPartialProtectsMovedSiblingsAndRecovers(t *testi
 		},
 		Pool: pdf.PoolOptions{Workers: 1, WaitTimeout: 2 * time.Second, JobTimeout: 1500 * time.Millisecond},
 	})
-	if err := timeoutSvc.Runtime().Warm(ctx); err != nil {
-		t.Fatalf("timeoutSvc Warm: %v", err)
-	}
 	timeoutSc, err := NewScanner(tx, Options{
 		PDFService: timeoutSvc,
 		Open: func(_ context.Context, rawPath []byte) (ReadAtCloser, error) {

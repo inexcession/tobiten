@@ -77,6 +77,11 @@ jobs:
         with:
           go-version-file: 'go.mod'
 
+      - name: Prewarm PDF WASM compilation cache
+        env:
+          TOBITEN_TEST_PDF_CACHE_DIR: ${{ runner.temp }}/pdf-wasm-cache
+        run: go test -count=1 -run '^TestPrewarmCompilationCache$' ./internal/container/pdf/pdftest
+
       - name: Tune PostgreSQL service for tests
         env:
           TOBITEN_TEST_DATABASE_URL: postgres://postgres:tobitenpassword@localhost:5432/postgres?sslmode=disable
@@ -93,6 +98,7 @@ jobs:
         shell: bash
         env:
           TOBITEN_TEST_DATABASE_URL: postgres://postgres:tobitenpassword@localhost:5432/postgres?sslmode=disable
+          TOBITEN_TEST_PDF_CACHE_DIR: ${{ runner.temp }}/pdf-wasm-cache
         run: |
           daemon_package="$(go list ./cmd/tobitend)"
           package_list="$(go list ./...)"
@@ -105,6 +111,7 @@ jobs:
         shell: bash
         env:
           TOBITEN_TEST_DATABASE_URL: postgres://postgres:tobitenpassword@localhost:5432/postgres?sslmode=disable
+          TOBITEN_TEST_PDF_CACHE_DIR: ${{ runner.temp }}/pdf-wasm-cache
           SUITE: ${{ matrix.suite }}
         run: |
           shard="${SUITE#daemon-}"
