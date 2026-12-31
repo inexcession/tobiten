@@ -278,14 +278,19 @@ func TestDaemonLibraryAndCatalogueReadAPI(t *testing.T) {
 			t.Fatalf("reader GET /volumes/vol-nsfw = %d, want 404", c)
 		}
 
-		// Page count is derived from the permitted available file (not volumes.page_count or restricted preferred asset)
-		// and returns 0 when no readable file exists on both GET /volumes and GET /volumes/{id}.
+		// Page count is derived from the permitted available file (not volumes.page_count or restricted preferred asset).
+		// Restricted-asset-only vol-nofile is hidden from reader list/counts and returns 404 on detail,
+		// while genuinely missing vol-missing remains visible with PageCount=0, AssetCount=0, IsMissing=true.
 		listAllCode, listAllBody := doBasicGet(t, client, ts.URL+"/api/v1/volumes?library_id=lib-main", "libreader", "reader-pass-123")
 		if listAllCode != http.StatusOK {
 			t.Fatalf("reader GET /volumes = %d (%s)", listAllCode, listAllBody)
 		}
 		var readerVolPage app.VolumePage
 		mustUnmarshal(t, listAllBody, &readerVolPage)
+		if readerVolPage.TotalCount != 4 || len(readerVolPage.Items) != 4 {
+			t.Fatalf("reader GET /volumes count = (total=%d, len=%d), want 4 (vol-clean, vol-stand, vol-multi, vol-missing)",
+				readerVolPage.TotalCount, len(readerVolPage.Items))
+		}
 		volByID := make(map[string]app.Volume, len(readerVolPage.Items))
 		for _, v := range readerVolPage.Items {
 			volByID[v.ID] = v
@@ -293,15 +298,22 @@ func TestDaemonLibraryAndCatalogueReadAPI(t *testing.T) {
 		if vc := volByID["vol-clean"]; vc.PageCount != 24 || vc.PreferredAssetID != nil {
 			t.Fatalf("reader list vol-clean = %+v, want PageCount=24 and redacted PreferredAssetID", vc)
 		}
-		if vnf := volByID["vol-nofile"]; vnf.PageCount != 0 || vnf.AssetCount != 0 || !vnf.IsMissing {
-			t.Fatalf("reader list vol-nofile = %+v, want PageCount=0, AssetCount=0, IsMissing=true", vnf)
+		if _, leaked := volByID["vol-nofile"]; leaked {
+			t.Fatalf("reader list leaked restricted-only vol-nofile: %+v", volByID["vol-nofile"])
+		}
+		if c, b := doBasicGet(t, client, ts.URL+"/api/v1/volumes/vol-nofile", "libreader", "reader-pass-123"); c != http.StatusNotFound {
+			t.Fatalf("reader GET /volumes/vol-nofile = %d (%s), want 404", c, b)
+		}
+		if vm := volByID["vol-missing"]; vm.PageCount != 0 || vm.AssetCount != 0 || !vm.IsMissing {
+			t.Fatalf("reader list vol-missing = %+v, want PageCount=0, AssetCount=0, IsMissing=true", vm)
 		}
 		for _, check := range []struct {
-			id       string
-			wantPage int
+			id          string
+			wantPage    int
+			wantMissing bool
 		}{
-			{"vol-clean", 24},
-			{"vol-nofile", 0},
+			{"vol-clean", 24, false},
+			{"vol-missing", 0, true},
 		} {
 			dc, db := doBasicGet(t, client, ts.URL+"/api/v1/volumes/"+check.id, "libreader", "reader-pass-123")
 			if dc != http.StatusOK {
@@ -309,12 +321,32 @@ func TestDaemonLibraryAndCatalogueReadAPI(t *testing.T) {
 			}
 			var dv app.Volume
 			mustUnmarshal(t, db, &dv)
-			if dv.PageCount != check.wantPage {
-				t.Fatalf("reader detail GET /volumes/%s PageCount = %d, want %d", check.id, dv.PageCount, check.wantPage)
+			if dv.PageCount != check.wantPage || dv.IsMissing != check.wantMissing || (check.wantMissing && dv.AssetCount != 0) {
+				t.Fatalf("reader detail GET /volumes/%s = %+v, want PageCount=%d IsMissing=%v", check.id, dv, check.wantPage, check.wantMissing)
 			}
 		}
 
-		// Admin who can access the restricted preferred asset sees its preferred page_count (144).
+		// Admin who can access restricted assets sees preferred page_count (144) on vol-clean
+		// and sees vol-nofile in both list (total=6) and direct detail.
+		admListC, admListB := doBasicGet(t, client, ts.URL+"/api/v1/volumes?library_id=lib-main", "libadmin", "admin-pass-123")
+		if admListC != http.StatusOK {
+			t.Fatalf("admin GET /volumes = %d (%s)", admListC, admListB)
+		}
+		var admVolPage app.VolumePage
+		mustUnmarshal(t, admListB, &admVolPage)
+		if admVolPage.TotalCount != 6 || len(admVolPage.Items) != 6 {
+			t.Fatalf("admin GET /volumes count = (total=%d, len=%d), want 6", admVolPage.TotalCount, len(admVolPage.Items))
+		}
+		admHasNoFile := false
+		for _, v := range admVolPage.Items {
+			if v.ID == "vol-nofile" {
+				admHasNoFile = true
+				break
+			}
+		}
+		if !admHasNoFile {
+			t.Fatalf("admin GET /volumes missing permitted vol-nofile: %+v", admVolPage.Items)
+		}
 		admVC, admVB := doBasicGet(t, client, ts.URL+"/api/v1/volumes/vol-clean", "libadmin", "admin-pass-123")
 		if admVC != http.StatusOK {
 			t.Fatalf("admin GET /volumes/vol-clean = %d", admVC)
@@ -323,6 +355,15 @@ func TestDaemonLibraryAndCatalogueReadAPI(t *testing.T) {
 		mustUnmarshal(t, admVB, &admVol)
 		if admVol.PageCount != 144 {
 			t.Fatalf("admin detail GET /volumes/vol-clean PageCount = %d, want 144", admVol.PageCount)
+		}
+		admNFC, admNFB := doBasicGet(t, client, ts.URL+"/api/v1/volumes/vol-nofile", "libadmin", "admin-pass-123")
+		if admNFC != http.StatusOK {
+			t.Fatalf("admin GET /volumes/vol-nofile = %d (%s)", admNFC, admNFB)
+		}
+		var admNFVol app.Volume
+		mustUnmarshal(t, admNFB, &admNFVol)
+		if admNFVol.PageCount != 144 || admNFVol.AssetCount != 1 || admNFVol.IsMissing {
+			t.Fatalf("admin detail GET /volumes/vol-nofile = %+v, want PageCount=144 AssetCount=1 IsMissing=false", admNFVol)
 		}
 
 		// Two visible memberships (primary + secondary) for reader; hidden primary + allowed secondary for kidreader.
@@ -437,12 +478,14 @@ func seedDaemonCatalogueFixture(ctx context.Context, t *testing.T, db postgres.D
 		nsfwTitle := "NSFW Vol 1"
 		multiTitle := "Crossover Vol 1"
 		noFileTitle := "No Readable File Vol"
+		missingTitle := "Truly Missing Vol"
 		for _, v := range []domain.Volume{
 			{ID: "vol-clean", LibraryID: "lib-main", Kind: domain.VolumeKindVolume, PageCount: 144, CreatedAt: now, UpdatedAt: now},
 			{ID: "vol-stand", LibraryID: "lib-main", Kind: domain.VolumeKindVolume, Title: &standTitle, CreatedAt: now, UpdatedAt: now},
 			{ID: "vol-nsfw", LibraryID: "lib-main", Kind: domain.VolumeKindVolume, Title: &nsfwTitle, CreatedAt: now, UpdatedAt: now},
 			{ID: "vol-multi", LibraryID: "lib-main", Kind: domain.VolumeKindVolume, Title: &multiTitle, CreatedAt: now, UpdatedAt: now},
 			{ID: "vol-nofile", LibraryID: "lib-main", Kind: domain.VolumeKindVolume, Title: &noFileTitle, PageCount: 144, CreatedAt: now, UpdatedAt: now},
+			{ID: "vol-missing", LibraryID: "lib-main", Kind: domain.VolumeKindVolume, Title: &missingTitle, PageCount: 144, CreatedAt: now, UpdatedAt: now},
 		} {
 			vol := v
 			if err := cw.CreateVolume(ctx, &vol); err != nil {
@@ -464,6 +507,7 @@ func seedDaemonCatalogueFixture(ctx context.Context, t *testing.T, db postgres.D
 				{VolumeID: "vol-multi", SeriesID: "ser-kids", IsPrimary: false, Kind: domain.MembershipKindSubSeries, Position: &secPos, Source: domain.MembershipSourceMetadata},
 			}},
 			{"vol-nofile", []domain.SeriesMembership{{VolumeID: "vol-nofile", SeriesID: "ser-clean", IsPrimary: true, Kind: domain.MembershipKindSeries, Position: &pos, Source: domain.MembershipSourceResolver}}},
+			{"vol-missing", []domain.SeriesMembership{{VolumeID: "vol-missing", SeriesID: "ser-clean", IsPrimary: true, Kind: domain.MembershipKindSeries, Position: &pos, Source: domain.MembershipSourceResolver}}},
 		} {
 			if err := sm.SetVolumeMemberships(ctx, entry.volID, entry.list); err != nil {
 				return err
@@ -1170,8 +1214,8 @@ func TestDaemonLibraryRootRemovalGuardRoute(t *testing.T) {
 	if assetCount := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM media_assets WHERE library_root_id IN ('r-main-1', 'r-main-2')`); assetCount != 7 {
 		t.Fatalf("media_assets preserved = %d, want 7", assetCount)
 	}
-	if volCount := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM volumes WHERE library_id = 'lib-main'`); volCount != 5 {
-		t.Fatalf("volumes preserved = %d, want 5", volCount)
+	if volCount := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM volumes WHERE library_id = 'lib-main'`); volCount != 6 {
+		t.Fatalf("volumes preserved = %d, want 6", volCount)
 	}
 	if serCount := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM series WHERE library_id = 'lib-main'`); serCount != 4 {
 		t.Fatalf("series preserved = %d, want 4", serCount)
