@@ -1506,8 +1506,8 @@ func TestReadingService_MixedEPUBAndCBZPostgresRoundTripAndWatermark(t *testing.
 	}
 	mustExec(`INSERT INTO libraries (id, name, mode, resolver_chain, metadata_precedence, default_cover_policy, created_at)
 		VALUES ('lib-mx', 'Mixed', 'VIRTUAL', ARRAY['metadata','folder','filename'], 'EMBEDDED_OVER_ONLINE', 'FIRST', $1)`, now)
-	mustExec(`INSERT INTO library_roots (id, library_id, path_bytes, path_display, state)
-		VALUES ('root-mx', 'lib-mx', convert_to('/mixed', 'UTF8'), '/mixed', 'ONLINE')`)
+	mustExec(`INSERT INTO library_roots (id, library_id, path_bytes, path_display, path_match, state)
+		VALUES ('root-mx', 'lib-mx', convert_to('/mixed', 'UTF8'), '/mixed', '/mixed', 'ONLINE')`)
 	mustExec(`INSERT INTO series (id, library_id, title, title_sort, status, genres, tags, created_at, updated_at)
 		VALUES ('ser-mx', 'lib-mx', 'Mixed Series', 'mixed series', 'ONGOING', ARRAY[]::text[], ARRAY[]::text[], $1, $1)`, now)
 	mustExec(`INSERT INTO labels (id, scope, name) VALUES ('lbl-mx-r', 'SERVER', 'mx-restrict')`)

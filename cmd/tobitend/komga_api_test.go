@@ -149,6 +149,12 @@ func TestDaemonKomgaBrowseAuthAndVisibility(t *testing.T) {
 		('ast-opm-ra', 'vol-opm-ra', 'root-k1', convert_to('One-Punch Man v03.cbz', 'UTF8'), 'One-Punch Man v03.cbz', 'one-punch man v03.cbz', 3000, $1, 'CBZ', 120, $1, $1),
 		('ast-sec-1', 'vol-sec-1', 'root-k1', convert_to('Secret v01.cbz', 'UTF8'), 'Secret v01.cbz', 'secret v01.cbz', 4000, $1, 'CBZ', 100, $1, $1),
 		('ast-oneshot', 'vol-oneshot', 'root-k1', convert_to('OneShot.cbz', 'UTF8'), 'OneShot.cbz', 'oneshot.cbz', 5000, $1, 'CBZ', 44, $1, $1)`, now)
+	mustExec(`INSERT INTO asset_digests (asset_id, kind, value, is_current, reason, recorded_at) VALUES
+		('ast-opm-1', 'XXH3_64_PARTIAL', '0000000000001001', true, 'SCAN', $1),
+		('ast-opm-2', 'XXH3_64_PARTIAL', '0000000000001002', true, 'SCAN', $1),
+		('ast-opm-ra', 'XXH3_64_PARTIAL', '0000000000001003', true, 'SCAN', $1),
+		('ast-sec-1', 'XXH3_64_PARTIAL', '0000000000001004', true, 'SCAN', $1),
+		('ast-oneshot', 'XXH3_64_PARTIAL', '0000000000001005', true, 'SCAN', $1)`, now)
 	mustExec(`INSERT INTO item_labels (label_id, item_type, item_id) VALUES ('lbl-18', 'ASSET', 'ast-opm-ra')`)
 
 	client := &http.Client{Timeout: 5 * time.Second}
@@ -518,6 +524,12 @@ func TestDaemonKomgaSeriesBooksEndpoint(t *testing.T) {
 		('ast-c-2-ok', 'vol-c-2', 'root-c1', convert_to('One-Punch Man v02.cbz', 'UTF8'), 'One-Punch Man v02.cbz', 'one-punch man v02.cbz', 2333, $1, 'CBZ', 186, $1, $1),
 		('ast-c-4', 'vol-c-4', 'root-c1', convert_to('One-Punch Man v04.cbz', 'UTF8'), 'One-Punch Man v04.cbz', 'one-punch man v04.cbz', 4444, $1, 'CBZ', 199, $1, $1),
 		('ast-c-ra', 'vol-c-ra', 'root-c1', convert_to('One-Punch Man v05.cbz', 'UTF8'), 'One-Punch Man v05.cbz', 'one-punch man v05.cbz', 5555, $1, 'CBZ', 100, $1, $1)`, now, now.Add(-time.Hour))
+	mustExec(`INSERT INTO asset_digests (asset_id, kind, value, is_current, reason, recorded_at) VALUES
+		('ast-c-1', 'XXH3_64_PARTIAL', '0000000000002001', true, 'SCAN', $1),
+		('ast-c-2-restr', 'XXH3_64_PARTIAL', '0000000000002002', true, 'SCAN', $2),
+		('ast-c-2-ok', 'XXH3_64_PARTIAL', '0000000000002003', true, 'SCAN', $1),
+		('ast-c-4', 'XXH3_64_PARTIAL', '0000000000002004', true, 'SCAN', $1),
+		('ast-c-ra', 'XXH3_64_PARTIAL', '0000000000002005', true, 'SCAN', $1)`, now, now.Add(-time.Hour))
 	mustExec(`INSERT INTO item_labels (label_id, item_type, item_id) VALUES
 		('lbl-c-18', 'ASSET', 'ast-c-2-restr'),
 		('lbl-c-18', 'ASSET', 'ast-c-ra')`)
@@ -531,6 +543,7 @@ func TestDaemonKomgaSeriesBooksEndpoint(t *testing.T) {
 		mustExec(`INSERT INTO volumes (id, library_id, kind, number, title, page_count, created_at, updated_at) VALUES ($1, 'lib-c1', 'VOLUME', $2, '', 10, $3, $3)`, vid, float64(i), now)
 		mustExec(`INSERT INTO series_memberships (series_id, volume_id, is_primary, kind, position, source) VALUES ('ser-c-big', $1, true, 'VOLUME', $2, 'RESOLVER')`, vid, float64(i))
 		mustExec(`INSERT INTO media_assets (id, volume_id, library_root_id, rel_path_bytes, rel_path_display, rel_path_match, file_size, file_mtime, format, page_count, created_at, updated_at) VALUES ($1, $2, 'root-c1', convert_to($3, 'UTF8'), $3, lower($3), 100, $4, 'CBZ', 10, $4, $4)`, aid, vid, rel, now)
+		mustExec(`INSERT INTO asset_digests (asset_id, kind, value, is_current, reason, recorded_at) VALUES ($1, 'XXH3_64_PARTIAL', $2, true, 'SCAN', $3)`, aid, fmt.Sprintf("%016x", i), now)
 	}
 
 	authHdr := komgaBasicHeader("chapreader", "chap-pass-123")

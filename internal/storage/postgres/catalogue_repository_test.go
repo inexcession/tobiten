@@ -2706,8 +2706,8 @@ func TestCatalogueRepository_FormatAwareServedAssetAgreement(t *testing.T) {
 	}
 	mustExec(`INSERT INTO libraries (id, name, mode, resolver_chain, metadata_precedence, default_cover_policy, created_at)
 		VALUES ('lib-fe', 'Mixed', 'VIRTUAL', ARRAY['metadata','folder','filename'], 'EMBEDDED_OVER_ONLINE', 'FIRST', $1)`, t0)
-	mustExec(`INSERT INTO library_roots (id, library_id, path_bytes, path_display, state)
-		VALUES ('root-fe', 'lib-fe', convert_to('/mixed', 'UTF8'), '/mixed', 'ONLINE')`)
+	mustExec(`INSERT INTO library_roots (id, library_id, path_bytes, path_display, path_match, state)
+		VALUES ('root-fe', 'lib-fe', convert_to('/mixed', 'UTF8'), '/mixed', '/mixed', 'ONLINE')`)
 	mustExec(`INSERT INTO series (id, library_id, title, title_sort, status, genres, tags, created_at, updated_at)
 		VALUES ('ser-fe', 'lib-fe', 'Mixed Series', 'mixed series', 'ONGOING', ARRAY[]::text[], ARRAY[]::text[], $1, $1)`, t0)
 	mustExec(`INSERT INTO series (id, library_id, title, title_sort, status, genres, tags, created_at, updated_at)

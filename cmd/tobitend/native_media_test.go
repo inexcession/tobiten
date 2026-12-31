@@ -1,6 +1,7 @@
 package main
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -299,27 +300,25 @@ func TestDaemonNativeProgress_TypedZeroVariantsVisibilityAndMixedWatermark(t *te
 	if err := os.MkdirAll(libDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	cbzRaw := buildDiagnosticPlainCBZ(t)
-	epubRaw, _, _ := buildDaemonTestEPUB(t)
-	if err := os.WriteFile(filepath.Join(libDir, "Vol1.cbz"), cbzRaw, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(libDir, "Vol1.cbz"), buildUniqueDaemonTestCBZ(t, "Vol1"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(libDir, "Vol2.epub"), epubRaw, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(libDir, "Vol2.epub"), buildUniqueDaemonTestEPUB(t, "urn:isbn:9780000000102", "NP Vol 2"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(libDir, "Vol3.epub"), epubRaw, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(libDir, "Vol3.epub"), buildUniqueDaemonTestEPUB(t, "urn:isbn:9780000000103", "NP Vol 3"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(libDir, "Vol4.epub"), epubRaw, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(libDir, "Vol4.epub"), buildUniqueDaemonTestEPUB(t, "urn:isbn:9780000000104", "NP Vol 4"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(libDir, "MultiVar.cbz"), cbzRaw, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(libDir, "MultiVar.cbz"), buildUniqueDaemonTestCBZ(t, "MultiVar"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(libDir, "MultiVar.epub"), epubRaw, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(libDir, "MultiVar.epub"), buildUniqueDaemonTestEPUB(t, "urn:isbn:9780000000105", "NP MultiVar EPUB"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(libDir, "Hidden.cbz"), cbzRaw, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(libDir, "Hidden.cbz"), buildUniqueDaemonTestCBZ(t, "Hidden"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -393,17 +392,28 @@ func TestDaemonNativeProgress_TypedZeroVariantsVisibilityAndMixedWatermark(t *te
 	if err != nil {
 		t.Fatal(err)
 	}
-	volByName := make(map[string]app.Volume)
+	if len(vols.Items) != 7 {
+		t.Fatalf("ListVolumes len = %d, want 7 (items=%+v)", len(vols.Items), vols.Items)
+	}
+	volByName := make(map[string]app.Volume, len(vols.Items))
 	for _, v := range vols.Items {
 		volByName[v.SelectedAssetName] = v
 	}
-	cbzVol := volByName["Vol1.cbz"]
-	epubVol := volByName["Vol2.epub"]
-	epubUnreadWMVol := volByName["Vol3.epub"]
-	epubCompleteOnlyVol := volByName["Vol4.epub"]
-	mvCBZVol := volByName["MultiVar.cbz"]
-	mvEPUBVol := volByName["MultiVar.epub"]
-	hiddenVol := volByName["Hidden.cbz"]
+	requireVol := func(name string) app.Volume {
+		t.Helper()
+		v, ok := volByName[name]
+		if !ok || v.ID == "" || v.Diagnostics == nil || v.Diagnostics.AssetID == "" {
+			t.Fatalf("missing or incomplete volume %q in %+v", name, volByName)
+		}
+		return v
+	}
+	cbzVol := requireVol("Vol1.cbz")
+	epubVol := requireVol("Vol2.epub")
+	epubUnreadWMVol := requireVol("Vol3.epub")
+	epubCompleteOnlyVol := requireVol("Vol4.epub")
+	mvCBZVol := requireVol("MultiVar.cbz")
+	mvEPUBVol := requireVol("MultiVar.epub")
+	hiddenVol := requireVol("Hidden.cbz")
 
 	mustExec(`UPDATE media_assets SET volume_id = $1 WHERE id = $2`, mvCBZVol.ID, mvEPUBVol.Diagnostics.AssetID)
 	mustExec(`DELETE FROM series_memberships WHERE volume_id = $1`, mvEPUBVol.ID)
@@ -729,4 +739,75 @@ func TestDaemonNativeProgress_TypedZeroVariantsVisibilityAndMixedWatermark(t *te
 	if delEvents != 3 {
 		t.Fatalf("EPUB progress.updated events = %d, want 3 (set, watermark, delete)", delEvents)
 	}
+}
+
+func buildUniqueDaemonTestCBZ(t *testing.T, tag string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	files := map[string]string{
+		"ComicInfo.xml": `<ComicInfo><Series>NP Series ` + tag + `</Series><Number>1</Number><Title>` + tag + `</Title></ComicInfo>`,
+		"001.jpg":       "plain-jpeg-" + tag,
+		"002.png":       "plain-png-" + tag,
+	}
+	for name, body := range files {
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatalf("create zip entry %s: %v", name, err)
+		}
+		if _, err := w.Write([]byte(body)); err != nil {
+			t.Fatalf("write zip entry %s: %v", name, err)
+		}
+	}
+	if err := zw.SetComment(tag); err != nil {
+		t.Fatalf("set zip comment: %v", err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("close zip: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func buildUniqueDaemonTestEPUB(t *testing.T, uid, title string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	mw, err := zw.CreateHeader(&zip.FileHeader{Name: "mimetype", Method: zip.Store})
+	if err != nil {
+		t.Fatalf("create mimetype: %v", err)
+	}
+	if _, err := mw.Write([]byte("application/epub+zip")); err != nil {
+		t.Fatalf("write mimetype: %v", err)
+	}
+	writeEntry := func(name, content string) {
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatalf("create %s: %v", name, err)
+		}
+		if _, err := w.Write([]byte(content)); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+	ch1 := `<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://www.w3.org/1999/xhtml"><head></head><body><p>` + title + `</p></body></html>`
+	writeEntry("META-INF/container.xml", `<?xml version="1.0" encoding="UTF-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>`)
+	writeEntry("OEBPS/content.opf", `<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:identifier id="uid">`+uid+`</dc:identifier>
+    <dc:title>`+title+`</dc:title>
+    <dc:language>en</dc:language>
+  </metadata>
+  <manifest>
+    <item id="ch1" href="text/ch%201.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine><itemref idref="ch1" linear="yes"/></spine>
+</package>`)
+	writeEntry("OEBPS/text/ch 1.xhtml", ch1)
+	if err := zw.Close(); err != nil {
+		t.Fatalf("close epub: %v", err)
+	}
+	return buf.Bytes()
 }

@@ -147,7 +147,7 @@ func TestReadingProgressRepository_UpsertAndLock(t *testing.T) {
 		if err := rpRepo.UpsertReadingProgress(ctx, textRP); err != nil {
 			return err
 		}
-		catRepo := postgres.NewCatalogueRepository(db.Pool)
+		catRepo := tx.Catalogue()
 		loaded, err := catRepo.GetReadingProgress(ctx, storage.CatalogueReadScope{
 			Principal: domain.NewPrincipal(*user, []domain.Role{domain.BuiltInRoles()[0]}, domain.CredentialKindPassword, "cred-rp", nil),
 		}, "vol-rp1")
