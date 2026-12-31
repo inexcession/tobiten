@@ -575,4 +575,127 @@ func TestServiceActiveBudgetGrowthOverlap(t *testing.T) {
 	if roomSvc.Stats().RetainedBytes != 0 {
 		t.Fatalf("retained after release = %d, want 0", roomSvc.Stats().RetainedBytes)
 	}
+
+	// Reuse the already-warmed runtime to verify CountPages and CountPagesBorrowed
+	// without triggering another cold WASM compilation.
+	t.Run("count_only_and_borrowed_admission", func(t *testing.T) {
+		var opsMu sync.Mutex
+		var ops []string
+		recRT := &Runtime{
+			memoryLimitPages: svc.runtime.memoryLimitPages,
+			maxPages:         svc.runtime.maxPages,
+			maxDimension:     svc.runtime.maxDimension,
+			maxPixels:        svc.runtime.maxPixels,
+			maxEncodedBytes:  svc.runtime.maxEncodedBytes,
+			logSinkBytes:     svc.runtime.logSinkBytes,
+			virtualPath:      svc.runtime.virtualPath,
+			cache:            svc.runtime.cache,
+			onCallStart: func(op string) {
+				opsMu.Lock()
+				ops = append(ops, op)
+				opsMu.Unlock()
+			},
+		}
+		// Interactive pool uses overall caller wait (5s so warmed -race count completes).
+		countPool, err := NewPool(PoolOptions{
+			Workers:     1,
+			QueueSize:   2,
+			WaitTimeout: 5 * time.Second,
+			JobTimeout:  15 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("NewPool count: %v", err)
+		}
+		if err := countPool.Start(context.Background()); err != nil {
+			t.Fatalf("Start count: %v", err)
+		}
+		defer countPool.Stop()
+
+		// Scanner admission pool uses a 100ms queue-only wait timeout while a warmed
+		// -race CountPages execution takes ~300ms: proves started work finishes cleanly
+		// while blocked unstarted work times out without reading the borrowed source.
+		admPool, err := NewPool(PoolOptions{
+			Workers:     1,
+			QueueSize:   2,
+			WaitTimeout: 100 * time.Millisecond,
+			JobTimeout:  15 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("NewPool adm: %v", err)
+		}
+		if err := admPool.Start(context.Background()); err != nil {
+			t.Fatalf("Start adm: %v", err)
+		}
+		defer admPool.Stop()
+
+		countSvc := &Service{runtime: recRT, pool: countPool, started: true}
+		admSvc := &Service{runtime: recRT, pool: admPool, started: true}
+		mp := loadFixture(t, "multipage.pdf")
+		var opened atomic.Int32
+		var lastSrc atomic.Pointer[ownedTestSource]
+		srcOpener := func(context.Context) (Source, error) {
+			opened.Add(1)
+			s := newOwnedTestSource(mp)
+			lastSrc.Store(s)
+			return s, nil
+		}
+
+		// Revision-bound CountPages runs count op and closes worker-owned source.
+		n, err := countSvc.CountPages(context.Background(), "rev-count-1", srcOpener)
+		if err != nil || n != 3 {
+			t.Fatalf("CountPages = (%d, %v), want 3", n, err)
+		}
+		if s := lastSrc.Load(); s == nil || s.closes.Load() != 1 {
+			t.Fatalf("worker-owned source not closed once after CountPages")
+		}
+
+		// Borrowed count-only uses count op, completes past 100ms admission wait once started, and does not retain ReaderAt.
+		tr := &trackingReaderAt{data: mp}
+		n2, err := admSvc.CountPagesBorrowed(context.Background(), tr, int64(len(mp)))
+		if err != nil || n2 != 3 {
+			t.Fatalf("CountPagesBorrowed = (%d, %v), want 3", n2, err)
+		}
+		tr.closed.Store(true)
+		if tr.reads.Load() == 0 {
+			t.Fatal("CountPagesBorrowed did not read borrowed source")
+		}
+
+		opsMu.Lock()
+		gotOps := append([]string(nil), ops...)
+		opsMu.Unlock()
+		if len(gotOps) != 2 || gotOps[0] != "count" || gotOps[1] != "count" {
+			t.Fatalf("runtime ops = %v, want [count count]", gotOps)
+		}
+
+		// Blocked worker past admission WaitTimeout returns ErrWaitTimeout without reading borrowed source.
+		started := make(chan struct{})
+		release := make(chan struct{})
+		holdErr := make(chan error, 1)
+		go func() {
+			_, e := admPool.Execute(context.Background(), WorkKey{Kind: WorkKindInspect, Revision: "rev-count-1", PageIndex: -1}, 5*time.Second, false, func(jobCtx context.Context, _ *ResultBudget) (PoolResult, error) {
+				close(started)
+				select {
+				case <-release:
+					return PoolResult{}, nil
+				case <-jobCtx.Done():
+					return PoolResult{}, jobCtx.Err()
+				}
+			})
+			holdErr <- e
+		}()
+		<-started
+
+		unread := &trackingReaderAt{data: mp}
+		_, busyErr := admSvc.CountPagesBorrowed(context.Background(), unread, int64(len(mp)))
+		close(release)
+		if e := <-holdErr; e != nil {
+			t.Fatalf("blocker err: %v", e)
+		}
+		if !errors.Is(busyErr, ErrWaitTimeout) {
+			t.Fatalf("blocked CountPagesBorrowed err = %v, want ErrWaitTimeout", busyErr)
+		}
+		if unread.reads.Load() != 0 {
+			t.Fatalf("expired unstarted CountPagesBorrowed read borrowed source %d times", unread.reads.Load())
+		}
+	})
 }

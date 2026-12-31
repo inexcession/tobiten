@@ -891,3 +891,386 @@ func TestBudgetedBufferGrowthOverlapAccounting(t *testing.T) {
 		}
 	})
 }
+
+func TestPoolWorkKindCountDistinctFromInspectAndRender(t *testing.T) {
+	p, err := NewPool(PoolOptions{Workers: 2, QueueSize: 4, WaitTimeout: 2 * time.Second, JobTimeout: 2 * time.Second})
+	if err != nil {
+		t.Fatalf("NewPool: %v", err)
+	}
+	if err := p.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer p.Stop()
+
+	var countCalls, inspectCalls, renderCalls atomic.Int32
+	var wg sync.WaitGroup
+	errs := make(chan error, 4)
+
+	run := func(kind WorkKind, counter *atomic.Int32, fn func() PoolResult) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := p.Execute(context.Background(), WorkKey{Kind: kind, Revision: "same-rev", PageIndex: -1}, time.Second, false, func(context.Context, *ResultBudget) (PoolResult, error) {
+				counter.Add(1)
+				time.Sleep(30 * time.Millisecond)
+				return fn(), nil
+			})
+			errs <- err
+		}()
+	}
+
+	// Two matching count calls coalesce into 1 execution, while inspect and render remain distinct.
+	run(WorkKindCount, &countCalls, func() PoolResult { return PoolResult{PageCount: 7} })
+	run(WorkKindCount, &countCalls, func() PoolResult { return PoolResult{PageCount: 7} })
+	run(WorkKindInspect, &inspectCalls, func() PoolResult { return PoolResult{Info: DocumentInfo{PageCount: 7}} })
+	run(WorkKindRender, &renderCalls, func() PoolResult { return PoolResult{} })
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("Execute error: %v", err)
+		}
+	}
+	if countCalls.Load() != 1 || inspectCalls.Load() != 1 || renderCalls.Load() != 1 {
+		t.Fatalf("executions count=%d inspect=%d render=%d, want 1/1/1", countCalls.Load(), inspectCalls.Load(), renderCalls.Load())
+	}
+}
+
+func TestPoolExecuteAdmission_QueueExpiryStartAndDocumentTimeout(t *testing.T) {
+	t.Run("unstarted admission expiry never starts task", func(t *testing.T) {
+		p, err := NewPool(PoolOptions{Workers: 1, QueueSize: 2, WaitTimeout: 40 * time.Millisecond, JobTimeout: time.Second})
+		if err != nil {
+			t.Fatalf("NewPool: %v", err)
+		}
+		if err := p.Start(context.Background()); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer p.Stop()
+
+		started := make(chan struct{})
+		release := make(chan struct{})
+		holdErr := make(chan error, 1)
+		go func() {
+			_, err := p.Execute(context.Background(), WorkKey{Kind: WorkKindInspect, Revision: "hold-1", PageIndex: -1}, 5*time.Second, false, func(jobCtx context.Context, _ *ResultBudget) (PoolResult, error) {
+				close(started)
+				select {
+				case <-release:
+					return PoolResult{}, nil
+				case <-jobCtx.Done():
+					return PoolResult{}, jobCtx.Err()
+				}
+			})
+			holdErr <- err
+		}()
+		<-started
+
+		var ran atomic.Bool
+		_, err = p.ExecuteAdmission(context.Background(), WorkKey{Kind: WorkKindCount, PageIndex: -1}, 40*time.Millisecond, true, func(context.Context, *ResultBudget) (PoolResult, error) {
+			ran.Store(true)
+			return PoolResult{PageCount: 1}, nil
+		})
+		if !errors.Is(err, ErrWaitTimeout) || errors.Is(err, ErrDocumentTimeout) {
+			close(release)
+			if hErr := <-holdErr; hErr != nil {
+				t.Logf("blocker exit: %v", hErr)
+			}
+			t.Fatalf("unstarted admission err = %v, want ErrWaitTimeout (not ErrDocumentTimeout)", err)
+		}
+		close(release)
+		if err := <-holdErr; err != nil {
+			t.Fatalf("blocker err: %v", err)
+		}
+		time.Sleep(20 * time.Millisecond)
+		if ran.Load() {
+			t.Fatal("expired unstarted admission task unexpectedly executed")
+		}
+		if st := p.Stats(); st.Active != 0 || st.Queued != 0 || st.Waiting != 0 {
+			t.Fatalf("pool not idle: %+v", st)
+		}
+	})
+
+	t.Run("started before admission expiry waits through execution", func(t *testing.T) {
+		p, err := NewPool(PoolOptions{Workers: 1, QueueSize: 2, WaitTimeout: 80 * time.Millisecond, JobTimeout: 2 * time.Second})
+		if err != nil {
+			t.Fatalf("NewPool: %v", err)
+		}
+		if err := p.Start(context.Background()); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer p.Stop()
+
+		started := make(chan struct{})
+		release := make(chan struct{})
+		holdErr := make(chan error, 1)
+		go func() {
+			_, err := p.Execute(context.Background(), WorkKey{Kind: WorkKindInspect, Revision: "hold-2", PageIndex: -1}, 5*time.Second, false, func(jobCtx context.Context, _ *ResultBudget) (PoolResult, error) {
+				close(started)
+				select {
+				case <-release:
+					return PoolResult{}, nil
+				case <-jobCtx.Done():
+					return PoolResult{}, jobCtx.Err()
+				}
+			})
+			holdErr <- err
+		}()
+		<-started
+
+		go func() {
+			time.Sleep(25 * time.Millisecond)
+			close(release)
+		}()
+
+		// Execution takes 220ms, well past the 80ms queue admission timeout.
+		res, err := p.ExecuteAdmission(context.Background(), WorkKey{Kind: WorkKindCount, PageIndex: -1}, 80*time.Millisecond, true, func(context.Context, *ResultBudget) (PoolResult, error) {
+			time.Sleep(220 * time.Millisecond)
+			return PoolResult{PageCount: 42}, nil
+		})
+		if err != nil || res.PageCount != 42 {
+			t.Fatalf("started admission ExecuteAdmission = (%+v, %v), want PageCount=42", res, err)
+		}
+		if err := <-holdErr; err != nil {
+			t.Fatalf("blocker err: %v", err)
+		}
+
+		// Interactive Execute still enforces overall wait (queue + execution).
+		_, intErr := p.Execute(context.Background(), WorkKey{Kind: WorkKindCount, PageIndex: -1}, 80*time.Millisecond, true, func(context.Context, *ResultBudget) (PoolResult, error) {
+			time.Sleep(220 * time.Millisecond)
+			return PoolResult{PageCount: 42}, nil
+		})
+		if !errors.Is(intErr, ErrWaitTimeout) {
+			t.Fatalf("interactive Execute err = %v, want ErrWaitTimeout", intErr)
+		}
+	})
+
+	t.Run("started hard job timeout yields DocumentTimeoutError while interactive yields bare DeadlineExceeded", func(t *testing.T) {
+		p, err := NewPool(PoolOptions{Workers: 1, QueueSize: 2, WaitTimeout: 200 * time.Millisecond, JobTimeout: 60 * time.Millisecond})
+		if err != nil {
+			t.Fatalf("NewPool: %v", err)
+		}
+		if err := p.Start(context.Background()); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer p.Stop()
+
+		var cleanupDone atomic.Bool
+		_, err = p.ExecuteAdmission(context.Background(), WorkKey{Kind: WorkKindCount, PageIndex: -1}, 200*time.Millisecond, true, func(jobCtx context.Context, _ *ResultBudget) (PoolResult, error) {
+			<-jobCtx.Done()
+			time.Sleep(20 * time.Millisecond)
+			cleanupDone.Store(true)
+			return PoolResult{}, jobCtx.Err()
+		})
+		var docErr *DocumentTimeoutError
+		if !errors.As(err, &docErr) || !errors.Is(err, ErrDocumentTimeout) || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("started admission timeout err = %v, want *DocumentTimeoutError", err)
+		}
+		if !cleanupDone.Load() {
+			t.Fatal("ExecuteAdmission returned before borrowed cleanup completed")
+		}
+
+		// Interactive Execute returns bare DeadlineExceeded (not DocumentTimeoutError).
+		_, intErr := p.Execute(context.Background(), WorkKey{Kind: WorkKindCount, PageIndex: -1}, 200*time.Millisecond, true, func(jobCtx context.Context, _ *ResultBudget) (PoolResult, error) {
+			<-jobCtx.Done()
+			return PoolResult{}, jobCtx.Err()
+		})
+		if !errors.Is(intErr, context.DeadlineExceeded) || errors.Is(intErr, ErrDocumentTimeout) {
+			t.Fatalf("interactive job timeout err = %v, want bare DeadlineExceeded (not ErrDocumentTimeout)", intErr)
+		}
+
+		// Pool remains healthy after timeout.
+		res, err := p.ExecuteAdmission(context.Background(), WorkKey{Kind: WorkKindCount, PageIndex: -1}, 200*time.Millisecond, true, func(context.Context, *ResultBudget) (PoolResult, error) {
+			return PoolResult{PageCount: 9}, nil
+		})
+		if err != nil || res.PageCount != 9 {
+			t.Fatalf("healthy follow-up = (%+v, %v), want PageCount=9", res, err)
+		}
+	})
+
+	t.Run("lock-held past admission deadline prunes without starting", func(t *testing.T) {
+		p, err := NewPool(PoolOptions{Workers: 1, QueueSize: 2, WaitTimeout: 30 * time.Millisecond, JobTimeout: time.Second})
+		if err != nil {
+			t.Fatalf("NewPool: %v", err)
+		}
+		if err := p.Start(context.Background()); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer p.Stop()
+
+		// Occupy worker so enqueue queues cleanly.
+		wStarted := make(chan struct{})
+		wRelease := make(chan struct{})
+		go func() {
+			_, _ = p.Execute(context.Background(), WorkKey{Kind: WorkKindInspect, Revision: "lock-race", PageIndex: -1}, 5*time.Second, false, func(jobCtx context.Context, _ *ResultBudget) (PoolResult, error) {
+				close(wStarted)
+				<-wRelease
+				return PoolResult{}, nil
+			})
+		}()
+		<-wStarted
+
+		var ran atomic.Bool
+		errCh := make(chan error, 1)
+		go func() {
+			_, e := p.ExecuteAdmission(context.Background(), WorkKey{Kind: WorkKindCount, PageIndex: -1}, 35*time.Millisecond, true, func(context.Context, *ResultBudget) (PoolResult, error) {
+				ran.Store(true)
+				return PoolResult{PageCount: 1}, nil
+			})
+			errCh <- e
+		}()
+		// Hold p.mu across admission expiry so neither worker start nor timer handler can run until after deadline.
+		time.Sleep(10 * time.Millisecond)
+		p.mu.Lock()
+		close(wRelease)
+		time.Sleep(60 * time.Millisecond)
+		p.mu.Unlock()
+
+		gotErr := <-errCh
+		if !errors.Is(gotErr, ErrWaitTimeout) || errors.Is(gotErr, ErrDocumentTimeout) {
+			t.Fatalf("lock-held expired admission err = %v, want ErrWaitTimeout", gotErr)
+		}
+		time.Sleep(20 * time.Millisecond)
+		if ran.Load() {
+			t.Fatal("task expired while pool lock held must never start")
+		}
+		if st := p.Stats(); st.Active != 0 || st.Queued != 0 || st.Waiting != 0 {
+			t.Fatalf("pool not idle: %+v", st)
+		}
+	})
+
+	t.Run("shutdown and caller cancellation override DocumentTimeoutError", func(t *testing.T) {
+		p, err := NewPool(PoolOptions{Workers: 1, QueueSize: 2, WaitTimeout: 500 * time.Millisecond, JobTimeout: 5 * time.Second})
+		if err != nil {
+			t.Fatalf("NewPool: %v", err)
+		}
+		if err := p.Start(context.Background()); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+
+		// Caller cancel during started admission job waits for cleanup and returns context.Canceled.
+		callerCtx, callerCancel := context.WithCancel(context.Background())
+		inJob := make(chan struct{})
+		var cleanup atomic.Bool
+		errCh := make(chan error, 1)
+		go func() {
+			_, e := p.ExecuteAdmission(callerCtx, WorkKey{Kind: WorkKindCount, PageIndex: -1}, 500*time.Millisecond, true, func(jobCtx context.Context, _ *ResultBudget) (PoolResult, error) {
+				close(inJob)
+				<-jobCtx.Done()
+				time.Sleep(20 * time.Millisecond)
+				cleanup.Store(true)
+				return PoolResult{}, jobCtx.Err()
+			})
+			errCh <- e
+		}()
+		<-inJob
+		callerCancel()
+		if gotErr := <-errCh; !errors.Is(gotErr, context.Canceled) || errors.Is(gotErr, ErrDocumentTimeout) {
+			t.Fatalf("canceled started admission err = %v, want context.Canceled", gotErr)
+		}
+		if !cleanup.Load() {
+			t.Fatal("canceled borrowed admission returned before cleanup")
+		}
+
+		// Pool Stop during started admission job waits for cleanup and returns ErrShutdown.
+		inJob2 := make(chan struct{})
+		var cleanup2 atomic.Bool
+		errCh2 := make(chan error, 1)
+		go func() {
+			_, e := p.ExecuteAdmission(context.Background(), WorkKey{Kind: WorkKindCount, PageIndex: -1}, 500*time.Millisecond, true, func(jobCtx context.Context, _ *ResultBudget) (PoolResult, error) {
+				close(inJob2)
+				<-jobCtx.Done()
+				time.Sleep(20 * time.Millisecond)
+				cleanup2.Store(true)
+				return PoolResult{}, jobCtx.Err()
+			})
+			errCh2 <- e
+		}()
+		<-inJob2
+		p.Stop()
+		if gotErr := <-errCh2; !errors.Is(gotErr, ErrShutdown) || errors.Is(gotErr, ErrDocumentTimeout) {
+			t.Fatalf("shutdown started admission err = %v, want ErrShutdown", gotErr)
+		}
+		if !cleanup2.Load() {
+			t.Fatal("shutdown borrowed admission returned before cleanup")
+		}
+	})
+
+	t.Run("monotonic job deadline before timer notification returns DocumentTimeoutError", func(t *testing.T) {
+		p, err := NewPool(PoolOptions{Workers: 1, QueueSize: 2, WaitTimeout: time.Second, JobTimeout: 20 * time.Millisecond})
+		if err != nil {
+			t.Fatalf("NewPool: %v", err)
+		}
+		if err := p.Start(context.Background()); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer p.Stop()
+
+		// Delay publication via p.mu past jobDeadline so completeTask observes the expired monotonic deadline.
+		entered := make(chan struct{})
+		lockHeld := make(chan struct{})
+		errCh := make(chan error, 1)
+		go func() {
+			_, e := p.ExecuteAdmission(context.Background(), WorkKey{Kind: WorkKindCount, PageIndex: -1}, time.Second, true, func(context.Context, *ResultBudget) (PoolResult, error) {
+				close(entered)
+				<-lockHeld
+				return PoolResult{PageCount: 3}, nil
+			})
+			errCh <- e
+		}()
+		<-entered
+		p.mu.Lock()
+		close(lockHeld)
+		time.Sleep(35 * time.Millisecond)
+		p.mu.Unlock()
+
+		gotErr := <-errCh
+		if !errors.Is(gotErr, ErrDocumentTimeout) || !errors.Is(gotErr, context.DeadlineExceeded) {
+			t.Fatalf("late publication err = %v, want ErrDocumentTimeout", gotErr)
+		}
+	})
+
+	t.Run("queue and waiter pressure returns refusal errors", func(t *testing.T) {
+		p, err := NewPool(PoolOptions{Workers: 1, QueueSize: 1, MaxWaiters: 2, WaitTimeout: time.Second, JobTimeout: 2 * time.Second})
+		if err != nil {
+			t.Fatalf("NewPool: %v", err)
+		}
+		if err := p.Start(context.Background()); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer p.Stop()
+
+		started := make(chan struct{})
+		release := make(chan struct{})
+		queued := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_, _ = p.ExecuteAdmission(context.Background(), WorkKey{Kind: WorkKindCount, PageIndex: -1}, time.Second, true, func(context.Context, *ResultBudget) (PoolResult, error) {
+				close(started)
+				<-release
+				return PoolResult{PageCount: 1}, nil
+			})
+		}()
+		<-started
+		go func() {
+			defer wg.Done()
+			close(queued)
+			_, _ = p.ExecuteAdmission(context.Background(), WorkKey{Kind: WorkKindCount, PageIndex: -1}, time.Second, true, func(context.Context, *ResultBudget) (PoolResult, error) {
+				return PoolResult{PageCount: 2}, nil
+			})
+		}()
+		<-queued
+		deadline := time.Now().Add(time.Second)
+		for p.Stats().Waiting < 2 && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+		_, err = p.ExecuteAdmission(context.Background(), WorkKey{Kind: WorkKindCount, PageIndex: -1}, time.Second, true, func(context.Context, *ResultBudget) (PoolResult, error) {
+			return PoolResult{PageCount: 3}, nil
+		})
+		if !errors.Is(err, ErrWaitersFull) && !errors.Is(err, ErrQueueFull) {
+			t.Fatalf("pressure err = %v, want ErrWaitersFull or ErrQueueFull", err)
+		}
+		close(release)
+		wg.Wait()
+	})
+}

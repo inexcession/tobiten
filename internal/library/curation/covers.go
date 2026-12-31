@@ -1128,7 +1128,7 @@ func (s *CoverService) prepareVerifiedPDFCoverSpec(
 	inspectCtx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 
-	inspected, err := s.archiveOpener.InspectPDF(inspectCtx, cloneAuthorizedAssetFile(spec.fileSnapshot))
+	counted, err := s.archiveOpener.CountPDFPages(inspectCtx, cloneAuthorizedAssetFile(spec.fileSnapshot))
 	if deadlineErr := checkCallerDeadline(ctx, deadline, totalWait, spec.key); deadlineErr != nil {
 		return archiveCoverSpec{}, deadlineErr
 	}
@@ -1139,16 +1139,16 @@ func (s *CoverService) prepareVerifiedPDFCoverSpec(
 				Timeout: totalWait,
 			}
 		}
-		return archiveCoverSpec{}, classifyPDFCoverError(ctx, spec.assetID, "inspect pdf", err)
+		return archiveCoverSpec{}, classifyPDFCoverError(ctx, spec.assetID, "count pdf", err)
 	}
-	if spec.pageIdx < 0 || spec.pageIdx >= inspected.Info.PageCount || spec.suppressedSet[spec.pageIdx] {
+	if spec.pageIdx < 0 || spec.pageIdx >= counted.PageCount || spec.suppressedSet[spec.pageIdx] {
 		return archiveCoverSpec{}, &CoverUnavailableError{AssetID: spec.assetID, Reason: "no_displayable_page"}
 	}
-	revKey, err := image.ArchiveRevisionCoverKey(spec.key.Digest, string(inspected.Verified.ExtractKey), spec.pageIdx, spec.rendition).Normalize()
+	revKey, err := image.ArchiveRevisionCoverKey(spec.key.Digest, string(counted.Verified.ExtractKey), spec.pageIdx, spec.rendition).Normalize()
 	if err != nil {
 		return archiveCoverSpec{}, err
 	}
-	verified := inspected.Verified
+	verified := counted.Verified
 	spec.key = revKey
 	spec.verifiedPDF = &verified
 	spec.selectedOrdinal = spec.pageIdx

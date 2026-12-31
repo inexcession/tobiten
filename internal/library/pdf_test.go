@@ -261,11 +261,16 @@ func TestPDFLeaseReadCloser_CloseWaitsForActiveReadsAndReleasesOnce(t *testing.T
 }
 
 func TestPDFPageService_ListRenderConditionalOriginalAndNoDecoderPermit(t *testing.T) {
-	var renderCalls atomic.Int64
+	var countCalls, inspectCalls, renderCalls atomic.Int64
 	svc := startLibraryTestPDFService(t, pdf.ServiceOptions{
 		Runtime: pdf.RuntimeOptions{
 			OnCallStart: func(op string) {
-				if op == "render" {
+				switch op {
+				case "count":
+					countCalls.Add(1)
+				case "inspect":
+					inspectCalls.Add(1)
+				case "render":
 					renderCalls.Add(1)
 				}
 			},
@@ -307,6 +312,9 @@ func TestPDFPageService_ListRenderConditionalOriginalAndNoDecoderPermit(t *testi
 	}
 	if renderCalls.Load() != 0 {
 		t.Fatalf("ListVolumePages triggered %d render calls, want 0", renderCalls.Load())
+	}
+	if countCalls.Load() != 1 || inspectCalls.Load() != 0 {
+		t.Fatalf("ListVolumePages ops count=%d inspect=%d, want 1/0", countCalls.Load(), inspectCalls.Load())
 	}
 
 	// 2. OpenVolumePage renders fixed 2048x2048 fit PNG with lease metadata & strong ETag.
@@ -385,10 +393,82 @@ func TestPDFPageService_ListRenderConditionalOriginalAndNoDecoderPermit(t *testi
 		t.Fatalf("expected strong PDF file ETag, got %q", fsOut.ETag)
 	}
 
-	// 6. Verify NO archive decoder permit was ever used for PDF work.
+	// 6. Verify NO full inspect and NO archive decoder permit was ever used for PDF page operations.
+	if inspectCalls.Load() != 0 {
+		t.Fatalf("PDF manifest/page operations triggered %d full inspect calls, want 0", inspectCalls.Load())
+	}
 	if st := lim.Stats(); st.Active != 0 || st.Retained != 0 || st.PeakActive != 0 || st.Waiting != 0 {
 		t.Fatalf("decoder limiter was touched by PDF operations: %+v", st)
 	}
+
+	// 7. Large path-heavy valid PDF (1000x3000 ops): count-only listing and
+	// targeted first/last page renders succeed with zero full inspect calls.
+	heavyPDF := buildLibraryPathHeavyPDF(1000, 3000)
+	heavyFile := makeAuthorizedPDFFile(t, root, "heavy.pdf", heavyPDF, nil)
+	heavyFile.AssetID = "ast-pdf-heavy"
+	heavyFile.VolumeID = "vol-pdf-heavy"
+	heavyFile.PageCount = 1000
+	heavyPageSvc, err := NewPageService(stubPageReadTx{file: heavyFile}, PageServiceOptions{
+		ArchiveOpener: opener,
+	})
+	if err != nil {
+		t.Fatalf("NewPageService heavy: %v", err)
+	}
+	heavyPages, err := heavyPageSvc.ListVolumePages(context.Background(), principal, heavyFile.VolumeID)
+	if err != nil || len(heavyPages) != 1000 {
+		t.Fatalf("heavy ListVolumePages = (%d, %v), want 1000", len(heavyPages), err)
+	}
+	for _, pageNum := range []int{1, 1000} {
+		ps, err := heavyPageSvc.OpenVolumePage(context.Background(), principal, heavyFile.VolumeID, pageNum, app.PageReadOptions{})
+		if err != nil {
+			t.Fatalf("heavy OpenVolumePage(%d): %v", pageNum, err)
+		}
+		data, rErr := io.ReadAll(ps.Body)
+		cErr := ps.Body.Close()
+		if rErr != nil || cErr != nil || len(data) == 0 || ps.Width == nil || ps.Height == nil {
+			t.Fatalf("heavy page %d read failed: len=%d rErr=%v cErr=%v", pageNum, len(data), rErr, cErr)
+		}
+	}
+	if inspectCalls.Load() != 0 {
+		t.Fatalf("heavy PDF triggered %d full inspect calls, want 0", inspectCalls.Load())
+	}
+	if svc.Stats().RetainedBytes != 0 {
+		t.Fatalf("retained bytes after heavy renders = %d, want 0", svc.Stats().RetainedBytes)
+	}
+}
+
+func buildLibraryPathHeavyPDF(pages, opsPerPage int) []byte {
+	var content bytes.Buffer
+	for i := range opsPerPage {
+		fmt.Fprintf(&content, "%d %d m %d %d l S\n", i%600, i%700, (i*7)%600, (i*13)%700)
+	}
+	var out bytes.Buffer
+	var offsets []int
+	obj := func(body string) {
+		offsets = append(offsets, out.Len())
+		fmt.Fprintf(&out, "%d 0 obj\n%s\nendobj\n", len(offsets), body)
+	}
+	out.WriteString("%PDF-1.4\n")
+	obj("<< /Type /Catalog /Pages 2 0 R >>")
+	var kids strings.Builder
+	for i := range pages {
+		fmt.Fprintf(&kids, "%d 0 R ", 4+i)
+	}
+	obj(fmt.Sprintf("<< /Type /Pages /Count %d /MediaBox [0 0 612 792] /Kids [%s] >>", pages, kids.String()))
+	offsets = append(offsets, out.Len())
+	fmt.Fprintf(&out, "3 0 obj\n<< /Length %d >>\nstream\n", content.Len())
+	out.Write(content.Bytes())
+	out.WriteString("\nendstream\nendobj\n")
+	for range pages {
+		obj("<< /Type /Page /Parent 2 0 R /Contents 3 0 R >>")
+	}
+	xref := out.Len()
+	fmt.Fprintf(&out, "xref\n0 %d\n0000000000 65535 f \n", len(offsets)+1)
+	for _, off := range offsets {
+		fmt.Fprintf(&out, "%010d 00000 n \n", off)
+	}
+	fmt.Fprintf(&out, "trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", len(offsets)+1, xref)
+	return out.Bytes()
 }
 
 func TestPDFOpener_EqualStatReplacementAndUnauthorizedSubmitNoWork(t *testing.T) {

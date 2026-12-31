@@ -172,23 +172,19 @@ func (s *Service) Pool() *Pool {
 	return s.pool
 }
 
-// Inspect inspects a PDF through the bounded shared worker pool, coalescing
-// concurrent callers that share the same non-empty revision. openSource must
-// return a Source owned exclusively by the job; it is closed by the worker
-// after inspection and guest cleanup complete.
-func (s *Service) Inspect(ctx context.Context, revision string, openSource SourceOpener) (DocumentInfo, error) {
+func (s *Service) executeOwnedSource(
+	ctx context.Context,
+	key WorkKey,
+	openSource SourceOpener,
+	work func(jobCtx context.Context, src Source) (PoolResult, error),
+) (PoolResult, error) {
 	if s == nil {
-		return DocumentInfo{}, ErrNotRunning
+		return PoolResult{}, ErrNotRunning
 	}
 	if openSource == nil {
-		return DocumentInfo{}, ErrSourceRequired
+		return PoolResult{}, ErrSourceRequired
 	}
-	key := WorkKey{
-		Kind:      WorkKindInspect,
-		Revision:  revision,
-		PageIndex: -1,
-	}
-	res, err := s.pool.Execute(ctx, key, s.pool.WaitTimeout(), false, func(jobCtx context.Context, _ *ResultBudget) (PoolResult, error) {
+	return s.pool.Execute(ctx, key, s.pool.WaitTimeout(), false, func(jobCtx context.Context, _ *ResultBudget) (PoolResult, error) {
 		src, err := openSource(jobCtx)
 		if err != nil {
 			return PoolResult{}, err
@@ -196,12 +192,87 @@ func (s *Service) Inspect(ctx context.Context, revision string, openSource Sourc
 		if src == nil {
 			return PoolResult{}, ErrSourceRequired
 		}
-		info, inspectErr := s.runtime.Inspect(jobCtx, src, src.Size())
+		res, workErr := work(jobCtx, src)
 		closeErr := src.Close()
-		if err := combineJobErr(inspectErr, closeErr); err != nil {
+		if err := combineJobErr(workErr, closeErr); err != nil {
 			return PoolResult{}, err
 		}
 		if err := jobCtx.Err(); err != nil {
+			return PoolResult{}, err
+		}
+		return res, nil
+	})
+}
+
+// CountPages counts PDF pages through the bounded shared worker pool without
+// loading per-page metadata, coalescing concurrent callers sharing the same
+// non-empty revision. It retains the interactive overall caller wait timeout.
+// openSource must return a Source owned exclusively by the job; it is closed
+// by the worker after counting and guest cleanup complete.
+func (s *Service) CountPages(ctx context.Context, revision string, openSource SourceOpener) (int, error) {
+	key := WorkKey{
+		Kind:      WorkKindCount,
+		Revision:  revision,
+		PageIndex: -1,
+	}
+	res, err := s.executeOwnedSource(ctx, key, openSource, func(jobCtx context.Context, src Source) (PoolResult, error) {
+		pageCount, err := s.runtime.CountPages(jobCtx, src, src.Size())
+		if err != nil {
+			return PoolResult{}, err
+		}
+		return PoolResult{PageCount: pageCount}, nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return res.PageCount, nil
+}
+
+// CountPagesBorrowed runs bounded synchronous count-only inspection over a
+// caller-borrowed io.ReaderAt through the shared worker pool for scanner use.
+// The configured wait timeout bounds queue admission (time until job start)
+// separately from the started job's hard execution deadline. It never
+// coalesces across callers, never retains ra after returning, and blocks until
+// any started guest/host work finishes cleanup even when ctx is canceled.
+// A started execution deadline expiry while ctx and the service remain live
+// returns *DocumentTimeoutError.
+func (s *Service) CountPagesBorrowed(ctx context.Context, ra io.ReaderAt, size int64) (int, error) {
+	if s == nil {
+		return 0, ErrNotRunning
+	}
+	if err := validateSource(ra, size); err != nil {
+		return 0, err
+	}
+	key := WorkKey{
+		Kind:      WorkKindCount,
+		PageIndex: -1,
+	}
+	res, err := s.pool.ExecuteAdmission(ctx, key, s.waitTimeoutFor(ctx), true, func(jobCtx context.Context, _ *ResultBudget) (PoolResult, error) {
+		pageCount, err := s.runtime.CountPages(jobCtx, ra, size)
+		if err != nil {
+			return PoolResult{}, err
+		}
+		return PoolResult{PageCount: pageCount}, nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return res.PageCount, nil
+}
+
+// Inspect inspects a PDF through the bounded shared worker pool, coalescing
+// concurrent callers that share the same non-empty revision. openSource must
+// return a Source owned exclusively by the job; it is closed by the worker
+// after inspection and guest cleanup complete.
+func (s *Service) Inspect(ctx context.Context, revision string, openSource SourceOpener) (DocumentInfo, error) {
+	key := WorkKey{
+		Kind:      WorkKindInspect,
+		Revision:  revision,
+		PageIndex: -1,
+	}
+	res, err := s.executeOwnedSource(ctx, key, openSource, func(jobCtx context.Context, src Source) (PoolResult, error) {
+		info, err := s.runtime.Inspect(jobCtx, src, src.Size())
+		if err != nil {
 			return PoolResult{}, err
 		}
 		return PoolResult{Info: info}, nil

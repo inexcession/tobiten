@@ -91,6 +91,8 @@ var (
 	ErrOutputLimit = fmt.Errorf("%w: encoded output exceeds limit", ErrLimitExceeded)
 	// ErrResultBudgetExceeded indicates aggregate retained result bytes exceed the budget.
 	ErrResultBudgetExceeded = fmt.Errorf("%w: retained result budget exceeded", ErrLimitExceeded)
+	// ErrDocumentTimeout indicates an already-started PDF job exceeded its hard execution deadline.
+	ErrDocumentTimeout = errors.New("pdf: document execution timed out")
 	// ErrMemoryLimit indicates the guest WASM memory cap refused instantiation or growth.
 	ErrMemoryLimit = fmt.Errorf("%w: guest memory limit exceeded", ErrLimitExceeded)
 	// ErrEncryptedPDF indicates the PDF requires a password or uses unsupported encryption.
@@ -419,6 +421,32 @@ func (r *Runtime) inspectDocument(ctx context.Context, inst pdfium.Pdfium, doc r
 		PageCount: pageCount,
 		Pages:     pages,
 	}, nil
+}
+
+// CountPages opens src in a fresh isolated guest runtime, enforces the page
+// count cap via FPDF_GetPageCount without loading or parsing individual pages,
+// and closes all guest resources before returning.
+func (r *Runtime) CountPages(ctx context.Context, ra io.ReaderAt, size int64) (int, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if err := validateSource(ra, size); err != nil {
+		return 0, err
+	}
+
+	var pageCount int
+	err := r.withDocument(ctx, "count", ra, size, func(inst pdfium.Pdfium, _ requests.OpenDocument, docResp *responsesOpenDoc, docFS *documentFS) error {
+		var countErr error
+		pageCount, countErr = r.boundedPageCount(ctx, inst, docResp.Document, docFS)
+		return countErr
+	})
+	if err != nil {
+		return 0, err
+	}
+	return pageCount, nil
 }
 
 func (r *Runtime) boundedPageCount(ctx context.Context, inst pdfium.Pdfium, doc references.FPDF_DOCUMENT, docFS *documentFS) (int, error) {

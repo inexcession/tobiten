@@ -72,8 +72,19 @@ func eligibleSuffixesForRegistry(formats *container.FormatRegistry) [][]byte {
 	return suffixes
 }
 
+func isDocumentTimeoutPDFError(ctx context.Context, err error) bool {
+	if err == nil || (ctx != nil && ctx.Err() != nil) {
+		return false
+	}
+	var docTimeout *pdf.DocumentTimeoutError
+	return errors.As(err, &docTimeout)
+}
+
 func isRetryablePDFError(ctx context.Context, err error) bool {
 	if err == nil {
+		return false
+	}
+	if errors.Is(err, pdf.ErrDocumentTimeout) {
 		return false
 	}
 	if errors.Is(err, pdf.ErrQueueFull) ||

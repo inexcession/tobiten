@@ -788,11 +788,11 @@ func (s *PageService) listPDFVolumePages(ctx context.Context, file *storage.Auth
 	if s.archiveOpener == nil || s.archiveOpener.PDFService() == nil {
 		return nil, fmt.Errorf("%w: %w: pdf service not configured", app.ErrNotFound, container.ErrUnsupported)
 	}
-	inspected, err := s.archiveOpener.InspectPDF(ctx, file)
+	counted, err := s.archiveOpener.CountPDFPages(ctx, file)
 	if err != nil {
 		return nil, classifyPDFServiceError(ctx, err)
 	}
-	visible := visiblePDFOrdinals(inspected.Info.PageCount, file.SuppressedPages)
+	visible := visiblePDFOrdinals(counted.PageCount, file.SuppressedPages)
 	out := make([]app.PageEntry, len(visible))
 	for i, ordinal := range visible {
 		out[i] = app.PageEntry{
@@ -816,11 +816,11 @@ func (s *PageService) openPDFVolumePage(
 	if s.archiveOpener == nil || s.archiveOpener.PDFService() == nil {
 		return nil, fmt.Errorf("%w: %w: pdf service not configured", app.ErrNotFound, container.ErrUnsupported)
 	}
-	inspected, err := s.archiveOpener.InspectPDF(ctx, file)
+	counted, err := s.archiveOpener.CountPDFPages(ctx, file)
 	if err != nil {
 		return nil, classifyPDFServiceError(ctx, err)
 	}
-	visible := visiblePDFOrdinals(inspected.Info.PageCount, file.SuppressedPages)
+	visible := visiblePDFOrdinals(counted.PageCount, file.SuppressedPages)
 	if pageNumber > len(visible) {
 		return nil, app.ErrNotFound
 	}
@@ -832,7 +832,7 @@ func (s *PageService) openPDFVolumePage(
 		Format:    pdf.RenderFormatPNG,
 	}
 	fileName := fmt.Sprintf("page-%04d.png", ordinal+1)
-	etag := computePDFPageETag(file.AssetID, inspected.Verified, ordinal, req)
+	etag := computePDFPageETag(file.AssetID, counted.Verified, ordinal, req)
 	if etagMatchesIfNoneMatch(ifNoneMatch, etag) {
 		return &app.PageStream{
 			AssetID:     file.AssetID,
@@ -842,7 +842,7 @@ func (s *PageService) openPDFVolumePage(
 			NotModified: true,
 		}, nil
 	}
-	expected := inspected.Verified
+	expected := counted.Verified
 	res, err := s.archiveOpener.RenderPDFPage(ctx, file, &expected, req)
 	if err != nil {
 		return nil, classifyPDFServiceError(ctx, err)

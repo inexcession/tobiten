@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"image/jpeg"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -38,7 +41,18 @@ func (s pdfCoverReadTx) ListAuthorizedVolumeAssetFiles(_ context.Context, _ stor
 }
 
 func TestPDFCover_DirectJPEGSuppressionCacheHitAndTransientBusyNotMemoized(t *testing.T) {
+	var countCalls, inspectCalls atomic.Int64
 	pdfSvc, err := pdf.NewService(pdf.ServiceOptions{
+		Runtime: pdf.RuntimeOptions{
+			OnCallStart: func(op string) {
+				switch op {
+				case "count":
+					countCalls.Add(1)
+				case "inspect":
+					inspectCalls.Add(1)
+				}
+			},
+		},
 		Pool: pdf.PoolOptions{Workers: 1, WaitTimeout: 10 * time.Second, JobTimeout: 60 * time.Second},
 	})
 	if err != nil {
@@ -163,6 +177,58 @@ func TestPDFCover_DirectJPEGSuppressionCacheHitAndTransientBusyNotMemoized(t *te
 	if st := lim.Stats(); st.PeakActive != 0 || st.Active != 0 || st.Retained != 0 {
 		t.Fatalf("decoder limiter touched by PDF cover: %+v", st)
 	}
+	if countCalls.Load() != 1 || inspectCalls.Load() != 0 {
+		t.Fatalf("GetCover ops count=%d inspect=%d, want 1/0", countCalls.Load(), inspectCalls.Load())
+	}
+
+	// 2b. Large valid path-heavy PDF generates a direct JPEG cover using count-only admission.
+	heavyPDF := buildCurationPathHeavyPDF(1000, 3000)
+	heavyPath := filepath.Join(root, "heavy.pdf")
+	if err := os.WriteFile(heavyPath, heavyPDF, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	heavyFP, err := scanner.PartialFingerprint(bytes.NewReader(heavyPDF), int64(len(heavyPDF)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	heavyFile := file
+	heavyFile.AssetID = "ast-pdf-cov-heavy"
+	heavyFile.VolumeID = "vol-pdf-cov-heavy"
+	heavyFile.RelPathBytes = []byte("heavy.pdf")
+	heavyFile.RelPathDisplay = "heavy.pdf"
+	heavyFile.FileSize = int64(len(heavyPDF))
+	heavyFile.Digest = heavyFP
+	heavyFile.PageCount = 1000
+	heavyFile.SuppressedPages = nil
+	heavySvc, err := NewCoverService(CoverServiceOptions{
+		ReadTx:        pdfCoverReadTx{files: []storage.AuthorizedAssetFile{heavyFile}},
+		Cache:         coverCache,
+		Pipelines:     pipelines,
+		Formats:       formats,
+		ArchiveOpener: opener,
+		Workers:       1,
+		WaitTimeout:   15 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := heavySvc.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(heavySvc.Stop)
+	heavyCov, err := heavySvc.GetCover(context.Background(), principal, domain.ItemTypeVolume, heavyFile.VolumeID)
+	if err != nil {
+		t.Fatalf("heavy GetCover: %v", err)
+	}
+	if heavyCov.ContentType != "image/jpeg" || len(heavyCov.Data) == 0 {
+		t.Fatalf("unexpected heavy cover metadata: ct=%q len=%d", heavyCov.ContentType, len(heavyCov.Data))
+	}
+	if inspectCalls.Load() != 0 || countCalls.Load() != 2 {
+		t.Fatalf("heavy GetCover ops count=%d inspect=%d, want 2/0", countCalls.Load(), inspectCalls.Load())
+	}
+	if st := pdfSvc.Stats(); st.RetainedBytes != 0 {
+		t.Fatalf("pdf retained bytes after heavy cover = %d, want 0", st.RetainedBytes)
+	}
 
 	// 2. Warm cover cache hit returns identical ETag and bytes.
 	cov2, err := svc.GetCover(context.Background(), principal, domain.ItemTypeVolume, file.VolumeID)
@@ -217,4 +283,38 @@ func TestPDFCover_DirectJPEGSuppressionCacheHitAndTransientBusyNotMemoized(t *te
 	if memoCount != 0 {
 		t.Fatalf("transient PDF error was memoized: %d entries", memoCount)
 	}
+}
+
+func buildCurationPathHeavyPDF(pages, opsPerPage int) []byte {
+	var content bytes.Buffer
+	for i := range opsPerPage {
+		fmt.Fprintf(&content, "%d %d m %d %d l S\n", i%600, i%700, (i*7)%600, (i*13)%700)
+	}
+	var out bytes.Buffer
+	var offsets []int
+	obj := func(body string) {
+		offsets = append(offsets, out.Len())
+		fmt.Fprintf(&out, "%d 0 obj\n%s\nendobj\n", len(offsets), body)
+	}
+	out.WriteString("%PDF-1.4\n")
+	obj("<< /Type /Catalog /Pages 2 0 R >>")
+	var kids strings.Builder
+	for i := range pages {
+		fmt.Fprintf(&kids, "%d 0 R ", 4+i)
+	}
+	obj(fmt.Sprintf("<< /Type /Pages /Count %d /MediaBox [0 0 612 792] /Kids [%s] >>", pages, kids.String()))
+	offsets = append(offsets, out.Len())
+	fmt.Fprintf(&out, "3 0 obj\n<< /Length %d >>\nstream\n", content.Len())
+	out.Write(content.Bytes())
+	out.WriteString("\nendstream\nendobj\n")
+	for range pages {
+		obj("<< /Type /Page /Parent 2 0 R /Contents 3 0 R >>")
+	}
+	xref := out.Len()
+	fmt.Fprintf(&out, "xref\n0 %d\n0000000000 65535 f \n", len(offsets)+1)
+	for _, off := range offsets {
+		fmt.Fprintf(&out, "%010d 00000 n \n", off)
+	}
+	fmt.Fprintf(&out, "trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", len(offsets)+1, xref)
+	return out.Bytes()
 }

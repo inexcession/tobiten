@@ -456,3 +456,84 @@ func TestPlanReconciliation_MissingRetirementAndRevivalPrecedence(t *testing.T) 
 		}
 	})
 }
+
+func TestPlanReconciliation_DocumentTimeoutProtectsLibraryWideAndDefersHistoryMatches(t *testing.T) {
+	t.Parallel()
+	t0 := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
+	missingOld := t0.Add(-10 * 24 * time.Hour)
+
+	movedCur := makeTestAssetForPlanner("a-moved-cur", "moved.pdf", t0, false,
+		domain.AssetDigest{AssetID: "a-moved-cur", Kind: domain.DigestKindXXH364Partial, Value: "d-cur", IsCurrent: true, Reason: domain.DigestReasonScan, RecordedAt: t0},
+	)
+	movedCur.LibraryRootID = "root-b"
+
+	movedHist := makeTestAssetForPlanner("a-moved-hist", "old.cbz", t0, false,
+		domain.AssetDigest{AssetID: "a-moved-hist", Kind: domain.DigestKindXXH364Partial, Value: "d-latest", IsCurrent: true, Reason: domain.DigestReasonExternalModify, RecordedAt: t0.Add(time.Minute)},
+		domain.AssetDigest{AssetID: "a-moved-hist", Kind: domain.DigestKindXXH364Partial, Value: "d-hist", IsCurrent: false, Reason: domain.DigestReasonScan, RecordedAt: t0},
+	)
+	movedHist.LibraryRootID = "root-b"
+
+	retireCand := makeTestAssetForPlanner("a-retire", "gone.cbz", missingOld, true,
+		domain.AssetDigest{AssetID: "a-retire", Kind: domain.DigestKindXXH364Partial, Value: "d-gone", IsCurrent: true, Reason: domain.DigestReasonScan, RecordedAt: missingOld},
+	)
+	retireCand.MissingSince = &missingOld
+	retireCand.LibraryRootID = "root-b"
+
+	inPlaceMod := makeTestAssetForPlanner("a-inplace", "inplace.cbz", t0, false,
+		domain.AssetDigest{AssetID: "a-inplace", Kind: domain.DigestKindXXH364Partial, Value: "d-inplace-old", IsCurrent: true, Reason: domain.DigestReasonScan, RecordedAt: t0},
+	)
+	inPlaceMod.LibraryRootID = "root-b"
+
+	samePathRestore := makeTestAssetForPlanner("a-restore", "restore.cbz", missingOld, true,
+		domain.AssetDigest{AssetID: "a-restore", Kind: domain.DigestKindXXH364Partial, Value: "d-restore", IsCurrent: true, Reason: domain.DigestReasonScan, RecordedAt: missingOld},
+	)
+	samePathRestore.MissingSince = &missingOld
+	samePathRestore.LibraryRootID = "root-b"
+
+	slowID, err := domain.NewRelativePathIdentity([]byte("slow.pdf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots := []RootScanResult{
+		{
+			LibraryRootID: "root-a",
+			Complete:      false,
+			IncompletePrefixes: []IncompletePrefix{{
+				RelPath: slowID,
+				Reason:  SkipReasonDocumentTimeout,
+			}},
+		},
+		{
+			LibraryRootID: "root-b",
+			Complete:      true,
+			Changed: []ChangedFile{
+				{Existing: inPlaceMod, Inspected: makeTestCandidateForPlanner("inplace.cbz", "d-inplace-new").inspected},
+				{Existing: samePathRestore, Inspected: makeTestCandidateForPlanner("restore.cbz", "d-restore").inspected},
+			},
+		},
+	}
+
+	obs := newLibraryWalkObservations()
+	obs.newFiles = []observedFile{
+		{rootID: "root-a", inspected: makeTestCandidateForPlanner("moved-dest.pdf", "d-cur").inspected},
+		{rootID: "root-a", inspected: makeTestCandidateForPlanner("hist-copy.cbz", "d-hist").inspected},
+		{rootID: "root-b", inspected: makeTestCandidateForPlanner("brand-new.cbz", "d-brand-new").inspected},
+	}
+
+	plan := planReconciliation(roots, []domain.MediaAsset{movedCur, movedHist, retireCand, inPlaceMod, samePathRestore}, obs, t0.Add(time.Hour), DefaultMissingGracePeriod)
+	if len(plan.MarkMissing) != 0 || len(plan.RetireMissing) != 0 || len(plan.MoveComponents) != 0 {
+		t.Fatalf("document timeout must withhold library-wide missing/retire/moves: %+v", plan)
+	}
+	if len(plan.UnconfirmedRootsWithRemovals) != 0 {
+		t.Fatalf("document timeout must not trigger zero-confirmed root guard: %+v", plan.UnconfirmedRootsWithRemovals)
+	}
+	if len(plan.ToIndex) != 1 || plan.ToIndex[0].inspected.RelPath.Display != "brand-new.cbz" {
+		t.Fatalf("ToIndex = %+v, want only brand-new.cbz (history/current unconfirmed matches deferred)", plan.ToIndex)
+	}
+	if len(plan.Modifies) != 1 || plan.Modifies[0].Existing.ID != inPlaceMod.ID {
+		t.Fatalf("Modifies = %+v, want safe in-place modify of %s", plan.Modifies, inPlaceMod.ID)
+	}
+	if len(plan.Restores) != 1 || plan.Restores[0].Existing.ID != samePathRestore.ID {
+		t.Fatalf("Restores = %+v, want safe same-path restore of %s", plan.Restores, samePathRestore.ID)
+	}
+}

@@ -374,7 +374,7 @@ func (s *Scanner) ScanLibrary(ctx context.Context, libraryID string, opts ScanOp
 		res.ApplyRemovals = false
 		return res, err
 	}
-	res.ApplyRemovals = len(rootErrs) == 0 && !unconfirmedAbort && ctx.Err() == nil && preCheck.ApplyRemovals
+	res.ApplyRemovals = len(rootErrs) == 0 && !unconfirmedAbort && !hasAnyDocumentTimeout(res.Roots) && ctx.Err() == nil && preCheck.ApplyRemovals
 	if len(rootErrs) > 0 {
 		return res, errors.Join(rootErrs...)
 	}
@@ -400,6 +400,10 @@ func (s *Scanner) logIncompletePrefixes(res ScanResult) {
 		}
 		if prefix.Err != nil {
 			attrs = append(attrs, logging.Err(prefix.Err))
+		}
+		if prefix.Reason == SkipReasonDocumentTimeout {
+			logger.Warn("scanner skipped timed-out document; withholding library-wide removals and unconfirmed moves", attrs...)
+			continue
 		}
 		logger.Warn("scanner skipped unreadable subtree; keeping known assets active", attrs...)
 	}

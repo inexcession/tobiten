@@ -257,6 +257,7 @@ func planReconciliation(
 	}
 
 	incompletePrefixesByRoot := indexIncompletePrefixesByRoot(roots)
+	documentTimeout := hasAnyDocumentTimeout(roots)
 	confirmedInPlace, mtimeRefreshes, samePathRestores, candidates := collectReconciliationObservations(roots, obs)
 	unconfirmedActive := collectUnconfirmedAssets(activeAssets, obs, confirmedInPlace, incompletePrefixesByRoot)
 	unconfirmedMissing := collectUnconfirmedAssets(missingAssets, obs, confirmedInPlace, incompletePrefixesByRoot)
@@ -265,8 +266,24 @@ func planReconciliation(
 	unconfirmed = append(unconfirmed, unconfirmedMissing...)
 	slices.SortFunc(candidates, compareCandidateObservation)
 
+	if documentTimeout {
+		// A timed-out PDF could be a moved asset from any root. Withhold
+		// library-wide missing/retirement transitions and unconfirmed move
+		// matching for this pass, and defer new candidates that match any
+		// unconfirmed asset's current or historical digest.
+		unconfirmedDigests := buildUnconfirmedDigestSet(unconfirmed)
+		modifies, histRestores, toIndex := classifyUnmatchedCandidates(candidates, make([]bool, len(candidates)), existingByLoc, nil, unconfirmedDigests)
+		restores := mergeSamePathRestores(samePathRestores, histRestores)
+		return reconciliationPlan{
+			Modifies:       modifies,
+			Restores:       restores,
+			MtimeRefreshes: mtimeRefreshes,
+			ToIndex:        toIndex,
+		}
+	}
+
 	proposedMoves, matchedObs := matchMovesFixedPoint(unconfirmed, candidates, existingByLoc)
-	modifies, histRestores, toIndex := classifyUnmatchedCandidates(candidates, matchedObs, existingByLoc, proposedMoves)
+	modifies, histRestores, toIndex := classifyUnmatchedCandidates(candidates, matchedObs, existingByLoc, proposedMoves, nil)
 	restores := mergeSamePathRestores(samePathRestores, histRestores)
 
 	markMissing, retireMissing := collectMissingAndRetiredTransitions(
@@ -292,7 +309,7 @@ func planReconciliation(
 
 	executableMoves, moveComponents := filterGuardedMoveComponents(proposedMoves, unconfirmedRoots)
 	if len(unconfirmedRoots) > 0 {
-		modifies, histRestores, toIndex = classifyUnmatchedCandidates(candidates, matchedObs, existingByLoc, executableMoves)
+		modifies, histRestores, toIndex = classifyUnmatchedCandidates(candidates, matchedObs, existingByLoc, executableMoves, nil)
 		restores = mergeSamePathRestores(samePathRestores, histRestores)
 	}
 
@@ -427,6 +444,30 @@ func hasAnyIncompletePrefixes(roots []RootScanResult) bool {
 		}
 	}
 	return false
+}
+
+func hasAnyDocumentTimeout(roots []RootScanResult) bool {
+	for _, r := range roots {
+		for _, p := range r.IncompletePrefixes {
+			if p.Reason == SkipReasonDocumentTimeout {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func buildUnconfirmedDigestSet(unconfirmed []domain.MediaAsset) map[digestKey]struct{} {
+	if len(unconfirmed) == 0 {
+		return nil
+	}
+	out := make(map[digestKey]struct{}, len(unconfirmed))
+	for _, asset := range unconfirmed {
+		for _, d := range asset.Digests {
+			out[digestKey{kind: d.Kind, value: d.Value}] = struct{}{}
+		}
+	}
+	return out
 }
 
 func filterTransitionsExcludingRoots(items []plannedAssetTransition, excludedRoots map[string]struct{}) []plannedAssetTransition {
@@ -814,6 +855,7 @@ func classifyUnmatchedCandidates(
 	matchedObs []bool,
 	existingByLoc map[assetLocation]domain.MediaAsset,
 	proposedMoves map[string]plannedMove,
+	deferredDigests map[digestKey]struct{},
 ) ([]plannedModify, []plannedRestore, []observedFile) {
 	var modifies []plannedModify
 	var restores []plannedRestore
@@ -825,6 +867,11 @@ func classifyUnmatchedCandidates(
 		}
 		occupant, occupied := existingByLoc[cand.loc]
 		if !occupied {
+			if len(deferredDigests) > 0 {
+				if _, match := deferredDigests[digestKey{kind: cand.inspected.DigestKind, value: cand.inspected.Digest}]; match {
+					continue
+				}
+			}
 			toIndex = append(toIndex, observedFile{
 				rootID:    cand.rootID,
 				inspected: cand.inspected,
@@ -832,6 +879,11 @@ func classifyUnmatchedCandidates(
 			continue
 		}
 		if _, vacated := proposedMoves[occupant.ID]; vacated {
+			if len(deferredDigests) > 0 {
+				if _, match := deferredDigests[digestKey{kind: cand.inspected.DigestKind, value: cand.inspected.Digest}]; match {
+					continue
+				}
+			}
 			toIndex = append(toIndex, observedFile{
 				rootID:    cand.rootID,
 				inspected: cand.inspected,

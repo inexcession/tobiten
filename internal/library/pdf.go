@@ -40,6 +40,13 @@ func (v VerifiedPDFRevision) Matches(other VerifiedPDFRevision) bool {
 		v.Revision.Matches(other.Revision)
 }
 
+// PDFPageCount pairs a verified full-source PDF revision with the bounded page
+// count returned by pdf.Service.CountPages.
+type PDFPageCount struct {
+	Verified  VerifiedPDFRevision
+	PageCount int
+}
+
 // PDFInspection pairs a verified full-source PDF revision with the bounded
 // metadata returned by pdf.Service.Inspect.
 type PDFInspection struct {
@@ -114,6 +121,38 @@ func (o *ArchiveOpener) OpenVerifiedPDFFile(ctx context.Context, file *storage.A
 		return nil, VerifiedPDFRevision{}, err
 	}
 	return src.handle, verified, nil
+}
+
+// CountPDFPages verifies file independently before deriving the full-revision
+// work key, runs bounded count-only inspection on the shared pdf.Service with
+// a worker-owned reopening SourceOpener, and revalidates the caller's selected
+// source before exposing the page count.
+func (o *ArchiveOpener) CountPDFPages(ctx context.Context, file *storage.AuthorizedAssetFile) (*PDFPageCount, error) {
+	if o == nil {
+		return nil, fmt.Errorf("%w: nil opener", ErrArchiveOpenerConfig)
+	}
+	ctx = normalizeOpenerContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if o.pdf == nil {
+		return nil, fmt.Errorf("%w: pdf service is not configured", container.ErrUnsupported)
+	}
+	verified, err := o.VerifyPDF(ctx, file)
+	if err != nil {
+		return nil, err
+	}
+	pageCount, err := o.pdf.CountPages(ctx, string(verified.ExtractKey), o.newPDFSourceOpener(verified))
+	if err != nil {
+		return nil, err
+	}
+	if err := o.revalidatePDFCaller(ctx, verified); err != nil {
+		return nil, err
+	}
+	return &PDFPageCount{
+		Verified:  verified,
+		PageCount: pageCount,
+	}, nil
 }
 
 // InspectPDF verifies file independently before deriving the full-revision work

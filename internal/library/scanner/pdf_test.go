@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -208,6 +210,18 @@ func TestIsRetryablePDFError_Classification(t *testing.T) {
 		t.Error("isRetryablePDFError(canceledCtx, DeadlineExceeded) = true, want false")
 	}
 
+	// Typed started document timeout is an incomplete per-document observation, not retryable admission.
+	docTimeoutErr := &pdf.DocumentTimeoutError{Key: pdf.WorkKey{Kind: pdf.WorkKindCount, PageIndex: -1}, Timeout: 30 * time.Second, Err: context.DeadlineExceeded}
+	if isRetryablePDFError(ctx, docTimeoutErr) {
+		t.Error("isRetryablePDFError(live, DocumentTimeoutError) = true, want false")
+	}
+	if !isDocumentTimeoutPDFError(ctx, docTimeoutErr) {
+		t.Error("isDocumentTimeoutPDFError(live, DocumentTimeoutError) = false, want true")
+	}
+	if isDocumentTimeoutPDFError(canceledCtx, docTimeoutErr) {
+		t.Error("isDocumentTimeoutPDFError(canceledCtx, DocumentTimeoutError) = true, want false")
+	}
+
 	nonRetryable := []error{
 		pdf.ErrCorruptPDF,
 		pdf.ErrEncryptedPDF,
@@ -356,4 +370,170 @@ func TestWalkRoot_PDFAdmissionAndShutdownIncompleteRetry(t *testing.T) {
 	if !errors.Is(cancelErr, context.Canceled) {
 		t.Fatalf("canceled WalkRoot err = %v, want context.Canceled", cancelErr)
 	}
+}
+
+func TestWalkRoot_PDFCountOnlyHeavyAndDocumentTimeoutIncomplete(t *testing.T) {
+	var opsMu sync.Mutex
+	var ops []string
+	svc := startTestPDFService(t, pdf.ServiceOptions{
+		Runtime: pdf.RuntimeOptions{
+			OnCallStart: func(op string) {
+				opsMu.Lock()
+				ops = append(ops, op)
+				opsMu.Unlock()
+			},
+		},
+		Pool: pdf.PoolOptions{Workers: 1, WaitTimeout: 10 * time.Second, JobTimeout: 60 * time.Second},
+	})
+	warmCtx, warmCancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer warmCancel()
+	if err := svc.Runtime().Warm(warmCtx); err != nil {
+		t.Fatalf("Warm: %v", err)
+	}
+	opsMu.Lock()
+	ops = nil
+	opsMu.Unlock()
+
+	// 1. Heavy path-op PDF (1000x3000) completes via count-only without calling inspect.
+	heavyPDF := buildScannerPathHeavyPDF(1000, 3000)
+	cbzBytes := mustBuildCBZBytes(t, map[string]string{"1.png": "one"})
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "heavy.pdf"), heavyPDF, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "ok.cbz"), cbzBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	start := time.Now()
+	res, err := WalkRoot(context.Background(), []byte(root), WalkOptions{
+		Workers:    1,
+		Formats:    testPDFRegistry(t, svc),
+		PDFService: svc,
+	})
+	elapsed := time.Since(start)
+	if err != nil || !res.Complete || res.InspectedCount != 2 {
+		t.Fatalf("heavy WalkRoot = (complete=%v, count=%d, err=%v), want complete + 2", res.Complete, res.InspectedCount, err)
+	}
+	if elapsed > 5*time.Second {
+		t.Fatalf("heavy WalkRoot took %s, expected well under 5s with count-only", elapsed)
+	}
+	opsMu.Lock()
+	gotOps := append([]string(nil), ops...)
+	opsMu.Unlock()
+	if len(gotOps) != 1 || gotOps[0] != "count" {
+		t.Fatalf("scanner PDF runtime ops = %v, want [count]", gotOps)
+	}
+	for _, f := range res.Files {
+		if f.RelPath.Display == "heavy.pdf" && f.PageCount != 1000 {
+			t.Fatalf("heavy.pdf PageCount = %d, want 1000", f.PageCount)
+		}
+	}
+
+	// 2. Started PDF execution deadline expiry with live scan/service records
+	// SkipReasonDocumentTimeout on the exact raw path while keeping healthy siblings.
+	var countStarted atomic.Bool
+	timeoutSvc := startTestPDFService(t, pdf.ServiceOptions{
+		Runtime: pdf.RuntimeOptions{
+			OnCallStart: func(op string) {
+				if op == "count" {
+					countStarted.Store(true)
+				}
+			},
+		},
+		Pool: pdf.PoolOptions{Workers: 1, WaitTimeout: 2 * time.Second, JobTimeout: 1500 * time.Millisecond},
+	})
+	tWarmCtx, tWarmCancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer tWarmCancel()
+	if err := timeoutSvc.Runtime().Warm(tWarmCtx); err != nil {
+		t.Fatalf("timeoutSvc Warm: %v", err)
+	}
+	timeoutRoot := t.TempDir()
+	if err := os.WriteFile(filepath.Join(timeoutRoot, "slow.pdf"), loadScannerPDFFixture(t, "multipage.pdf"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(timeoutRoot, "sibling.cbz"), cbzBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tRes, tErr := WalkRoot(context.Background(), []byte(timeoutRoot), WalkOptions{
+		Workers:    1,
+		Formats:    testPDFRegistry(t, timeoutSvc),
+		PDFService: timeoutSvc,
+		Open: func(_ context.Context, rawPath []byte) (ReadAtCloser, error) {
+			f, err := os.Open(string(rawPath))
+			if err != nil {
+				return nil, err
+			}
+			if filepath.Base(string(rawPath)) == "slow.pdf" {
+				return &slowAfterCountStartReadAtCloser{File: f, stall: &countStarted, delay: 1800 * time.Millisecond}, nil
+			}
+			return f, nil
+		},
+	})
+	if tErr != nil {
+		t.Fatalf("document-timeout WalkRoot returned fatal err: %v", tErr)
+	}
+	if tRes.Complete {
+		t.Fatal("document-timeout WalkRoot must have Complete=false")
+	}
+	if tRes.InspectedCount != 1 || tRes.Files[0].RelPath.Display != "sibling.cbz" {
+		t.Fatalf("expected healthy sibling.cbz inspected, got %+v", tRes.Files)
+	}
+	if tRes.SkippedByReason[SkipReasonDocumentTimeout] != 1 {
+		t.Fatalf("skippedByReason = %+v, want document_timeout=1", tRes.SkippedByReason)
+	}
+	if len(tRes.IncompletePrefixes) != 1 || tRes.IncompletePrefixes[0].Reason != SkipReasonDocumentTimeout || tRes.IncompletePrefixes[0].RelPath.Display != "slow.pdf" {
+		t.Fatalf("IncompletePrefixes = %+v, want single document_timeout for slow.pdf", tRes.IncompletePrefixes)
+	}
+	if st := timeoutSvc.Stats(); st.Active != 0 || st.Queued != 0 || st.Waiting != 0 {
+		t.Fatalf("timeoutSvc not idle after document timeout: %+v", st)
+	}
+}
+
+type slowAfterCountStartReadAtCloser struct {
+	*os.File
+	stall *atomic.Bool
+	delay time.Duration
+}
+
+func (s *slowAfterCountStartReadAtCloser) ReadAt(p []byte, off int64) (int, error) {
+	// Stall guest PDF reads only after the runtime count operation has actually started.
+	if s.stall != nil && s.stall.Load() {
+		time.Sleep(s.delay)
+	}
+	return s.File.ReadAt(p, off)
+}
+
+func buildScannerPathHeavyPDF(pages, opsPerPage int) []byte {
+	var content bytes.Buffer
+	for i := range opsPerPage {
+		fmt.Fprintf(&content, "%d %d m %d %d l S\n", i%600, i%700, (i*7)%600, (i*13)%700)
+	}
+	var out bytes.Buffer
+	var offsets []int
+	obj := func(body string) {
+		offsets = append(offsets, out.Len())
+		fmt.Fprintf(&out, "%d 0 obj\n%s\nendobj\n", len(offsets), body)
+	}
+	out.WriteString("%PDF-1.4\n")
+	obj("<< /Type /Catalog /Pages 2 0 R >>")
+	var kids strings.Builder
+	for i := range pages {
+		fmt.Fprintf(&kids, "%d 0 R ", 4+i)
+	}
+	obj(fmt.Sprintf("<< /Type /Pages /Count %d /MediaBox [0 0 612 792] /Kids [%s] >>", pages, kids.String()))
+	offsets = append(offsets, out.Len())
+	fmt.Fprintf(&out, "3 0 obj\n<< /Length %d >>\nstream\n", content.Len())
+	out.Write(content.Bytes())
+	out.WriteString("\nendstream\nendobj\n")
+	for range pages {
+		obj("<< /Type /Page /Parent 2 0 R /Contents 3 0 R >>")
+	}
+	xref := out.Len()
+	fmt.Fprintf(&out, "xref\n0 %d\n0000000000 65535 f \n", len(offsets)+1)
+	for _, off := range offsets {
+		fmt.Fprintf(&out, "%010d 00000 n \n", off)
+	}
+	fmt.Fprintf(&out, "trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", len(offsets)+1, xref)
+	return out.Bytes()
 }

@@ -2,6 +2,7 @@ package pdf
 
 import (
 	"bytes"
+	"compress/zlib"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -367,6 +368,88 @@ func TestRuntimeInspectAndRenderFixtures(t *testing.T) {
 		}
 	}
 
+	// Count-only proof on the same warmed compilation cache:
+	// heavy vector path ops + image-heavy throttled ReaderAt + page cap + error controls.
+	t.Run("count_only_heavy_bounded_io_and_limits", func(t *testing.T) {
+		var ops []string
+		countRT := &Runtime{
+			memoryLimitPages: rt.memoryLimitPages,
+			maxPages:         rt.maxPages,
+			maxDimension:     rt.maxDimension,
+			maxPixels:        rt.maxPixels,
+			maxEncodedBytes:  rt.maxEncodedBytes,
+			logSinkBytes:     rt.logSinkBytes,
+			virtualPath:      rt.virtualPath,
+			cache:            rt.cache,
+			onCallStart:      func(op string) { ops = append(ops, op) },
+		}
+
+		// 1. Valid fixtures count cleanly with op "count" (never "inspect").
+		n, err := countRT.CountPages(ctx, bytes.NewReader(multipage), int64(len(multipage)))
+		if err != nil || n != 3 {
+			t.Fatalf("CountPages multipage = (%d, %v), want 3", n, err)
+		}
+		if len(ops) != 1 || ops[0] != "count" {
+			t.Fatalf("ops = %v, want [count]", ops)
+		}
+
+		// 2. Heavy path-operator PDF (1000 pages x 3000 path ops, the audit's >5s trigger under Inspect)
+		// counts rapidly without parsing per-page content streams.
+		pathHeavy := buildTestPathHeavyPDF(1000, 3000)
+		start := time.Now()
+		pn, err := countRT.CountPages(ctx, bytes.NewReader(pathHeavy), int64(len(pathHeavy)))
+		elapsed := time.Since(start)
+		if err != nil || pn != 1000 {
+			t.Fatalf("CountPages path-heavy = (%d, %v), want 1000", pn, err)
+		}
+		if elapsed > 3*time.Second {
+			t.Fatalf("CountPages path-heavy took %s, want well under 3s", elapsed)
+		}
+		t.Logf("CountPages 1000x3000 path ops (%d bytes): pages=%d elapsed=%s", len(pathHeavy), pn, elapsed.Round(time.Millisecond))
+
+		// 3. Image-heavy PDF wrapped in a counting & throttled ReaderAt reads far fewer bytes than file size.
+		imgHeavy := buildTestImageHeavyPDF(200, 32768)
+		cra := &countingReadAt{ra: bytes.NewReader(imgHeavy), bps: 5 << 20}
+		start = time.Now()
+		in, err := countRT.CountPages(ctx, cra, int64(len(imgHeavy)))
+		elapsed = time.Since(start)
+		if err != nil || in != 200 {
+			t.Fatalf("CountPages image-heavy = (%d, %v), want 200", in, err)
+		}
+		readBytes := cra.bytes.Load()
+		if readBytes >= int64(len(imgHeavy))/2 {
+			t.Fatalf("CountPages image-heavy read %d of %d bytes (expected far less than full file)", readBytes, len(imgHeavy))
+		}
+		t.Logf("CountPages 200-page image PDF (%d bytes): pages=%d readBytes=%d readCalls=%d elapsed=%s",
+			len(imgHeavy), in, readBytes, cra.calls.Load(), elapsed.Round(time.Millisecond))
+
+		// 4. MaxPages cap enforced without parsing individual pages.
+		capRT := &Runtime{
+			memoryLimitPages: rt.memoryLimitPages,
+			maxPages:         2,
+			maxDimension:     rt.maxDimension,
+			maxPixels:        rt.maxPixels,
+			maxEncodedBytes:  rt.maxEncodedBytes,
+			logSinkBytes:     rt.logSinkBytes,
+			virtualPath:      rt.virtualPath,
+			cache:            rt.cache,
+		}
+		if _, err := capRT.CountPages(ctx, bytes.NewReader(multipage), int64(len(multipage))); !errors.Is(err, ErrPageCountLimit) {
+			t.Fatalf("CountPages over cap err = %v, want ErrPageCountLimit", err)
+		}
+
+		// 5. Encrypted, truncated, and malformed PDFs retain exact error classification.
+		if _, err := countRT.CountPages(ctx, bytes.NewReader(encrypted), int64(len(encrypted))); !errors.Is(err, ErrEncryptedPDF) {
+			t.Fatalf("CountPages encrypted err = %v, want ErrEncryptedPDF", err)
+		}
+		for _, name := range []string{"truncated.pdf", "malformed.pdf"} {
+			data := loadFixture(t, name)
+			if _, err := countRT.CountPages(ctx, bytes.NewReader(data), int64(len(data))); !errors.Is(err, ErrCorruptPDF) {
+				t.Fatalf("CountPages %s err = %v, want ErrCorruptPDF", name, err)
+			}
+		}
+	})
+
 	// Verify rendered bytes are fully detached from guest runtime after Close.
 	if err := rt.Close(context.Background()); err != nil {
 		t.Fatalf("Close: %v", err)
@@ -376,6 +459,106 @@ func TestRuntimeInspectAndRenderFixtures(t *testing.T) {
 	if _, err := rt.Inspect(ctx, bytes.NewReader(multipage), int64(len(multipage))); !errors.Is(err, ErrRuntimeClosed) {
 		t.Fatalf("Inspect after Close err = %v, want ErrRuntimeClosed", err)
 	}
+}
+
+type countingReadAt struct {
+	ra    io.ReaderAt
+	calls atomic.Int64
+	bytes atomic.Int64
+	bps   int64
+}
+
+func (c *countingReadAt) ReadAt(p []byte, off int64) (int, error) {
+	c.calls.Add(1)
+	n, err := c.ra.ReadAt(p, off)
+	if c.bps > 0 && n > 0 {
+		time.Sleep(time.Duration(int64(n) * int64(time.Second) / c.bps))
+	}
+	c.bytes.Add(int64(n))
+	return n, err
+}
+
+func buildTestPathHeavyPDF(pages, opsPerPage int) []byte {
+	var content bytes.Buffer
+	zw := zlib.NewWriter(&content)
+	for i := range opsPerPage {
+		fmt.Fprintf(zw, "%d %d m %d %d l S\n", i%600, i%700, (i*7)%600, (i*13)%700)
+	}
+	_ = zw.Close()
+
+	var out bytes.Buffer
+	var offsets []int
+	obj := func(body string) {
+		offsets = append(offsets, out.Len())
+		fmt.Fprintf(&out, "%d 0 obj\n%s\nendobj\n", len(offsets), body)
+	}
+	out.WriteString("%PDF-1.4\n")
+	obj("<< /Type /Catalog /Pages 2 0 R >>")
+	var kids strings.Builder
+	for i := range pages {
+		fmt.Fprintf(&kids, "%d 0 R ", 4+i)
+	}
+	obj(fmt.Sprintf("<< /Type /Pages /Count %d /MediaBox [0 0 612 792] /Kids [%s] >>", pages, kids.String()))
+	offsets = append(offsets, out.Len())
+	fmt.Fprintf(&out, "3 0 obj\n<< /Length %d /Filter /FlateDecode >>\nstream\n", content.Len())
+	out.Write(content.Bytes())
+	out.WriteString("\nendstream\nendobj\n")
+	for range pages {
+		obj("<< /Type /Page /Parent 2 0 R /Contents 3 0 R >>")
+	}
+	xref := out.Len()
+	fmt.Fprintf(&out, "xref\n0 %d\n0000000000 65535 f \n", len(offsets)+1)
+	for _, off := range offsets {
+		fmt.Fprintf(&out, "%010d 00000 n \n", off)
+	}
+	fmt.Fprintf(&out, "trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", len(offsets)+1, xref)
+	return out.Bytes()
+}
+
+func buildTestImageHeavyPDF(pages, imgBytes int) []byte {
+	var out bytes.Buffer
+	var offsets []int
+	begin := func() {
+		offsets = append(offsets, out.Len())
+		fmt.Fprintf(&out, "%d 0 obj\n", len(offsets))
+	}
+	end := func() { out.WriteString("\nendobj\n") }
+	stream := func(dict string, data []byte) {
+		begin()
+		fmt.Fprintf(&out, "<< %s /Length %d >>\nstream\n", dict, len(data))
+		out.Write(data)
+		out.WriteString("\nendstream")
+		end()
+	}
+	out.WriteString("%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
+	begin()
+	out.WriteString("<< /Type /Catalog /Pages 2 0 R >>")
+	end()
+	firstFree := 3
+	perPage := 3
+	var kids strings.Builder
+	for i := range pages {
+		fmt.Fprintf(&kids, "%d 0 R ", firstFree+i*perPage)
+	}
+	begin()
+	fmt.Fprintf(&out, "<< /Type /Pages /Count %d /MediaBox [0 0 612 792] /Kids [%s] >>", pages, kids.String())
+	end()
+	img := bytes.Repeat([]byte{0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46}, (imgBytes+7)/8)[:imgBytes]
+	for i := range pages {
+		pageNum := firstFree + i*perPage
+		begin()
+		fmt.Fprintf(&out, "<< /Type /Page /Parent 2 0 R /Resources << /XObject << /Im0 %d 0 R >> >> /Contents %d 0 R >>", pageNum+2, pageNum+1)
+		end()
+		stream("", []byte("q 612 0 0 792 0 0 cm /Im0 Do Q\n"))
+		stream("/Type /XObject /Subtype /Image /Width 2480 /Height 3508 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode", img)
+	}
+	xref := out.Len()
+	fmt.Fprintf(&out, "xref\n0 %d\n0000000000 65535 f \n", len(offsets)+1)
+	for _, off := range offsets {
+		fmt.Fprintf(&out, "%010d 00000 n \n", off)
+	}
+	fmt.Fprintf(&out, "trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", len(offsets)+1, xref)
+	return out.Bytes()
 }
 
 func TestRuntimeIsolationMemoryCapsAndRecovery(t *testing.T) {

@@ -71,6 +71,9 @@ const (
 	SkipReasonSymlinkCycle SkipReason = "symlink_cycle"
 	// SkipReasonDepthLimit indicates a directory excluded by the traversal limit.
 	SkipReasonDepthLimit SkipReason = "depth_limit"
+	// SkipReasonDocumentTimeout indicates a started PDF count exceeded its hard
+	// per-document execution deadline while the scan and PDF service remained live.
+	SkipReasonDocumentTimeout SkipReason = "document_timeout"
 	// SkipReasonIndexFailed indicates a file whose inspection succeeded but whose catalogue indexing failed.
 	SkipReasonIndexFailed SkipReason = "index_failed"
 )
@@ -860,20 +863,20 @@ func (rt *walkRuntime) inspectPDFArchive(
 	if rt.pdfService == nil {
 		return skippedEntry(task.relPath, SkipReasonUnreadable, pdf.ErrNotRunning), false
 	}
-	reader, err := pdf.NewReader(ctx, rt.pdfService, f, size)
+	pageCount, err := rt.pdfService.CountPagesBorrowed(ctx, f, size)
 	if err != nil {
 		if isContextAbortErr(ctx, err) {
 			return WalkEntry{}, true
+		}
+		if isDocumentTimeoutPDFError(ctx, err) {
+			rt.recordIncompletePrefix(task.relPath, SkipReasonDocumentTimeout, err)
+			return skippedEntry(task.relPath, SkipReasonDocumentTimeout, err), false
 		}
 		if isRetryablePDFError(ctx, err) {
 			return skippedEntry(task.relPath, SkipReasonUnreadable, err), false
 		}
 		return skippedEntry(task.relPath, classifyOpenArchiveError(err), err), false
 	}
-	defer func() {
-		_ = reader.Close()
-	}()
-	info := reader.DocumentInfo()
 	return WalkEntry{
 		Kind: EntryInspected,
 		Inspected: &InspectedFile{
@@ -883,7 +886,7 @@ func (rt *walkRuntime) inspectPDFArchive(
 			Format:         domain.MediaFormatPDF,
 			DigestKind:     domain.DigestKindXXH364Partial,
 			Digest:         digest,
-			PageCount:      info.PageCount,
+			PageCount:      pageCount,
 			CoverPageIndex: 0,
 		},
 	}, false

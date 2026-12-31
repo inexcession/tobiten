@@ -6,11 +6,13 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/inexcession/tobiten/internal/container/pdf"
 	"github.com/inexcession/tobiten/internal/domain"
+	"github.com/inexcession/tobiten/internal/jobs"
 	"github.com/inexcession/tobiten/internal/storage"
 	"github.com/inexcession/tobiten/internal/storage/postgres"
 	"github.com/inexcession/tobiten/internal/testdb"
@@ -191,4 +193,220 @@ func currentAssetDigest(a domain.MediaAsset) string {
 		}
 	}
 	return ""
+}
+
+func TestPDFScan_DocumentTimeoutPartialProtectsMovedSiblingsAndRecovers(t *testing.T) {
+	db := testdb.NewMigrated(t)
+	tx := postgres.NewTransactor(db.Pool)
+	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
+	defer cancel()
+
+	// Warm one PDF runtime cache and share it across the healthy and short-deadline services.
+	healthySvc := startTestPDFService(t, pdf.ServiceOptions{
+		Pool: pdf.PoolOptions{Workers: 1, WaitTimeout: 10 * time.Second, JobTimeout: 60 * time.Second},
+	})
+	if err := healthySvc.Runtime().Warm(ctx); err != nil {
+		t.Fatalf("Warm: %v", err)
+	}
+	formats := testPDFRegistry(t, healthySvc)
+
+	base := t.TempDir()
+	rootA := filepath.Join(base, "rootA")
+	rootB := filepath.Join(base, "rootB")
+	if err := os.MkdirAll(rootA, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(rootB, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	slowPDFV1 := buildScannerSyntheticPDF(2, "slow-v1")
+	slowPDFV2 := buildScannerSyntheticPDF(4, "slow-v2-timeout")
+	movedPDF := buildScannerSyntheticPDF(3, "moved-across-roots")
+	healthyCBZ := mustBuildCBZBytes(t, map[string]string{"01.png": "healthy"})
+	newCBZ := mustBuildCBZBytes(t, map[string]string{"01.png": "brand-new"})
+
+	slowPath := filepath.Join(rootA, "slow.pdf")
+	movedSrc := filepath.Join(rootB, "moved.pdf")
+	movedDst := filepath.Join(rootA, "moved-dest.pdf")
+	if err := os.WriteFile(slowPath, slowPDFV1, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(movedSrc, movedPDF, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rootB, "healthy.cbz"), healthyCBZ, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	rAID, err := domain.NewRootPathIdentity([]byte(rootA))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rBID, err := domain.NewRootPathIdentity([]byte(rootB))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var libID string
+	if err := tx.WithTx(ctx, func(tCtx storage.Tx) error {
+		lib := domain.Library{Name: "DocTimeout Siblings", Mode: domain.LibraryModeVirtual, ResolverChain: domain.DefaultResolverChain()}
+		if err := tCtx.Libraries().CreateLibrary(ctx, &lib); err != nil {
+			return err
+		}
+		libID = lib.ID
+		lrA := domain.LibraryRoot{LibraryID: lib.ID, Path: rAID, State: domain.LibraryRootStateOnline}
+		lrB := domain.LibraryRoot{LibraryID: lib.ID, Path: rBID, State: domain.LibraryRootStateOnline}
+		if err := tCtx.Libraries().CreateLibraryRoot(ctx, &lrA); err != nil {
+			return err
+		}
+		return tCtx.Libraries().CreateLibraryRoot(ctx, &lrB)
+	}); err != nil {
+		t.Fatalf("seed library: %v", err)
+	}
+
+	sc, err := NewScanner(tx, Options{PDFService: healthySvc})
+	if err != nil {
+		t.Fatalf("NewScanner: %v", err)
+	}
+
+	// 1. Initial healthy scan indexes slow.pdf (rootA), moved.pdf (rootB), healthy.cbz (rootB).
+	initRes, err := sc.ScanLibrary(ctx, libID, ScanOptions{Workers: 1, Formats: formats})
+	if err != nil || !initRes.Complete || initRes.IndexedCount != 3 {
+		t.Fatalf("initial scan = (%+v, %v), want complete with 3 indexed", initRes, err)
+	}
+	before := mustListLibraryAssets(ctx, t, tx, libID)
+	byRel := make(map[string]domain.MediaAsset, len(before))
+	for _, a := range before {
+		byRel[string(a.RelPathBytes)] = a
+	}
+	origSlow := byRel["slow.pdf"]
+	origMoved := byRel["moved.pdf"]
+	if origSlow.ID == "" || origMoved.ID == "" {
+		t.Fatalf("missing seeded assets: %+v", byRel)
+	}
+
+	// 2. Edit slow.pdf (will time out), move moved.pdf from rootB -> rootA, and add brand-new.cbz in rootB.
+	if err := os.WriteFile(slowPath, slowPDFV2, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	newTime := time.Now().Add(2 * time.Second)
+	if err := os.Chtimes(slowPath, newTime, newTime); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(movedSrc, movedDst); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rootB, "brand-new.cbz"), newCBZ, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Construct a Scanner whose slow.pdf ReadAt stalls past a short JobTimeout,
+	// exercising durable SCAN job completion (partial SUCCEEDED) via real jobs.Runner.
+	var countStarted atomic.Bool
+	timeoutSvc := startTestPDFService(t, pdf.ServiceOptions{
+		Runtime: pdf.RuntimeOptions{
+			OnCallStart: func(op string) {
+				if op == "count" {
+					countStarted.Store(true)
+				}
+			},
+		},
+		Pool: pdf.PoolOptions{Workers: 1, WaitTimeout: 2 * time.Second, JobTimeout: 1500 * time.Millisecond},
+	})
+	if err := timeoutSvc.Runtime().Warm(ctx); err != nil {
+		t.Fatalf("timeoutSvc Warm: %v", err)
+	}
+	timeoutSc, err := NewScanner(tx, Options{
+		PDFService: timeoutSvc,
+		Open: func(_ context.Context, rawPath []byte) (ReadAtCloser, error) {
+			f, openErr := os.Open(string(rawPath))
+			if openErr != nil {
+				return nil, openErr
+			}
+			if filepath.Base(string(rawPath)) == "slow.pdf" {
+				return &slowAfterCountStartReadAtCloser{File: f, stall: &countStarted, delay: 1800 * time.Millisecond}, nil
+			}
+			return f, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewScanner timeout: %v", err)
+	}
+	timeoutMod, err := NewModule(timeoutSc, ModuleOptions{
+		Workers:    1,
+		Formats:    testPDFRegistry(t, timeoutSvc),
+		PDFService: timeoutSvc,
+	})
+	if err != nil {
+		t.Fatalf("NewModule: %v", err)
+	}
+	jobRepo := postgres.NewJobRepository(db.Pool)
+	jobSvc := jobs.NewService(jobRepo, jobs.ServiceOptions{})
+	runner := jobs.NewRunner(jobRepo, jobs.RunnerOptions{})
+	if err := timeoutMod.RegisterJobs(runner); err != nil {
+		t.Fatalf("RegisterJobs: %v", err)
+	}
+	if _, err := runner.Recover(ctx); err != nil {
+		t.Fatalf("Recover: %v", err)
+	}
+
+	jobID, err := TriggerScan(ctx, jobSvc, libID, TriggerScanOptions{MaxAttempts: 3})
+	if err != nil {
+		t.Fatalf("TriggerScan: %v", err)
+	}
+	if claimed, err := runner.ClaimAndRunNext(ctx, domain.JobKindScan); err != nil || !claimed {
+		t.Fatalf("ClaimAndRunNext = (%v, %v), want (true, nil)", claimed, err)
+	}
+	finalJob, err := jobRepo.GetJobByID(ctx, jobID)
+	if err != nil {
+		t.Fatalf("GetJobByID: %v", err)
+	}
+	if finalJob == nil || finalJob.State != domain.JobStateSucceeded || finalJob.Attempts != 1 {
+		t.Fatalf("partial SCAN job = %+v, want SUCCEEDED in 1 attempt (no permanent retry loop)", finalJob)
+	}
+
+	// Verify persisted state after partial scan:
+	// - brand-new.cbz in healthy sibling rootB IS indexed
+	// - slow.pdf retains original identity/digest/page count and is active
+	// - moved.pdf in rootB is NOT missing, NOT retired, NOT moved, and moved-dest.pdf is NOT duplicated
+	midAssets := mustListLibraryAssets(ctx, t, tx, libID)
+	if len(midAssets) != 4 {
+		t.Fatalf("assets after partial scan = %d (%+v), want 4 (3 original + brand-new.cbz)", len(midAssets), midAssets)
+	}
+	midByRel := make(map[string]domain.MediaAsset, len(midAssets))
+	for _, a := range midAssets {
+		midByRel[string(a.RelPathBytes)] = a
+	}
+	if _, ok := midByRel["brand-new.cbz"]; !ok {
+		t.Fatal("healthy sibling brand-new.cbz was not indexed during partial scan")
+	}
+	if _, ok := midByRel["moved-dest.pdf"]; ok {
+		t.Fatal("unconfirmed moved destination moved-dest.pdf was duplicated as a new asset")
+	}
+	if s := midByRel["slow.pdf"]; s.ID != origSlow.ID || s.PageCount != 2 || s.MissingSince != nil || currentAssetDigest(s) != currentAssetDigest(origSlow) {
+		t.Fatalf("slow.pdf mutated during timeout scan: %+v", s)
+	}
+	if m := midByRel["moved.pdf"]; m.ID != origMoved.ID || m.MissingSince != nil || m.RetiredAt != nil {
+		t.Fatalf("unconfirmed moved.pdf mutated during timeout scan: %+v", m)
+	}
+
+	// 3. Healthy recovery scan completes, updates slow.pdf, and moves moved.pdf preserving original ID & volume ID.
+	recRes, err := sc.ScanLibrary(ctx, libID, ScanOptions{Workers: 1, Formats: formats})
+	if err != nil || !recRes.Complete || !recRes.ApplyRemovals || recRes.MovedCount != 1 || recRes.ModifiedCount != 1 {
+		t.Fatalf("recovery scan = (%+v, %v), want complete + applyRemovals + 1 moved + 1 modified", recRes, err)
+	}
+	afterAssets := mustListLibraryAssets(ctx, t, tx, libID)
+	if len(afterAssets) != 4 {
+		t.Fatalf("assets after recovery = %d, want 4", len(afterAssets))
+	}
+	afterByRel := make(map[string]domain.MediaAsset, len(afterAssets))
+	for _, a := range afterAssets {
+		afterByRel[string(a.RelPathBytes)] = a
+	}
+	if s := afterByRel["slow.pdf"]; s.ID != origSlow.ID || s.PageCount != 4 || s.MissingSince != nil {
+		t.Fatalf("slow.pdf after recovery = %+v, want ID=%s PageCount=4 active", s, origSlow.ID)
+	}
+	if m := afterByRel["moved-dest.pdf"]; m.ID != origMoved.ID || m.VolumeID != origMoved.VolumeID || m.MissingSince != nil {
+		t.Fatalf("moved-dest.pdf after recovery = %+v, want ID=%s VolumeID=%s active", m, origMoved.ID, origMoved.VolumeID)
+	}
 }
