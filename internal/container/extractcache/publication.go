@@ -34,17 +34,19 @@ type StagedGeneration struct {
 	finalRel       string
 	membersCreated bool
 
-	mu              sync.Mutex
-	closed          bool
-	renameAttempted bool
-	renamePreInfo   os.FileInfo
-	renamed         bool
-	cleaned         bool
-	members         []ManifestMember
-	entries         []container.Entry
-	payloadBytes    int64
-	diskBytes       int64
-	copyBuf         []byte
+	mu                sync.Mutex
+	closed            bool
+	renameAttempted   bool
+	renamePreInfo     os.FileInfo
+	hasManifestSum    bool
+	renameManifestSum xxh3.Uint128
+	renamed           bool
+	cleaned           bool
+	members           []ManifestMember
+	entries           []container.Entry
+	payloadBytes      int64
+	diskBytes         int64
+	copyBuf           []byte
 }
 
 // BeginStage creates a private staging directory in the same parent directory
@@ -317,6 +319,8 @@ func (g *StagedGeneration) Commit(
 
 	g.diskBytes = g.payloadBytes + manifestBytes
 	g.renameAttempted = true
+	g.hasManifestSum = true
+	g.renameManifestSum = xxh3.Hash128(rawManifest)
 	g.renamePreInfo, _ = g.store.root.Lstat(g.stageRel)
 	if err := g.store.ops.rename(g.store.root, g.stageRel, g.finalRel); err != nil {
 		return GenerationInfo{}, fmt.Errorf("extractcache: publish generation rename: %w", err)
@@ -325,6 +329,7 @@ func (g *StagedGeneration) Commit(
 	g.renamed = true
 	g.cleaned = true
 	g.renamePreInfo = nil
+	g.hasManifestSum = false
 	modTime := g.finalModTime()
 	entries := make([]container.Entry, len(g.entries))
 	for i, e := range g.entries {
@@ -418,15 +423,37 @@ func (g *StagedGeneration) resolveRenameStatus() (renameStatus, int64) {
 		return renameAmbiguous, g.diskBytes
 	}
 	if finalErr == nil && finalInfo.Mode()&os.ModeSymlink == 0 && finalInfo.IsDir() {
-		if g.renamePreInfo != nil && os.SameFile(g.renamePreInfo, finalInfo) {
+		if g.renamePreInfo != nil && os.SameFile(g.renamePreInfo, finalInfo) && g.finalManifestMatchesLocked() {
 			g.closed = true
 			g.renamed = true
 			g.cleaned = true
 			g.renamePreInfo = nil
+			g.hasManifestSum = false
 			return renameConfirmed, g.diskBytes
 		}
 	}
 	return renameAmbiguous, g.diskBytes
+}
+
+func (g *StagedGeneration) finalManifestMatchesLocked() bool {
+	if !g.hasManifestSum {
+		return false
+	}
+	manifestRel := path.Join(g.finalRel, manifestFileName)
+	info, err := g.store.root.Lstat(manifestRel)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > maxManifestBytes {
+		return false
+	}
+	f, err := g.store.ops.openRead(g.store.root, manifestRel)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = g.store.ops.closeFile(f) }()
+	data, err := io.ReadAll(io.LimitReader(f, maxManifestBytes+1))
+	if err != nil || int64(len(data)) > maxManifestBytes {
+		return false
+	}
+	return xxh3.Hash128(data) == g.renameManifestSum
 }
 
 // Abort removes the staging directory if Commit has not already renamed it.

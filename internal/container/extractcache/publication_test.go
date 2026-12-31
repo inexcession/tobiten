@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/inexcession/tobiten/internal/container"
+	"github.com/zeebo/xxh3"
 )
 
 func TestPublication_SameDirOrderAndInjectedFailures(t *testing.T) {
@@ -421,7 +422,13 @@ func TestPublication_DirectBeginStagePanicAndResolveRenameStatus(t *testing.T) {
 			t.Fatalf("pre-rename status = %v, want renameNotPublished", status)
 		}
 
-		// Real rename confirms same inode at finalRel.
+		// Real rename confirms same inode and matching manifest at finalRel.
+		rawManifest := []byte(`{"version":1}`)
+		if err := st.writeManifest(rawManifest); err != nil {
+			t.Fatal(err)
+		}
+		st.hasManifestSum = true
+		st.renameManifestSum = xxh3.Hash128(rawManifest)
 		if err := store.ops.rename(store.root, st.stageRel, st.finalRel); err != nil {
 			t.Fatal(err)
 		}
