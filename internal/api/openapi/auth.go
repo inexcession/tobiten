@@ -65,17 +65,6 @@ func isReadTimeoutError(err error) bool {
 	return errors.As(err, &ne) && ne.Timeout()
 }
 
-func abortPublicAuthBody(w http.ResponseWriter, rc *http.ResponseController, body io.ReadCloser) {
-	w.Header().Set("Connection", "close")
-	if rc != nil {
-		// Expire the read deadline so net/http's finishRequest body close cannot block or drain indefinitely.
-		_ = ignoreUnsupportedErr(rc.SetReadDeadline(time.Unix(1, 0)))
-	}
-	if body != nil {
-		_ = body.Close()
-	}
-}
-
 func decodePublicAuthJSONBody(w http.ResponseWriter, r *http.Request, dst any) (status int, msg string, ok bool) {
 	body := r.Body
 	if body == nil {
@@ -84,7 +73,7 @@ func decodePublicAuthJSONBody(w http.ResponseWriter, r *http.Request, dst any) (
 	rc := http.NewResponseController(w)
 	deadline := time.Now().Add(publicAuthBodyReadTimeout())
 	if err := ignoreUnsupportedErr(rc.SetReadDeadline(deadline)); err != nil {
-		abortPublicAuthBody(w, rc, body)
+		middleware.AbortPublicAuthBody(w, body)
 		if isReadTimeoutError(err) {
 			return http.StatusRequestTimeout, "request body read timeout", false
 		}
@@ -94,7 +83,7 @@ func decodePublicAuthJSONBody(w http.ResponseWriter, r *http.Request, dst any) (
 	limited := http.MaxBytesReader(innermostResponseWriter(w), body, maxPublicAuthBodyBytes)
 	raw, err := io.ReadAll(limited)
 	if err != nil {
-		abortPublicAuthBody(w, rc, body)
+		middleware.AbortPublicAuthBody(w, body)
 		var maxBytesErr *http.MaxBytesError
 		if errors.As(err, &maxBytesErr) {
 			return http.StatusRequestEntityTooLarge, "request body too large", false
@@ -158,6 +147,7 @@ func writeError(w http.ResponseWriter, status int, msg string) {
 }
 
 func (m *Module) handleLogin(w http.ResponseWriter, r *http.Request) {
+	w = middleware.GuardPublicAuthBody(w, r)
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -255,6 +245,7 @@ func (m *Module) handleLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (m *Module) handleSetup(w http.ResponseWriter, r *http.Request) {
+	w = middleware.GuardPublicAuthBody(w, r)
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")

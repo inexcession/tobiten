@@ -4,8 +4,11 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -2068,10 +2071,11 @@ func (s *aud001SessionSpy) Login(_ context.Context, _ app.LoginRequest) (*app.Lo
 type aud001SetupSpy struct {
 	sealed      atomic.Bool
 	createCalls atomic.Int64
+	sealErr     error
 }
 
 func (s *aud001SetupSpy) IsSetupSealed(context.Context) (bool, error) {
-	return s.sealed.Load(), nil
+	return s.sealed.Load(), s.sealErr
 }
 
 func (s *aud001SetupSpy) SetupInitialAdmin(_ context.Context, req app.SetupAdminRequest) (*domain.User, error) {
@@ -2233,4 +2237,161 @@ func TestServer_PublicAuthBodyLimitsAndDeadline(t *testing.T) {
 			t.Fatalf("sealed setup delayed: %v", time.Since(start))
 		}
 	})
+}
+
+type aud001CookieAuth struct{}
+
+func aud001CSRFHash(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:])
+}
+
+func (aud001CookieAuth) Name() string                { return "test-cookie" }
+func (aud001CookieAuth) Tier() module.CredentialTier { return module.CredentialTierCookie }
+func (aud001CookieAuth) Authenticate(r *http.Request) (module.AuthResult, error) {
+	if _, err := r.Cookie("tobiten_session"); errors.Is(err, http.ErrNoCookie) {
+		return module.AuthPass(), nil
+	} else if err != nil {
+		return module.AuthResult{}, err
+	}
+	p := domain.NewPrincipal(domain.User{ID: "test-user", Username: "reader"}, nil, domain.CredentialKindPassword, "test-credential", nil)
+	return module.AuthSuccessCookie(p, aud001CSRFHash("valid-csrf")), nil
+}
+
+func TestServer_PublicAuthEarlyRejectionClosesUnreadBody(t *testing.T) {
+	session := &aud001SessionSpy{}
+	sealed := &aud001SetupSpy{}
+	sealed.sealed.Store(true)
+	sealFailure := &aud001SetupSpy{sealErr: errors.New("seal status unavailable")}
+
+	for _, subpath := range []string{"", "/tobiten"} {
+		t.Run("mount="+subpath, func(t *testing.T) {
+			for _, scenario := range []struct {
+				name     string
+				services *app.Services
+				cases    []struct {
+					name    string
+					method  string
+					path    string
+					headers string
+					status  int
+				}
+			}{
+				{
+					name:     "sealed and middleware rejections",
+					services: &app.Services{Session: session, Setup: sealed},
+					cases: []struct {
+						name, method, path, headers string
+						status                      int
+					}{
+						{"sealed setup", http.MethodPost, "/api/v1/auth/setup", "", http.StatusForbidden},
+						{"sealed setup with expect continue", http.MethodPost, "/api/v1/auth/setup", "Expect: 100-continue\r\n", http.StatusForbidden},
+						{"invalid login credentials", http.MethodPost, "/api/v1/auth/login", "Authorization: nonsense\r\n", http.StatusUnauthorized},
+						{"invalid setup credentials", http.MethodPost, "/api/v1/auth/setup", "Authorization: nonsense\r\n", http.StatusUnauthorized},
+						{"cross-origin login", http.MethodPost, "/api/v1/auth/login", "Sec-Fetch-Site: cross-site\r\n", http.StatusForbidden},
+						{"cross-origin setup", http.MethodPost, "/api/v1/auth/setup", "Sec-Fetch-Site: cross-site\r\n", http.StatusForbidden},
+						{"foreign origin login", http.MethodPost, "/api/v1/auth/login", "Origin: https://evil.example\r\n", http.StatusForbidden},
+						{"cookie cross-origin login", http.MethodPost, "/api/v1/auth/login", "Cookie: tobiten_session=valid\r\nSec-Fetch-Site: cross-site\r\n", http.StatusForbidden},
+						{"cookie cross-origin setup", http.MethodPost, "/api/v1/auth/setup", "Cookie: tobiten_session=valid\r\nSec-Fetch-Site: cross-site\r\n", http.StatusForbidden},
+						{"cookie foreign origin login", http.MethodPost, "/api/v1/auth/login", "Cookie: tobiten_session=valid\r\nOrigin: https://evil.example\r\n", http.StatusForbidden},
+						{"cookie foreign origin setup", http.MethodPost, "/api/v1/auth/setup", "Cookie: tobiten_session=valid\r\nOrigin: https://evil.example\r\n", http.StatusForbidden},
+						{"cookie foreign referer login", http.MethodPost, "/api/v1/auth/login", "Cookie: tobiten_session=valid\r\nReferer: https://evil.example/login\r\n", http.StatusForbidden},
+						{"disallowed login method", http.MethodPut, "/api/v1/auth/login", "", http.StatusMethodNotAllowed},
+						{"disallowed setup method", http.MethodPatch, "/api/v1/auth/setup", "", http.StatusMethodNotAllowed},
+						{"authenticated disallowed login method", http.MethodDelete, "/api/v1/auth/login", "Cookie: tobiten_session=valid\r\nX-CSRF-Token: valid-csrf\r\n", http.StatusMethodNotAllowed},
+						{"cookie sealed setup", http.MethodPost, "/api/v1/auth/setup", "Cookie: tobiten_session=valid\r\n", http.StatusForbidden},
+						{"cookie CSRF rejection", http.MethodPut, "/api/v1/auth/login", "Cookie: tobiten_session=valid\r\n", http.StatusForbidden},
+						{"cookie setup CSRF rejection", http.MethodPatch, "/api/v1/auth/setup", "Cookie: tobiten_session=valid\r\n", http.StatusForbidden},
+					},
+				},
+				{
+					name:     "unavailable services",
+					services: &app.Services{},
+					cases: []struct {
+						name, method, path, headers string
+						status                      int
+					}{
+						{"login unavailable", http.MethodPost, "/api/v1/auth/login", "", http.StatusServiceUnavailable},
+						{"setup unavailable", http.MethodPost, "/api/v1/auth/setup", "", http.StatusServiceUnavailable},
+					},
+				},
+				{
+					name:     "seal status error",
+					services: &app.Services{Setup: sealFailure},
+					cases: []struct {
+						name, method, path, headers string
+						status                      int
+					}{
+						{"seal failure", http.MethodPost, "/api/v1/auth/setup", "", http.StatusInternalServerError},
+					},
+				},
+			} {
+				t.Run(scenario.name, func(t *testing.T) {
+					reg := module.NewRegistry()
+					if err := reg.Register(openapi.NewModule(scenario.services)); err != nil {
+						t.Fatal(err)
+					}
+					srv, err := NewServer(ServerOptions{
+						Config:         &config.Config{Host: "127.0.0.1", Port: 0, BaseURL: "http://localhost:8080" + subpath},
+						Registry:       reg,
+						Authenticators: []module.Authenticator{aud001CookieAuth{}},
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+					done := make(chan error, 1)
+					go func() { done <- srv.Serve() }()
+					t.Cleanup(func() {
+						_ = srv.Close()
+						if err := <-done; err != nil && !errors.Is(err, http.ErrServerClosed) {
+							t.Error(err)
+						}
+					})
+					for _, tc := range scenario.cases {
+						for _, framing := range []struct{ name, header, partial string }{
+							{"short", "Content-Length: 100\r\n", `{"partial":`},
+							{"max-drain-256k", "Content-Length: 262144\r\n", `{"partial":`},
+							{"chunked", "Transfer-Encoding: chunked\r\n", "1\r\n{\r\n"},
+						} {
+							t.Run(tc.name+"/"+framing.name, func(t *testing.T) {
+								conn, err := net.Dial("tcp", srv.Addr())
+								if err != nil {
+									t.Fatal(err)
+								}
+								defer conn.Close()
+								partial := framing.partial
+								if strings.Contains(tc.headers, "Expect: 100-continue") {
+									partial = ""
+								}
+								if err := conn.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+									t.Fatal(err)
+								}
+								if _, err := fmt.Fprintf(conn, "%s %s%s HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n%s%s\r\n%s", tc.method, subpath, tc.path, tc.headers, framing.header, partial); err != nil {
+									t.Fatal(err)
+								}
+								reader := bufio.NewReader(conn)
+								resp, err := http.ReadResponse(reader, &http.Request{Method: tc.method})
+								if err != nil {
+									t.Fatalf("read final response with unread body: %v", err)
+								}
+								_, err = io.Copy(io.Discard, resp.Body)
+								_ = resp.Body.Close()
+								if err != nil || resp.StatusCode != tc.status || !resp.Close {
+									t.Fatalf("status=%d close=%v error=%v want status=%d close=true", resp.StatusCode, resp.Close, err, tc.status)
+								}
+								if _, err := reader.ReadByte(); err == nil {
+									t.Fatal("unread request connection still open")
+								} else if timeout, ok := errors.AsType[net.Error](err); ok && timeout.Timeout() {
+									t.Fatalf("server remains blocked draining the request: %v", err)
+								}
+							})
+						}
+					}
+				})
+			}
+		})
+	}
+	if session.calls.Load() != 0 || sealed.createCalls.Load() != 0 || sealFailure.createCalls.Load() != 0 {
+		t.Fatal("early rejection reached a credential or setup mutation service")
+	}
 }

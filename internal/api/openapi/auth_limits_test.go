@@ -61,6 +61,7 @@ func (s *spySessionService) snapshot() (int, []app.LoginRequest) {
 type spySetupService struct {
 	mu          sync.Mutex
 	sealed      bool
+	sealErr     error
 	sealedCalls int
 	createCalls int
 	requests    []app.SetupAdminRequest
@@ -70,8 +71,9 @@ func (s *spySetupService) IsSetupSealed(context.Context) (bool, error) {
 	s.mu.Lock()
 	s.sealedCalls++
 	sealed := s.sealed
+	sealErr := s.sealErr
 	s.mu.Unlock()
-	return sealed, nil
+	return sealed, sealErr
 }
 
 func (s *spySetupService) SetupInitialAdmin(_ context.Context, req app.SetupAdminRequest) (*domain.User, error) {
@@ -629,6 +631,26 @@ func TestPublicAuthBodyLimits_TCPDeadlinesAndKeepAlive(t *testing.T) {
 				if r3.StatusCode != tc.okStatus {
 					t.Fatalf("req3 status=%d want=%d body=%s", r3.StatusCode, tc.okStatus, b3)
 				}
+
+				// Exact 16 KiB body must also hit EOF cleanly and retain keep-alive.
+				exactBase := tc.payload
+				exact16K := exactBase + strings.Repeat(" ", maxPublicAuthBodyBytes-len(exactBase))
+				r4, b4 := send(exact16K)
+				if r4.StatusCode != tc.okStatus || r4.Close {
+					t.Fatalf("req4 exact-16KiB status=%d close=%v want=%d close=false body=%s", r4.StatusCode, r4.Close, tc.okStatus, b4)
+				}
+
+				// Empty body (http.NoBody on server) must return 400 and retain keep-alive.
+				r5, b5 := send("")
+				if r5.StatusCode != http.StatusBadRequest || r5.Close {
+					t.Fatalf("req5 empty status=%d close=%v want=400 close=false body=%s", r5.StatusCode, r5.Close, b5)
+				}
+
+				// Follow-up valid request on the exact same TCP connection proves reuse survived.
+				r6, b6 := send(tc.payload)
+				if r6.StatusCode != tc.okStatus || r6.Close {
+					t.Fatalf("req6 post-empty status=%d close=%v want=%d close=false body=%s", r6.StatusCode, r6.Close, tc.okStatus, b6)
+				}
 			})
 		})
 	}
@@ -639,29 +661,179 @@ func TestPublicAuthBodyLimits_SealedSetupBeforeDeadlineOrRead(t *testing.T) {
 	setupSpy := &spySetupService{sealed: true}
 	addr := startPublicAuthTCPServer(t, &app.Services{Setup: setupSpy})
 
-	// Send headers for a stalled huge body; sealed setup must reply 403 immediately without waiting for timeout.
-	conn, err := net.Dial("tcp", addr)
-	if err != nil {
-		t.Fatalf("dial: %v", err)
-	}
-	defer func() { _ = conn.Close() }()
+	for _, tc := range []struct {
+		name      string
+		headers   string
+		partial   string
+		wantClose bool
+	}{
+		{"huge content-length", "Content-Length: 1073741824\r\n", `{"partial":`, true},
+		{"short content-length", "Content-Length: 100\r\n", `{"partial":`, true},
+		{"chunked transfer", "Transfer-Encoding: chunked\r\n", "1\r\n{\r\n", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			beforeSealed, beforeCreate, _ := setupSpy.snapshot()
+			conn, err := net.Dial("tcp", addr)
+			if err != nil {
+				t.Fatalf("dial: %v", err)
+			}
+			defer func() { _ = conn.Close() }()
 
-	start := time.Now()
-	_, err = io.WriteString(conn, "POST /api/v1/auth/setup HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 1073741824\r\n\r\n{\"partial\":")
-	if err != nil {
-		t.Fatalf("write: %v", err)
+			start := time.Now()
+			_, err = fmt.Fprintf(conn, "POST /api/v1/auth/setup HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n%s\r\n%s", tc.headers, tc.partial)
+			if err != nil {
+				t.Fatalf("write: %v", err)
+			}
+			br := bufio.NewReader(conn)
+			resp, body := readRawHTTPResponse(t, conn, br, 1*time.Second)
+			if resp.StatusCode != http.StatusForbidden {
+				t.Fatalf("status=%d want=403 body=%s", resp.StatusCode, body)
+			}
+			if tc.wantClose && !resp.Close {
+				t.Fatalf("expected Connection: close (resp.Close=false, Connection=%q)", resp.Header.Get("Connection"))
+			}
+			if time.Since(start) > 100*time.Millisecond {
+				t.Fatalf("sealed setup delayed (%v); expected immediate 403 before body read", time.Since(start))
+			}
+			if tc.wantClose {
+				expectConnClosed(t, conn, br)
+			}
+			sealedCalls, createCalls, _ := setupSpy.snapshot()
+			if sealedCalls != beforeSealed+1 || createCalls != beforeCreate {
+				t.Fatalf("sealedCalls=%d createCalls=%d want %d, %d", sealedCalls, createCalls, beforeSealed+1, beforeCreate)
+			}
+		})
 	}
-	br := bufio.NewReader(conn)
-	resp, body := readRawHTTPResponse(t, conn, br, 1*time.Second)
-	if resp.StatusCode != http.StatusForbidden {
-		t.Fatalf("status=%d want=403 body=%s", resp.StatusCode, body)
+}
+
+func TestPublicAuthDirectModuleEarlyRejectionsTCP(t *testing.T) {
+	sealed := &spySetupService{sealed: true}
+	sealFail := &spySetupService{sealErr: errors.New("db unavailable")}
+
+	scenarios := []struct {
+		name     string
+		services *app.Services
+		cases    []struct {
+			name      string
+			method    string
+			path      string
+			withAuth  bool
+			wantState int
+		}
+	}{
+		{
+			name:     "sealed setup and direct router rejections",
+			services: &app.Services{Setup: sealed},
+			cases: []struct {
+				name      string
+				method    string
+				path      string
+				withAuth  bool
+				wantState int
+			}{
+				{"sealed setup POST", http.MethodPost, "/api/v1/auth/setup", false, http.StatusForbidden},
+				{"login GET 405", http.MethodGet, "/api/v1/auth/login", false, http.StatusMethodNotAllowed},
+				{"setup GET 405", http.MethodGet, "/api/v1/auth/setup", false, http.StatusMethodNotAllowed},
+				{"login PUT unauthenticated 401", http.MethodPut, "/api/v1/auth/login", false, http.StatusUnauthorized},
+				{"setup DELETE authenticated 405", http.MethodDelete, "/api/v1/auth/setup", true, http.StatusMethodNotAllowed},
+			},
+		},
+		{
+			name:     "unavailable services",
+			services: &app.Services{},
+			cases: []struct {
+				name      string
+				method    string
+				path      string
+				withAuth  bool
+				wantState int
+			}{
+				{"login unavailable POST", http.MethodPost, "/api/v1/auth/login", false, http.StatusServiceUnavailable},
+				{"setup unavailable POST", http.MethodPost, "/api/v1/auth/setup", false, http.StatusServiceUnavailable},
+			},
+		},
+		{
+			name:     "seal status error",
+			services: &app.Services{Setup: sealFail},
+			cases: []struct {
+				name      string
+				method    string
+				path      string
+				withAuth  bool
+				wantState int
+			}{
+				{"seal error POST", http.MethodPost, "/api/v1/auth/setup", false, http.StatusInternalServerError},
+			},
+		},
 	}
-	if time.Since(start) > 100*time.Millisecond {
-		t.Fatalf("sealed setup delayed (%v); expected immediate 403 before body read", time.Since(start))
+
+	principal := domain.NewPrincipal(domain.User{ID: "u-1", Username: "reader"}, nil, domain.CredentialKindPassword, "c-1", nil)
+	for _, sc := range scenarios {
+		t.Run(sc.name, func(t *testing.T) {
+			modHandler := NewModule(sc.services).RouteMounts()[0].Handler
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatalf("listen: %v", err)
+			}
+			srv := &http.Server{
+				Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.Header.Get("X-Test-Principal") == "1" {
+						r = r.WithContext(domain.ContextWithPrincipal(r.Context(), principal))
+					}
+					modHandler.ServeHTTP(w, r)
+				}),
+				ReadHeaderTimeout: 5 * time.Second,
+			}
+			go func() { _ = srv.Serve(ln) }()
+			t.Cleanup(func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				_ = srv.Shutdown(ctx)
+				_ = ln.Close()
+			})
+
+			for _, tc := range sc.cases {
+				for _, framing := range []struct{ name, header, partial string }{
+					{"short", "Content-Length: 100\r\n", `{"partial":`},
+					{"chunked", "Transfer-Encoding: chunked\r\n", "1\r\n{\r\n"},
+				} {
+					t.Run(tc.name+"/"+framing.name, func(t *testing.T) {
+						conn, err := net.Dial("tcp", ln.Addr().String())
+						if err != nil {
+							t.Fatalf("dial: %v", err)
+						}
+						defer func() { _ = conn.Close() }()
+						extra := ""
+						if tc.withAuth {
+							extra = "X-Test-Principal: 1\r\n"
+						}
+						if err := conn.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+							t.Fatalf("SetDeadline: %v", err)
+						}
+						if _, err := fmt.Fprintf(conn, "%s %s HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n%s%s\r\n%s", tc.method, tc.path, extra, framing.header, framing.partial); err != nil {
+							t.Fatalf("write: %v", err)
+						}
+						br := bufio.NewReader(conn)
+						resp, err := http.ReadResponse(br, &http.Request{Method: tc.method})
+						if err != nil {
+							t.Fatalf("ReadResponse: %v", err)
+						}
+						_, err = io.Copy(io.Discard, resp.Body)
+						_ = resp.Body.Close()
+						if err != nil || resp.StatusCode != tc.wantState || !resp.Close {
+							t.Fatalf("status=%d close=%v err=%v want status=%d close=true", resp.StatusCode, resp.Close, err, tc.wantState)
+						}
+						expectConnClosed(t, conn, br)
+					})
+				}
+			}
+		})
 	}
-	sealedCalls, createCalls, _ := setupSpy.snapshot()
-	if sealedCalls != 1 || createCalls != 0 {
-		t.Fatalf("sealedCalls=%d createCalls=%d want 1, 0", sealedCalls, createCalls)
+	if _, calls, _ := sealed.snapshot(); calls != 0 {
+		t.Fatalf("sealed setup invoked SetupInitialAdmin %d times", calls)
+	}
+	if _, calls, _ := sealFail.snapshot(); calls != 0 {
+		t.Fatalf("seal failure invoked SetupInitialAdmin %d times", calls)
 	}
 }
 

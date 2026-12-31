@@ -82,6 +82,7 @@ func (m *Module) buildRouter() http.Handler {
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if allowed, isPublicPath := publicMethods[r.URL.Path]; isPublicPath {
+			w = middleware.GuardPublicAuthBody(w, r)
 			if allowed[r.Method] {
 				mux.ServeHTTP(w, r)
 				return

@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/inexcession/tobiten/internal/api/middleware"
@@ -837,6 +839,171 @@ func TestAuthMiddleware_UntieredAndUnknownTierFallback(t *testing.T) {
 					t.Fatalf("lower-only control: status=%d principal=%q lowerCalls=%d", recLow.Code, recLow.Header().Get("X-Principal"), lowerCalls)
 				}
 			})
+		})
+	}
+}
+
+type trackingBody struct {
+	reads  atomic.Int64
+	closes atomic.Int64
+	data   []byte
+	mu     sync.Mutex
+	sent   bool
+}
+
+func (b *trackingBody) Read(p []byte) (int, error) {
+	b.reads.Add(1)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.sent {
+		return 0, io.EOF
+	}
+	b.sent = true
+	n := copy(p, b.data)
+	return n, io.EOF
+}
+
+func (b *trackingBody) Close() error {
+	b.closes.Add(1)
+	return nil
+}
+
+func TestGuardPublicAuthBody_LifecycleAndUnwrap(t *testing.T) {
+	t.Run("nil and NoBody return original writer unchanged", func(t *testing.T) {
+		base := httptest.NewRecorder()
+		reqNil := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", nil)
+		reqNil.Body = nil
+		if got := middleware.GuardPublicAuthBody(base, reqNil); got != base {
+			t.Fatalf("nil body wrapped writer: got %T", got)
+		}
+		reqNoBody := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", http.NoBody)
+		if got := middleware.GuardPublicAuthBody(base, reqNoBody); got != base {
+			t.Fatalf("NoBody wrapped writer: got %T", got)
+		}
+	})
+
+	t.Run("unwrap reaches underlying writer and nested guard is idempotent", func(t *testing.T) {
+		base := httptest.NewRecorder()
+		body := &trackingBody{data: []byte("ok")}
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", body)
+
+		wrapped := middleware.GuardPublicAuthBody(base, req)
+		unwrapper, ok := wrapped.(interface{ Unwrap() http.ResponseWriter })
+		if !ok || unwrapper.Unwrap() != base {
+			t.Fatalf("wrapped writer did not Unwrap to base recorder")
+		}
+		firstBody := req.Body
+		if again := middleware.GuardPublicAuthBody(wrapped, req); again != wrapped {
+			t.Fatalf("nested GuardPublicAuthBody wrapped again")
+		}
+		if req.Body != firstBody {
+			t.Fatalf("nested GuardPublicAuthBody replaced r.Body")
+		}
+	})
+
+	t.Run("1xx informational status does not abort unread body", func(t *testing.T) {
+		base := httptest.NewRecorder()
+		body := &trackingBody{data: []byte(`{"username":"a","password":"b"}`)}
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", body)
+
+		wrapped := middleware.GuardPublicAuthBody(base, req)
+		wrapped.WriteHeader(http.StatusContinue)
+		wrapped.WriteHeader(http.StatusEarlyHints)
+		if body.closes.Load() != 0 || wrapped.Header().Get("Connection") != "" {
+			t.Fatalf("1xx aborted body: closes=%d connection=%q", body.closes.Load(), wrapped.Header().Get("Connection"))
+		}
+
+		// Final rejection before EOF aborts and closes once.
+		wrapped.WriteHeader(http.StatusForbidden)
+		wrapped.WriteHeader(http.StatusForbidden)
+		if body.closes.Load() != 1 || wrapped.Header().Get("Connection") != "close" {
+			t.Fatalf("final unread status did not abort once: closes=%d connection=%q", body.closes.Load(), wrapped.Header().Get("Connection"))
+		}
+	})
+
+	t.Run("complete read to EOF preserves keep-alive", func(t *testing.T) {
+		base := httptest.NewRecorder()
+		body := &trackingBody{data: []byte(`{"username":"a","password":"b"}`)}
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", body)
+
+		wrapped := middleware.GuardPublicAuthBody(base, req)
+		wrapped.WriteHeader(http.StatusEarlyHints)
+		if _, err := io.ReadAll(req.Body); err != nil {
+			t.Fatalf("read body: %v", err)
+		}
+		wrapped.WriteHeader(http.StatusBadRequest)
+		if body.closes.Load() != 0 || wrapped.Header().Get("Connection") != "" {
+			t.Fatalf("EOF body was aborted: closes=%d connection=%q", body.closes.Load(), wrapped.Header().Get("Connection"))
+		}
+	})
+
+	t.Run("concurrent Read and Close are race-free and close once", func(t *testing.T) {
+		base := httptest.NewRecorder()
+		body := &trackingBody{data: []byte("payload")}
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", body)
+		wrapped := middleware.GuardPublicAuthBody(base, req)
+
+		var wg sync.WaitGroup
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			_, _ = io.ReadAll(req.Body)
+		}()
+		go func() {
+			defer wg.Done()
+			_ = req.Body.Close()
+		}()
+		go func() {
+			defer wg.Done()
+			_ = req.Body.Close()
+		}()
+		wg.Wait()
+		wrapped.WriteHeader(http.StatusForbidden)
+		if body.closes.Load() != 1 {
+			t.Fatalf("underlying Close called %d times, want 1", body.closes.Load())
+		}
+	})
+}
+
+func TestAuthMiddleware_PublicAuthEarlyRejectionAbortsUnreadBody(t *testing.T) {
+	auth := middleware.Auth(middleware.AuthOptions{
+		Authenticators: []module.Authenticator{
+			&testAuthenticator{name: "stub-token"},
+		},
+	})(testTargetHandler())
+
+	for _, tc := range []struct {
+		name       string
+		method     string
+		path       string
+		headers    map[string]string
+		wantStatus int
+	}{
+		{"disallowed login method", http.MethodPut, "/api/v1/auth/login", nil, http.StatusMethodNotAllowed},
+		{"disallowed setup method", http.MethodPatch, "/api/v1/auth/setup", nil, http.StatusMethodNotAllowed},
+		{"invalid explicit auth", http.MethodPost, "/api/v1/auth/login", map[string]string{"Authorization": "Basic not-valid"}, http.StatusUnauthorized},
+		{"cross-site origin", http.MethodPost, "/api/v1/auth/login", map[string]string{"Origin": "https://evil.example"}, http.StatusForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := &trackingBody{data: []byte(`{"partial":`)}
+			req := httptest.NewRequest(tc.method, tc.path, body)
+			for k, v := range tc.headers {
+				req.Header.Set(k, v)
+			}
+			rec := httptest.NewRecorder()
+			auth.ServeHTTP(rec, req)
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("status=%d want=%d", rec.Code, tc.wantStatus)
+			}
+			if rec.Header().Get("Connection") != "close" {
+				t.Fatalf("Connection=%q want close", rec.Header().Get("Connection"))
+			}
+			if body.reads.Load() != 0 {
+				t.Fatalf("early rejection read body %d times", body.reads.Load())
+			}
+			if body.closes.Load() != 1 {
+				t.Fatalf("early rejection closed body %d times, want 1", body.closes.Load())
+			}
 		})
 	}
 }

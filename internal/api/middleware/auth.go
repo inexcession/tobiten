@@ -8,12 +8,16 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/inexcession/tobiten/internal/domain"
 	"github.com/inexcession/tobiten/internal/module"
@@ -86,6 +90,82 @@ var closedAllowlist = []allowlistTarget{
 		path:           "/api/v1/auth/setup",
 		allowedMethods: []string{http.MethodPost},
 	},
+}
+
+// publicAuthBody tracks whether the handler has consumed the complete request
+// body. Close may be called by both the decoder and the response guard.
+type publicAuthBody struct {
+	io.ReadCloser
+	eof       atomic.Bool
+	closeOnce sync.Once
+	closeErr  error
+}
+
+func (b *publicAuthBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err == io.EOF {
+		b.eof.Store(true)
+	}
+	return n, err
+}
+
+func (b *publicAuthBody) Close() error {
+	b.closeOnce.Do(func() { b.closeErr = b.ReadCloser.Close() })
+	return b.closeErr
+}
+
+// AbortPublicAuthBody closes an unread public authentication body with an
+// expired read deadline so net/http cannot wait indefinitely while draining it.
+func AbortPublicAuthBody(w http.ResponseWriter, body io.ReadCloser) {
+	w.Header().Set("Connection", "close")
+	_ = http.NewResponseController(w).SetReadDeadline(time.Unix(1, 0))
+	if body != nil {
+		_ = body.Close()
+	}
+}
+
+type publicAuthResponseWriter struct {
+	http.ResponseWriter
+	body       *publicAuthBody
+	wroteFinal bool
+}
+
+func (w *publicAuthResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func (w *publicAuthResponseWriter) WriteHeader(status int) {
+	// Informational responses must not terminate the request body.
+	if !w.wroteFinal && (status >= 200 || status == http.StatusSwitchingProtocols) {
+		w.wroteFinal = true
+		if !w.body.eof.Load() {
+			AbortPublicAuthBody(w.ResponseWriter, w.body)
+		}
+	}
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *publicAuthResponseWriter) Write(p []byte) (int, error) {
+	if !w.wroteFinal {
+		w.WriteHeader(http.StatusOK)
+	}
+	return w.ResponseWriter.Write(p)
+}
+
+// GuardPublicAuthBody binds the body lifetime to the first final response on
+// login/setup routes. It covers early rejection before any JSON ingestion and
+// permits normal keep-alive after the complete body has been read. Callers must
+// select only the two public credential routes; nested guards are idempotent.
+func GuardPublicAuthBody(w http.ResponseWriter, r *http.Request) http.ResponseWriter {
+	if r.Body == nil || r.Body == http.NoBody {
+		return w
+	}
+	if _, ok := r.Body.(*publicAuthBody); ok {
+		return w
+	}
+	body := &publicAuthBody{ReadCloser: r.Body}
+	r.Body = body
+	return &publicAuthResponseWriter{ResponseWriter: w, body: body}
 }
 
 // WriteUnauthorized writes a standard 401 Unauthorized response with WWW-Authenticate: Basic
@@ -729,6 +809,9 @@ func (m *authMiddleware) serveHTTP(w http.ResponseWriter, r *http.Request, next 
 	}
 
 	route := m.inspectAllowlist(r)
+	if route.matched && (route.target.path == "/api/v1/auth/login" || route.target.path == "/api/v1/auth/setup") {
+		w = GuardPublicAuthBody(w, r)
+	}
 	outcome, ok := m.authenticateRequest(w, r, route, resolvedModule)
 	if !ok {
 		return
