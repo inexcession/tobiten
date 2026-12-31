@@ -269,10 +269,12 @@ func planReconciliation(
 	if documentTimeout {
 		// A timed-out PDF could be a moved asset from any root. Withhold
 		// library-wide missing/retirement transitions and unconfirmed move
-		// matching for this pass, and defer new candidates that match any
-		// unconfirmed asset's current or historical digest.
-		unconfirmedDigests := buildUnconfirmedDigestSet(unconfirmed)
-		modifies, histRestores, toIndex := classifyUnmatchedCandidates(candidates, make([]bool, len(candidates)), existingByLoc, nil, unconfirmedDigests)
+		// matching for this pass, and defer candidates matching any unresolved
+		// active or missing identity across all roots (including skipped and
+		// incomplete-protected paths) at both unoccupied and ambiguous occupied
+		// destinations.
+		unresolvedDigests := buildUnresolvedDigestOwners(preWalkAssets, obs, confirmedInPlace)
+		modifies, histRestores, toIndex := classifyUnmatchedCandidates(candidates, make([]bool, len(candidates)), existingByLoc, nil, unresolvedDigests)
 		restores := mergeSamePathRestores(samePathRestores, histRestores)
 		return reconciliationPlan{
 			Modifies:       modifies,
@@ -457,14 +459,57 @@ func hasAnyDocumentTimeout(roots []RootScanResult) bool {
 	return false
 }
 
-func buildUnconfirmedDigestSet(unconfirmed []domain.MediaAsset) map[digestKey]struct{} {
-	if len(unconfirmed) == 0 {
+type unresolvedDigestInfo struct {
+	count   int
+	ownerID string
+}
+
+func (info unresolvedDigestInfo) hasAny() bool {
+	return info.count > 0
+}
+
+func (info unresolvedDigestInfo) hasOther(assetID string) bool {
+	return info.count > 1 || (info.count == 1 && info.ownerID != assetID)
+}
+
+func buildUnresolvedDigestOwners(
+	preWalkAssets []domain.MediaAsset,
+	obs *libraryWalkObservations,
+	confirmedInPlace map[string]struct{},
+) map[digestKey]unresolvedDigestInfo {
+	if len(preWalkAssets) == 0 {
 		return nil
 	}
-	out := make(map[digestKey]struct{}, len(unconfirmed))
-	for _, asset := range unconfirmed {
+	seenAsset := make(map[digestKey]map[string]struct{})
+	out := make(map[digestKey]unresolvedDigestInfo)
+	for _, asset := range preWalkAssets {
+		if _, ok := confirmedInPlace[asset.ID]; ok {
+			continue
+		}
+		loc := assetLocation{
+			rootID:       asset.LibraryRootID,
+			relPathBytes: string(asset.RelPathBytes),
+		}
+		if _, ok := obs.seenUnchanged[loc]; ok {
+			continue
+		}
 		for _, d := range asset.Digests {
-			out[digestKey{kind: d.Kind, value: d.Value}] = struct{}{}
+			key := digestKey{kind: d.Kind, value: d.Value}
+			owners := seenAsset[key]
+			if owners == nil {
+				owners = make(map[string]struct{}, 1)
+				seenAsset[key] = owners
+			}
+			if _, dup := owners[asset.ID]; dup {
+				continue
+			}
+			owners[asset.ID] = struct{}{}
+			info := out[key]
+			if info.count == 0 {
+				info.ownerID = asset.ID
+			}
+			info.count++
+			out[key] = info
 		}
 	}
 	return out
@@ -855,7 +900,7 @@ func classifyUnmatchedCandidates(
 	matchedObs []bool,
 	existingByLoc map[assetLocation]domain.MediaAsset,
 	proposedMoves map[string]plannedMove,
-	deferredDigests map[digestKey]struct{},
+	unresolvedDigests map[digestKey]unresolvedDigestInfo,
 ) ([]plannedModify, []plannedRestore, []observedFile) {
 	var modifies []plannedModify
 	var restores []plannedRestore
@@ -865,12 +910,11 @@ func classifyUnmatchedCandidates(
 		if matchedObs[obsIdx] {
 			continue
 		}
+		key := digestKey{kind: cand.inspected.DigestKind, value: cand.inspected.Digest}
 		occupant, occupied := existingByLoc[cand.loc]
 		if !occupied {
-			if len(deferredDigests) > 0 {
-				if _, match := deferredDigests[digestKey{kind: cand.inspected.DigestKind, value: cand.inspected.Digest}]; match {
-					continue
-				}
+			if unresolvedDigests != nil && unresolvedDigests[key].hasAny() {
+				continue
 			}
 			toIndex = append(toIndex, observedFile{
 				rootID:    cand.rootID,
@@ -879,15 +923,16 @@ func classifyUnmatchedCandidates(
 			continue
 		}
 		if _, vacated := proposedMoves[occupant.ID]; vacated {
-			if len(deferredDigests) > 0 {
-				if _, match := deferredDigests[digestKey{kind: cand.inspected.DigestKind, value: cand.inspected.Digest}]; match {
-					continue
-				}
+			if unresolvedDigests != nil && unresolvedDigests[key].hasAny() {
+				continue
 			}
 			toIndex = append(toIndex, observedFile{
 				rootID:    cand.rootID,
 				inspected: cand.inspected,
 			})
+			continue
+		}
+		if unresolvedDigests != nil && unresolvedDigests[key].hasOther(occupant.ID) {
 			continue
 		}
 		if occupant.MissingSince != nil && hasMatchingHistoricalDigest(occupant, cand.inspected.DigestKind, cand.inspected.Digest) {

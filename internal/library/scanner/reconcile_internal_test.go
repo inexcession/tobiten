@@ -537,3 +537,92 @@ func TestPlanReconciliation_DocumentTimeoutProtectsLibraryWideAndDefersHistoryMa
 		t.Fatalf("Restores = %+v, want safe same-path restore of %s", plan.Restores, samePathRestore.ID)
 	}
 }
+
+func TestPlanReconciliation_DocumentTimeoutDefersProtectedAndOccupiedAmbiguity(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
+
+	t.Run("skipped timed-out identity current and history deferred", func(t *testing.T) {
+		t.Parallel()
+		slow := makeTestAssetForPlanner("slow", "slow.pdf", now, false,
+			domain.AssetDigest{AssetID: "slow", Kind: domain.DigestKindXXH364Partial, Value: "slow-current", IsCurrent: true, Reason: domain.DigestReasonScan, RecordedAt: now},
+			domain.AssetDigest{AssetID: "slow", Kind: domain.DigestKindXXH364Partial, Value: "slow-history", IsCurrent: false, Reason: domain.DigestReasonScan, RecordedAt: now.Add(-time.Hour)},
+		)
+		slow.LibraryRootID = "root-a"
+		slow.Format = domain.MediaFormatPDF
+		locked := makeTestAssetForPlanner("locked", "locked_dir/book.cbz", now, false,
+			domain.AssetDigest{AssetID: "locked", Kind: domain.DigestKindXXH364Partial, Value: "locked-current", IsCurrent: true, Reason: domain.DigestReasonScan, RecordedAt: now},
+		)
+		locked.LibraryRootID = "root-b"
+
+		slowPath, err := domain.NewRelativePathIdentity([]byte("slow.pdf"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		lockedPrefix, err := domain.NewRelativePathIdentity([]byte("locked_dir"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		roots := []RootScanResult{
+			{LibraryRootID: "root-a", Complete: false, IncompletePrefixes: []IncompletePrefix{{RelPath: slowPath, Reason: SkipReasonDocumentTimeout}}},
+			{LibraryRootID: "root-b", Complete: false, IncompletePrefixes: []IncompletePrefix{{RelPath: lockedPrefix, Reason: SkipReasonUnreadable}}},
+		}
+		obs := newLibraryWalkObservations()
+		obs.seenSkipped[assetLocation{rootID: "root-a", relPathBytes: "slow.pdf"}] = struct{}{}
+		for _, c := range []struct{ path, digest string }{
+			{"current-dest.pdf", "slow-current"},
+			{"history-dest.pdf", "slow-history"},
+			{"locked-dest.cbz", "locked-current"},
+			{"safe-new.cbz", "independent"},
+		} {
+			cand := makeTestCandidateForPlanner(c.path, c.digest).inspected
+			obs.newFiles = append(obs.newFiles, observedFile{rootID: "root-b", inspected: cand})
+		}
+		plan := planReconciliation(roots, []domain.MediaAsset{slow, locked}, obs, now, DefaultMissingGracePeriod)
+		var names []string
+		for _, file := range plan.ToIndex {
+			names = append(names, file.inspected.RelPath.Display)
+		}
+		if len(names) != 1 || names[0] != "safe-new.cbz" {
+			t.Fatalf("protected/incomplete identity was excluded from deferral: toIndex=%v", names)
+		}
+	})
+
+	t.Run("ambiguous occupied destination deferred while unambiguous same-path restore succeeds", func(t *testing.T) {
+		t.Parallel()
+		source := makeTestAssetForPlanner("source", "source.cbz", now, false,
+			domain.AssetDigest{AssetID: "source", Kind: domain.DigestKindXXH364Partial, Value: "source-digest", IsCurrent: true, Reason: domain.DigestReasonScan, RecordedAt: now},
+		)
+		source.LibraryRootID = "root-a"
+		occupant := makeTestAssetForPlanner("occupant", "target.cbz", now, false,
+			domain.AssetDigest{AssetID: "occupant", Kind: domain.DigestKindXXH364Partial, Value: "target-old", IsCurrent: true, Reason: domain.DigestReasonScan, RecordedAt: now},
+		)
+		occupant.LibraryRootID = "root-b"
+		restored := makeTestAssetForPlanner("restored", "revive.cbz", now.Add(-48*time.Hour), true,
+			domain.AssetDigest{AssetID: "restored", Kind: domain.DigestKindXXH364Partial, Value: "revive-v2", IsCurrent: true, Reason: domain.DigestReasonExternalModify, RecordedAt: now.Add(-24 * time.Hour)},
+			domain.AssetDigest{AssetID: "restored", Kind: domain.DigestKindXXH364Partial, Value: "revive-v1", IsCurrent: false, Reason: domain.DigestReasonScan, RecordedAt: now.Add(-48 * time.Hour)},
+		)
+		restored.LibraryRootID = "root-b"
+		missingAt := now.Add(-24 * time.Hour)
+		restored.MissingSince = &missingAt
+
+		slowID, err := domain.NewRelativePathIdentity([]byte("slow.pdf"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		roots := []RootScanResult{
+			{LibraryRootID: "root-a", Complete: false, IncompletePrefixes: []IncompletePrefix{{RelPath: slowID, Reason: SkipReasonDocumentTimeout}}},
+			{LibraryRootID: "root-b", Complete: true, Changed: []ChangedFile{
+				{Existing: occupant, Inspected: makeTestCandidateForPlanner("target.cbz", "source-digest").inspected},
+				{Existing: restored, Inspected: makeTestCandidateForPlanner("revive.cbz", "revive-v1").inspected},
+			}},
+		}
+		plan := planReconciliation(roots, []domain.MediaAsset{source, occupant, restored}, newLibraryWalkObservations(), now, DefaultMissingGracePeriod)
+		if len(plan.Modifies) != 0 || len(plan.MoveComponents) != 0 || len(plan.ToIndex) != 0 {
+			t.Fatalf("ambiguous occupied destination was reclassified: modifies=%d moves=%d new=%d", len(plan.Modifies), len(plan.MoveComponents), len(plan.ToIndex))
+		}
+		if len(plan.Restores) != 1 || plan.Restores[0].Existing.ID != restored.ID {
+			t.Fatalf("unambiguous same-path historical restore was wrongly deferred: restores=%+v", plan.Restores)
+		}
+	})
+}

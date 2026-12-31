@@ -208,9 +208,10 @@ type Runtime struct {
 	onCallStart      func(op string)
 	onCleanupDone    func(op string)
 
-	mu     sync.Mutex
-	cache  wazero.CompilationCache
-	closed bool
+	mu          sync.Mutex
+	cache       wazero.CompilationCache
+	sharedCache bool
+	closed      bool
 }
 
 // NewRuntime creates a Runtime with validated limits and a fresh shared
@@ -358,9 +359,10 @@ func (r *Runtime) Close(ctx context.Context) error {
 	}
 	r.closed = true
 	cache := r.cache
+	shared := r.sharedCache
 	r.cache = nil
 	r.mu.Unlock()
-	if cache != nil {
+	if cache != nil && !shared {
 		return cache.Close(ctx)
 	}
 	return nil

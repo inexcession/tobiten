@@ -224,6 +224,7 @@ func TestRuntimeInspectAndRenderFixtures(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewRuntime: %v", err)
 	}
+	attachSharedWarmCache(t, rt)
 	defer func() {
 		if err := rt.Close(context.Background()); err != nil {
 			t.Errorf("Runtime.Close: %v", err)

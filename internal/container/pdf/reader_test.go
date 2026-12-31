@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/inexcession/tobiten/internal/container"
+	"github.com/tetratelabs/wazero"
 )
 
 type trackingReaderAt struct {
@@ -25,14 +27,55 @@ func (r *trackingReaderAt) ReadAt(p []byte, off int64) (int, error) {
 	return bytes.NewReader(r.data).ReadAt(p, off)
 }
 
+var (
+	sharedWarmCacheOnce sync.Once
+	sharedWarmCache     wazero.CompilationCache
+	sharedWarmCacheErr  error
+)
+
+func getSharedWarmCache(t *testing.T) wazero.CompilationCache {
+	t.Helper()
+	sharedWarmCacheOnce.Do(func() {
+		rt, err := NewRuntime(RuntimeOptions{})
+		if err != nil {
+			sharedWarmCacheErr = err
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+		defer cancel()
+		if err := rt.Warm(ctx); err != nil {
+			_ = rt.Close(context.Background())
+			sharedWarmCacheErr = err
+			return
+		}
+		rt.mu.Lock()
+		sharedWarmCache = rt.cache
+		rt.cache = nil
+		rt.closed = true
+		rt.mu.Unlock()
+	})
+	if sharedWarmCacheErr != nil {
+		t.Fatalf("warm shared test compilation cache: %v", sharedWarmCacheErr)
+	}
+	return sharedWarmCache
+}
+
+func attachSharedWarmCache(t *testing.T, rt *Runtime) {
+	t.Helper()
+	shared := getSharedWarmCache(t)
+	rt.mu.Lock()
+	old := rt.cache
+	rt.cache = shared
+	rt.sharedCache = true
+	rt.mu.Unlock()
+	if old != nil {
+		_ = old.Close(context.Background())
+	}
+}
+
 func warmTestRuntime(t *testing.T, svc *Service) {
 	t.Helper()
-	data := loadFixture(t, "multipage.pdf")
-	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
-	defer cancel()
-	if _, err := svc.Runtime().Inspect(ctx, bytes.NewReader(data), int64(len(data))); err != nil {
-		t.Fatalf("warm test runtime: %v", err)
-	}
+	attachSharedWarmCache(t, svc.Runtime())
 }
 
 func TestReaderMetadataOnlyAndBorrowedLifetime(t *testing.T) {

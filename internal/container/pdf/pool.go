@@ -518,6 +518,7 @@ type poolWaiter struct {
 	ch                chan poolOutcome
 	waitForCompletion bool
 	admissionOnly     bool
+	callerCtx         context.Context
 	admissionTimeout  time.Duration
 	admissionDeadline time.Time
 	delivered         bool
@@ -851,7 +852,7 @@ func (p *Pool) execute(
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if err := ctx.Err(); err != nil {
+	if err := callerContextErr(ctx, time.Now()); err != nil {
 		return PoolResult{}, err
 	}
 	if waitTimeout < 0 {
@@ -899,10 +900,11 @@ func (p *Pool) joinOrEnqueue(
 	if !p.running {
 		return nil, nil, ErrNotRunning
 	}
-	if err := ctx.Err(); err != nil {
+	now := time.Now()
+	if err := callerContextErr(ctx, now); err != nil {
 		return nil, nil, err
 	}
-	if admissionOnly && !time.Now().Before(admissionDeadline) {
+	if admissionOnly && !now.Before(admissionDeadline) {
 		p.totalCanceled++
 		return nil, nil, &WaitTimeoutError{Key: key, Timeout: admissionTimeout}
 	}
@@ -914,6 +916,7 @@ func (p *Pool) joinOrEnqueue(
 		ch:                make(chan poolOutcome, 1),
 		waitForCompletion: waitForCompletion,
 		admissionOnly:     admissionOnly,
+		callerCtx:         ctx,
 		admissionTimeout:  admissionTimeout,
 		admissionDeadline: admissionDeadline,
 	}
@@ -952,8 +955,21 @@ func (p *Pool) joinOrEnqueue(
 	return task, w, nil
 }
 
-func checkCallerWait(ctx context.Context, key WorkKey, timeout time.Duration, deadline time.Time) error {
+func callerContextErr(ctx context.Context, now time.Time) error {
+	if ctx == nil {
+		return nil
+	}
 	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if deadline, ok := ctx.Deadline(); ok && !now.Before(deadline) {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
+func checkCallerWait(ctx context.Context, key WorkKey, timeout time.Duration, deadline time.Time) error {
+	if err := callerContextErr(ctx, time.Now()); err != nil {
 		return err
 	}
 	if !time.Now().Before(deadline) {
@@ -1007,6 +1023,9 @@ func (p *Pool) waitAdmission(
 	admissionDeadline time.Time,
 	waitForCompletion bool,
 ) (PoolResult, error) {
+	if err := callerContextErr(ctx, time.Now()); err != nil {
+		return p.detachOrDrain(task, w, err, waitForCompletion)
+	}
 	rem := time.Until(admissionDeadline)
 	if rem <= 0 {
 		started, done, res, err := p.handleAdmissionTimeout(ctx, task, w, timeout, waitForCompletion)
@@ -1062,17 +1081,23 @@ func (p *Pool) finishAdmissionOutcome(
 	if out.awaitDone {
 		<-task.doneCh
 	}
-	if out.err != nil && (errors.Is(out.err, ErrShutdown) || errors.Is(out.err, ErrWaitTimeout)) {
+	if out.err != nil && errors.Is(out.err, ErrShutdown) {
 		if out.lease != nil {
 			out.lease.Release()
 		}
 		return PoolResult{}, out.err
 	}
-	if err := ctx.Err(); err != nil {
+	if err := callerContextErr(ctx, time.Now()); err != nil {
 		if out.lease != nil {
 			out.lease.Release()
 		}
 		return PoolResult{}, err
+	}
+	if out.err != nil && errors.Is(out.err, ErrWaitTimeout) {
+		if out.lease != nil {
+			out.lease.Release()
+		}
+		return PoolResult{}, out.err
 	}
 	return PoolResult{PageCount: out.pageCount, Info: out.info, Lease: out.lease}, out.err
 }
@@ -1096,7 +1121,7 @@ func (p *Pool) handleAdmissionTimeout(
 		return true, false, PoolResult{}, nil
 	}
 	waitErr := error(&WaitTimeoutError{Key: task.key, Timeout: waitTimeout})
-	if ctxErr := ctx.Err(); ctxErr != nil {
+	if ctxErr := callerContextErr(ctx, time.Now()); ctxErr != nil {
 		waitErr = ctxErr
 	}
 	p.totalCanceled++
@@ -1239,24 +1264,40 @@ func (p *Pool) pruneExpiredAdmissionWaitersLocked(task *poolTask, now time.Time)
 	if len(task.waiters) == 0 {
 		return true
 	}
+	type expiredWaiter struct {
+		w   *poolWaiter
+		err error
+	}
 	var kept []*poolWaiter
-	var expired []*poolWaiter
+	var expired []expiredWaiter
 	for _, w := range task.waiters {
-		if w.admissionOnly && !now.Before(w.admissionDeadline) {
-			w.delivered = true
-			p.totalWaiters--
-			if p.totalWaiters < 0 {
-				p.totalWaiters = 0
+		if w.admissionOnly {
+			if callerErr := callerContextErr(w.callerCtx, now); callerErr != nil {
+				w.delivered = true
+				p.totalWaiters--
+				if p.totalWaiters < 0 {
+					p.totalWaiters = 0
+				}
+				p.totalCanceled++
+				expired = append(expired, expiredWaiter{w: w, err: callerErr})
+				continue
 			}
-			p.totalCanceled++
-			expired = append(expired, w)
-			continue
+			if !now.Before(w.admissionDeadline) {
+				w.delivered = true
+				p.totalWaiters--
+				if p.totalWaiters < 0 {
+					p.totalWaiters = 0
+				}
+				p.totalCanceled++
+				expired = append(expired, expiredWaiter{w: w, err: &WaitTimeoutError{Key: task.key, Timeout: w.admissionTimeout}})
+				continue
+			}
 		}
 		kept = append(kept, w)
 	}
 	task.waiters = kept
-	for _, w := range expired {
-		w.ch <- poolOutcome{err: &WaitTimeoutError{Key: task.key, Timeout: w.admissionTimeout}}
+	for _, item := range expired {
+		item.w.ch <- poolOutcome{err: item.err}
 	}
 	if len(task.waiters) > 0 {
 		return false
@@ -1317,7 +1358,7 @@ func (p *Pool) completeTask(
 	} else {
 		p.totalCompleted++
 	}
-	waiters, outcomes := p.prepareTaskOutcomesLocked(task, res, err, jobDeadlineExpired)
+	waiters, outcomes := p.prepareTaskOutcomesLocked(task, res, err, jobDeadlineExpired, now)
 	task.jobCancel = nil
 	task.closeDoneLocked()
 	p.mu.Unlock()
@@ -1338,7 +1379,7 @@ func (p *Pool) completeTask(
 	}
 }
 
-func (p *Pool) prepareTaskOutcomesLocked(task *poolTask, res PoolResult, err error, jobDeadlineExpired bool) ([]*poolWaiter, []poolOutcome) {
+func (p *Pool) prepareTaskOutcomesLocked(task *poolTask, res PoolResult, err error, jobDeadlineExpired bool, now time.Time) ([]*poolWaiter, []poolOutcome) {
 	if task.done {
 		return nil, nil
 	}
@@ -1351,6 +1392,16 @@ func (p *Pool) prepareTaskOutcomesLocked(task *poolTask, res PoolResult, err err
 	}
 	outcomes := make([]poolOutcome, len(waiters))
 	for i, w := range waiters {
+		if w.admissionOnly && !errors.Is(err, ErrShutdown) {
+			if callerErr := callerContextErr(w.callerCtx, now); callerErr != nil {
+				outcomes[i] = poolOutcome{
+					err:       callerErr,
+					awaitDone: w.waitForCompletion && task.started,
+				}
+				w.delivered = true
+				continue
+			}
+		}
 		if err != nil {
 			outErr := err
 			if w.admissionOnly && jobDeadlineExpired && !errors.Is(err, ErrShutdown) {
@@ -1378,7 +1429,7 @@ func (p *Pool) prepareTaskOutcomesLocked(task *poolTask, res PoolResult, err err
 }
 
 func (p *Pool) finishTaskLocked(task *poolTask, res PoolResult, err error) {
-	waiters, outcomes := p.prepareTaskOutcomesLocked(task, res, err, false)
+	waiters, outcomes := p.prepareTaskOutcomesLocked(task, res, err, false, time.Now())
 	for i, w := range waiters {
 		w.ch <- outcomes[i]
 	}

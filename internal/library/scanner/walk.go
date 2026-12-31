@@ -437,6 +437,13 @@ func (rt *walkRuntime) execute(ctx context.Context, rootInfo os.FileInfo) (WalkR
 		res.Complete = false
 		return res, cause
 	}
+	if callerDeadlineExpired(ctx) {
+		res.Complete = false
+		if err := ctx.Err(); err != nil {
+			return res, err
+		}
+		return res, context.DeadlineExceeded
+	}
 
 	res.Complete = len(res.IncompletePrefixes) == 0
 	return res, nil
@@ -722,28 +729,40 @@ func (rt *walkRuntime) runWorker(
 			if !ok {
 				return
 			}
-			if walkCtx.Err() != nil {
-				return
-			}
-			if rt.opts.CheckCancel != nil {
-				if err := rt.opts.CheckCancel(walkCtx); err != nil {
-					cancel(err)
-					return
-				}
-			}
-			entry, cancelled := rt.inspectOne(walkCtx, task)
-			if cancelled {
-				return
-			}
-			if entry.Skipped != nil && (errors.Is(entry.Skipped.Err, container.ErrDecoderBusy) || isRetryablePDFError(walkCtx, entry.Skipped.Err)) {
-				cancel(fmt.Errorf("scanner: admission for %q: %w", task.relPath.Display, entry.Skipped.Err))
-				return
-			}
-			if err := emitEntry(walkCtx, resultsCh, entry); err != nil {
+			if !rt.processWorkerTask(walkCtx, cancel, task, resultsCh) {
 				return
 			}
 		}
 	}
+}
+
+func (rt *walkRuntime) processWorkerTask(
+	walkCtx context.Context,
+	cancel context.CancelCauseFunc,
+	task inspectTask,
+	resultsCh chan<- WalkEntry,
+) bool {
+	if walkCtx.Err() != nil {
+		return false
+	}
+	if rt.opts.CheckCancel != nil {
+		if err := rt.opts.CheckCancel(walkCtx); err != nil {
+			cancel(err)
+			return false
+		}
+	}
+	entry, cancelled := rt.inspectOne(walkCtx, task)
+	if cancelled {
+		if walkCtx.Err() == nil && callerDeadlineExpired(walkCtx) {
+			cancel(context.DeadlineExceeded)
+		}
+		return false
+	}
+	if entry.Skipped != nil && (errors.Is(entry.Skipped.Err, container.ErrDecoderBusy) || isRetryablePDFError(walkCtx, entry.Skipped.Err)) {
+		cancel(fmt.Errorf("scanner: admission for %q: %w", task.relPath.Display, entry.Skipped.Err))
+		return false
+	}
+	return emitEntry(walkCtx, resultsCh, entry) == nil
 }
 
 func (rt *walkRuntime) inspectOne(ctx context.Context, task inspectTask) (entry WalkEntry, cancelled bool) {
@@ -864,6 +883,9 @@ func (rt *walkRuntime) inspectPDFArchive(
 		return skippedEntry(task.relPath, SkipReasonUnreadable, pdf.ErrNotRunning), false
 	}
 	pageCount, err := rt.pdfService.CountPagesBorrowed(ctx, f, size)
+	if callerDeadlineExpired(ctx) {
+		return WalkEntry{}, true
+	}
 	if err != nil {
 		if isContextAbortErr(ctx, err) {
 			return WalkEntry{}, true

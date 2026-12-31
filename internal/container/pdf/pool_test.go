@@ -1274,3 +1274,126 @@ func TestPoolExecuteAdmission_QueueExpiryStartAndDocumentTimeout(t *testing.T) {
 		wg.Wait()
 	})
 }
+
+// pendingDeadlineContext models the interval in which a monotonic context
+// deadline has elapsed while notification through Done/Err is still pending.
+type pendingDeadlineContext struct {
+	context.Context
+	at time.Time
+}
+
+func (c pendingDeadlineContext) Deadline() (time.Time, bool) { return c.at, true }
+
+func TestPoolExecuteAdmission_PendingCallerAbsoluteDeadline(t *testing.T) {
+	t.Run("does not publish after caller absolute deadline", func(t *testing.T) {
+		p, err := NewPool(PoolOptions{Workers: 1, WaitTimeout: time.Second, JobTimeout: time.Second})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := p.Start(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		defer p.Stop()
+
+		ctx := pendingDeadlineContext{Context: context.Background(), at: time.Now().Add(40 * time.Millisecond)}
+		var ran atomic.Bool
+		res, err := p.ExecuteAdmission(ctx, WorkKey{Kind: WorkKindCount, PageIndex: -1}, time.Second, true, func(context.Context, *ResultBudget) (PoolResult, error) {
+			ran.Store(true)
+			time.Sleep(time.Until(ctx.at) + 15*time.Millisecond)
+			return PoolResult{PageCount: 7}, nil
+		})
+		if !ran.Load() {
+			t.Fatal("job never ran")
+		}
+		if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrDocumentTimeout) || res.PageCount != 0 {
+			t.Fatalf("admission published after caller deadline (notification pending): result=%+v err=%v", res, err)
+		}
+	})
+
+	t.Run("already expired caller never starts", func(t *testing.T) {
+		p, err := NewPool(PoolOptions{Workers: 1, WaitTimeout: time.Second, JobTimeout: time.Second})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := p.Start(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		defer p.Stop()
+
+		ctx := pendingDeadlineContext{Context: context.Background(), at: time.Now().Add(-time.Millisecond)}
+		var ran atomic.Bool
+		res, err := p.ExecuteAdmission(ctx, WorkKey{Kind: WorkKindCount, PageIndex: -1}, time.Second, true, func(context.Context, *ResultBudget) (PoolResult, error) {
+			ran.Store(true)
+			return PoolResult{PageCount: 1}, nil
+		})
+		if ran.Load() || !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrDocumentTimeout) {
+			t.Fatalf("already expired caller admitted: ran=%v result=%+v err=%v", ran.Load(), res, err)
+		}
+	})
+
+	t.Run("queued caller expiring before start is pruned without running", func(t *testing.T) {
+		p, err := NewPool(PoolOptions{Workers: 1, QueueSize: 2, WaitTimeout: time.Second, JobTimeout: time.Second})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := p.Start(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		defer p.Stop()
+
+		started := make(chan struct{})
+		release := make(chan struct{})
+		holdErr := make(chan error, 1)
+		go func() {
+			_, e := p.Execute(context.Background(), WorkKey{Kind: WorkKindInspect, Revision: "hold-exp", PageIndex: -1}, 5*time.Second, false, func(context.Context, *ResultBudget) (PoolResult, error) {
+				close(started)
+				<-release
+				return PoolResult{}, nil
+			})
+			holdErr <- e
+		}()
+		<-started
+
+		ctx := pendingDeadlineContext{Context: context.Background(), at: time.Now().Add(40 * time.Millisecond)}
+		var ran atomic.Bool
+		errCh := make(chan error, 1)
+		go func() {
+			_, e := p.ExecuteAdmission(ctx, WorkKey{Kind: WorkKindCount, PageIndex: -1}, time.Second, true, func(context.Context, *ResultBudget) (PoolResult, error) {
+				ran.Store(true)
+				return PoolResult{PageCount: 1}, nil
+			})
+			errCh <- e
+		}()
+		time.Sleep(70 * time.Millisecond)
+		close(release)
+		if hErr := <-holdErr; hErr != nil {
+			t.Fatalf("blocker err: %v", hErr)
+		}
+		if gotErr := <-errCh; !errors.Is(gotErr, context.DeadlineExceeded) || errors.Is(gotErr, ErrWaitTimeout) || errors.Is(gotErr, ErrDocumentTimeout) {
+			t.Fatalf("queued expired caller err = %v, want context.DeadlineExceeded", gotErr)
+		}
+		if ran.Load() {
+			t.Fatal("queued expired caller task unexpectedly ran")
+		}
+	})
+
+	t.Run("caller deadline wins over document expiry", func(t *testing.T) {
+		p, err := NewPool(PoolOptions{Workers: 1, WaitTimeout: time.Second, JobTimeout: 60 * time.Millisecond})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := p.Start(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		defer p.Stop()
+
+		ctx := pendingDeadlineContext{Context: context.Background(), at: time.Now().Add(30 * time.Millisecond)}
+		_, err = p.ExecuteAdmission(ctx, WorkKey{Kind: WorkKindCount, PageIndex: -1}, time.Second, true, func(jobCtx context.Context, _ *ResultBudget) (PoolResult, error) {
+			<-jobCtx.Done()
+			return PoolResult{}, jobCtx.Err()
+		})
+		if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrDocumentTimeout) {
+			t.Fatalf("expired scanner caller misclassified as per-document timeout: err=%v", err)
+		}
+	})
+}

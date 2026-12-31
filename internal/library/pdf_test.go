@@ -438,29 +438,43 @@ func TestPDFPageService_ListRenderConditionalOriginalAndNoDecoderPermit(t *testi
 }
 
 func buildLibraryPathHeavyPDF(pages, opsPerPage int) []byte {
-	var content bytes.Buffer
+	var heavyContent bytes.Buffer
 	for i := range opsPerPage {
-		fmt.Fprintf(&content, "%d %d m %d %d l S\n", i%600, i%700, (i*7)%600, (i*13)%700)
+		fmt.Fprintf(&heavyContent, "%d %d m %d %d l S\n", i%600, i%700, (i*7)%600, (i*13)%700)
 	}
+	firstContent := []byte("1 0 0 rg 0 0 612 792 re f\n")
+	lastContent := []byte("0 0 1 rg 0 0 612 792 re f\n")
 	var out bytes.Buffer
 	var offsets []int
 	obj := func(body string) {
 		offsets = append(offsets, out.Len())
 		fmt.Fprintf(&out, "%d 0 obj\n%s\nendobj\n", len(offsets), body)
 	}
+	streamObj := func(data []byte) {
+		offsets = append(offsets, out.Len())
+		fmt.Fprintf(&out, "%d 0 obj\n<< /Length %d >>\nstream\n", len(offsets), len(data))
+		out.Write(data)
+		out.WriteString("\nendstream\nendobj\n")
+	}
 	out.WriteString("%PDF-1.4\n")
 	obj("<< /Type /Catalog /Pages 2 0 R >>")
 	var kids strings.Builder
 	for i := range pages {
-		fmt.Fprintf(&kids, "%d 0 R ", 4+i)
+		fmt.Fprintf(&kids, "%d 0 R ", 6+i)
 	}
 	obj(fmt.Sprintf("<< /Type /Pages /Count %d /MediaBox [0 0 612 792] /Kids [%s] >>", pages, kids.String()))
-	offsets = append(offsets, out.Len())
-	fmt.Fprintf(&out, "3 0 obj\n<< /Length %d >>\nstream\n", content.Len())
-	out.Write(content.Bytes())
-	out.WriteString("\nendstream\nendobj\n")
-	for range pages {
-		obj("<< /Type /Page /Parent 2 0 R /Contents 3 0 R >>")
+	streamObj(heavyContent.Bytes()) // object 3: heavy content shared by interior pages
+	streamObj(firstContent)         // object 4: lightweight target first page
+	streamObj(lastContent)          // object 5: lightweight target last page
+	for i := range pages {
+		contentObj := 3
+		switch i {
+		case 0:
+			contentObj = 4
+		case pages - 1:
+			contentObj = 5
+		}
+		obj(fmt.Sprintf("<< /Type /Page /Parent 2 0 R /Contents %d 0 R >>", contentObj))
 	}
 	xref := out.Len()
 	fmt.Fprintf(&out, "xref\n0 %d\n0000000000 65535 f \n", len(offsets)+1)

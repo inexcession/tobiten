@@ -221,6 +221,16 @@ func TestIsRetryablePDFError_Classification(t *testing.T) {
 	if isDocumentTimeoutPDFError(canceledCtx, docTimeoutErr) {
 		t.Error("isDocumentTimeoutPDFError(canceledCtx, DocumentTimeoutError) = true, want false")
 	}
+	pendingExpiredCtx := testPendingDeadlineContext{Context: context.Background(), at: time.Now().Add(-time.Millisecond)}
+	if isDocumentTimeoutPDFError(pendingExpiredCtx, docTimeoutErr) {
+		t.Error("isDocumentTimeoutPDFError(pendingExpiredCtx, DocumentTimeoutError) = true, want false")
+	}
+	if !isContextAbortErr(pendingExpiredCtx, context.DeadlineExceeded) {
+		t.Error("isContextAbortErr(pendingExpiredCtx, DeadlineExceeded) = false, want true")
+	}
+	if isRetryablePDFError(pendingExpiredCtx, context.DeadlineExceeded) {
+		t.Error("isRetryablePDFError(pendingExpiredCtx, DeadlineExceeded) = true, want false")
+	}
 
 	nonRetryable := []error{
 		pdf.ErrCorruptPDF,
@@ -489,6 +499,13 @@ func TestWalkRoot_PDFCountOnlyHeavyAndDocumentTimeoutIncomplete(t *testing.T) {
 		t.Fatalf("timeoutSvc not idle after document timeout: %+v", st)
 	}
 }
+
+type testPendingDeadlineContext struct {
+	context.Context
+	at time.Time
+}
+
+func (c testPendingDeadlineContext) Deadline() (time.Time, bool) { return c.at, true }
 
 type slowAfterCountStartReadAtCloser struct {
 	*os.File

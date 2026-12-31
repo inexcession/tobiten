@@ -221,18 +221,33 @@ func TestPDFScan_DocumentTimeoutPartialProtectsMovedSiblingsAndRecovers(t *testi
 	}
 
 	slowPDFV1 := buildScannerSyntheticPDF(2, "slow-v1")
-	slowPDFV2 := buildScannerSyntheticPDF(4, "slow-v2-timeout")
+	slowPDFV2 := buildScannerSyntheticPDF(3, "slow-v2-current")
+	slowPDFV3 := buildScannerSyntheticPDF(4, "slow-v3-timeout")
 	movedPDF := buildScannerSyntheticPDF(3, "moved-across-roots")
 	healthyCBZ := mustBuildCBZBytes(t, map[string]string{"01.png": "healthy"})
+	anchorCBZ := mustBuildCBZBytes(t, map[string]string{"01.png": "anchor-root-a"})
+	sourceCBZ := mustBuildCBZBytes(t, map[string]string{"01.png": "source-competing"})
+	targetCBZ := mustBuildCBZBytes(t, map[string]string{"01.png": "target-original"})
 	newCBZ := mustBuildCBZBytes(t, map[string]string{"01.png": "brand-new"})
 
 	slowPath := filepath.Join(rootA, "slow.pdf")
 	movedSrc := filepath.Join(rootB, "moved.pdf")
 	movedDst := filepath.Join(rootA, "moved-dest.pdf")
+	sourcePath := filepath.Join(rootA, "source.cbz")
+	targetPath := filepath.Join(rootB, "target.cbz")
 	if err := os.WriteFile(slowPath, slowPDFV1, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(rootA, "anchor.cbz"), anchorCBZ, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sourcePath, sourceCBZ, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(movedSrc, movedPDF, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(targetPath, targetCBZ, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(rootB, "healthy.cbz"), healthyCBZ, 0o600); err != nil {
@@ -269,11 +284,24 @@ func TestPDFScan_DocumentTimeoutPartialProtectsMovedSiblingsAndRecovers(t *testi
 		t.Fatalf("NewScanner: %v", err)
 	}
 
-	// 1. Initial healthy scan indexes slow.pdf (rootA), moved.pdf (rootB), healthy.cbz (rootB).
+	// 1. Initial healthy scan indexes slow.pdf (v1), anchor.cbz, source.cbz, moved.pdf, target.cbz, healthy.cbz.
 	initRes, err := sc.ScanLibrary(ctx, libID, ScanOptions{Workers: 1, Formats: formats})
-	if err != nil || !initRes.Complete || initRes.IndexedCount != 3 {
-		t.Fatalf("initial scan = (%+v, %v), want complete with 3 indexed", initRes, err)
+	if err != nil || !initRes.Complete || initRes.IndexedCount != 6 {
+		t.Fatalf("initial scan = (%+v, %v), want complete with 6 indexed", initRes, err)
 	}
+	// Edit slow.pdf v1 -> v2 so slow.pdf carries both current (v2) and historical (v1) digests.
+	if err := os.WriteFile(slowPath, slowPDFV2, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	v2Time := time.Now().Add(2 * time.Second)
+	if err := os.Chtimes(slowPath, v2Time, v2Time); err != nil {
+		t.Fatal(err)
+	}
+	modRes, err := sc.ScanLibrary(ctx, libID, ScanOptions{Workers: 1, Formats: formats})
+	if err != nil || !modRes.Complete || modRes.ModifiedCount != 1 {
+		t.Fatalf("slow v2 modify scan = (%+v, %v), want complete with 1 modified", modRes, err)
+	}
+
 	before := mustListLibraryAssets(ctx, t, tx, libID)
 	byRel := make(map[string]domain.MediaAsset, len(before))
 	for _, a := range before {
@@ -281,16 +309,38 @@ func TestPDFScan_DocumentTimeoutPartialProtectsMovedSiblingsAndRecovers(t *testi
 	}
 	origSlow := byRel["slow.pdf"]
 	origMoved := byRel["moved.pdf"]
-	if origSlow.ID == "" || origMoved.ID == "" {
+	origSource := byRel["source.cbz"]
+	origTarget := byRel["target.cbz"]
+	if origSlow.ID == "" || origMoved.ID == "" || origSource.ID == "" || origTarget.ID == "" {
 		t.Fatalf("missing seeded assets: %+v", byRel)
 	}
+	if len(origSlow.Digests) < 2 {
+		t.Fatalf("expected slow.pdf to carry both current and historical digests, got %+v", origSlow.Digests)
+	}
 
-	// 2. Edit slow.pdf (will time out), move moved.pdf from rootB -> rootA, and add brand-new.cbz in rootB.
-	if err := os.WriteFile(slowPath, slowPDFV2, 0o600); err != nil {
+	// 2. Edit slow.pdf to v3 (will time out), drop copies of its current (v2) and historical (v1)
+	// digests in rootB, remove source.cbz from rootA and overwrite occupied target.cbz in rootB
+	// with source.cbz bytes, move moved.pdf rootB -> rootA, and add independent brand-new.cbz in rootB.
+	if err := os.WriteFile(slowPath, slowPDFV3, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	newTime := time.Now().Add(2 * time.Second)
-	if err := os.Chtimes(slowPath, newTime, newTime); err != nil {
+	v3Time := v2Time.Add(2 * time.Second)
+	if err := os.Chtimes(slowPath, v3Time, v3Time); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rootB, "slow-current-copy.pdf"), slowPDFV2, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rootB, "slow-history-copy.pdf"), slowPDFV1, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(sourcePath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(targetPath, sourceCBZ, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(targetPath, v3Time, v3Time); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Rename(movedSrc, movedDst); err != nil {
@@ -367,11 +417,13 @@ func TestPDFScan_DocumentTimeoutPartialProtectsMovedSiblingsAndRecovers(t *testi
 
 	// Verify persisted state after partial scan:
 	// - brand-new.cbz in healthy sibling rootB IS indexed
-	// - slow.pdf retains original identity/digest/page count and is active
+	// - slow.pdf retains original identity/current+historical digests/v2 page count and is active
+	// - slow-current-copy.pdf and slow-history-copy.pdf are NOT duplicated as new assets
+	// - source.cbz is NOT missing/retired/moved and occupied target.cbz is NOT modified
 	// - moved.pdf in rootB is NOT missing, NOT retired, NOT moved, and moved-dest.pdf is NOT duplicated
 	midAssets := mustListLibraryAssets(ctx, t, tx, libID)
-	if len(midAssets) != 4 {
-		t.Fatalf("assets after partial scan = %d (%+v), want 4 (3 original + brand-new.cbz)", len(midAssets), midAssets)
+	if len(midAssets) != 7 {
+		t.Fatalf("assets after partial scan = %d (%+v), want 7 (6 original + brand-new.cbz)", len(midAssets), midAssets)
 	}
 	midByRel := make(map[string]domain.MediaAsset, len(midAssets))
 	for _, a := range midAssets {
@@ -380,33 +432,55 @@ func TestPDFScan_DocumentTimeoutPartialProtectsMovedSiblingsAndRecovers(t *testi
 	if _, ok := midByRel["brand-new.cbz"]; !ok {
 		t.Fatal("healthy sibling brand-new.cbz was not indexed during partial scan")
 	}
-	if _, ok := midByRel["moved-dest.pdf"]; ok {
-		t.Fatal("unconfirmed moved destination moved-dest.pdf was duplicated as a new asset")
+	for _, deferred := range []string{"moved-dest.pdf", "slow-current-copy.pdf", "slow-history-copy.pdf"} {
+		if _, ok := midByRel[deferred]; ok {
+			t.Fatalf("unresolved/protected candidate %q was duplicated as a new asset", deferred)
+		}
 	}
-	if s := midByRel["slow.pdf"]; s.ID != origSlow.ID || s.PageCount != 2 || s.MissingSince != nil || currentAssetDigest(s) != currentAssetDigest(origSlow) {
+	if s := midByRel["slow.pdf"]; s.ID != origSlow.ID || s.PageCount != 3 || s.MissingSince != nil || currentAssetDigest(s) != currentAssetDigest(origSlow) || len(s.Digests) != len(origSlow.Digests) {
 		t.Fatalf("slow.pdf mutated during timeout scan: %+v", s)
 	}
 	if m := midByRel["moved.pdf"]; m.ID != origMoved.ID || m.MissingSince != nil || m.RetiredAt != nil {
 		t.Fatalf("unconfirmed moved.pdf mutated during timeout scan: %+v", m)
 	}
+	if src := midByRel["source.cbz"]; src.ID != origSource.ID || src.MissingSince != nil || src.RetiredAt != nil {
+		t.Fatalf("unconfirmed source.cbz mutated during timeout scan: %+v", src)
+	}
+	if tgt := midByRel["target.cbz"]; tgt.ID != origTarget.ID || tgt.MissingSince != nil || currentAssetDigest(tgt) != currentAssetDigest(origTarget) {
+		t.Fatalf("ambiguous occupied target.cbz was modified during timeout scan: %+v", tgt)
+	}
 
-	// 3. Healthy recovery scan completes, updates slow.pdf, and moves moved.pdf preserving original ID & volume ID.
+	// 3. Healthy recovery scan completes, follows normal move matching for slow.pdf (v2 -> slow-current-copy.pdf)
+	// and moved.pdf (-> moved-dest.pdf), indexes vacated slow.pdf (v3) and slow-history-copy.pdf (v1),
+	// and resolves target.cbz/source.cbz normally.
 	recRes, err := sc.ScanLibrary(ctx, libID, ScanOptions{Workers: 1, Formats: formats})
-	if err != nil || !recRes.Complete || !recRes.ApplyRemovals || recRes.MovedCount != 1 || recRes.ModifiedCount != 1 {
-		t.Fatalf("recovery scan = (%+v, %v), want complete + applyRemovals + 1 moved + 1 modified", recRes, err)
+	if err != nil || !recRes.Complete || !recRes.ApplyRemovals || recRes.MovedCount != 2 || recRes.ModifiedCount != 1 || recRes.MissingCount != 1 || recRes.IndexedCount != 2 {
+		t.Fatalf("recovery scan = (%+v, %v), want complete + applyRemovals + 2 moved + 1 modified + 1 missing + 2 indexed", recRes, err)
 	}
 	afterAssets := mustListLibraryAssets(ctx, t, tx, libID)
-	if len(afterAssets) != 4 {
-		t.Fatalf("assets after recovery = %d, want 4", len(afterAssets))
+	if len(afterAssets) != 9 {
+		t.Fatalf("assets after recovery = %d, want 9", len(afterAssets))
 	}
 	afterByRel := make(map[string]domain.MediaAsset, len(afterAssets))
 	for _, a := range afterAssets {
 		afterByRel[string(a.RelPathBytes)] = a
 	}
-	if s := afterByRel["slow.pdf"]; s.ID != origSlow.ID || s.PageCount != 4 || s.MissingSince != nil {
-		t.Fatalf("slow.pdf after recovery = %+v, want ID=%s PageCount=4 active", s, origSlow.ID)
+	if sc := afterByRel["slow-current-copy.pdf"]; sc.ID != origSlow.ID || sc.VolumeID != origSlow.VolumeID || sc.PageCount != 3 || sc.MissingSince != nil {
+		t.Fatalf("slow-current-copy.pdf after recovery = %+v, want ID=%s VolumeID=%s PageCount=3 active", sc, origSlow.ID, origSlow.VolumeID)
+	}
+	if s := afterByRel["slow.pdf"]; s.ID == origSlow.ID || s.PageCount != 4 || s.MissingSince != nil {
+		t.Fatalf("vacated slow.pdf (v3) after recovery = %+v, want new asset PageCount=4 active", s)
 	}
 	if m := afterByRel["moved-dest.pdf"]; m.ID != origMoved.ID || m.VolumeID != origMoved.VolumeID || m.MissingSince != nil {
 		t.Fatalf("moved-dest.pdf after recovery = %+v, want ID=%s VolumeID=%s active", m, origMoved.ID, origMoved.VolumeID)
+	}
+	if _, ok := afterByRel["slow-history-copy.pdf"]; !ok {
+		t.Fatal("expected slow-history-copy.pdf indexed on healthy recovery")
+	}
+	if src := afterByRel["source.cbz"]; src.ID != origSource.ID || src.MissingSince == nil {
+		t.Fatalf("expected source.cbz marked missing on healthy recovery, got %+v", src)
+	}
+	if tgt := afterByRel["target.cbz"]; tgt.ID != origTarget.ID || currentAssetDigest(tgt) != currentAssetDigest(origSource) {
+		t.Fatalf("expected target.cbz modified to source digest on healthy recovery, got %+v", tgt)
 	}
 }

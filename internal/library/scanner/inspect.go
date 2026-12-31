@@ -9,6 +9,7 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/inexcession/tobiten/internal/container"
@@ -72,8 +73,19 @@ func eligibleSuffixesForRegistry(formats *container.FormatRegistry) [][]byte {
 	return suffixes
 }
 
+func callerDeadlineExpired(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	if ctx.Err() != nil {
+		return true
+	}
+	deadline, ok := ctx.Deadline()
+	return ok && !time.Now().Before(deadline)
+}
+
 func isDocumentTimeoutPDFError(ctx context.Context, err error) bool {
-	if err == nil || (ctx != nil && ctx.Err() != nil) {
+	if err == nil || callerDeadlineExpired(ctx) {
 		return false
 	}
 	var docTimeout *pdf.DocumentTimeoutError
@@ -96,7 +108,7 @@ func isRetryablePDFError(ctx context.Context, err error) bool {
 		errors.Is(err, pdf.ErrResultBudgetExceeded) {
 		return true
 	}
-	return (ctx == nil || ctx.Err() == nil) && errors.Is(err, context.DeadlineExceeded)
+	return !callerDeadlineExpired(ctx) && errors.Is(err, context.DeadlineExceeded)
 }
 
 func hasEligibleArchiveSuffix(name []byte, suffixes [][]byte) bool {
@@ -109,7 +121,7 @@ func hasEligibleArchiveSuffix(name []byte, suffixes [][]byte) bool {
 }
 
 func isContextAbortErr(ctx context.Context, err error) bool {
-	return ctx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded))
+	return callerDeadlineExpired(ctx) && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded))
 }
 
 func findRootComicInfo(entries []container.Entry) (int, container.Entry, bool) {
