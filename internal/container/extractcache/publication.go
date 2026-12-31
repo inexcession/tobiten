@@ -92,18 +92,25 @@ func (s *Store) beginStageOwned(ctx context.Context, rev Revision, bind func(*St
 		// still lets the caller abort or record a retryable orphan.
 		bind(stage)
 	}
-	created := false
+	returnedNormal := false
 	if bind == nil {
 		defer func() {
-			if !created {
+			if !returnedNormal {
 				_ = stage.Abort()
 			}
 		}()
 	}
-	if err := s.ops.mkdir(s.root, stageRel, stageDirPerm); err != nil {
+	err = s.ops.mkdir(s.root, stageRel, stageDirPerm)
+	returnedNormal = true
+	if err != nil {
+		if bind != nil {
+			// Definite normal refusal (including EEXIST on an existing stage
+			// owned by another caller): clear binding so the caller never
+			// aborts or claims the refused path.
+			bind(nil)
+		}
 		return nil, fmt.Errorf("extractcache: create stage dir: %w", err)
 	}
-	created = true
 	return stage, nil
 }
 
@@ -399,8 +406,15 @@ const (
 	renameNotAttempted renameStatus = iota
 	renameConfirmed
 	renameNotPublished
+	renameAbsent
 	renameAmbiguous
 )
+
+func (g *StagedGeneration) wasRenameAttempted() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.renameAttempted
+}
 
 func (g *StagedGeneration) resolveRenameStatus() (renameStatus, int64) {
 	g.mu.Lock()
@@ -422,14 +436,26 @@ func (g *StagedGeneration) resolveRenameStatus() (renameStatus, int64) {
 	if !errors.Is(stageErr, os.ErrNotExist) {
 		return renameAmbiguous, g.diskBytes
 	}
-	if finalErr == nil && finalInfo.Mode()&os.ModeSymlink == 0 && finalInfo.IsDir() {
-		if g.renamePreInfo != nil && os.SameFile(g.renamePreInfo, finalInfo) && g.finalManifestMatchesLocked() {
+	if finalErr == nil {
+		if finalInfo.Mode()&os.ModeSymlink == 0 && finalInfo.IsDir() &&
+			g.renamePreInfo != nil && os.SameFile(g.renamePreInfo, finalInfo) &&
+			g.finalManifestMatchesLocked() {
 			g.closed = true
 			g.renamed = true
 			g.cleaned = true
 			g.renamePreInfo = nil
 			g.hasManifestSum = false
 			return renameConfirmed, g.diskBytes
+		}
+		return renameAmbiguous, g.diskBytes
+	}
+	if errors.Is(finalErr, os.ErrNotExist) {
+		if _, ancErr := g.store.checkShardAncestors(g.key); ancErr == nil || errors.Is(ancErr, os.ErrNotExist) {
+			g.closed = true
+			g.cleaned = true
+			g.renamePreInfo = nil
+			g.hasManifestSum = false
+			return renameAbsent, 0
 		}
 	}
 	return renameAmbiguous, g.diskBytes

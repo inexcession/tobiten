@@ -318,6 +318,9 @@ func (s *Service) reclaimAmbiguousOrphan(o orphanEntry) *orphanEntry {
 		}
 		o.res.Release()
 		return nil
+	case renameAbsent:
+		o.res.Release()
+		return nil
 	default:
 		return &o
 	}
@@ -342,42 +345,56 @@ func (s *Service) abortAndAccount(stage *StagedGeneration, res *Reservation, ori
 	return errors.Join(origErr, abortErr)
 }
 
-func (s *Service) finalizeUnfinishedStage(key Key, stage *StagedGeneration, res *Reservation) {
-	status, diskBytes := stage.resolveRenameStatus()
-	switch status {
-	case renameConfirmed:
-		s.markParentSyncPending(key)
-		if pin, cErr := res.CommitAndPin(diskBytes); cErr == nil {
-			pin.Release()
-			return
+func (s *Service) resolveAndAccountRename(key Key, stage *StagedGeneration, res *Reservation, origErr error) error {
+	handled := false
+	defer func() {
+		if !handled {
+			// A panic during rename outcome resolution or accounting must keep
+			// a retryable conservative orphan owner (and pending sync hint if
+			// rename was attempted).
+			if stage.wasRenameAttempted() {
+				s.markParentSyncPending(key)
+			}
+			s.addOrphan(orphanEntry{stage: stage, key: key, res: res, ambiguous: true})
 		}
-		s.addOrphan(orphanEntry{key: key, res: res})
-	case renameAmbiguous:
-		// Keep bytes conservatively reserved without committing or deleting an unverified target.
-		s.addOrphan(orphanEntry{stage: stage, key: key, res: res, ambiguous: true})
-	default:
-		_ = s.abortAndAccount(stage, res, nil)
-	}
-}
-
-func (s *Service) handleCommitFailure(key Key, stage *StagedGeneration, res *Reservation, err error) error {
+	}()
 	status, diskBytes := stage.resolveRenameStatus()
 	switch status {
 	case renameConfirmed:
 		s.markParentSyncPending(key)
 		pin, cErr := res.CommitAndPin(diskBytes)
 		if cErr != nil {
+			handled = true
 			s.addOrphan(orphanEntry{key: key, res: res})
-			return errors.Join(err, cErr)
+			if origErr != nil {
+				return errors.Join(origErr, cErr)
+			}
+			return cErr
 		}
+		handled = true
 		pin.Release()
-		return err
+		return origErr
+	case renameAbsent:
+		handled = true
+		res.Release()
+		return origErr
 	case renameAmbiguous:
+		// Keep bytes conservatively reserved without committing or deleting an unverified target.
+		handled = true
 		s.addOrphan(orphanEntry{stage: stage, key: key, res: res, ambiguous: true})
-		return err
+		return origErr
 	default:
-		return s.abortAndAccount(stage, res, err)
+		handled = true
+		return s.abortAndAccount(stage, res, origErr)
 	}
+}
+
+func (s *Service) finalizeUnfinishedStage(key Key, stage *StagedGeneration, res *Reservation) {
+	_ = s.resolveAndAccountRename(key, stage, res, nil)
+}
+
+func (s *Service) handleCommitFailure(key Key, stage *StagedGeneration, res *Reservation, err error) error {
+	return s.resolveAndAccountRename(key, stage, res, err)
 }
 
 // Reconcile cleans owned incomplete stages on startup, validates existing
@@ -632,27 +649,27 @@ func (s *Service) runColdJob(
 		return PoolResult{}, err
 	}
 	var (
-		stage        *StagedGeneration
+		boundStage   *StagedGeneration
 		stageHandled bool
 	)
 	defer func() {
 		if stageHandled {
 			return
 		}
-		if stage == nil {
+		if boundStage == nil {
 			res.Release()
 			return
 		}
-		s.finalizeUnfinishedStage(key, stage, res)
+		s.finalizeUnfinishedStage(key, boundStage, res)
 	}()
 
-	stage, err = s.store.beginStageOwned(jobCtx, rev, func(st *StagedGeneration) {
-		stage = st
+	stage, err := s.store.beginStageOwned(jobCtx, rev, func(st *StagedGeneration) {
+		boundStage = st
 	})
 	if err != nil {
 		stageHandled = true
-		if stage != nil {
-			return PoolResult{}, s.abortAndAccount(stage, res, err)
+		if boundStage != nil {
+			return PoolResult{}, s.abortAndAccount(boundStage, res, err)
 		}
 		res.Release()
 		return PoolResult{}, err

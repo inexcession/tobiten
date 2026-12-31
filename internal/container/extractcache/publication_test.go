@@ -453,5 +453,46 @@ func TestPublication_DirectBeginStagePanicAndResolveRenameStatus(t *testing.T) {
 		if status, disk := st2.resolveRenameStatus(); status != renameAmbiguous || disk != 456 {
 			t.Fatalf("ambiguous status = (%v, %d), want (renameAmbiguous, 456)", status, disk)
 		}
+
+		// Once finalRel is also removed under verified shard ancestors, absence is confirmed.
+		if err := store.root.RemoveAll(st2.finalRel); err != nil {
+			t.Fatal(err)
+		}
+		if status, disk := st2.resolveRenameStatus(); status != renameAbsent || disk != 0 {
+			t.Fatalf("absent status = (%v, %d), want (renameAbsent, 0)", status, disk)
+		}
+	})
+
+	t.Run("direct BeginStage EEXIST collision preserves existing stage directory", func(t *testing.T) {
+		rootDir := filepath.Join(t.TempDir(), "extract")
+		store, err := OpenStore(rootDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = store.Close() }()
+
+		origMkdir := store.ops.mkdir
+		var occupied string
+		store.ops.mkdir = func(root *os.Root, name string, perm fs.FileMode) error {
+			if strings.HasPrefix(filepath.Base(name), stageDirPrefix) {
+				occupied = name
+				if err := origMkdir(root, name, perm); err != nil {
+					return err
+				}
+				if err := root.WriteFile(filepath.Join(name, "keep.txt"), []byte("other owner"), 0o600); err != nil {
+					return err
+				}
+				return origMkdir(root, name, perm)
+			}
+			return origMkdir(root, name, perm)
+		}
+		st, err := store.BeginStage(t.Context(), rev)
+		if st != nil || !errors.Is(err, os.ErrExist) {
+			t.Fatalf("BeginStage = (%v, %v), want (nil, os.ErrExist)", st, err)
+		}
+		data, err := store.root.ReadFile(filepath.Join(occupied, "keep.txt"))
+		if err != nil || string(data) != "other owner" {
+			t.Fatalf("existing stage removed or altered: %q err=%v", data, err)
+		}
 	})
 }
