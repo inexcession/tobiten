@@ -4334,6 +4334,15 @@ func TestKomgaBoundedMediaTransfer_StalledAndTricklingReleasePermits(t *testing.
 	if resp4.StatusCode != http.StatusOK || !bytes.Equal(body4, smallPage) {
 		t.Fatalf("healthy 4th request = (%d, %q), want (200, %q)", resp4.StatusCode, body4, smallPage)
 	}
+	// Wait for the healthy fourth response's deferred body cleanup before
+	// sampling a baseline for the next request.
+	deadline = time.Now().Add(2 * time.Second)
+	for (closedBodies.Load() != 4 || lim.Stats().Active != 0 || lim.Stats().Retained != 0) && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if closedBodies.Load() != 4 || lim.Stats().Active != 0 || lim.Stats().Retained != 0 {
+		t.Fatalf("healthy fourth cleanup not complete: closed=%d stats=%+v", closedBodies.Load(), lim.Stats())
+	}
 
 	// 2. Trickling media reader on net.Pipe progresses steadily below 150ms idle and
 	// stops specifically at the 280ms absolute MediaMaxDuration cap.
@@ -4453,6 +4462,10 @@ func TestKomgaBoundedOriginalAndThumbnail_IdleOnlyVsAbsoluteCap(t *testing.T) {
 	if !bytes.Equal(got.Bytes(), origPayload) {
 		t.Fatalf("original download byte mismatch: got %d want %d", got.Len(), len(origPayload))
 	}
+	deadline := time.Now().Add(2 * time.Second)
+	for origClosed.Load() != 1 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
 	if origClosed.Load() != 1 {
 		t.Fatalf("original close count = %d, want 1", origClosed.Load())
 	}
@@ -4469,6 +4482,14 @@ func TestKomgaBoundedOriginalAndThumbnail_IdleOnlyVsAbsoluteCap(t *testing.T) {
 	if respHead.StatusCode != http.StatusOK || respHead.Header.Get("ETag") != `"orig-etag"` {
 		t.Fatalf("same-socket HEAD = (%d, %q)", respHead.StatusCode, respHead.Header.Get("ETag"))
 	}
+	// Wait for HEAD's deferred stream close before resetting the counter for multipart.
+	deadline = time.Now().Add(2 * time.Second)
+	for origClosed.Load() != 2 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if origClosed.Load() != 2 {
+		t.Fatalf("HEAD close count = %d, want 2", origClosed.Load())
+	}
 
 	// 2. Stalled original download (multipart range) on net.Pipe genuinely times out at IdleWriteTimeout.
 	origClosed.Store(0)
@@ -4480,7 +4501,7 @@ func TestKomgaBoundedOriginalAndThumbnail_IdleOnlyVsAbsoluteCap(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	deadline := time.Now().Add(2 * time.Second)
+	deadline = time.Now().Add(2 * time.Second)
 	for origClosed.Load() == 0 && time.Now().Before(deadline) {
 		time.Sleep(15 * time.Millisecond)
 	}

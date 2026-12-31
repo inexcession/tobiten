@@ -3100,6 +3100,14 @@ func TestArchiveOpenerBoundedTransfer_DirectAndSolidCachePinRelease(t *testing.T
 			if resp4.StatusCode != http.StatusOK || !bytes.Equal(got4, healthyPayload) {
 				t.Fatalf("healthy 4th page = (%d, %q), want (200, %q)", resp4.StatusCode, got4, healthyPayload)
 			}
+			// Wait for the healthy fourth response's deferred cleanup before snapshotting beforeCloses.
+			deadline = time.Now().Add(2 * time.Second)
+			for (memberCloses.Load() != 4 || lim.Stats().Active != 0 || lim.Stats().Retained != 0) && time.Now().Before(deadline) {
+				time.Sleep(5 * time.Millisecond)
+			}
+			if memberCloses.Load() != 4 || lim.Stats().Active != 0 || lim.Stats().Retained != 0 {
+				t.Fatalf("healthy fourth cleanup not complete: closes=%d stats=%+v", memberCloses.Load(), lim.Stats())
+			}
 
 			// Trickling client on net.Pipe progresses steadily below 150ms idle and aborts at 280ms cap.
 			serveHealthy.Store(false)

@@ -888,6 +888,10 @@ func TestPDFPageService_BoundedTransferReleasesLease(t *testing.T) {
 	}
 	pngBytes, _ := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
+	deadline = time.Now().Add(2 * time.Second)
+	for svc.Stats().RetainedBytes != 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
 	if resp.StatusCode != http.StatusOK || len(pngBytes) == 0 || svc.Stats().RetainedBytes != 0 {
 		t.Fatalf("healthy PDF render = (%d, len=%d, retained=%d)", resp.StatusCode, len(pngBytes), svc.Stats().RetainedBytes)
 	}

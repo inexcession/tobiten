@@ -704,8 +704,12 @@ func TestDaemonArchiveDelivery_SaturatedRuntimeStaleAndSuppressed(t *testing.T) 
 		t.Fatalf("close recovered page: %v", cerr)
 	}
 	recoveredCover, err := ds.app.Curation.GetCover(ctx, admin, domain.ItemTypeVolume, solidVol.ID)
-	if err != nil || len(recoveredCover.Data) == 0 {
-		t.Fatalf("recovered GetCover = (len=%d, err=%v), want non-empty", len(recoveredCover.Data), err)
+	if err != nil || recoveredCover == nil || len(recoveredCover.Data) == 0 {
+		coverLen := 0
+		if recoveredCover != nil {
+			coverLen = len(recoveredCover.Data)
+		}
+		t.Fatalf("recovered GetCover = (len=%d, nil=%v, err=%v), limiter=%+v, want non-empty", coverLen, recoveredCover == nil, err, ds.decoderLimiter.Stats())
 	}
 
 	// Mutate DirectRAR4.cbr on disk to verify stale authorized source returns no stale bytes or 304.
