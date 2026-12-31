@@ -2,6 +2,8 @@ package scanner
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,6 +12,7 @@ import (
 	"time"
 
 	"github.com/inexcession/tobiten/internal/domain"
+	"github.com/inexcession/tobiten/internal/storage"
 )
 
 func TestComputeRemovalConfirmationDigest_FramingAndSensitivity(t *testing.T) {
@@ -295,4 +298,77 @@ func TestVerifyRemovalConfirmationMarker(t *testing.T) {
 			t.Fatalf("got (%q, %v), want (%q, nil)", status, err, MarkerStatusOversized)
 		}
 	})
+}
+
+type fakeConfirmationLockStore struct {
+	storage.CatalogueWriteRepository
+	rootAssets []domain.MediaAsset
+	volumeErr  error
+	assetErr   error
+}
+
+func (s fakeConfirmationLockStore) ListAssetsByRoot(context.Context, string) ([]domain.MediaAsset, error) {
+	return s.rootAssets, nil
+}
+
+func (s fakeConfirmationLockStore) GetVolumeByIDForUpdate(context.Context, string) (*domain.Volume, error) {
+	if s.volumeErr != nil {
+		return nil, s.volumeErr
+	}
+	return &domain.Volume{ID: s.rootAssets[0].VolumeID}, nil
+}
+
+func (s fakeConfirmationLockStore) GetAssetByIDForUpdate(context.Context, string) (*domain.MediaAsset, error) {
+	if s.assetErr != nil {
+		return nil, s.assetErr
+	}
+	return &s.rootAssets[0], nil
+}
+
+func TestLockAndVerifyConfirmationSnapshot_ErrorClassification(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC)
+	a := domain.MediaAsset{
+		ID:            "gone",
+		VolumeID:      "vol-gone",
+		LibraryRootID: "guarded",
+		RelPathBytes:  []byte("gone.cbz"),
+		FileSize:      100,
+		Format:        domain.MediaFormatCBZ,
+		PageCount:     1,
+		Digests:       []domain.AssetDigest{{AssetID: "gone", Kind: domain.DigestKindXXH364Partial, Value: "digest", IsCurrent: true}},
+		CreatedAt:     now,
+		UpdatedAt:     now,
+	}
+	conf := buildRootRemovalConfirmation(RootCheckResult{LibraryRootID: "guarded"}, []plannedAssetTransition{{Existing: a, RootID: "guarded"}}, nil)
+	dbFailure := errors.New("simulated database connection loss")
+
+	for _, tc := range []struct {
+		name      string
+		store     fakeConfirmationLockStore
+		wantStale bool
+		wantErr   error
+	}{
+		{name: "volume lock db failure propagates", store: fakeConfirmationLockStore{rootAssets: []domain.MediaAsset{a}, volumeErr: dbFailure}, wantErr: dbFailure},
+		{name: "asset lock db failure propagates", store: fakeConfirmationLockStore{rootAssets: []domain.MediaAsset{a}, assetErr: dbFailure}, wantErr: dbFailure},
+		{name: "volume lock cancel propagates", store: fakeConfirmationLockStore{rootAssets: []domain.MediaAsset{a}, volumeErr: context.Canceled}, wantErr: context.Canceled},
+		{name: "asset lock missing row is stale_snapshot", store: fakeConfirmationLockStore{rootAssets: []domain.MediaAsset{a}, assetErr: storage.ErrNotFound}, wantStale: true, wantErr: storage.ErrNotFound},
+		{name: "volume lock missing row is stale_snapshot", store: fakeConfirmationLockStore{rootAssets: []domain.MediaAsset{a}, volumeErr: storage.ErrNotFound}, wantStale: true, wantErr: storage.ErrNotFound},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := lockAndVerifyConfirmationSnapshot(context.Background(), tc.store, "guarded", conf, []domain.MediaAsset{a})
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("err = %v, want %v", err, tc.wantErr)
+			}
+			var rejected confirmationRejectedError
+			isRejected := errors.As(err, &rejected)
+			if isRejected != tc.wantStale {
+				t.Fatalf("confirmationRejectedError=%v want=%v (err=%v)", isRejected, tc.wantStale, err)
+			}
+			if tc.wantStale && rejected.status != MarkerStatusStaleSnapshot {
+				t.Fatalf("status = %q, want %q", rejected.status, MarkerStatusStaleSnapshot)
+			}
+		})
+	}
 }

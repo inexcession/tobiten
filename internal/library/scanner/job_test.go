@@ -2079,3 +2079,173 @@ func TestScanModuleRunner_GuardedRootDiagnosticCheckpointAndCancellation(t *test
 		t.Fatalf("r1 after confirmed job = %d, want 2 (old1 missing + new1 active)", len(r1After))
 	}
 }
+
+type faultConfirmationTransactor struct {
+	inner     storage.Transactor
+	volumeErr atomic.Pointer[error]
+	assetErr  atomic.Pointer[error]
+}
+
+func (t *faultConfirmationTransactor) WithTx(ctx context.Context, fn func(storage.Tx) error) error {
+	return t.inner.WithTx(ctx, func(tx storage.Tx) error {
+		return fn(&faultConfirmationTx{Tx: tx, parent: t})
+	})
+}
+
+func (t *faultConfirmationTransactor) WithReadCommittedTx(ctx context.Context, fn func(storage.Tx) error) error {
+	return t.inner.WithReadCommittedTx(ctx, func(tx storage.Tx) error {
+		return fn(&faultConfirmationTx{Tx: tx, parent: t})
+	})
+}
+
+type faultConfirmationTx struct {
+	storage.Tx
+	parent *faultConfirmationTransactor
+}
+
+func (tx *faultConfirmationTx) CatalogueWrites() storage.CatalogueWriteRepository {
+	cw := tx.Tx.CatalogueWrites()
+	if cw == nil {
+		return nil
+	}
+	return &faultConfirmationCW{CatalogueWriteRepository: cw, parent: tx.parent}
+}
+
+type faultConfirmationCW struct {
+	storage.CatalogueWriteRepository
+	parent *faultConfirmationTransactor
+}
+
+func (cw *faultConfirmationCW) GetVolumeByIDForUpdate(ctx context.Context, id string) (*domain.Volume, error) {
+	if ep := cw.parent.volumeErr.Swap(nil); ep != nil {
+		return nil, *ep
+	}
+	return cw.CatalogueWriteRepository.GetVolumeByIDForUpdate(ctx, id)
+}
+
+func (cw *faultConfirmationCW) GetAssetByIDForUpdate(ctx context.Context, id string) (*domain.MediaAsset, error) {
+	if ep := cw.parent.assetErr.Swap(nil); ep != nil {
+		return nil, *ep
+	}
+	return cw.CatalogueWriteRepository.GetAssetByIDForUpdate(ctx, id)
+}
+
+func TestScanModuleRunner_ConfirmedRootLockFailurePropagatesAndStaleSucceeds(t *testing.T) {
+	t.Parallel()
+	db, transactor := setupIndexerTestDB(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	base := t.TempDir()
+	r1Dir := filepath.Join(base, "r1")
+	r2Dir := filepath.Join(base, "r2")
+	marker1 := filepath.Join(r1Dir, scanner.RootMarkerFilename)
+	makeBook := func(series, num, payload string) []byte {
+		return buildDeterministicZip(t, "",
+			zipEntry{name: "ComicInfo.xml", data: []byte(`<ComicInfo><Series>` + series + `</Series><Number>` + num + `</Number></ComicInfo>`), method: zip.Deflate},
+			zipEntry{name: "001.jpg", data: []byte(payload), method: zip.Store},
+		)
+	}
+	writeDiskFile(t, marker1, nil)
+	writeDiskFile(t, filepath.Join(r1Dir, "old1.cbz"), makeBook("LockFault", "1", "lf-old1"))
+	writeDiskFile(t, filepath.Join(r2Dir, "keep2.cbz"), makeBook("LockFaultH", "1", "lf-keep2"))
+
+	lib, roots := seedLibrary(t, transactor, "Confirmed Lock Fault Lib", nil, []byte(r1Dir), []byte(r2Dir))
+	r1, r2 := roots[0], roots[1]
+
+	faultTx := &faultConfirmationTransactor{inner: transactor}
+	sc := mustScanner(t, faultTx, scanner.Options{})
+	runner, jobRepo, jobService := newScanRunner(t, db, sc, scanner.ModuleOptions{Workers: 1}, jobs.RunnerOptions{})
+
+	// Baseline.
+	baseJob, err := scanner.TriggerScan(ctx, jobService, lib.ID, scanner.TriggerScanOptions{})
+	if err != nil {
+		t.Fatalf("TriggerScan baseline: %v", err)
+	}
+	if claimed, err := runner.ClaimAndRunNext(ctx, domain.JobKindScan); err != nil || !claimed {
+		t.Fatalf("baseline ClaimAndRunNext = (%v, %v)", claimed, err)
+	}
+	if got, _ := jobRepo.GetJobByID(ctx, baseJob); got.State != domain.JobStateSucceeded {
+		t.Fatalf("baseline job = %+v", got)
+	}
+
+	// Replace r1 to obtain exact token.
+	if err := os.Remove(filepath.Join(r1Dir, "old1.cbz")); err != nil {
+		t.Fatal(err)
+	}
+	writeDiskFile(t, filepath.Join(r1Dir, "new1.cbz"), makeBook("LockFaultNew", "1", "lf-new1"))
+	writeDiskFile(t, filepath.Join(r2Dir, "new2.cbz"), makeBook("LockFaultH", "2", "lf-new2"))
+
+	guardJob, err := scanner.TriggerScan(ctx, jobService, lib.ID, scanner.TriggerScanOptions{})
+	if err != nil {
+		t.Fatalf("TriggerScan guard: %v", err)
+	}
+	if claimed, err := runner.ClaimAndRunNext(ctx, domain.JobKindScan); err != nil || !claimed {
+		t.Fatalf("guard ClaimAndRunNext = (%v, %v)", claimed, err)
+	}
+	gotGuard, _ := jobRepo.GetJobByID(ctx, guardJob)
+	var cp struct {
+		GuardedRoots []struct {
+			ConfirmationToken string `json:"confirmation_token"`
+		} `json:"guarded_roots"`
+	}
+	if err := json.Unmarshal(gotGuard.Checkpoint, &cp); err != nil || len(cp.GuardedRoots) != 1 {
+		t.Fatalf("guard checkpoint = (%s, %v)", gotGuard.Checkpoint, err)
+	}
+	writeDiskFile(t, marker1, []byte(cp.GuardedRoots[0].ConfirmationToken+"\n"))
+
+	// (1) Genuine DB error on volume lock propagates -> job requeues with error text, r1 rolled back with no new1 indexed.
+	volFailure := errors.New("injected volume lock failure")
+	faultTx.volumeErr.Store(&volFailure)
+	faultJob1, err := scanner.TriggerScan(ctx, jobService, lib.ID, scanner.TriggerScanOptions{MaxAttempts: 3})
+	if err != nil {
+		t.Fatalf("TriggerScan vol fault: %v", err)
+	}
+	if claimed, err := runner.ClaimAndRunNext(ctx, domain.JobKindScan); err != nil || !claimed {
+		t.Fatalf("vol fault ClaimAndRunNext = (%v, %v)", claimed, err)
+	}
+	gotFault1, _ := jobRepo.GetJobByID(ctx, faultJob1)
+	if gotFault1.State != domain.JobStateQueued || gotFault1.LastError == nil || !bytes.Contains([]byte(*gotFault1.LastError), []byte("injected volume lock failure")) {
+		t.Fatalf("volume lock failure must retry with original error, got %+v", gotFault1)
+	}
+	if r1Assets := listAssetsForRoot(ctx, t, transactor, r1.ID); len(r1Assets) != 1 || !r1Assets[0].IsAvailable() {
+		t.Fatalf("r1 must remain untouched after volume lock rollback, got %+v", r1Assets)
+	}
+	if r2Assets := listAssetsForRoot(ctx, t, transactor, r2.ID); len(r2Assets) != 2 {
+		t.Fatalf("healthy r2 should still have keep2+new2, got %+v", r2Assets)
+	}
+
+	// (2) Genuine DB error on asset lock propagates -> job requeues with original error, r1 rolled back.
+	assetFailure := errors.New("injected asset lock failure")
+	faultTx.assetErr.Store(&assetFailure)
+	if _, err := db.Exec(ctx, `UPDATE jobs SET run_after = now() - interval '1 second' WHERE id = $1`, faultJob1); err != nil {
+		t.Fatal(err)
+	}
+	if claimed, err := runner.ClaimAndRunNext(ctx, domain.JobKindScan); err != nil || !claimed {
+		t.Fatalf("asset fault ClaimAndRunNext = (%v, %v)", claimed, err)
+	}
+	gotFault2, _ := jobRepo.GetJobByID(ctx, faultJob1)
+	if gotFault2.State != domain.JobStateQueued || gotFault2.LastError == nil || !bytes.Contains([]byte(*gotFault2.LastError), []byte("injected asset lock failure")) {
+		t.Fatalf("asset lock failure must retry with original error, got %+v", gotFault2)
+	}
+	if r1Assets := listAssetsForRoot(ctx, t, transactor, r1.ID); len(r1Assets) != 1 || !r1Assets[0].IsAvailable() {
+		t.Fatalf("r1 must remain untouched after asset lock rollback, got %+v", r1Assets)
+	}
+
+	// (3) Genuine storage.ErrNotFound (missing row during lock) is treated as stale_snapshot -> SUCCEEDED with checkpoint.
+	notFoundErr := storage.ErrNotFound
+	faultTx.assetErr.Store(&notFoundErr)
+	if _, err := db.Exec(ctx, `UPDATE jobs SET run_after = now() - interval '1 second' WHERE id = $1`, faultJob1); err != nil {
+		t.Fatal(err)
+	}
+	if claimed, err := runner.ClaimAndRunNext(ctx, domain.JobKindScan); err != nil || !claimed {
+		t.Fatalf("stale not-found ClaimAndRunNext = (%v, %v)", claimed, err)
+	}
+	gotStale, _ := jobRepo.GetJobByID(ctx, faultJob1)
+	if gotStale.State != domain.JobStateSucceeded || !bytes.Contains(gotStale.Checkpoint, []byte(`"stale_snapshot"`)) {
+		t.Fatalf("missing row stale_snapshot should succeed with diagnostic checkpoint, got %+v", gotStale)
+	}
+	if r1Assets := listAssetsForRoot(ctx, t, transactor, r1.ID); len(r1Assets) != 1 || !r1Assets[0].IsAvailable() {
+		t.Fatalf("r1 must remain untouched on stale_snapshot rejection, got %+v", r1Assets)
+	}
+}

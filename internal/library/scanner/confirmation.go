@@ -452,8 +452,11 @@ func lockAndVerifyConfirmationSnapshot(
 	lockedAssets := make([]domain.MediaAsset, len(confirmation.transitions))
 	for i, tr := range confirmation.transitions {
 		fresh, err := cw.GetAssetByIDForUpdate(ctx, tr.asset.ID)
-		if err != nil {
+		if errors.Is(err, storage.ErrNotFound) {
 			return nil, confirmationRejectedError{status: MarkerStatusStaleSnapshot, err: err}
+		}
+		if err != nil {
+			return nil, err
 		}
 		if err := verifyLockedAssetSnapshot(*fresh, tr.asset, "confirm removal"); err != nil {
 			return nil, confirmationRejectedError{status: MarkerStatusStaleSnapshot, err: err}
@@ -485,8 +488,12 @@ func lockConfirmationVolumes(
 	}
 	slices.Sort(volIDs)
 	for _, volID := range volIDs {
-		if _, err := cw.GetVolumeByIDForUpdate(ctx, volID); err != nil {
+		_, err := cw.GetVolumeByIDForUpdate(ctx, volID)
+		if errors.Is(err, storage.ErrNotFound) {
 			return confirmationRejectedError{status: MarkerStatusStaleSnapshot, err: err}
+		}
+		if err != nil {
+			return err
 		}
 	}
 	return nil

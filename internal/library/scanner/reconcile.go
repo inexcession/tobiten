@@ -86,13 +86,14 @@ type reconciliationPlan struct {
 	RetireMissing                []plannedAssetTransition
 	UnconfirmedRootsWithRemovals map[string]struct{}
 
-	// Retained planner state so reconcileLibraryPass can re-evaluate guarded
-	// moves and candidates if an operator marker explicitly confirms a root.
-	proposedMoves    map[string]plannedMove
-	candidates       []candidateObservation
-	matchedObs       []bool
-	existingByLoc    map[assetLocation]domain.MediaAsset
-	samePathRestores []plannedRestore
+	// Retained planner state classified against all proposedMoves so
+	// dependent observations stay deferred while their move component is
+	// blocked or awaiting confirmation, and execute only after the move
+	// succeeds.
+	proposedMoves       map[string]plannedMove
+	allProposedModifies []plannedModify
+	allProposedRestores []plannedRestore
+	allProposedToIndex  []observedFile
 }
 
 func (p reconciliationPlan) hasWrites() bool {
@@ -190,7 +191,7 @@ func (s *Scanner) reconcileLibraryPass(
 		return false, errors.Join(append(writeErrs, abortErr)...)
 	}
 
-	if err := s.executeConfirmedFollowUpWrites(ctx, libraryID, checkedRoots, plans, confirmedAppliedRoots, guardedRoots, checkCancel, res); err != nil {
+	if err := s.executeConfirmedFollowUpWrites(ctx, libraryID, checkedRoots, plans, confirmationRootSet(tentativelyConfirmed), confirmedAppliedRoots, checkCancel, res); err != nil {
 		writeErrs = append(writeErrs, err)
 		if errors.Is(err, ErrStalePreCheck) || isScanAbortErr(ctx, err) {
 			return false, errors.Join(writeErrs...)
@@ -214,9 +215,11 @@ type reconcilePassPlans struct {
 	healthyMarkMissing   []plannedAssetTransition
 	healthyRetireMissing []plannedAssetTransition
 	deferredMoveComps    [][]plannedMove
-	activeModifies       []plannedModify
-	activeRestores       []plannedRestore
-	activeToIndex        []observedFile
+	blockedLocs          map[assetLocation]struct{}
+	deferredLocs         map[assetLocation]struct{}
+	allProposedModifies  []plannedModify
+	allProposedRestores  []plannedRestore
+	allProposedToIndex   []observedFile
 }
 
 func buildReconcilePassPlans(
@@ -227,32 +230,42 @@ func buildReconcilePassPlans(
 	tentativeSet := confirmationRootSet(tentativelyConfirmed)
 	allPendingGuardRoots := unionRootSets(guardedRoots, tentativeSet)
 
-	activeMoves, activeMoveComps := filterGuardedMoveComponents(plan.proposedMoves, guardedRoots)
-	activeModifies := plan.Modifies
-	activeRestores := plan.Restores
-	activeToIndex := plan.ToIndex
-	if len(tentativelyConfirmed) > 0 {
-		var histRestores []plannedRestore
-		activeModifies, histRestores, activeToIndex = classifyUnmatchedCandidates(plan.candidates, plan.matchedObs, plan.existingByLoc, activeMoves, nil)
-		activeRestores = mergeSamePathRestores(plan.samePathRestores, histRestores)
-		activeToIndex = filterObservedFilesExcludingRoots(activeToIndex, guardedRoots)
+	allMoveComponents := partitionPlannedMoves(plan.proposedMoves)
+	healthyMoveComps := make([][]plannedMove, 0, len(allMoveComponents))
+	var blockedMoveComps [][]plannedMove
+	var deferredMoveComps [][]plannedMove
+	for _, comp := range allMoveComponents {
+		if componentTouchesGuardedRoot(comp, guardedRoots) {
+			blockedMoveComps = append(blockedMoveComps, comp)
+			continue
+		}
+		if componentTouchesGuardedRoot(comp, tentativeSet) {
+			deferredMoveComps = append(deferredMoveComps, comp)
+			continue
+		}
+		healthyMoveComps = append(healthyMoveComps, comp)
 	}
 
-	healthyMoveComps, deferredMoveComps := splitMoveComponentsTouchingRoots(activeMoveComps, allPendingGuardRoots)
+	blockedLocs := moveComponentLocations(blockedMoveComps)
+	deferredLocs := moveComponentLocations(deferredMoveComps)
+	heldLocs := unionLocationSets(blockedLocs, deferredLocs)
+
 	return reconcilePassPlans{
 		healthyPreRemoval: reconciliationPlan{
 			MoveComponents: healthyMoveComps,
-			Modifies:       filterModifiesExcludingRoots(activeModifies, tentativeSet),
-			Restores:       filterRestoresExcludingRoots(activeRestores, tentativeSet),
+			Modifies:       filterExcludingRootsAndLocs(plan.allProposedModifies, tentativeSet, heldLocs, modifyLocation),
+			Restores:       filterExcludingRootsAndLocs(plan.allProposedRestores, tentativeSet, heldLocs, restoreLocation),
 			MtimeRefreshes: plan.MtimeRefreshes,
-			ToIndex:        filterObservedFilesExcludingRoots(activeToIndex, allPendingGuardRoots),
+			ToIndex:        filterExcludingRootsAndLocs(plan.allProposedToIndex, allPendingGuardRoots, heldLocs, observedLocation),
 		},
 		healthyMarkMissing:   filterTransitionsExcludingRoots(plan.MarkMissing, allPendingGuardRoots),
 		healthyRetireMissing: filterTransitionsExcludingRoots(plan.RetireMissing, allPendingGuardRoots),
 		deferredMoveComps:    deferredMoveComps,
-		activeModifies:       activeModifies,
-		activeRestores:       activeRestores,
-		activeToIndex:        activeToIndex,
+		blockedLocs:          blockedLocs,
+		deferredLocs:         deferredLocs,
+		allProposedModifies:  plan.allProposedModifies,
+		allProposedRestores:  plan.allProposedRestores,
+		allProposedToIndex:   plan.allProposedToIndex,
 	}
 }
 
@@ -370,28 +383,41 @@ func (s *Scanner) executeConfirmedFollowUpWrites(
 	libraryID string,
 	checkedRoots []RootCheckResult,
 	plans reconcilePassPlans,
+	tentativeSet map[string]struct{},
 	confirmedAppliedRoots map[string]struct{},
-	guardedRoots map[string]struct{},
 	checkCancel func(context.Context) error,
 	res *ScanResult,
 ) error {
 	if len(confirmedAppliedRoots) == 0 {
 		return nil
 	}
-	var confirmedMoveComps [][]plannedMove
+
+	var writeErrs []error
+	vacatedLocs := make(map[assetLocation]struct{})
 	for _, comp := range plans.deferredMoveComps {
-		if componentTouchesGuardedRoot(comp, guardedRoots) {
+		if !componentAllTentativeRootsConfirmed(comp, tentativeSet, confirmedAppliedRoots) {
 			continue
 		}
-		confirmedMoveComps = append(confirmedMoveComps, comp)
+		if err := s.executeMoves(ctx, libraryID, checkedRoots, [][]plannedMove{comp}, checkCancel, res); err != nil {
+			writeErrs = append(writeErrs, err)
+			if errors.Is(err, ErrStalePreCheck) || isScanAbortErr(ctx, err) {
+				return errors.Join(writeErrs...)
+			}
+			continue
+		}
+		addMoveComponentLocations(vacatedLocs, comp)
 	}
-	confirmedPlan := reconciliationPlan{
-		MoveComponents: confirmedMoveComps,
-		Modifies:       filterModifiesForRoots(plans.activeModifies, confirmedAppliedRoots),
-		Restores:       filterRestoresForRoots(plans.activeRestores, confirmedAppliedRoots),
-		ToIndex:        filterObservedFilesForRoots(plans.activeToIndex, confirmedAppliedRoots),
+
+	heldLocs := unionLocationSets(plans.blockedLocs, plans.deferredLocs)
+	followUpPlan := reconciliationPlan{
+		Modifies: filterForConfirmedOrVacated(plans.allProposedModifies, confirmedAppliedRoots, heldLocs, vacatedLocs, modifyLocation),
+		Restores: filterForConfirmedOrVacated(plans.allProposedRestores, confirmedAppliedRoots, heldLocs, vacatedLocs, restoreLocation),
+		ToIndex:  filterForConfirmedOrVacated(plans.allProposedToIndex, confirmedAppliedRoots, heldLocs, vacatedLocs, observedLocation),
 	}
-	return s.executePreRemovalWrites(ctx, libraryID, checkedRoots, confirmedPlan, checkCancel, res)
+	if err := s.executePreRemovalWrites(ctx, libraryID, checkedRoots, followUpPlan, checkCancel, res); err != nil {
+		writeErrs = append(writeErrs, err)
+	}
+	return errors.Join(writeErrs...)
 }
 
 func evaluateGuardedRoots(
@@ -594,30 +620,35 @@ func planReconciliation(
 		// active or missing identity across all roots (including skipped and
 		// incomplete-protected paths) at both unoccupied and ambiguous occupied
 		// destinations. Also withhold new candidates inside zero-confirmed roots
-		// so they cannot indirectly release the guard on a subsequent scan.
+		// (including roots whose only known active identities are skipped or
+		// incomplete-protected) so they cannot indirectly release the guard on
+		// a subsequent scan.
 		unresolvedDigests := buildUnresolvedDigestOwners(preWalkAssets, obs, confirmedInPlace)
 		modifies, histRestores, toIndex := classifyUnmatchedCandidates(candidates, make([]bool, len(candidates)), existingByLoc, nil, unresolvedDigests)
 		restores := mergeSamePathRestores(samePathRestores, histRestores)
-		zeroConfirmedForTimeout := findRootsWithZeroConfirmedForTimeout(roots, preWalkAssets, obs, confirmedInPlace, modifies, restores, unconfirmedActive)
+		zeroConfirmedForTimeout := findRootsWithZeroConfirmedForTimeout(roots, preWalkAssets, activeAssets, obs, confirmedInPlace, modifies, restores)
 		toIndex = filterObservedFilesExcludingRoots(toIndex, zeroConfirmedForTimeout)
 		return reconciliationPlan{
-			Modifies:       modifies,
-			Restores:       restores,
-			MtimeRefreshes: mtimeRefreshes,
-			ToIndex:        toIndex,
+			Modifies:            modifies,
+			Restores:            restores,
+			MtimeRefreshes:      mtimeRefreshes,
+			ToIndex:             toIndex,
+			allProposedModifies: modifies,
+			allProposedRestores: restores,
+			allProposedToIndex:  toIndex,
 		}
 	}
 
 	proposedMoves, matchedObs := matchMovesFixedPoint(unconfirmed, candidates, existingByLoc)
-	modifies, histRestores, toIndex := classifyUnmatchedCandidates(candidates, matchedObs, existingByLoc, proposedMoves, nil)
-	restores := mergeSamePathRestores(samePathRestores, histRestores)
+	allModifies, histRestores, allToIndex := classifyUnmatchedCandidates(candidates, matchedObs, existingByLoc, proposedMoves, nil)
+	allRestores := mergeSamePathRestores(samePathRestores, histRestores)
 
 	markMissing, retireMissing := collectMissingAndRetiredTransitions(
 		unconfirmedActive,
 		unconfirmedMissing,
 		proposedMoves,
-		modifies,
-		restores,
+		allModifies,
+		allRestores,
 		now,
 		grace,
 	)
@@ -628,32 +659,36 @@ func planReconciliation(
 		obs,
 		confirmedInPlace,
 		proposedMoves,
-		modifies,
-		restores,
+		allModifies,
+		allRestores,
 		markMissing,
 	)
 
-	executableMoves, moveComponents := filterGuardedMoveComponents(proposedMoves, unconfirmedRoots)
-	if len(unconfirmedRoots) > 0 {
-		modifies, histRestores, toIndex = classifyUnmatchedCandidates(candidates, matchedObs, existingByLoc, executableMoves, nil)
-		restores = mergeSamePathRestores(samePathRestores, histRestores)
-		toIndex = filterObservedFilesExcludingRoots(toIndex, unconfirmedRoots)
+	allMoveComponents := partitionPlannedMoves(proposedMoves)
+	moveComponents := make([][]plannedMove, 0, len(allMoveComponents))
+	var blockedMoveComponents [][]plannedMove
+	for _, comp := range allMoveComponents {
+		if componentTouchesGuardedRoot(comp, unconfirmedRoots) {
+			blockedMoveComponents = append(blockedMoveComponents, comp)
+			continue
+		}
+		moveComponents = append(moveComponents, comp)
 	}
+	blockedLocs := moveComponentLocations(blockedMoveComponents)
 
 	return reconciliationPlan{
 		MoveComponents:               moveComponents,
-		Modifies:                     modifies,
-		Restores:                     restores,
+		Modifies:                     filterExcludingRootsAndLocs(allModifies, nil, blockedLocs, modifyLocation),
+		Restores:                     filterExcludingRootsAndLocs(allRestores, nil, blockedLocs, restoreLocation),
 		MtimeRefreshes:               mtimeRefreshes,
-		ToIndex:                      toIndex,
+		ToIndex:                      filterExcludingRootsAndLocs(allToIndex, unconfirmedRoots, blockedLocs, observedLocation),
 		MarkMissing:                  markMissing,
 		RetireMissing:                retireMissing,
 		UnconfirmedRootsWithRemovals: unconfirmedRoots,
 		proposedMoves:                proposedMoves,
-		candidates:                   candidates,
-		matchedObs:                   matchedObs,
-		existingByLoc:                existingByLoc,
-		samePathRestores:             samePathRestores,
+		allProposedModifies:          allModifies,
+		allProposedRestores:          allRestores,
+		allProposedToIndex:           allToIndex,
 	}
 }
 
@@ -667,12 +702,9 @@ func mergeSamePathRestores(base, hist []plannedRestore) []plannedRestore {
 	return merged
 }
 
-func filterGuardedMoveComponents(
-	proposedMoves map[string]plannedMove,
-	unconfirmedRoots map[string]struct{},
-) (map[string]plannedMove, [][]plannedMove) {
+func partitionPlannedMoves(proposedMoves map[string]plannedMove) [][]plannedMove {
 	if len(proposedMoves) == 0 {
-		return nil, nil
+		return nil
 	}
 	moves := make([]plannedMove, 0, len(proposedMoves))
 	for _, mv := range proposedMoves {
@@ -681,25 +713,13 @@ func filterGuardedMoveComponents(
 	slices.SortFunc(moves, func(a, b plannedMove) int {
 		return cmp.Compare(a.Asset.ID, b.Asset.ID)
 	})
-	components := partitionMoveComponents(moves)
-	if len(unconfirmedRoots) == 0 {
-		return proposedMoves, components
-	}
-	executableMoves := make(map[string]plannedMove, len(proposedMoves))
-	executableComponents := make([][]plannedMove, 0, len(components))
-	for _, comp := range components {
-		if componentTouchesGuardedRoot(comp, unconfirmedRoots) {
-			continue
-		}
-		executableComponents = append(executableComponents, comp)
-		for _, mv := range comp {
-			executableMoves[mv.Asset.ID] = mv
-		}
-	}
-	return executableMoves, executableComponents
+	return partitionMoveComponents(moves)
 }
 
 func componentTouchesGuardedRoot(comp []plannedMove, unconfirmedRoots map[string]struct{}) bool {
+	if len(unconfirmedRoots) == 0 {
+		return false
+	}
 	for _, mv := range comp {
 		if _, guarded := unconfirmedRoots[mv.Asset.LibraryRootID]; guarded {
 			return true
@@ -711,59 +731,93 @@ func componentTouchesGuardedRoot(comp []plannedMove, unconfirmedRoots map[string
 	return false
 }
 
-func splitMoveComponentsTouchingRoots(
-	components [][]plannedMove,
-	roots map[string]struct{},
-) ([][]plannedMove, [][]plannedMove) {
-	if len(components) == 0 || len(roots) == 0 {
-		return components, nil
-	}
-	without := make([][]plannedMove, 0, len(components))
-	touching := make([][]plannedMove, 0)
-	for _, comp := range components {
-		if componentTouchesGuardedRoot(comp, roots) {
-			touching = append(touching, comp)
-			continue
+func componentAllTentativeRootsConfirmed(
+	comp []plannedMove,
+	tentativeSet map[string]struct{},
+	confirmedApplied map[string]struct{},
+) bool {
+	for _, mv := range comp {
+		if _, isTentative := tentativeSet[mv.Asset.LibraryRootID]; isTentative {
+			if _, ok := confirmedApplied[mv.Asset.LibraryRootID]; !ok {
+				return false
+			}
 		}
-		without = append(without, comp)
+		if _, isTentative := tentativeSet[mv.TargetRootID]; isTentative {
+			if _, ok := confirmedApplied[mv.TargetRootID]; !ok {
+				return false
+			}
+		}
 	}
-	return without, touching
+	return true
+}
+
+func moveComponentLocations(components [][]plannedMove) map[assetLocation]struct{} {
+	if len(components) == 0 {
+		return nil
+	}
+	out := make(map[assetLocation]struct{})
+	for _, comp := range components {
+		addMoveComponentLocations(out, comp)
+	}
+	return out
+}
+
+func addMoveComponentLocations(out map[assetLocation]struct{}, comp []plannedMove) {
+	for _, mv := range comp {
+		out[assetLocation{rootID: mv.Asset.LibraryRootID, relPathBytes: string(mv.Asset.RelPathBytes)}] = struct{}{}
+		out[assetLocation{rootID: mv.TargetRootID, relPathBytes: string(mv.Inspected.RelPath.Bytes)}] = struct{}{}
+	}
+}
+
+func unionLocationSets(a, b map[assetLocation]struct{}) map[assetLocation]struct{} {
+	if len(a) == 0 {
+		return b
+	}
+	if len(b) == 0 {
+		return a
+	}
+	out := make(map[assetLocation]struct{}, len(a)+len(b))
+	for loc := range a {
+		out[loc] = struct{}{}
+	}
+	for loc := range b {
+		out[loc] = struct{}{}
+	}
+	return out
+}
+
+func observedLocation(f observedFile) assetLocation {
+	return assetLocation{rootID: f.rootID, relPathBytes: string(f.inspected.RelPath.Bytes)}
+}
+
+func modifyLocation(m plannedModify) assetLocation {
+	return assetLocation{rootID: m.RootID, relPathBytes: string(m.Inspected.RelPath.Bytes)}
+}
+
+func restoreLocation(r plannedRestore) assetLocation {
+	return assetLocation{rootID: r.RootID, relPathBytes: string(r.Inspected.RelPath.Bytes)}
 }
 
 func filterObservedFilesExcludingRoots(files []observedFile, excluded map[string]struct{}) []observedFile {
-	if len(files) == 0 || len(excluded) == 0 {
-		return files
-	}
-	out := make([]observedFile, 0, len(files))
-	for _, f := range files {
-		if _, skip := excluded[f.rootID]; skip {
-			continue
-		}
-		out = append(out, f)
-	}
-	return out
+	return filterExcludingRootsAndLocs(files, excluded, nil, observedLocation)
 }
 
-func filterObservedFilesForRoots(files []observedFile, included map[string]struct{}) []observedFile {
-	if len(files) == 0 || len(included) == 0 {
-		return nil
-	}
-	out := make([]observedFile, 0, len(files))
-	for _, f := range files {
-		if _, keep := included[f.rootID]; keep {
-			out = append(out, f)
-		}
-	}
-	return out
-}
-
-func filterModifiesExcludingRoots(items []plannedModify, excluded map[string]struct{}) []plannedModify {
-	if len(items) == 0 || len(excluded) == 0 {
+func filterExcludingRootsAndLocs[T any](
+	items []T,
+	excludedRoots map[string]struct{},
+	excludedLocs map[assetLocation]struct{},
+	locOf func(T) assetLocation,
+) []T {
+	if len(items) == 0 || (len(excludedRoots) == 0 && len(excludedLocs) == 0) {
 		return items
 	}
-	out := make([]plannedModify, 0, len(items))
+	out := make([]T, 0, len(items))
 	for _, item := range items {
-		if _, skip := excluded[item.RootID]; skip {
+		loc := locOf(item)
+		if _, skip := excludedRoots[loc.rootID]; skip {
+			continue
+		}
+		if _, skip := excludedLocs[loc]; skip {
 			continue
 		}
 		out = append(out, item)
@@ -771,40 +825,27 @@ func filterModifiesExcludingRoots(items []plannedModify, excluded map[string]str
 	return out
 }
 
-func filterModifiesForRoots(items []plannedModify, included map[string]struct{}) []plannedModify {
-	if len(items) == 0 || len(included) == 0 {
+func filterForConfirmedOrVacated[T any](
+	items []T,
+	confirmedRoots map[string]struct{},
+	heldLocs map[assetLocation]struct{},
+	vacatedLocs map[assetLocation]struct{},
+	locOf func(T) assetLocation,
+) []T {
+	if len(items) == 0 {
 		return nil
 	}
-	out := make([]plannedModify, 0, len(items))
+	out := make([]T, 0, len(items))
 	for _, item := range items {
-		if _, keep := included[item.RootID]; keep {
+		loc := locOf(item)
+		if _, vacated := vacatedLocs[loc]; vacated {
 			out = append(out, item)
-		}
-	}
-	return out
-}
-
-func filterRestoresExcludingRoots(items []plannedRestore, excluded map[string]struct{}) []plannedRestore {
-	if len(items) == 0 || len(excluded) == 0 {
-		return items
-	}
-	out := make([]plannedRestore, 0, len(items))
-	for _, item := range items {
-		if _, skip := excluded[item.RootID]; skip {
 			continue
 		}
-		out = append(out, item)
-	}
-	return out
-}
-
-func filterRestoresForRoots(items []plannedRestore, included map[string]struct{}) []plannedRestore {
-	if len(items) == 0 || len(included) == 0 {
-		return nil
-	}
-	out := make([]plannedRestore, 0, len(items))
-	for _, item := range items {
-		if _, keep := included[item.RootID]; keep {
+		if _, held := heldLocs[loc]; held {
+			continue
+		}
+		if _, keep := confirmedRoots[loc.rootID]; keep {
 			out = append(out, item)
 		}
 	}
@@ -814,23 +855,21 @@ func filterRestoresForRoots(items []plannedRestore, included map[string]struct{}
 func findRootsWithZeroConfirmedForTimeout(
 	roots []RootScanResult,
 	preWalkAssets []domain.MediaAsset,
+	activeAssets []domain.MediaAsset,
 	obs *libraryWalkObservations,
 	confirmedInPlace map[string]struct{},
 	modifies []plannedModify,
 	restores []plannedRestore,
-	unconfirmedActive []domain.MediaAsset,
 ) map[string]struct{} {
-	if len(unconfirmedActive) == 0 {
+	if len(activeAssets) == 0 {
 		return nil
 	}
-	pendingByRoot := make(map[string]int, len(roots))
-	for _, asset := range unconfirmedActive {
-		pendingByRoot[asset.LibraryRootID]++
-	}
 	confirmedInRoot := make(map[string]int, len(roots))
+	resolvedIDs := make(map[string]struct{}, len(confirmedInPlace)+len(modifies)+len(restores))
 	for _, asset := range preWalkAssets {
 		if _, ok := confirmedInPlace[asset.ID]; ok {
 			confirmedInRoot[asset.LibraryRootID]++
+			resolvedIDs[asset.ID] = struct{}{}
 			continue
 		}
 		loc := assetLocation{
@@ -839,17 +878,31 @@ func findRootsWithZeroConfirmedForTimeout(
 		}
 		if _, ok := obs.seenUnchanged[loc]; ok {
 			confirmedInRoot[asset.LibraryRootID]++
+			resolvedIDs[asset.ID] = struct{}{}
 		}
 	}
 	for _, mod := range modifies {
+		resolvedIDs[mod.Existing.ID] = struct{}{}
 		if mod.RootID == mod.Existing.LibraryRootID {
 			confirmedInRoot[mod.RootID]++
 		}
 	}
 	for _, r := range restores {
+		resolvedIDs[r.Existing.ID] = struct{}{}
 		if r.RootID == r.Existing.LibraryRootID {
 			confirmedInRoot[r.RootID]++
 		}
+	}
+
+	// Include skipped and incomplete-prefix-protected active identities so a
+	// root whose sole known asset timed out cannot index ambiguous new files
+	// and indirectly bypass the zero-confirmed guard on the next healthy scan.
+	pendingByRoot := make(map[string]int, len(roots))
+	for _, asset := range activeAssets {
+		if _, resolved := resolvedIDs[asset.ID]; resolved {
+			continue
+		}
+		pendingByRoot[asset.LibraryRootID]++
 	}
 	var out map[string]struct{}
 	for _, rootRes := range roots {

@@ -752,4 +752,94 @@ func TestPlanReconciliation_GuardedRootBlocksDestinationMovesAndNewCandidates(t 
 			t.Fatalf("ToIndex = %+v, want only healthy-new.cbz (wrong-mount-new.cbz withheld)", plan.ToIndex)
 		}
 	})
+
+	t.Run("unconfirmed and tentative guarded destination defers healthy source replacement", func(t *testing.T) {
+		t.Parallel()
+		gone := makeTestAssetForPlanner("gone", "gone.cbz", now, false,
+			domain.AssetDigest{AssetID: "gone", Kind: domain.DigestKindXXH364Partial, Value: "gone-digest", IsCurrent: true, Reason: domain.DigestReasonScan, RecordedAt: now},
+		)
+		gone.LibraryRootID = "guarded"
+		keep := makeTestAssetForPlanner("keep", "keep.cbz", now, false,
+			domain.AssetDigest{AssetID: "keep", Kind: domain.DigestKindXXH364Partial, Value: "keep-digest", IsCurrent: true, Reason: domain.DigestReasonScan, RecordedAt: now},
+		)
+		keep.LibraryRootID = "healthy"
+		move := makeTestAssetForPlanner("move", "move.cbz", now, false,
+			domain.AssetDigest{AssetID: "move", Kind: domain.DigestKindXXH364Partial, Value: "move-digest", IsCurrent: true, Reason: domain.DigestReasonScan, RecordedAt: now},
+		)
+		move.LibraryRootID = "healthy"
+
+		roots := []RootScanResult{
+			{LibraryRootID: "guarded", Complete: true},
+			{LibraryRootID: "healthy", Complete: true, Changed: []ChangedFile{
+				{Existing: move, Inspected: makeTestCandidateForPlanner("move.cbz", "replacement-digest").inspected},
+			}},
+		}
+		obs := newLibraryWalkObservations()
+		obs.seenUnchanged[assetLocation{rootID: "healthy", relPathBytes: "keep.cbz"}] = struct{}{}
+		makeCand := func(rootID, rel, digest string) observedFile {
+			c := makeTestCandidateForPlanner(rel, digest)
+			c.rootID = rootID
+			return observedFile{rootID: rootID, inspected: c.inspected}
+		}
+		obs.newFiles = []observedFile{
+			makeCand("guarded", "arrived.cbz", "move-digest"),
+			makeCand("healthy", "safe.cbz", "safe-digest"),
+		}
+
+		plan := planReconciliation(roots, []domain.MediaAsset{gone, keep, move}, obs, now.Add(time.Hour), DefaultMissingGracePeriod)
+		unconfirmedPasses := buildReconcilePassPlans(plan, plan.UnconfirmedRootsWithRemovals, nil)
+		if len(unconfirmedPasses.healthyPreRemoval.Modifies) != 0 {
+			t.Fatalf("unconfirmed guard overwrote deferred move source: %+v", unconfirmedPasses.healthyPreRemoval.Modifies)
+		}
+		if len(unconfirmedPasses.healthyPreRemoval.ToIndex) != 1 || unconfirmedPasses.healthyPreRemoval.ToIndex[0].inspected.RelPath.Display != "safe.cbz" {
+			t.Fatalf("expected only safe.cbz in unconfirmed healthyPreRemoval.ToIndex, got %+v", unconfirmedPasses.healthyPreRemoval.ToIndex)
+		}
+
+		conf := buildRootRemovalConfirmation(RootCheckResult{LibraryRootID: "guarded"}, plan.MarkMissing, plan.RetireMissing)
+		tentativePasses := buildReconcilePassPlans(plan, nil, map[string]RootRemovalConfirmation{"guarded": conf})
+		if len(tentativePasses.deferredMoveComps) != 1 {
+			t.Fatalf("expected 1 deferred move component, got %+v", tentativePasses.deferredMoveComps)
+		}
+		if len(tentativePasses.healthyPreRemoval.ToIndex) != 1 || tentativePasses.healthyPreRemoval.ToIndex[0].inspected.RelPath.Display != "safe.cbz" {
+			t.Fatalf("tentative guard indexed occupied healthy source before deferred move: %+v", tentativePasses.healthyPreRemoval.ToIndex)
+		}
+	})
+
+	t.Run("document timeout guard includes skipped-only known identity", func(t *testing.T) {
+		t.Parallel()
+		slow := makeTestAssetForPlanner("slow", "slow.pdf", now, false,
+			domain.AssetDigest{AssetID: "slow", Kind: domain.DigestKindXXH364Partial, Value: "slow-digest", IsCurrent: true, Reason: domain.DigestReasonScan, RecordedAt: now},
+		)
+		slow.LibraryRootID = "guarded"
+		slow.Format = domain.MediaFormatPDF
+		keep := makeTestAssetForPlanner("keep", "keep.cbz", now, false,
+			domain.AssetDigest{AssetID: "keep", Kind: domain.DigestKindXXH364Partial, Value: "keep-digest", IsCurrent: true, Reason: domain.DigestReasonScan, RecordedAt: now},
+		)
+		keep.LibraryRootID = "healthy"
+		slowID, err := domain.NewRelativePathIdentity([]byte("slow.pdf"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		roots := []RootScanResult{
+			{LibraryRootID: "guarded", Complete: false, IncompletePrefixes: []IncompletePrefix{{RelPath: slowID, Reason: SkipReasonDocumentTimeout}}},
+			{LibraryRootID: "healthy", Complete: true},
+		}
+		obs := newLibraryWalkObservations()
+		obs.seenSkipped[assetLocation{rootID: "guarded", relPathBytes: "slow.pdf"}] = struct{}{}
+		obs.seenUnchanged[assetLocation{rootID: "healthy", relPathBytes: "keep.cbz"}] = struct{}{}
+		makeCand := func(rootID, rel, digest string) observedFile {
+			c := makeTestCandidateForPlanner(rel, digest)
+			c.rootID = rootID
+			return observedFile{rootID: rootID, inspected: c.inspected}
+		}
+		obs.newFiles = []observedFile{
+			makeCand("guarded", "ambiguous.cbz", "ambiguous-digest"),
+			makeCand("healthy", "safe.cbz", "safe-digest"),
+		}
+
+		plan := planReconciliation(roots, []domain.MediaAsset{slow, keep}, obs, now.Add(time.Hour), DefaultMissingGracePeriod)
+		if len(plan.ToIndex) != 1 || plan.ToIndex[0].rootID != "healthy" || plan.ToIndex[0].inspected.RelPath.Display != "safe.cbz" {
+			t.Fatalf("skipped-only known identity must guard root against ambiguous indexing, got %+v", plan.ToIndex)
+		}
+	})
 }

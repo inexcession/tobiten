@@ -699,7 +699,7 @@ func TestReconcile_PathExchangeAndRenameChain(t *testing.T) {
 		}
 	})
 
-	t.Run("replacement at path of guarded outgoing move updates in place without path conflict while keeping chain atomic", func(t *testing.T) {
+	t.Run("replacement at path of guarded outgoing move stays deferred while keeping chain atomic", func(t *testing.T) {
 		t.Parallel()
 		db, transactor := setupIndexerTestDB(t)
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -772,7 +772,7 @@ func TestReconcile_PathExchangeAndRenameChain(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ScanLibrary guarded chain+replacement failed: %v", err)
 		}
-		if res.Complete || res.ApplyRemovals || res.MovedCount != 0 || res.ModifiedCount != 1 || res.IndexedCount != 1 || res.MissingCount != 1 {
+		if res.Complete || res.ApplyRemovals || res.MovedCount != 0 || res.ModifiedCount != 0 || res.IndexedCount != 1 || res.MissingCount != 1 {
 			t.Fatalf("unexpected guarded chain+replacement result: %+v", res)
 		}
 
@@ -780,6 +780,11 @@ func TestReconcile_PathExchangeAndRenameChain(t *testing.T) {
 		gotA, err := cw.GetAssetByID(ctx, origA.ID)
 		if err != nil || gotA.LibraryRootID != r1.ID || gotA.RelPathDisplay != "a.cbz" || !gotA.IsAvailable() {
 			t.Fatalf("expected a.cbz kept at r1/a.cbz, got (%+v, %v)", gotA, err)
+		}
+		origDigestA, okOrigDigest := origA.CurrentDigest(domain.DigestKindXXH364Partial)
+		gotDigestA, okGotDigest := gotA.CurrentDigest(domain.DigestKindXXH364Partial)
+		if !okOrigDigest || !okGotDigest || gotDigestA.Value != origDigestA.Value {
+			t.Fatalf("expected a.cbz digest preserved while outgoing move deferred, got (%+v, %v) want %+v", gotDigestA, okGotDigest, origDigestA)
 		}
 		gotUnseen, err := cw.GetAssetByID(ctx, origUnseen.ID)
 		if err != nil || gotUnseen.LibraryRootID != r1.ID || gotUnseen.RelPathDisplay != "unseen.cbz" || !gotUnseen.IsAvailable() {
@@ -816,8 +821,8 @@ func TestReconcile_PathExchangeAndRenameChain(t *testing.T) {
 				del2Missing++
 			}
 		}
-		if modifiedA != 1 || del2Missing != 1 {
-			t.Fatalf("events = (modifiedA=%d, del2Missing=%d), want (1, 1)", modifiedA, del2Missing)
+		if modifiedA != 0 || del2Missing != 1 {
+			t.Fatalf("events = (modifiedA=%d, del2Missing=%d), want (0, 1)", modifiedA, del2Missing)
 		}
 	})
 }
