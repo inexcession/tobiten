@@ -60,9 +60,10 @@ type AcquireRequest struct {
 }
 
 type orphanEntry struct {
-	stage *StagedGeneration
-	key   Key
-	res   *Reservation
+	stage     *StagedGeneration
+	key       Key
+	res       *Reservation
+	ambiguous bool
 }
 
 // Service coordinates verified disk storage, LRU byte budgeting, reader
@@ -274,6 +275,13 @@ func (s *Service) reclaimOrphans() {
 	}()
 	for i, o := range pending {
 		processed = i
+		if o.ambiguous {
+			if keep := s.reclaimAmbiguousOrphan(o); keep != nil {
+				remaining = append(remaining, *keep)
+			}
+			processed = i + 1
+			continue
+		}
 		var err error
 		if o.stage != nil {
 			err = o.stage.Abort()
@@ -287,6 +295,31 @@ func (s *Service) reclaimOrphans() {
 		}
 		processed = i + 1
 		o.res.Release()
+	}
+}
+
+func (s *Service) reclaimAmbiguousOrphan(o orphanEntry) *orphanEntry {
+	if o.stage == nil {
+		return &o
+	}
+	status, diskBytes := o.stage.resolveRenameStatus()
+	switch status {
+	case renameConfirmed:
+		s.markParentSyncPending(o.key)
+		if pin, cErr := o.res.CommitAndPin(diskBytes); cErr == nil {
+			pin.Release()
+			return nil
+		}
+		keep := orphanEntry{key: o.key, res: o.res}
+		return &keep
+	case renameNotPublished:
+		if err := o.stage.Abort(); err != nil {
+			return &o
+		}
+		o.res.Release()
+		return nil
+	default:
+		return &o
 	}
 }
 
@@ -310,18 +343,41 @@ func (s *Service) abortAndAccount(stage *StagedGeneration, res *Reservation, ori
 }
 
 func (s *Service) finalizeUnfinishedStage(key Key, stage *StagedGeneration, res *Reservation) {
-	if stage.wasRenamed() {
+	status, diskBytes := stage.resolveRenameStatus()
+	switch status {
+	case renameConfirmed:
 		s.markParentSyncPending(key)
-		if diskBytes, ok := stage.committedDiskBytes(); ok {
-			if pin, cErr := res.CommitAndPin(diskBytes); cErr == nil {
-				pin.Release()
-				return
-			}
+		if pin, cErr := res.CommitAndPin(diskBytes); cErr == nil {
+			pin.Release()
+			return
 		}
 		s.addOrphan(orphanEntry{key: key, res: res})
-		return
+	case renameAmbiguous:
+		// Keep bytes conservatively reserved without committing or deleting an unverified target.
+		s.addOrphan(orphanEntry{stage: stage, key: key, res: res, ambiguous: true})
+	default:
+		_ = s.abortAndAccount(stage, res, nil)
 	}
-	_ = s.abortAndAccount(stage, res, nil)
+}
+
+func (s *Service) handleCommitFailure(key Key, stage *StagedGeneration, res *Reservation, err error) error {
+	status, diskBytes := stage.resolveRenameStatus()
+	switch status {
+	case renameConfirmed:
+		s.markParentSyncPending(key)
+		pin, cErr := res.CommitAndPin(diskBytes)
+		if cErr != nil {
+			s.addOrphan(orphanEntry{key: key, res: res})
+			return errors.Join(err, cErr)
+		}
+		pin.Release()
+		return err
+	case renameAmbiguous:
+		s.addOrphan(orphanEntry{stage: stage, key: key, res: res, ambiguous: true})
+		return err
+	default:
+		return s.abortAndAccount(stage, res, err)
+	}
 }
 
 // Reconcile cleans owned incomplete stages on startup, validates existing
@@ -543,11 +599,26 @@ func (s *Service) runColdJob(
 		return PoolResult{}, &LimitError{Reason: "cache_disabled", Limit: 0, Required: rev.Size}
 	}
 
+	var (
+		basePin        *Pin
+		pinTransferred bool
+	)
+	defer func() {
+		if !pinTransferred && basePin != nil {
+			basePin.Release()
+		}
+	}()
+
 	handle, size, err := openFn(jobCtx)
 	if err != nil {
 		return PoolResult{}, err
 	}
-	defer func() { _ = handle.Close() }()
+	handleClosed := false
+	defer func() {
+		if !handleClosed {
+			_ = handle.Close()
+		}
+	}()
 
 	if size != rev.Size {
 		return PoolResult{}, fmt.Errorf("%w: source size changed (%d != %d)", ErrStaleSource, size, rev.Size)
@@ -560,18 +631,32 @@ func (s *Service) runColdJob(
 	if err != nil {
 		return PoolResult{}, err
 	}
+	var (
+		stage        *StagedGeneration
+		stageHandled bool
+	)
+	defer func() {
+		if stageHandled {
+			return
+		}
+		if stage == nil {
+			res.Release()
+			return
+		}
+		s.finalizeUnfinishedStage(key, stage, res)
+	}()
 
-	stage, err := s.store.BeginStage(jobCtx, rev)
+	stage, err = s.store.beginStageOwned(jobCtx, rev, func(st *StagedGeneration) {
+		stage = st
+	})
 	if err != nil {
+		stageHandled = true
+		if stage != nil {
+			return PoolResult{}, s.abortAndAccount(stage, res, err)
+		}
 		res.Release()
 		return PoolResult{}, err
 	}
-	stageHandled := false
-	defer func() {
-		if !stageHandled {
-			s.finalizeUnfinishedStage(key, stage, res)
-		}
-	}()
 
 	visitErr := visit(jobCtx, handle, size, maxBytes, func(entry container.Entry, r io.Reader) error {
 		_, werr := stage.WriteMember(jobCtx, entry, r, res.Reserve)
@@ -592,29 +677,21 @@ func (s *Service) runColdJob(
 
 	genInfo, err := stage.Commit(jobCtx, res.Reserve)
 	if err != nil {
-		if stage.wasRenamed() {
-			stageHandled = true
-			s.markParentSyncPending(key)
-			pin, cErr := res.CommitAndPin(genInfo.DiskBytes)
-			if cErr != nil {
-				s.addOrphan(orphanEntry{key: key, res: res})
-				return PoolResult{}, errors.Join(err, cErr)
-			}
-			pin.Release()
-			return PoolResult{}, err
-		}
 		stageHandled = true
-		return PoolResult{}, s.abortAndAccount(stage, res, err)
+		return PoolResult{}, s.handleCommitFailure(key, stage, res, err)
 	}
 	stageHandled = true
-	pin, err := res.CommitAndPin(genInfo.DiskBytes)
+	basePin, err = res.CommitAndPin(genInfo.DiskBytes)
 	if err != nil {
 		s.markParentSyncPending(key)
 		s.addOrphan(orphanEntry{key: key, res: res})
 		return PoolResult{}, err
 	}
 	s.clearParentSyncPending(key)
-	return PoolResult{Info: genInfo, Pin: pin}, nil
+	handleClosed = true
+	_ = handle.Close()
+	pinTransferred = true
+	return PoolResult{Info: genInfo, Pin: basePin}, nil
 }
 
 func (s *Service) checkOrRepairExisting(jobCtx context.Context, key Key, rev Revision) (PoolResult, bool, error) {
@@ -630,6 +707,8 @@ func (s *Service) checkOrRepairExisting(jobCtx context.Context, key Key, rev Rev
 	}()
 	if err := s.flushParentSync(key); err != nil {
 		if errors.Is(err, ErrCacheMiss) {
+			transferred = true
+			pin.Release()
 			return PoolResult{}, false, s.budget.removeIfUnpinned(key)
 		}
 		return PoolResult{}, false, err

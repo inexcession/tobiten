@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -347,6 +348,103 @@ func TestPublication_PanicDuringMemberReadAndManifestWriteCleansUp(t *testing.T)
 		}
 		if _, err := store.Open(t.Context(), key); !errors.Is(err, ErrCacheMiss) {
 			t.Fatalf("Open err = %v, want ErrCacheMiss", err)
+		}
+	})
+}
+
+func TestPublication_DirectBeginStagePanicAndResolveRenameStatus(t *testing.T) {
+	rev, err := ComputeRevision(t.Context(), "cbr", bytes.NewReader([]byte("pub-attempt2")), 12)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, _ := rev.Key()
+
+	t.Run("direct BeginStage panic after mkdir removes stage dir", func(t *testing.T) {
+		rootDir := filepath.Join(t.TempDir(), "extract")
+		store, err := OpenStore(rootDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = store.Close() }()
+
+		origMkdir := store.ops.mkdir
+		store.ops.mkdir = func(root *os.Root, name string, perm fs.FileMode) error {
+			err := origMkdir(root, name, perm)
+			if err == nil && strings.HasPrefix(filepath.Base(name), stageDirPrefix) {
+				panic("synthetic mkdir panic")
+			}
+			return err
+		}
+		var rec any
+		func() {
+			defer func() { rec = recover() }()
+			_, _ = store.BeginStage(t.Context(), rev)
+		}()
+		if rec == nil {
+			t.Fatal("expected panic from BeginStage")
+		}
+		entries, err := fs.ReadDir(store.root.FS(), generationParentRel(key))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), stageDirPrefix) {
+				t.Fatalf("leftover stage dir %s after direct BeginStage panic", e.Name())
+			}
+		}
+	})
+
+	t.Run("resolveRenameStatus distinguishes all four states", func(t *testing.T) {
+		rootDir := filepath.Join(t.TempDir(), "extract")
+		store, err := OpenStore(rootDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = store.Close() }()
+
+		st, err := store.BeginStage(t.Context(), rev)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if status, _ := st.resolveRenameStatus(); status != renameNotAttempted {
+			t.Fatalf("initial status = %v, want renameNotAttempted", status)
+		}
+
+		// Simulate attempted rename that did not move stageRel.
+		st.renameAttempted = true
+		st.diskBytes = 123
+		st.renamePreInfo, err = store.root.Lstat(st.stageRel)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if status, _ := st.resolveRenameStatus(); status != renameNotPublished {
+			t.Fatalf("pre-rename status = %v, want renameNotPublished", status)
+		}
+
+		// Real rename confirms same inode at finalRel.
+		if err := store.ops.rename(store.root, st.stageRel, st.finalRel); err != nil {
+			t.Fatal(err)
+		}
+		if status, disk := st.resolveRenameStatus(); status != renameConfirmed || disk != 123 {
+			t.Fatalf("confirmed status = (%v, %d), want (renameConfirmed, 123)", status, disk)
+		}
+
+		// Unrelated occupied finalRel with vanished stageRel yields renameAmbiguous.
+		st2, err := store.BeginStage(t.Context(), rev)
+		if err != nil {
+			t.Fatal(err)
+		}
+		st2.renameAttempted = true
+		st2.diskBytes = 456
+		st2.renamePreInfo, err = store.root.Lstat(st2.stageRel)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.root.RemoveAll(st2.stageRel); err != nil {
+			t.Fatal(err)
+		}
+		if status, disk := st2.resolveRenameStatus(); status != renameAmbiguous || disk != 456 {
+			t.Fatalf("ambiguous status = (%v, %d), want (renameAmbiguous, 456)", status, disk)
 		}
 	})
 }

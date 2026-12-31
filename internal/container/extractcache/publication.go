@@ -34,20 +34,26 @@ type StagedGeneration struct {
 	finalRel       string
 	membersCreated bool
 
-	mu           sync.Mutex
-	closed       bool
-	renamed      bool
-	cleaned      bool
-	members      []ManifestMember
-	entries      []container.Entry
-	payloadBytes int64
-	diskBytes    int64
-	copyBuf      []byte
+	mu              sync.Mutex
+	closed          bool
+	renameAttempted bool
+	renamePreInfo   os.FileInfo
+	renamed         bool
+	cleaned         bool
+	members         []ManifestMember
+	entries         []container.Entry
+	payloadBytes    int64
+	diskBytes       int64
+	copyBuf         []byte
 }
 
 // BeginStage creates a private staging directory in the same parent directory
 // as the final committed generation for rev.
 func (s *Store) BeginStage(ctx context.Context, rev Revision) (*StagedGeneration, error) {
+	return s.beginStageOwned(ctx, rev, nil)
+}
+
+func (s *Store) beginStageOwned(ctx context.Context, rev Revision, bind func(*StagedGeneration)) (*StagedGeneration, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -69,10 +75,7 @@ func (s *Store) BeginStage(ctx context.Context, rev Revision) (*StagedGeneration
 	}
 	stageName := stageDirPrefix + string(key) + "-" + nonce
 	stageRel := path.Join(parentRel, stageName)
-	if err := s.ops.mkdir(s.root, stageRel, stageDirPerm); err != nil {
-		return nil, fmt.Errorf("extractcache: create stage dir: %w", err)
-	}
-	return &StagedGeneration{
+	stage := &StagedGeneration{
 		store:         s,
 		key:           key,
 		rev:           norm,
@@ -81,7 +84,25 @@ func (s *Store) BeginStage(ctx context.Context, rev Revision) (*StagedGeneration
 		membersDirRel: path.Join(stageRel, membersDirName),
 		finalRel:      path.Join(parentRel, string(key)),
 		copyBuf:       make([]byte, verifyChunkSize),
-	}, nil
+	}
+	if bind != nil {
+		// Bind stage ownership before mkdir so a panic after directory creation
+		// still lets the caller abort or record a retryable orphan.
+		bind(stage)
+	}
+	created := false
+	if bind == nil {
+		defer func() {
+			if !created {
+				_ = stage.Abort()
+			}
+		}()
+	}
+	if err := s.ops.mkdir(s.root, stageRel, stageDirPerm); err != nil {
+		return nil, fmt.Errorf("extractcache: create stage dir: %w", err)
+	}
+	created = true
+	return stage, nil
 }
 
 // Key returns the opaque cache key for this staged generation.
@@ -294,13 +315,16 @@ func (g *StagedGeneration) Commit(
 		return GenerationInfo{}, err
 	}
 
+	g.diskBytes = g.payloadBytes + manifestBytes
+	g.renameAttempted = true
+	g.renamePreInfo, _ = g.store.root.Lstat(g.stageRel)
 	if err := g.store.ops.rename(g.store.root, g.stageRel, g.finalRel); err != nil {
 		return GenerationInfo{}, fmt.Errorf("extractcache: publish generation rename: %w", err)
 	}
 	g.closed = true
 	g.renamed = true
 	g.cleaned = true
-	g.diskBytes = g.payloadBytes + manifestBytes
+	g.renamePreInfo = nil
 	modTime := g.finalModTime()
 	entries := make([]container.Entry, len(g.entries))
 	for i, e := range g.entries {
@@ -364,19 +388,45 @@ func (g *StagedGeneration) finalModTime() (t time.Time) {
 	return time.Now()
 }
 
-func (g *StagedGeneration) wasRenamed() bool {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return g.renamed
-}
+type renameStatus int
 
-func (g *StagedGeneration) committedDiskBytes() (int64, bool) {
+const (
+	renameNotAttempted renameStatus = iota
+	renameConfirmed
+	renameNotPublished
+	renameAmbiguous
+)
+
+func (g *StagedGeneration) resolveRenameStatus() (renameStatus, int64) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if !g.renamed {
-		return 0, false
+	if g.renamed {
+		return renameConfirmed, g.diskBytes
 	}
-	return g.diskBytes, true
+	if !g.renameAttempted {
+		return renameNotAttempted, 0
+	}
+	stageInfo, stageErr := g.store.root.Lstat(g.stageRel)
+	finalInfo, finalErr := g.store.root.Lstat(g.finalRel)
+	if stageErr == nil {
+		if g.renamePreInfo == nil || os.SameFile(g.renamePreInfo, stageInfo) {
+			return renameNotPublished, 0
+		}
+		return renameAmbiguous, g.diskBytes
+	}
+	if !errors.Is(stageErr, os.ErrNotExist) {
+		return renameAmbiguous, g.diskBytes
+	}
+	if finalErr == nil && finalInfo.Mode()&os.ModeSymlink == 0 && finalInfo.IsDir() {
+		if g.renamePreInfo != nil && os.SameFile(g.renamePreInfo, finalInfo) {
+			g.closed = true
+			g.renamed = true
+			g.cleaned = true
+			g.renamePreInfo = nil
+			return renameConfirmed, g.diskBytes
+		}
+	}
+	return renameAmbiguous, g.diskBytes
 }
 
 // Abort removes the staging directory if Commit has not already renamed it.

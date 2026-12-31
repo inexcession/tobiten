@@ -22,6 +22,9 @@ import (
 	"time"
 
 	"github.com/inexcession/tobiten/internal/container"
+	"github.com/klippa-app/go-pdfium"
+	"github.com/klippa-app/go-pdfium/requests"
+	"github.com/klippa-app/go-pdfium/responses"
 	"github.com/tetratelabs/wazero"
 )
 
@@ -875,5 +878,84 @@ func TestRuntime_EncodeRenderedImagePanicReleasesBudget(t *testing.T) {
 	}
 	if inUse := budget.InUse(); inUse != 0 {
 		t.Fatalf("budget leaked %d bytes after panic in encodeRenderedImage", inUse)
+	}
+}
+
+type stubRasterCleanupPDF struct {
+	pdfium.Pdfium
+	cleanup func()
+}
+
+func (*stubRasterCleanupPDF) FPDF_GetPageCount(*requests.FPDF_GetPageCount) (*responses.FPDF_GetPageCount, error) { //nolint:revive // implements upstream pdfium.Pdfium interface
+	return &responses.FPDF_GetPageCount{PageCount: 1}, nil
+}
+
+func (*stubRasterCleanupPDF) FPDF_GetPageSizeByIndex(*requests.FPDF_GetPageSizeByIndex) (*responses.FPDF_GetPageSizeByIndex, error) { //nolint:revive // implements upstream pdfium.Pdfium interface
+	return &responses.FPDF_GetPageSizeByIndex{Width: 16, Height: 16}, nil
+}
+
+func (p *stubRasterCleanupPDF) RenderPageInPixels(*requests.RenderPageInPixels) (*responses.RenderPageInPixels, error) {
+	return &responses.RenderPageInPixels{
+		Result:      responses.RenderPage{RenderedImage: image.NewRGBA(image.Rect(0, 0, 16, 16))},
+		CleanupFunc: p.cleanup,
+	}, nil
+}
+
+func TestRuntime_RasterCleanupPanicReleasesEncodedBudgetAndRetries(t *testing.T) {
+	r, err := NewRuntime(RuntimeOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool, err := NewPool(PoolOptions{Workers: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Stop)
+
+	var allocated int64
+	var cleanupCalls atomic.Int32
+	result, err := pool.Execute(t.Context(), WorkKey{Kind: WorkKindRender, Revision: "raster-cleanup-panic", PageIndex: 0}, time.Second, false,
+		func(ctx context.Context, budget *ResultBudget) (PoolResult, error) {
+			inst := &stubRasterCleanupPDF{cleanup: func() {
+				cleanupCalls.Add(1)
+				allocated = budget.InUse()
+				panic("synthetic raster cleanup panic after encoding")
+			}}
+			out, buf, renderErr := r.renderDocument(ctx, inst, "", nil, RenderRequest{MaxWidth: 16, MaxHeight: 16, Format: RenderFormatPNG}, budget)
+			if renderErr != nil {
+				return PoolResult{}, renderErr
+			}
+			return PoolResult{Lease: newResultLeaseFromBuffer(buf, out)}, nil
+		})
+	if result.Lease != nil || !errors.Is(err, container.ErrWorkerPanic) {
+		t.Fatalf("result=%+v err=%v, want nil lease and ErrWorkerPanic", result, err)
+	}
+	if allocated <= 0 || cleanupCalls.Load() != 1 {
+		t.Fatalf("allocated=%d cleanupCalls=%d, want >0 and 1 (no double cleanup)", allocated, cleanupCalls.Load())
+	}
+	if inUse := pool.Budget().InUse(); inUse != 0 {
+		t.Fatalf("encoded buffer leaked after raster cleanup panic: allocated=%d retained=%d", allocated, inUse)
+	}
+
+	// Healthy subsequent render transfers lease and frees budget cleanly on release.
+	var retryCleanups atomic.Int32
+	okRes, err := pool.Execute(t.Context(), WorkKey{Kind: WorkKindRender, Revision: "raster-cleanup-ok", PageIndex: 0}, time.Second, false,
+		func(ctx context.Context, budget *ResultBudget) (PoolResult, error) {
+			inst := &stubRasterCleanupPDF{cleanup: func() { retryCleanups.Add(1) }}
+			out, buf, renderErr := r.renderDocument(ctx, inst, "", nil, RenderRequest{MaxWidth: 16, MaxHeight: 16, Format: RenderFormatPNG}, budget)
+			if renderErr != nil {
+				return PoolResult{}, renderErr
+			}
+			return PoolResult{Lease: newResultLeaseFromBuffer(buf, out)}, nil
+		})
+	if err != nil || okRes.Lease == nil || retryCleanups.Load() != 1 {
+		t.Fatalf("retry result=%+v err=%v cleanups=%d", okRes, err, retryCleanups.Load())
+	}
+	okRes.Lease.Release()
+	if inUse := pool.Budget().InUse(); inUse != 0 {
+		t.Fatalf("budget retained %d bytes after healthy retry release", inUse)
 	}
 }

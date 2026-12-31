@@ -593,7 +593,14 @@ func (r *Runtime) renderDocument(
 	docFS *documentFS,
 	normReq RenderRequest,
 	budget *ResultBudget,
-) (RenderedOutput, *budgetedBuffer, error) {
+) (out RenderedOutput, buf *budgetedBuffer, retErr error) {
+	transferred := false
+	defer func() {
+		if !transferred && buf != nil {
+			buf.release()
+			buf = nil
+		}
+	}()
 	pageCount, err := r.boundedPageCount(ctx, inst, doc, docFS)
 	if err != nil {
 		return RenderedOutput{}, nil, err
@@ -629,7 +636,12 @@ func (r *Runtime) renderDocument(
 	if err != nil {
 		return RenderedOutput{}, nil, classifyRuntimeErr(ctx, docFS, err)
 	}
-	defer raster.Cleanup()
+	cleaned := false
+	defer func() {
+		if !cleaned {
+			raster.Cleanup()
+		}
+	}()
 
 	if err := ctx.Err(); err != nil {
 		return RenderedOutput{}, nil, err
@@ -647,10 +659,16 @@ func (r *Runtime) renderDocument(
 			return RenderedOutput{}, nil, err
 		}
 	}
-	encoded, buf, err := encodeRenderedImage(ctx, raster.Result.RenderedImage, normReq.Format, normReq.Quality, r.maxEncodedBytes, budget)
+	encoded, encBuf, err := encodeRenderedImage(ctx, raster.Result.RenderedImage, normReq.Format, normReq.Quality, r.maxEncodedBytes, budget)
 	if err != nil {
 		return RenderedOutput{}, nil, err
 	}
+	buf = encBuf
+	// Complete guest bitmap cleanup before transferring buffer ownership so a
+	// panic inside raster.Cleanup releases buf without dropping active cleanup.
+	cleaned = true
+	raster.Cleanup()
+	transferred = true
 	return RenderedOutput{
 		PageIndex: normReq.PageIndex,
 		Width:     bounds.Dx(),

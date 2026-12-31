@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1021,4 +1022,296 @@ type trackingMemHandle struct {
 func (m *trackingMemHandle) Close() error {
 	m.closes.Add(1)
 	return nil
+}
+
+type panicCloseHandle struct {
+	*bytes.Reader
+	closes *atomic.Int32
+}
+
+func (h *panicCloseHandle) Close() error {
+	h.closes.Add(1)
+	panic("synthetic source close panic after publish")
+}
+
+func newAttempt2Fixture(t *testing.T) (*Service, Revision, []byte, container.SequentialVisitor) {
+	t.Helper()
+	svc, err := NewService(Options{RootDir: filepath.Join(t.TempDir(), "extract"), MaxBytes: 1 << 20, Workers: 1, WaitTimeout: 2 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = svc.Close() })
+	if _, err := svc.Reconcile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	src := []byte("attempt2-ownership-source")
+	rev, err := ComputeRevision(t.Context(), "cbr", bytes.NewReader(src), int64(len(src)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	visit := func(_ context.Context, _ io.ReaderAt, _, _ int64, v container.MemberVisitor) error {
+		return v(container.Entry{Index: 0, NameBytes: []byte("1.png"), Size: 4}, bytes.NewReader([]byte("page")))
+	}
+	return svc, rev, src, visit
+}
+
+func TestService_Attempt2OwnershipRegressions(t *testing.T) {
+	t.Run("source Close panic after CommitAndPin releases base pin and stays evictable", func(t *testing.T) {
+		svc, rev, src, visit := newAttempt2Fixture(t)
+		var closes atomic.Int32
+		l, err := svc.Acquire(t.Context(), AcquireRequest{
+			Revision: rev,
+			Visit:    visit,
+			OpenSource: func(ctx context.Context) (SourceHandle, int64, error) {
+				if err := ctx.Err(); err != nil {
+					return nil, 0, err
+				}
+				return &panicCloseHandle{Reader: bytes.NewReader(src), closes: &closes}, int64(len(src)), nil
+			},
+		})
+		if l != nil || !errors.Is(err, container.ErrWorkerPanic) || closes.Load() != 1 {
+			t.Fatalf("lease=%v err=%v closes=%d", l, err, closes.Load())
+		}
+		key, _ := rev.Key()
+		if u := svc.Budget().Usage(); u.PinnedCount != 0 || u.ReservedBytes != 0 || u.CommittedBytes == 0 {
+			t.Fatalf("unexpected usage after Close panic: %+v", u)
+		}
+		if err := svc.Budget().removeIfUnpinned(key); err != nil {
+			t.Fatalf("committed generation could not be evicted after Close panic: %v", err)
+		}
+		// Healthy retry succeeds after eviction.
+		l2, err := svc.Acquire(t.Context(), AcquireRequest{Revision: rev, OpenSource: newMemOpener(src), Visit: visit})
+		if err != nil {
+			t.Fatalf("healthy retry Acquire: %v", err)
+		}
+		_ = l2.Close()
+	})
+
+	t.Run("pending parent sync miss releases repair pin before removeIfUnpinned", func(t *testing.T) {
+		svc, rev, src, visit := newAttempt2Fixture(t)
+		l, err := svc.Acquire(t.Context(), AcquireRequest{Revision: rev, OpenSource: newMemOpener(src), Visit: visit})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := l.Close(); err != nil {
+			t.Fatal(err)
+		}
+		key, _ := rev.Key()
+		svc.markParentSyncPending(key)
+
+		// External pin still prevents removal.
+		extPin, ok := svc.Budget().TryPin(key)
+		if !ok {
+			t.Fatal("expected external TryPin to succeed")
+		}
+		var missOnce atomic.Bool
+		missOnce.Store(true)
+		origSync := svc.Store().ops.syncDir
+		svc.Store().ops.syncDir = func(root *os.Root, name string) error {
+			if name == generationParentRel(key) && missOnce.CompareAndSwap(true, false) {
+				return os.ErrNotExist
+			}
+			return origSync(root, name)
+		}
+		_, handled, err := svc.checkOrRepairExisting(t.Context(), key, rev)
+		if handled || !errors.Is(err, ErrCapacity) || !strings.Contains(err.Error(), "is pinned") {
+			extPin.Release()
+			t.Fatalf("expected external pin block, got handled=%v err=%v", handled, err)
+		}
+		extPin.Release()
+
+		// Without external pin, flushParentSync miss releases repair pin and removes cleanly.
+		svc.markParentSyncPending(key)
+		missOnce.Store(true)
+		_, handled, err = svc.checkOrRepairExisting(t.Context(), key, rev)
+		if err != nil || handled {
+			t.Fatalf("repair after single missing parent sync: handled=%v err=%v", handled, err)
+		}
+		if u := svc.Budget().Usage(); u.CommittedBytes != 0 || u.PinnedCount != 0 {
+			t.Fatalf("expected generation removed, got %+v", u)
+		}
+	})
+
+	t.Run("stage creation panic after mkdir cleans stage and reservation", func(t *testing.T) {
+		svc, rev, src, visit := newAttempt2Fixture(t)
+		var panicOnce atomic.Bool
+		panicOnce.Store(true)
+		origMkdir := svc.Store().ops.mkdir
+		svc.Store().ops.mkdir = func(root *os.Root, name string, perm fs.FileMode) error {
+			err := origMkdir(root, name, perm)
+			if err == nil && strings.HasPrefix(filepath.Base(name), stageDirPrefix) && panicOnce.CompareAndSwap(true, false) {
+				panic("synthetic panic after stage mkdir")
+			}
+			return err
+		}
+		l, err := svc.Acquire(t.Context(), AcquireRequest{Revision: rev, OpenSource: newMemOpener(src), Visit: visit})
+		if l != nil || !errors.Is(err, container.ErrWorkerPanic) {
+			t.Fatalf("lease=%v err=%v", l, err)
+		}
+		svc.Budget().mu.Lock()
+		resCount := len(svc.Budget().reservations)
+		svc.Budget().mu.Unlock()
+		svc.stateMu.Lock()
+		orphanCount := len(svc.orphans)
+		svc.stateMu.Unlock()
+		if resCount != 0 || orphanCount != 0 {
+			t.Fatalf("expected zero live reservations and orphans, got res=%d orphans=%d", resCount, orphanCount)
+		}
+		key, _ := rev.Key()
+		entries, err := fs.ReadDir(svc.Store().root.FS(), generationParentRel(key))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), stageDirPrefix) {
+				t.Fatalf("leftover stage dir %s", e.Name())
+			}
+		}
+		// Healthy retry succeeds.
+		l2, err := svc.Acquire(t.Context(), AcquireRequest{Revision: rev, OpenSource: newMemOpener(src), Visit: visit})
+		if err != nil {
+			t.Fatalf("healthy retry after stage creation panic: %v", err)
+		}
+		_ = l2.Close()
+	})
+
+	t.Run("stage creation panic with failing Abort retains retryable orphan", func(t *testing.T) {
+		svc, rev, src, visit := newAttempt2Fixture(t)
+		origMkdir := svc.Store().ops.mkdir
+		origRemoveAll := svc.Store().ops.removeAll
+		svc.Store().ops.mkdir = func(root *os.Root, name string, perm fs.FileMode) error {
+			err := origMkdir(root, name, perm)
+			if err == nil && strings.HasPrefix(filepath.Base(name), stageDirPrefix) {
+				panic("synthetic panic after stage mkdir with abort failure")
+			}
+			return err
+		}
+		svc.Store().ops.removeAll = func(*os.Root, string) error {
+			return errors.New("injected abort failure")
+		}
+		l, err := svc.Acquire(t.Context(), AcquireRequest{Revision: rev, OpenSource: newMemOpener(src), Visit: visit})
+		if l != nil || !errors.Is(err, container.ErrWorkerPanic) {
+			t.Fatalf("lease=%v err=%v", l, err)
+		}
+		svc.stateMu.Lock()
+		orphanCount := len(svc.orphans)
+		svc.stateMu.Unlock()
+		if orphanCount != 1 {
+			t.Fatalf("expected 1 retryable orphan after failed Abort, got %d", orphanCount)
+		}
+		svc.Store().ops.removeAll = origRemoveAll
+		svc.reclaimOrphans()
+		svc.Budget().mu.Lock()
+		resCount := len(svc.Budget().reservations)
+		svc.Budget().mu.Unlock()
+		if resCount != 0 {
+			t.Fatalf("expected reservation released after orphan reclaim, got %d", resCount)
+		}
+	})
+
+	t.Run("rename callback panic after real rename commits bytes and marks pending sync", func(t *testing.T) {
+		svc, rev, src, visit := newAttempt2Fixture(t)
+		origRename := svc.Store().ops.rename
+		svc.Store().ops.rename = func(root *os.Root, oldName, newName string) error {
+			if err := origRename(root, oldName, newName); err != nil {
+				return err
+			}
+			panic("synthetic panic after real rename")
+		}
+		l, err := svc.Acquire(t.Context(), AcquireRequest{Revision: rev, OpenSource: newMemOpener(src), Visit: visit})
+		if l != nil || !errors.Is(err, container.ErrWorkerPanic) {
+			t.Fatalf("lease=%v err=%v", l, err)
+		}
+		key, _ := rev.Key()
+		info, err := svc.Store().Open(t.Context(), key)
+		if err != nil {
+			t.Fatalf("expected published generation on disk: %v", err)
+		}
+		if !svc.isParentSyncPending(key) {
+			t.Fatal("expected pendingParentSync=true after rename callback panic")
+		}
+		if u := svc.Budget().Usage(); u.CommittedBytes != info.DiskBytes || u.ReservedBytes != 0 || u.PinnedCount != 0 {
+			t.Fatalf("unexpected accounting after rename panic: disk=%d usage=%+v", info.DiskBytes, u)
+		}
+		// Healthy retry flushes parent sync and returns valid lease.
+		l2, err := svc.Acquire(t.Context(), AcquireRequest{Revision: rev, OpenSource: newMemOpener(src), Visit: visit})
+		if err != nil {
+			t.Fatalf("healthy retry after rename panic: %v", err)
+		}
+		_ = l2.Close()
+		if svc.isParentSyncPending(key) {
+			t.Fatal("expected pendingParentSync cleared after flush")
+		}
+	})
+
+	t.Run("rename callback panic before rename cleans stage with zero retained bytes", func(t *testing.T) {
+		svc, rev, src, visit := newAttempt2Fixture(t)
+		var panicOnce atomic.Bool
+		panicOnce.Store(true)
+		origRename := svc.Store().ops.rename
+		svc.Store().ops.rename = func(root *os.Root, oldName, newName string) error {
+			if panicOnce.CompareAndSwap(true, false) {
+				panic("synthetic panic before rename")
+			}
+			return origRename(root, oldName, newName)
+		}
+		l, err := svc.Acquire(t.Context(), AcquireRequest{Revision: rev, OpenSource: newMemOpener(src), Visit: visit})
+		if l != nil || !errors.Is(err, container.ErrWorkerPanic) {
+			t.Fatalf("lease=%v err=%v", l, err)
+		}
+		key, _ := rev.Key()
+		if _, err := svc.Store().Open(t.Context(), key); !errors.Is(err, ErrCacheMiss) {
+			t.Fatalf("expected ErrCacheMiss after pre-rename panic, got %v", err)
+		}
+		if svc.isParentSyncPending(key) {
+			t.Fatal("unexpected pendingParentSync after pre-rename panic")
+		}
+		if u := svc.Budget().Usage(); u.CommittedBytes != 0 || u.ReservedBytes != 0 || u.PinnedCount != 0 {
+			t.Fatalf("expected zero usage after pre-rename panic, got %+v", u)
+		}
+		// Healthy retry succeeds.
+		l2, err := svc.Acquire(t.Context(), AcquireRequest{Revision: rev, OpenSource: newMemOpener(src), Visit: visit})
+		if err != nil {
+			t.Fatalf("healthy retry after pre-rename panic: %v", err)
+		}
+		_ = l2.Close()
+	})
+
+	t.Run("ambiguous rename panic keeps bytes reserved without touching unrelated destination", func(t *testing.T) {
+		svc, rev, src, visit := newAttempt2Fixture(t)
+		var unrelatedPath string
+		svc.Store().ops.rename = func(root *os.Root, oldName, newName string) error {
+			// Simulate external removal of stage and an unrelated directory occupying finalRel.
+			if err := root.RemoveAll(oldName); err != nil {
+				return err
+			}
+			unrelatedPath = newName
+			if err := root.Mkdir(newName, stageDirPerm); err != nil {
+				return err
+			}
+			if err := root.WriteFile(filepath.Join(newName, "keep.txt"), []byte("unrelated"), 0o600); err != nil {
+				return err
+			}
+			panic("synthetic ambiguous rename panic")
+		}
+		l, err := svc.Acquire(t.Context(), AcquireRequest{Revision: rev, OpenSource: newMemOpener(src), Visit: visit})
+		if l != nil || !errors.Is(err, container.ErrWorkerPanic) {
+			t.Fatalf("lease=%v err=%v", l, err)
+		}
+		if u := svc.Budget().Usage(); u.CommittedBytes != 0 || u.ReservedBytes == 0 || u.PinnedCount != 0 {
+			t.Fatalf("expected conservative reserved accounting on ambiguous rename, got %+v", u)
+		}
+		// reclaimOrphans must neither release the ambiguous reservation nor delete the unrelated destination.
+		svc.reclaimOrphans()
+		if u := svc.Budget().Usage(); u.CommittedBytes != 0 || u.ReservedBytes == 0 {
+			t.Fatalf("ambiguous orphan wrongly released by reclaimOrphans: %+v", u)
+		}
+		marker, err := svc.Store().root.ReadFile(filepath.Join(unrelatedPath, "keep.txt"))
+		if err != nil || string(marker) != "unrelated" {
+			t.Fatalf("unrelated destination was altered or removed: data=%q err=%v", string(marker), err)
+		}
+	})
 }
