@@ -590,10 +590,20 @@ func TestDaemonNativeProgress_TypedZeroVariantsVisibilityAndMixedWatermark(t *te
 	}
 
 	// Exact tiny text progression change (0 -> 0.0000005 -> 0) and identical repeat idempotence.
-	tinyPut := doCookie(http.MethodPut, "/api/v1/volumes/"+epubVol.ID+"/progress",
-		`{"locator":{"type":"text","href":"OEBPS/text/ch 1.xhtml","progression":0.0000005,"cfi":"epubcfi(/6/4!/2/1:0)"},"total_progression":0.0000005,"completed":false}`, true)
-	if tinyPut.Code != http.StatusOK || !strings.Contains(tinyPut.Body.String(), `"progression":0.0000005`) {
+	tinyBody := `{"locator":{"type":"text","href":"OEBPS/text/ch 1.xhtml","progression":0.0000005,"cfi":"epubcfi(/6/4!/2/1:0)"},"total_progression":0.0000005,"completed":false}`
+	tinyPut := doCookie(http.MethodPut, "/api/v1/volumes/"+epubVol.ID+"/progress", tinyBody, true)
+	if tinyPut.Code != http.StatusOK {
 		t.Fatalf("EPUB PUT tiny = (%d, %s)", tinyPut.Code, tinyPut.Body.String())
+	}
+	var gotTiny app.ReadingProgress
+	if err := json.Unmarshal(tinyPut.Body.Bytes(), &gotTiny); err != nil {
+		t.Fatal(err)
+	}
+	if gotTiny.Locator.Progression != 0.0000005 || gotTiny.TotalProgression != float64(float32(0.0000005)) {
+		t.Fatalf("EPUB PUT tiny mismatch: loc=%+v total=%v", gotTiny.Locator, gotTiny.TotalProgression)
+	}
+	if repeatRec := doCookie(http.MethodPut, "/api/v1/volumes/"+epubVol.ID+"/progress", tinyBody, true); repeatRec.Code != http.StatusOK {
+		t.Fatalf("EPUB PUT tiny repeat = (%d, %s)", repeatRec.Code, repeatRec.Body.String())
 	}
 	backZero := doCookie(http.MethodPut, "/api/v1/volumes/"+epubVol.ID+"/progress",
 		`{"locator":{"type":"text","href":"OEBPS/text/ch 1.xhtml","progression":0,"cfi":"epubcfi(/6/4!/2/1:0)"},"total_progression":0,"completed":false}`, true)

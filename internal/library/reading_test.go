@@ -1711,8 +1711,9 @@ func TestReadingService_MixedEPUBAndCBZPostgresRoundTripAndWatermark(t *testing.
 		},
 		Source: "REST",
 	})
-	if err != nil || gotTinyTotal.Locator.Progression != 0.0000005 || gotTinyTotal.TotalProgression != 0.0000005 {
-		t.Fatalf("tiny total delta failed: (%+v, %v)", gotTinyTotal, err)
+	wantTinyTotal := float64(float32(0.0000005)) // PostgreSQL reading_progress.total_progression is REAL (float32)
+	if err != nil || gotTinyTotal.Locator.Progression != 0.0000005 || gotTinyTotal.TotalProgression != wantTinyTotal {
+		t.Fatalf("tiny total delta failed: (%+v, %v), want prog=5e-7 total=%v", gotTinyTotal, err, wantTinyTotal)
 	}
 	// Identical repeat emits zero extra events.
 	if _, err := svc.UpdateProgress(ctx, p, app.UpdateProgressRequest{

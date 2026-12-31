@@ -1262,6 +1262,8 @@ func applyTextUpdate(
 		newCompleted = *req.Completed
 	}
 	device := resolveProgressDevice(reqDevice, existing)
+	// reading_progress.total_progression is stored as PostgreSQL REAL (float32), while
+	// locator.progression lives in JSONB with full float64 precision.
 	if existing != nil &&
 		existing.Completed == newCompleted &&
 		locatorValidForAsset(&existing.Locator, served) &&
@@ -1269,7 +1271,7 @@ func applyTextUpdate(
 		existing.Locator.Progression != nil &&
 		*existing.Locator.Progression == itemProg &&
 		sameOptionalString(existing.Locator.CFI, req.Locator.CFI) &&
-		existing.TotalProgression == newProg &&
+		float32(existing.TotalProgression) == float32(newProg) &&
 		sameOptionalString(existing.Device, device) {
 		return existing, false, nil
 	}
