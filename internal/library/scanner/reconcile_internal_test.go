@@ -554,6 +554,10 @@ func TestPlanReconciliation_DocumentTimeoutDefersProtectedAndOccupiedAmbiguity(t
 			domain.AssetDigest{AssetID: "locked", Kind: domain.DigestKindXXH364Partial, Value: "locked-current", IsCurrent: true, Reason: domain.DigestReasonScan, RecordedAt: now},
 		)
 		locked.LibraryRootID = "root-b"
+		anchor := makeTestAssetForPlanner("anchor", "anchor.cbz", now, false,
+			domain.AssetDigest{AssetID: "anchor", Kind: domain.DigestKindXXH364Partial, Value: "anchor-current", IsCurrent: true, Reason: domain.DigestReasonScan, RecordedAt: now},
+		)
+		anchor.LibraryRootID = "root-b"
 
 		slowPath, err := domain.NewRelativePathIdentity([]byte("slow.pdf"))
 		if err != nil {
@@ -569,6 +573,7 @@ func TestPlanReconciliation_DocumentTimeoutDefersProtectedAndOccupiedAmbiguity(t
 		}
 		obs := newLibraryWalkObservations()
 		obs.seenSkipped[assetLocation{rootID: "root-a", relPathBytes: "slow.pdf"}] = struct{}{}
+		obs.seenUnchanged[assetLocation{rootID: "root-b", relPathBytes: "anchor.cbz"}] = struct{}{}
 		for _, c := range []struct{ path, digest string }{
 			{"current-dest.pdf", "slow-current"},
 			{"history-dest.pdf", "slow-history"},
@@ -578,7 +583,7 @@ func TestPlanReconciliation_DocumentTimeoutDefersProtectedAndOccupiedAmbiguity(t
 			cand := makeTestCandidateForPlanner(c.path, c.digest).inspected
 			obs.newFiles = append(obs.newFiles, observedFile{rootID: "root-b", inspected: cand})
 		}
-		plan := planReconciliation(roots, []domain.MediaAsset{slow, locked}, obs, now, DefaultMissingGracePeriod)
+		plan := planReconciliation(roots, []domain.MediaAsset{slow, locked, anchor}, obs, now, DefaultMissingGracePeriod)
 		var names []string
 		for _, file := range plan.ToIndex {
 			names = append(names, file.inspected.RelPath.Display)
