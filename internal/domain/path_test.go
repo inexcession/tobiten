@@ -3,6 +3,7 @@ package domain
 import (
 	"bytes"
 	"errors"
+	"strings"
 	"testing"
 	"unicode/utf8"
 )
@@ -236,4 +237,83 @@ func TestValidateRootPathBytes(t *testing.T) {
 			t.Errorf("NewRootPathIdentity(%q) expected ErrInvalidRootPath, got %v", r, err)
 		}
 	}
+}
+
+func TestFormatDiagnosticText(t *testing.T) {
+	const suffix = "... [truncated]"
+	const prefixLimit = MaxDiagnosticTextBytes - len(suffix)
+
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{name: "empty", in: "", want: ""},
+		{name: "plain ascii", in: "open failed: permission denied", want: "open failed: permission denied"},
+		{name: "valid multibyte utf8 and replacement rune", in: "Café/\u304c/\u304b\u3099/\ufffd/😀", want: "Café/\u304c/\u304b\u3099/\ufffd/😀"},
+		{name: "literal escape-looking text preserved", in: `literal \x00 \xe9 \xff \n`, want: `literal \x00 \xe9 \xff \n`},
+		{name: "nul escaped", in: "a\x00b\x00", want: `a\x00b\x00`},
+		{name: "invalid utf8 and nul match lowercase convention", in: "open /mnt/S\xe9rie\x00/\xff\xfe/x.cbz", want: `open /mnt/S\xe9rie\x00/\xff\xfe/x.cbz`},
+		{name: "truncated utf8 prefix before ascii", in: "sub/\xc3a.cbz", want: `sub/\xc3a.cbz`},
+		{name: "overlong nul and surrogate bytes", in: "\xc0\x80:\xed\xa0\x80", want: `\xc0\x80:\xed\xa0\x80`},
+		{name: "exact cap valid ascii", in: strings.Repeat("a", MaxDiagnosticTextBytes), want: strings.Repeat("a", MaxDiagnosticTextBytes)},
+		{name: "one over cap valid ascii", in: strings.Repeat("a", MaxDiagnosticTextBytes+1), want: strings.Repeat("a", prefixLimit) + suffix},
+		{name: "escaped invalid byte fits exact cap", in: strings.Repeat("a", MaxDiagnosticTextBytes-4) + "\xe9", want: strings.Repeat("a", MaxDiagnosticTextBytes-4) + `\xe9`},
+		{name: "escaped invalid byte overflows cap by one", in: strings.Repeat("a", MaxDiagnosticTextBytes-3) + "\xe9", want: strings.Repeat("a", prefixLimit) + suffix},
+		{name: "escaped nul overflows cap", in: strings.Repeat("a", MaxDiagnosticTextBytes-1) + "\x00", want: strings.Repeat("a", prefixLimit) + suffix},
+		{name: "multibyte rune straddling prefix boundary", in: strings.Repeat("a", prefixLimit-2) + "😀" + strings.Repeat("z", 32), want: strings.Repeat("a", prefixLimit-2) + suffix},
+		{name: "nul escape straddling prefix boundary", in: strings.Repeat("a", prefixLimit-2) + "\x00" + strings.Repeat("z", 32), want: strings.Repeat("a", prefixLimit-2) + suffix},
+		{name: "invalid byte escape straddling prefix boundary", in: strings.Repeat("a", prefixLimit-2) + "\xe9" + strings.Repeat("z", 32), want: strings.Repeat("a", prefixLimit-2) + suffix},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := FormatDiagnosticText(tc.in)
+			if got != tc.want {
+				t.Fatalf("FormatDiagnosticText() len=%d got=%q, want len=%d want=%q", len(got), got, len(tc.want), tc.want)
+			}
+			if !utf8.ValidString(got) {
+				t.Fatalf("result is not valid UTF-8: %x", []byte(got))
+			}
+			if strings.IndexByte(got, 0) >= 0 {
+				t.Fatalf("result contains NUL byte: %q", got)
+			}
+			if len(got) > MaxDiagnosticTextBytes {
+				t.Fatalf("result length %d exceeds cap %d", len(got), MaxDiagnosticTextBytes)
+			}
+			if second := FormatDiagnosticText(got); second != got {
+				t.Fatalf("not idempotent: first=%q second=%q", got, second)
+			}
+		})
+	}
+
+	t.Run("large all-invalid and all-nul inputs are capped cleanly", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			in   string
+			unit string
+		}{
+			{name: "invalid bytes", in: strings.Repeat("\xff", 256*1024), unit: `\xff`},
+			{name: "nul bytes", in: strings.Repeat("\x00", 256*1024), unit: `\x00`},
+		} {
+			got := FormatDiagnosticText(tc.in)
+			if !utf8.ValidString(got) || strings.IndexByte(got, 0) >= 0 {
+				t.Fatalf("%s: invalid or NUL-bearing output", tc.name)
+			}
+			if len(got) > MaxDiagnosticTextBytes {
+				t.Fatalf("%s: len=%d > %d", tc.name, len(got), MaxDiagnosticTextBytes)
+			}
+			if !strings.HasSuffix(got, suffix) {
+				t.Fatalf("%s: expected truncation suffix", tc.name)
+			}
+			prefix := strings.TrimSuffix(got, suffix)
+			if len(prefix)%len(tc.unit) != 0 {
+				t.Fatalf("%s: split escape unit at boundary: prefix len=%d", tc.name, len(prefix))
+			}
+			wantPrefixCount := prefixLimit / len(tc.unit)
+			if prefix != strings.Repeat(tc.unit, wantPrefixCount) {
+				t.Fatalf("%s: unexpected prefix len=%d want=%d", tc.name, len(prefix), wantPrefixCount*len(tc.unit))
+			}
+		}
+	})
 }

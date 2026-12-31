@@ -653,6 +653,30 @@ func (r *JobRepository) MarkSucceeded(ctx context.Context, id string, attempt in
 	return &updated, nil
 }
 
+func sanitizeJobError(errMsg string) *string {
+	if errMsg == "" {
+		return nil
+	}
+	clean := domain.FormatDiagnosticText(errMsg)
+	return &clean
+}
+
+func sanitizeJobErrorPtr(errMsg *string) *string {
+	if errMsg == nil || *errMsg == "" {
+		return nil
+	}
+	clean := domain.FormatDiagnosticText(*errMsg)
+	return &clean
+}
+
+func sanitizeJobCancelErrorPtr(errMsg *string) *string {
+	if errMsg == nil {
+		return nil
+	}
+	clean := domain.FormatDiagnosticText(*errMsg)
+	return &clean
+}
+
 // FailOrRetry records a failure for a RUNNING job at the given attempt, requeueing with backoff
 // while attempts < max_attempts (unless cancellation was requested) or transitioning to FAILED once
 // max_attempts is reached.
@@ -661,6 +685,7 @@ func (r *JobRepository) FailOrRetry(ctx context.Context, id string, attempt int,
 		return nil, err
 	}
 	ts := normalizeJobTime(now)
+	errPtr := sanitizeJobError(errMsg)
 
 	updated, err := runInJobTx(ctx, r, func(_ pgx.Tx, q *Queries) (domain.Job, error) {
 		current, err := lockJobForUpdate(ctx, q, id)
@@ -669,11 +694,6 @@ func (r *JobRepository) FailOrRetry(ctx context.Context, id string, attempt int,
 		}
 		if err := requireRunningAttempt(current, attempt); err != nil {
 			return domain.Job{}, err
-		}
-
-		var errPtr *string
-		if errMsg != "" {
-			errPtr = &errMsg
 		}
 
 		if current.CancelRequested {
@@ -774,6 +794,7 @@ func (r *JobRepository) MarkCancelled(ctx context.Context, id string, attempt in
 		return nil, err
 	}
 	ts := normalizeJobTime(now)
+	cleanErrPtr := sanitizeJobCancelErrorPtr(errMsg)
 
 	updated, err := runInJobTx(ctx, r, func(_ pgx.Tx, q *Queries) (domain.Job, error) {
 		current, err := lockJobForUpdate(ctx, q, id)
@@ -787,7 +808,7 @@ func (r *JobRepository) MarkCancelled(ctx context.Context, id string, attempt in
 			ID:        id,
 			UpdatedAt: ts,
 			Attempts:  int32(attempt),
-			LastError: errMsg,
+			LastError: cleanErrPtr,
 		})
 		if err != nil {
 			return domain.Job{}, fmt.Errorf("marking job %q cancelled: %w", id, err)
@@ -878,11 +899,7 @@ func (r *JobRepository) RequeueInterrupted(ctx context.Context, id string, attem
 		nextRun = runAfter.UTC()
 	}
 
-	var cleanErrPtr *string
-	if errMsg != nil && *errMsg != "" {
-		msg := *errMsg
-		cleanErrPtr = &msg
-	}
+	cleanErrPtr := sanitizeJobErrorPtr(errMsg)
 
 	updated, err := runInJobTx(ctx, r, func(_ pgx.Tx, q *Queries) (domain.Job, error) {
 		current, err := lockJobForUpdate(ctx, q, id)
@@ -951,6 +968,7 @@ func (r *JobRepository) MarkFailed(ctx context.Context, id string, attempt int, 
 		return nil, err
 	}
 	ts := normalizeJobTime(now)
+	errPtr := sanitizeJobError(errMsg)
 
 	updated, err := runInJobTx(ctx, r, func(_ pgx.Tx, q *Queries) (domain.Job, error) {
 		current, err := lockJobForUpdate(ctx, q, id)
@@ -961,10 +979,6 @@ func (r *JobRepository) MarkFailed(ctx context.Context, id string, attempt int, 
 			return domain.Job{}, err
 		}
 
-		var errPtr *string
-		if errMsg != "" {
-			errPtr = &errMsg
-		}
 		if current.CancelRequested {
 			row, err := q.MarkJobCancelled(ctx, MarkJobCancelledParams{
 				ID:        id,
@@ -1066,11 +1080,7 @@ func (r *JobRepository) RecoverSucceeded(ctx context.Context, id string, attempt
 // RecoverCancelled atomically commits an optional reconciled checkpoint and transitions
 // an interrupted RUNNING job at attempt to CANCELLED.
 func (r *JobRepository) RecoverCancelled(ctx context.Context, id string, attempt int, checkpoint json.RawMessage, errMsg *string, now time.Time) (*domain.Job, error) {
-	var cleanErrPtr *string
-	if errMsg != nil && *errMsg != "" {
-		msg := *errMsg
-		cleanErrPtr = &msg
-	}
+	cleanErrPtr := sanitizeJobErrorPtr(errMsg)
 	return r.runTerminalRecoveryTx(ctx, id, attempt, checkpoint, now, func(q *Queries, _ Job, resolvedCheckpoint []byte, ts time.Time) (Job, error) {
 		row, err := q.RecoverJobCancelled(ctx, RecoverJobCancelledParams{
 			ID:         id,
@@ -1089,10 +1099,7 @@ func (r *JobRepository) RecoverCancelled(ctx context.Context, id string, attempt
 // RecoverFailed atomically commits an optional reconciled checkpoint and transitions
 // an interrupted RUNNING job at attempt to FAILED (or CANCELLED if cancel_requested is true).
 func (r *JobRepository) RecoverFailed(ctx context.Context, id string, attempt int, checkpoint json.RawMessage, errMsg string, now time.Time) (*domain.Job, error) {
-	var errPtr *string
-	if errMsg != "" {
-		errPtr = &errMsg
-	}
+	errPtr := sanitizeJobError(errMsg)
 	return r.runTerminalRecoveryTx(ctx, id, attempt, checkpoint, now, func(q *Queries, current Job, resolvedCheckpoint []byte, ts time.Time) (Job, error) {
 		if current.CancelRequested {
 			row, err := q.RecoverJobCancelled(ctx, RecoverJobCancelledParams{

@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/inexcession/tobiten/internal/domain"
 	"github.com/inexcession/tobiten/internal/storage"
@@ -1727,5 +1729,297 @@ func TestJobRepository_EnqueueExclusiveAndIsolation(t *testing.T) {
 	}
 	if okCount != 1 || conflictCount != 1 {
 		t.Fatalf("concurrent race outcomes = (ok=%d, conflict=%d), errs=%v", okCount, conflictCount, errs)
+	}
+}
+
+func TestJobRepository_OutcomeDiagnosticsSanitizedAndAtomicallyPersisted(t *testing.T) {
+	t.Parallel()
+	db, repo, _ := setupJobTestDB(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	t0 := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+	rawErr := "permanent job failure: open /mnt/S\xe9rie\x00/\xff\xfe/\\xab.cbz: no such file or directory"
+	wantErr := domain.FormatDiagnosticText(rawErr)
+	if !utf8.ValidString(wantErr) || strings.IndexByte(wantErr, 0) >= 0 {
+		t.Fatalf("test setup error: invalid wantErr %q", wantErr)
+	}
+	if !strings.Contains(wantErr, `S\xe9rie\x00/\xff\xfe/\xab.cbz`) {
+		t.Fatalf("unexpected sanitized diagnostic text: %q", wantErr)
+	}
+
+	rawLarge := strings.Repeat("a", domain.MaxDiagnosticTextBytes-20) + "😀" + "\xe9\x00" + strings.Repeat("z", 4096)
+	wantLarge := domain.FormatDiagnosticText(rawLarge)
+	if len(wantLarge) > domain.MaxDiagnosticTextBytes || !strings.HasSuffix(wantLarge, "... [truncated]") {
+		t.Fatalf("unexpected capped diagnostic: len=%d", len(wantLarge))
+	}
+
+	rawPtr := func(s string) *string { return &s }
+	empty := ""
+	const defaultExhaustedMsg = "interrupted by daemon restart after exhausting max_attempts"
+
+	enqueueAndClaim := func(kind domain.JobKind, maxAttempts int) *domain.Job {
+		t.Helper()
+		j := &domain.Job{Kind: kind, MaxAttempts: maxAttempts, CreatedAt: t0, RunAfter: t0}
+		if _, err := repo.Enqueue(ctx, j); err != nil {
+			t.Fatalf("Enqueue(%s): %v", kind, err)
+		}
+		claimed, err := repo.ClaimNext(ctx, kind, t0.Add(time.Second))
+		if err != nil {
+			t.Fatalf("ClaimNext(%s): %v", kind, err)
+		}
+		return claimed
+	}
+
+	readStoredLastError := func(jobID string) *string {
+		t.Helper()
+		var stored *string
+		if err := db.QueryRow(ctx, `SELECT last_error FROM jobs WHERE id = $1`, jobID).Scan(&stored); err != nil {
+			t.Fatalf("SELECT last_error for %s: %v", jobID, err)
+		}
+		return stored
+	}
+
+	assertPtrEq := func(label string, got, want *string) {
+		t.Helper()
+		if (got == nil) != (want == nil) || (got != nil && *got != *want) {
+			t.Fatalf("%s: got %v, want %v", label, got, want)
+		}
+	}
+
+	// 1. FailOrRetry requeue (no new lifecycle event) then exhausted FAILED (job.failed).
+	jRetry := enqueueAndClaim(domain.JobKindScan, 2)
+	retried, err := repo.FailOrRetry(ctx, jRetry.ID, jRetry.Attempts, rawErr, t0.Add(2*time.Second), t0.Add(2*time.Second))
+	if err != nil {
+		t.Fatalf("FailOrRetry requeue: %v", err)
+	}
+	if retried.State != domain.JobStateQueued {
+		t.Fatalf("FailOrRetry requeue state = %s, want QUEUED", retried.State)
+	}
+	assertPtrEq("FailOrRetry requeue return", retried.LastError, &wantErr)
+	assertPtrEq("FailOrRetry requeue stored", readStoredLastError(jRetry.ID), &wantErr)
+	if evs := listJobLifecycleEventsForJob(ctx, t, db, jRetry.ID); len(evs) != 1 {
+		t.Fatalf("FailOrRetry requeue events = %d, want 1", len(evs))
+	}
+	c2, err := repo.ClaimNext(ctx, domain.JobKindScan, t0.Add(3*time.Second))
+	if err != nil {
+		t.Fatalf("ClaimNext attempt 2: %v", err)
+	}
+	failed, err := repo.FailOrRetry(ctx, jRetry.ID, c2.Attempts, rawLarge, time.Time{}, t0.Add(4*time.Second))
+	if err != nil {
+		t.Fatalf("FailOrRetry exhausted: %v", err)
+	}
+	assertPtrEq("FailOrRetry exhausted stored", readStoredLastError(jRetry.ID), &wantLarge)
+	assertPtrEq("FailOrRetry exhausted return", failed.LastError, &wantLarge)
+	evs := listJobLifecycleEventsForJob(ctx, t, db, jRetry.ID)
+	if len(evs) != 3 {
+		t.Fatalf("FailOrRetry exhausted events = %d, want 3", len(evs))
+	}
+	assertJobLifecycleEvent(t, evs[2], domain.EventJobFailed, jRetry.ID, domain.JobKindScan, domain.JobStateFailed, 2, &wantLarge)
+
+	// 2. FailOrRetry cancel override.
+	jFailCancel := enqueueAndClaim(domain.JobKindIntake, 3)
+	if _, err := repo.RequestCancel(ctx, jFailCancel.ID, t0.Add(2*time.Second)); err != nil {
+		t.Fatalf("RequestCancel: %v", err)
+	}
+	fc, err := repo.FailOrRetry(ctx, jFailCancel.ID, jFailCancel.Attempts, rawErr, time.Time{}, t0.Add(3*time.Second))
+	if err != nil {
+		t.Fatalf("FailOrRetry cancel override: %v", err)
+	}
+	if fc.State != domain.JobStateCancelled {
+		t.Fatalf("FailOrRetry cancel override state = %s, want CANCELLED", fc.State)
+	}
+	assertPtrEq("FailOrRetry cancel override stored", readStoredLastError(jFailCancel.ID), &wantErr)
+	evs = listJobLifecycleEventsForJob(ctx, t, db, jFailCancel.ID)
+	assertJobLifecycleEvent(t, evs[len(evs)-1], domain.EventJobCancelled, jFailCancel.ID, domain.JobKindIntake, domain.JobStateCancelled, 1, &wantErr)
+
+	// 3. MarkCancelled malformed text, nil preservation, and explicit empty-string preservation.
+	jMC := enqueueAndClaim(domain.JobKindRepack, 1)
+	mc, err := repo.MarkCancelled(ctx, jMC.ID, jMC.Attempts, rawPtr(rawErr), t0.Add(2*time.Second))
+	if err != nil {
+		t.Fatalf("MarkCancelled malformed: %v", err)
+	}
+	assertPtrEq("MarkCancelled stored", readStoredLastError(jMC.ID), &wantErr)
+	assertPtrEq("MarkCancelled return", mc.LastError, &wantErr)
+	evs = listJobLifecycleEventsForJob(ctx, t, db, jMC.ID)
+	assertJobLifecycleEvent(t, evs[len(evs)-1], domain.EventJobCancelled, jMC.ID, domain.JobKindRepack, domain.JobStateCancelled, 1, &wantErr)
+
+	seedPriorErr := func() *domain.Job {
+		j := enqueueAndClaim(domain.JobKindRepack, 2)
+		if _, err := repo.FailOrRetry(ctx, j.ID, j.Attempts, "prior error", t0.Add(2*time.Second), t0.Add(2*time.Second)); err != nil {
+			t.Fatalf("seed FailOrRetry: %v", err)
+		}
+		claimed, err := repo.ClaimNext(ctx, domain.JobKindRepack, t0.Add(3*time.Second))
+		if err != nil {
+			t.Fatalf("seed ClaimNext: %v", err)
+		}
+		return claimed
+	}
+	prior := "prior error"
+	jMCNil := seedPriorErr()
+	if _, err := repo.MarkCancelled(ctx, jMCNil.ID, jMCNil.Attempts, nil, t0.Add(4*time.Second)); err != nil {
+		t.Fatalf("MarkCancelled nil: %v", err)
+	}
+	assertPtrEq("MarkCancelled nil preserves prior", readStoredLastError(jMCNil.ID), &prior)
+	evs = listJobLifecycleEventsForJob(ctx, t, db, jMCNil.ID)
+	assertJobLifecycleEvent(t, evs[len(evs)-1], domain.EventJobCancelled, jMCNil.ID, domain.JobKindRepack, domain.JobStateCancelled, 2, &prior)
+
+	jMCEmpty := seedPriorErr()
+	if _, err := repo.MarkCancelled(ctx, jMCEmpty.ID, jMCEmpty.Attempts, &empty, t0.Add(4*time.Second)); err != nil {
+		t.Fatalf("MarkCancelled empty: %v", err)
+	}
+	assertPtrEq("MarkCancelled empty overwrites prior", readStoredLastError(jMCEmpty.ID), &empty)
+	evs = listJobLifecycleEventsForJob(ctx, t, db, jMCEmpty.ID)
+	assertJobLifecycleEvent(t, evs[len(evs)-1], domain.EventJobCancelled, jMCEmpty.ID, domain.JobKindRepack, domain.JobStateCancelled, 2, &empty)
+
+	// 4. RequeueInterrupted: requeue, cancel override, exhausted malformed, exhausted nil/empty default.
+	jRI := enqueueAndClaim(domain.JobKindWriteBack, 2)
+	if _, err := repo.RequeueInterrupted(ctx, jRI.ID, jRI.Attempts, nil, rawPtr(rawErr), t0.Add(2*time.Second), t0.Add(2*time.Second)); err != nil {
+		t.Fatalf("RequeueInterrupted requeue: %v", err)
+	}
+	assertPtrEq("RequeueInterrupted requeue stored", readStoredLastError(jRI.ID), &wantErr)
+
+	jRICancel := enqueueAndClaim(domain.JobKindWriteBack, 2)
+	if _, err := repo.RequestCancel(ctx, jRICancel.ID, t0.Add(2*time.Second)); err != nil {
+		t.Fatalf("RequestCancel jRICancel: %v", err)
+	}
+	if _, err := repo.RequeueInterrupted(ctx, jRICancel.ID, jRICancel.Attempts, nil, rawPtr(rawErr), t0.Add(3*time.Second), t0.Add(3*time.Second)); err != nil {
+		t.Fatalf("RequeueInterrupted cancel override: %v", err)
+	}
+	assertPtrEq("RequeueInterrupted cancel override stored", readStoredLastError(jRICancel.ID), &wantErr)
+	evs = listJobLifecycleEventsForJob(ctx, t, db, jRICancel.ID)
+	assertJobLifecycleEvent(t, evs[len(evs)-1], domain.EventJobCancelled, jRICancel.ID, domain.JobKindWriteBack, domain.JobStateCancelled, 1, &wantErr)
+
+	jRICancelEmpty := seedPriorErr()
+	if _, err := repo.RequestCancel(ctx, jRICancelEmpty.ID, t0.Add(4*time.Second)); err != nil {
+		t.Fatalf("RequestCancel jRICancelEmpty: %v", err)
+	}
+	if _, err := repo.RequeueInterrupted(ctx, jRICancelEmpty.ID, jRICancelEmpty.Attempts, nil, &empty, t0.Add(5*time.Second), t0.Add(5*time.Second)); err != nil {
+		t.Fatalf("RequeueInterrupted cancel empty: %v", err)
+	}
+	assertPtrEq("RequeueInterrupted empty preserves prior", readStoredLastError(jRICancelEmpty.ID), &prior)
+
+	jRIExhaust := enqueueAndClaim(domain.JobKindWriteBack, 1)
+	if _, err := repo.RequeueInterrupted(ctx, jRIExhaust.ID, jRIExhaust.Attempts, nil, rawPtr(rawErr), t0.Add(2*time.Second), t0.Add(2*time.Second)); err != nil {
+		t.Fatalf("RequeueInterrupted exhausted malformed: %v", err)
+	}
+	assertPtrEq("RequeueInterrupted exhausted malformed stored", readStoredLastError(jRIExhaust.ID), &wantErr)
+	evs = listJobLifecycleEventsForJob(ctx, t, db, jRIExhaust.ID)
+	assertJobLifecycleEvent(t, evs[len(evs)-1], domain.EventJobFailed, jRIExhaust.ID, domain.JobKindWriteBack, domain.JobStateFailed, 1, &wantErr)
+
+	for _, tc := range []struct {
+		name string
+		msg  *string
+	}{
+		{name: "nil", msg: nil},
+		{name: "empty", msg: &empty},
+	} {
+		j := enqueueAndClaim(domain.JobKindWriteBack, 1)
+		if _, err := repo.RequeueInterrupted(ctx, j.ID, j.Attempts, nil, tc.msg, t0.Add(2*time.Second), t0.Add(2*time.Second)); err != nil {
+			t.Fatalf("RequeueInterrupted exhausted %s: %v", tc.name, err)
+		}
+		defMsg := defaultExhaustedMsg
+		assertPtrEq("RequeueInterrupted exhausted "+tc.name, readStoredLastError(j.ID), &defMsg)
+		evs = listJobLifecycleEventsForJob(ctx, t, db, j.ID)
+		assertJobLifecycleEvent(t, evs[len(evs)-1], domain.EventJobFailed, j.ID, domain.JobKindWriteBack, domain.JobStateFailed, 1, &defMsg)
+	}
+
+	// 5. MarkFailed normal, empty->nil, and cancel override.
+	jMF := enqueueAndClaim(domain.JobKindRelocateRoot, 3)
+	if _, err := repo.MarkFailed(ctx, jMF.ID, jMF.Attempts, rawErr, t0.Add(2*time.Second)); err != nil {
+		t.Fatalf("MarkFailed malformed: %v", err)
+	}
+	assertPtrEq("MarkFailed stored", readStoredLastError(jMF.ID), &wantErr)
+	evs = listJobLifecycleEventsForJob(ctx, t, db, jMF.ID)
+	assertJobLifecycleEvent(t, evs[len(evs)-1], domain.EventJobFailed, jMF.ID, domain.JobKindRelocateRoot, domain.JobStateFailed, 1, &wantErr)
+
+	jMFEmpty := enqueueAndClaim(domain.JobKindRelocateRoot, 3)
+	if _, err := repo.MarkFailed(ctx, jMFEmpty.ID, jMFEmpty.Attempts, "", t0.Add(2*time.Second)); err != nil {
+		t.Fatalf("MarkFailed empty: %v", err)
+	}
+	assertPtrEq("MarkFailed empty stored nil", readStoredLastError(jMFEmpty.ID), nil)
+	evs = listJobLifecycleEventsForJob(ctx, t, db, jMFEmpty.ID)
+	assertJobLifecycleEvent(t, evs[len(evs)-1], domain.EventJobFailed, jMFEmpty.ID, domain.JobKindRelocateRoot, domain.JobStateFailed, 1, nil)
+
+	jMFCancel := enqueueAndClaim(domain.JobKindRelocateRoot, 3)
+	if _, err := repo.RequestCancel(ctx, jMFCancel.ID, t0.Add(2*time.Second)); err != nil {
+		t.Fatalf("RequestCancel jMFCancel: %v", err)
+	}
+	if _, err := repo.MarkFailed(ctx, jMFCancel.ID, jMFCancel.Attempts, rawErr, t0.Add(3*time.Second)); err != nil {
+		t.Fatalf("MarkFailed cancel override: %v", err)
+	}
+	assertPtrEq("MarkFailed cancel override stored", readStoredLastError(jMFCancel.ID), &wantErr)
+	evs = listJobLifecycleEventsForJob(ctx, t, db, jMFCancel.ID)
+	assertJobLifecycleEvent(t, evs[len(evs)-1], domain.EventJobCancelled, jMFCancel.ID, domain.JobKindRelocateRoot, domain.JobStateCancelled, 1, &wantErr)
+
+	// 6. RecoverCancelled malformed and empty->nil preserving prior.
+	jRC := enqueueAndClaim(domain.JobKindPurge, 2)
+	if _, err := repo.RecoverCancelled(ctx, jRC.ID, jRC.Attempts, nil, rawPtr(rawErr), t0.Add(2*time.Second)); err != nil {
+		t.Fatalf("RecoverCancelled malformed: %v", err)
+	}
+	assertPtrEq("RecoverCancelled stored", readStoredLastError(jRC.ID), &wantErr)
+	evs = listJobLifecycleEventsForJob(ctx, t, db, jRC.ID)
+	assertJobLifecycleEvent(t, evs[len(evs)-1], domain.EventJobCancelled, jRC.ID, domain.JobKindPurge, domain.JobStateCancelled, 1, &wantErr)
+
+	jRCEmpty := seedPriorErr()
+	if _, err := repo.RecoverCancelled(ctx, jRCEmpty.ID, jRCEmpty.Attempts, nil, &empty, t0.Add(4*time.Second)); err != nil {
+		t.Fatalf("RecoverCancelled empty: %v", err)
+	}
+	assertPtrEq("RecoverCancelled empty preserves prior", readStoredLastError(jRCEmpty.ID), &prior)
+
+	// 7. RecoverFailed normal, empty->nil, and cancel override.
+	jRF := enqueueAndClaim(domain.JobKindRelocateRoot, 2)
+	if _, err := repo.RecoverFailed(ctx, jRF.ID, jRF.Attempts, json.RawMessage(`{"step":"verify"}`), rawErr, t0.Add(2*time.Second)); err != nil {
+		t.Fatalf("RecoverFailed malformed: %v", err)
+	}
+	assertPtrEq("RecoverFailed stored", readStoredLastError(jRF.ID), &wantErr)
+	evs = listJobLifecycleEventsForJob(ctx, t, db, jRF.ID)
+	assertJobLifecycleEvent(t, evs[len(evs)-1], domain.EventJobFailed, jRF.ID, domain.JobKindRelocateRoot, domain.JobStateFailed, 1, &wantErr)
+
+	jRFEmpty := enqueueAndClaim(domain.JobKindRelocateRoot, 2)
+	if _, err := repo.RecoverFailed(ctx, jRFEmpty.ID, jRFEmpty.Attempts, nil, "", t0.Add(2*time.Second)); err != nil {
+		t.Fatalf("RecoverFailed empty: %v", err)
+	}
+	assertPtrEq("RecoverFailed empty stored nil", readStoredLastError(jRFEmpty.ID), nil)
+	evs = listJobLifecycleEventsForJob(ctx, t, db, jRFEmpty.ID)
+	assertJobLifecycleEvent(t, evs[len(evs)-1], domain.EventJobFailed, jRFEmpty.ID, domain.JobKindRelocateRoot, domain.JobStateFailed, 1, nil)
+
+	jRFCancel := enqueueAndClaim(domain.JobKindRelocateRoot, 2)
+	if _, err := repo.RequestCancel(ctx, jRFCancel.ID, t0.Add(2*time.Second)); err != nil {
+		t.Fatalf("RequestCancel jRFCancel: %v", err)
+	}
+	if _, err := repo.RecoverFailed(ctx, jRFCancel.ID, jRFCancel.Attempts, nil, rawErr, t0.Add(3*time.Second)); err != nil {
+		t.Fatalf("RecoverFailed cancel override: %v", err)
+	}
+	assertPtrEq("RecoverFailed cancel override stored", readStoredLastError(jRFCancel.ID), &wantErr)
+	evs = listJobLifecycleEventsForJob(ctx, t, db, jRFCancel.ID)
+	assertJobLifecycleEvent(t, evs[len(evs)-1], domain.EventJobCancelled, jRFCancel.ID, domain.JobKindRelocateRoot, domain.JobStateCancelled, 1, &wantErr)
+
+	// 8. State/attempt fencing and rollback preserve row and outbox.
+	jFence := enqueueAndClaim(domain.JobKindScan, 2)
+	if _, err := repo.MarkFailed(ctx, jFence.ID, jFence.Attempts+1, rawErr, t0.Add(2*time.Second)); !errors.Is(err, domain.ErrStaleJobAttempt) || !errors.Is(err, domain.ErrInvalidJobTransition) {
+		t.Fatalf("stale MarkFailed err = %v, want ErrStaleJobAttempt & ErrInvalidJobTransition", err)
+	}
+	assertPtrEq("stale MarkFailed leaves last_error nil", readStoredLastError(jFence.ID), nil)
+	if evs := listJobLifecycleEventsForJob(ctx, t, db, jFence.ID); len(evs) != 1 {
+		t.Fatalf("stale MarkFailed emitted unexpected events: %d", len(evs))
+	}
+
+	rbErr := errors.New("rollback malformed outcome")
+	if err := repo.WithTx(ctx, func(txRepo storage.JobRepository) error {
+		if _, err := txRepo.MarkFailed(ctx, jFence.ID, jFence.Attempts, rawErr, t0.Add(3*time.Second)); err != nil {
+			return err
+		}
+		return rbErr
+	}); !errors.Is(err, rbErr) {
+		t.Fatalf("WithTx err = %v, want %v", err, rbErr)
+	}
+	gotFence, err := repo.GetJobByID(ctx, jFence.ID)
+	if err != nil || gotFence.State != domain.JobStateRunning || gotFence.LastError != nil {
+		t.Fatalf("rolled-back job = (%+v, %v), want RUNNING with nil LastError", gotFence, err)
+	}
+	if evs := listJobLifecycleEventsForJob(ctx, t, db, jFence.ID); len(evs) != 1 || evs[0].Kind != domain.EventJobStarted {
+		t.Fatalf("rolled-back transition left unexpected events: %+v", evs)
 	}
 }

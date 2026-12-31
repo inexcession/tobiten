@@ -10,7 +10,15 @@ import (
 	"golang.org/x/text/unicode/norm"
 )
 
-const hexLowerDigits = "0123456789abcdef"
+const (
+	hexLowerDigits = "0123456789abcdef"
+
+	// MaxDiagnosticTextBytes caps sanitized diagnostic text persisted in
+	// PostgreSQL TEXT and JSONB columns (16 KiB).
+	MaxDiagnosticTextBytes = 16 * 1024
+
+	diagnosticTruncationSuffix = "... [truncated]"
+)
 
 // ErrInvalidRootPath is returned when an absolute root or intake path is empty,
 // relative, or contains a NUL byte (ADR-0003 §5).
@@ -135,4 +143,65 @@ func FormatPathDisplay(raw []byte) (display string, invalidUTF8 bool) {
 // deduplication, and cross-OS path comparison (ADR-0003 §5).
 func PathMatchKey(display string) string {
 	return norm.NFC.String(display)
+}
+
+// FormatDiagnosticText converts diagnostic text into valid UTF-8, NUL-free text
+// bounded to MaxDiagnosticTextBytes. Valid UTF-8 runes other than NUL pass through
+// unchanged (including literal escape-looking text such as `\xff` or `\x00`).
+// NUL bytes are escaped as literal `\x00` and invalid UTF-8 bytes are escaped as
+// lowercase `\xHH` matching FormatPathDisplay. When the sanitized representation
+// exceeds MaxDiagnosticTextBytes, it is cut on a whole rune or escape boundary
+// and ended with an explicit truncation suffix so the returned length never
+// exceeds MaxDiagnosticTextBytes.
+func FormatDiagnosticText(s string) string {
+	if s == "" {
+		return ""
+	}
+	if len(s) <= MaxDiagnosticTextBytes && utf8.ValidString(s) && strings.IndexByte(s, 0) < 0 {
+		return s
+	}
+
+	const prefixLimit = MaxDiagnosticTextBytes - len(diagnosticTruncationSuffix)
+	var b strings.Builder
+	b.Grow(min(len(s), MaxDiagnosticTextBytes))
+
+	prefixLen := 0
+	truncated := false
+	for i := 0; i < len(s); {
+		if s[i] == 0 {
+			if b.Len()+4 > MaxDiagnosticTextBytes {
+				truncated = true
+				break
+			}
+			b.WriteString(`\x00`)
+			i++
+		} else {
+			r, size := utf8.DecodeRuneInString(s[i:])
+			if r == utf8.RuneError && size == 1 {
+				if b.Len()+4 > MaxDiagnosticTextBytes {
+					truncated = true
+					break
+				}
+				b.WriteString(`\x`)
+				b.WriteByte(hexLowerDigits[s[i]>>4])
+				b.WriteByte(hexLowerDigits[s[i]&0x0f])
+				i++
+			} else {
+				if b.Len()+size > MaxDiagnosticTextBytes {
+					truncated = true
+					break
+				}
+				b.WriteString(s[i : i+size])
+				i += size
+			}
+		}
+		if b.Len() <= prefixLimit {
+			prefixLen = b.Len()
+		}
+	}
+
+	if !truncated {
+		return b.String()
+	}
+	return b.String()[:prefixLen] + diagnosticTruncationSuffix
 }

@@ -5,14 +5,17 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/inexcession/tobiten/internal/domain"
 	"github.com/inexcession/tobiten/internal/jobs"
@@ -1790,5 +1793,300 @@ func TestRunner_HandlerPanicRetriesExhaustsAttemptsAndWorkerClaimsNextJob(t *tes
 		gotPanic, _ := repo.GetJobByID(ctx, panicJob.ID)
 		gotHealthy, _ := repo.GetJobByID(ctx, healthyJob.ID)
 		t.Fatalf("final states panic=%+v healthy=%+v, want FAILED and SUCCEEDED", gotPanic, gotHealthy)
+	})
+}
+
+type failingMarkFailedRepo struct {
+	storage.JobRepository
+	failErr error
+}
+
+func (f *failingMarkFailedRepo) MarkFailed(context.Context, string, int, string, time.Time) (*domain.Job, error) {
+	return nil, f.failErr
+}
+
+func TestRunner_MalformedDiagnosticPersistsWithoutFatalAndRealPersistenceErrorRemainsFatal(t *testing.T) {
+	t.Parallel()
+	db, repo := setupRunnerTestDB(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	t0 := time.Date(2026, 12, 31, 13, 0, 0, 0, time.UTC)
+	rawPathErr := &os.PathError{
+		Op:   "open",
+		Path: "/mnt/S\xe9rie\x00/\xff.cbz",
+		Err:  syscall.ENOENT,
+	}
+
+	assertLatestEvent := func(jobID string, wantKind domain.EventKind, wantState domain.JobState, wantAttempts int, wantErr string) {
+		t.Helper()
+		var (
+			gotKind string
+			raw     []byte
+		)
+		if err := db.QueryRow(ctx, `
+			SELECT kind, payload
+			FROM domain_events
+			WHERE aggregate_id = $1
+			ORDER BY id DESC
+			LIMIT 1`, jobID).Scan(&gotKind, &raw); err != nil {
+			t.Fatalf("query latest event for %s: %v", jobID, err)
+		}
+		var payload domain.JobEventPayloadV1
+		if err := json.Unmarshal(raw, &payload); err != nil {
+			t.Fatalf("unmarshal event payload: %v", err)
+		}
+		if gotKind != string(wantKind) || payload.State != wantState || payload.Attempts != wantAttempts {
+			t.Fatalf("latest event = (%s, %+v), want (%s, state=%s, attempts=%d)", gotKind, payload, wantKind, wantState, wantAttempts)
+		}
+		if payload.LastError == nil || *payload.LastError != wantErr {
+			t.Fatalf("event last_error = %v, want %q", payload.LastError, wantErr)
+		}
+	}
+
+	t.Run("permanent relocate-root failure settles without fatal", func(t *testing.T) {
+		runErr := fmt.Errorf("%w: %w", jobs.ErrPermanentFailure, rawPathErr)
+		wantErr := domain.FormatDiagnosticText(runErr.Error())
+		var fatalErr atomic.Value
+		runner := jobs.NewRunner(repo, jobs.RunnerOptions{
+			Now:          func() time.Time { return t0 },
+			PollInterval: 5 * time.Millisecond,
+			OnFatal:      func(err error) { fatalErr.Store(err) },
+		})
+		if err := runner.RegisterKind(jobs.KindConfig{
+			Kind:               domain.JobKindRelocateRoot,
+			ResumePolicy:       domain.JobResumeRestart,
+			RequiresReconciler: true,
+			Reconciler: jobs.ReconcileFunc(func(context.Context, domain.Job) (jobs.ReconcileOutcome, error) {
+				return jobs.ReconcileOutcome{Action: jobs.ReconcileRequeue}, nil
+			}),
+			CheckpointReconciler: func(domain.Job) (jobs.ReconcileOutcome, error) {
+				return jobs.ReconcileOutcome{Action: jobs.ReconcileRequeue}, nil
+			},
+			Handler: jobs.HandlerFunc(func(context.Context, *jobs.Execution) error { return runErr }),
+		}); err != nil {
+			t.Fatalf("RegisterKind: %v", err)
+		}
+		if _, err := runner.Recover(ctx); err != nil {
+			t.Fatalf("Recover: %v", err)
+		}
+		j := &domain.Job{Kind: domain.JobKindRelocateRoot, MaxAttempts: 3, CreatedAt: t0, RunAfter: t0}
+		if _, err := repo.Enqueue(ctx, j); err != nil {
+			t.Fatalf("Enqueue: %v", err)
+		}
+		if claimed, err := runner.ClaimAndRunNext(ctx, domain.JobKindRelocateRoot); err != nil || !claimed {
+			t.Fatalf("ClaimAndRunNext = (%v, %v)", claimed, err)
+		}
+		if v := fatalErr.Load(); v != nil {
+			t.Fatalf("unexpected OnFatal: %v", v)
+		}
+		got, err := repo.GetJobByID(ctx, j.ID)
+		if err != nil {
+			t.Fatalf("GetJobByID: %v", err)
+		}
+		if got.State != domain.JobStateFailed || got.Attempts != 1 || got.LastError == nil || *got.LastError != wantErr {
+			t.Fatalf("job = %+v, want FAILED attempt=1 last_error=%q", got, wantErr)
+		}
+		if !utf8.ValidString(*got.LastError) || strings.IndexByte(*got.LastError, 0) >= 0 {
+			t.Fatalf("persisted last_error invalid: %q", *got.LastError)
+		}
+		assertLatestEvent(j.ID, domain.EventJobFailed, domain.JobStateFailed, 1, wantErr)
+	})
+
+	t.Run("retriable scan failure retries and exhausts without fatal", func(t *testing.T) {
+		runErr := fmt.Errorf("scanner: stat root: %w", rawPathErr)
+		wantErr := domain.FormatDiagnosticText(runErr.Error())
+		var nowMu sync.Mutex
+		cur := t0
+		var fatalErr atomic.Value
+		runner := jobs.NewRunner(repo, jobs.RunnerOptions{
+			Now: func() time.Time {
+				nowMu.Lock()
+				defer nowMu.Unlock()
+				return cur
+			},
+			OnFatal: func(err error) { fatalErr.Store(err) },
+		})
+		if err := runner.RegisterKind(jobs.KindConfig{
+			Kind:         domain.JobKindScan,
+			ResumePolicy: domain.JobResumeRestart,
+			Handler:      jobs.HandlerFunc(func(context.Context, *jobs.Execution) error { return runErr }),
+		}); err != nil {
+			t.Fatalf("RegisterKind: %v", err)
+		}
+		if _, err := runner.Recover(ctx); err != nil {
+			t.Fatalf("Recover: %v", err)
+		}
+		j := &domain.Job{Kind: domain.JobKindScan, MaxAttempts: 2, CreatedAt: t0, RunAfter: t0}
+		if _, err := repo.Enqueue(ctx, j); err != nil {
+			t.Fatalf("Enqueue: %v", err)
+		}
+		if claimed, err := runner.ClaimAndRunNext(ctx, domain.JobKindScan); err != nil || !claimed {
+			t.Fatalf("attempt 1 = (%v, %v)", claimed, err)
+		}
+		got1, err := repo.GetJobByID(ctx, j.ID)
+		if err != nil {
+			t.Fatalf("GetJobByID attempt 1: %v", err)
+		}
+		if got1.State != domain.JobStateQueued || got1.LastError == nil || *got1.LastError != wantErr {
+			t.Fatalf("after attempt 1 = %+v, want QUEUED last_error=%q", got1, wantErr)
+		}
+		nowMu.Lock()
+		cur = t0.Add(domain.JobRetryBackoff(1))
+		nowMu.Unlock()
+		if claimed, err := runner.ClaimAndRunNext(ctx, domain.JobKindScan); err != nil || !claimed {
+			t.Fatalf("attempt 2 = (%v, %v)", claimed, err)
+		}
+		got2, err := repo.GetJobByID(ctx, j.ID)
+		if err != nil {
+			t.Fatalf("GetJobByID attempt 2: %v", err)
+		}
+		if got2.State != domain.JobStateFailed || got2.Attempts != 2 || got2.LastError == nil || *got2.LastError != wantErr {
+			t.Fatalf("after attempt 2 = %+v, want FAILED attempt=2 last_error=%q", got2, wantErr)
+		}
+		if v := fatalErr.Load(); v != nil {
+			t.Fatalf("unexpected OnFatal: %v", v)
+		}
+		assertLatestEvent(j.ID, domain.EventJobFailed, domain.JobStateFailed, 2, wantErr)
+	})
+
+	t.Run("cancelled job persists sanitized error without fatal", func(t *testing.T) {
+		runErr := fmt.Errorf("%w: %w", jobs.ErrJobCancelled, rawPathErr)
+		wantErr := domain.FormatDiagnosticText(runErr.Error())
+		var fatalErr atomic.Value
+		runner := jobs.NewRunner(repo, jobs.RunnerOptions{
+			Now:     func() time.Time { return t0 },
+			OnFatal: func(err error) { fatalErr.Store(err) },
+		})
+		if err := runner.RegisterKind(jobs.KindConfig{
+			Kind:         domain.JobKindIntake,
+			ResumePolicy: domain.JobResumeRestart,
+			Handler:      jobs.HandlerFunc(func(context.Context, *jobs.Execution) error { return runErr }),
+		}); err != nil {
+			t.Fatalf("RegisterKind: %v", err)
+		}
+		if _, err := runner.Recover(ctx); err != nil {
+			t.Fatalf("Recover: %v", err)
+		}
+		j := &domain.Job{Kind: domain.JobKindIntake, MaxAttempts: 2, CreatedAt: t0, RunAfter: t0}
+		if _, err := repo.Enqueue(ctx, j); err != nil {
+			t.Fatalf("Enqueue: %v", err)
+		}
+		if claimed, err := runner.ClaimAndRunNext(ctx, domain.JobKindIntake); err != nil || !claimed {
+			t.Fatalf("ClaimAndRunNext = (%v, %v)", claimed, err)
+		}
+		got, err := repo.GetJobByID(ctx, j.ID)
+		if err != nil {
+			t.Fatalf("GetJobByID: %v", err)
+		}
+		if got.State != domain.JobStateCancelled || got.LastError == nil || *got.LastError != wantErr {
+			t.Fatalf("job = %+v, want CANCELLED last_error=%q", got, wantErr)
+		}
+		if v := fatalErr.Load(); v != nil {
+			t.Fatalf("unexpected OnFatal: %v", v)
+		}
+		assertLatestEvent(j.ID, domain.EventJobCancelled, domain.JobStateCancelled, 1, wantErr)
+	})
+
+	t.Run("startup recovery persists malformed diagnostic without fatal", func(t *testing.T) {
+		rawFail := "recover fail: open /mnt/S\xe9rie\x00/x.cbz"
+		wantFail := domain.FormatDiagnosticText(rawFail)
+		rawCancel := "recover cancel: open /mnt/S\xe9rie\x00/y.cbz"
+		wantCancel := domain.FormatDiagnosticText(rawCancel)
+
+		jFail := &domain.Job{Kind: domain.JobKindWriteBack, Payload: json.RawMessage(`{"mode":"fail"}`), MaxAttempts: 2, CreatedAt: t0, RunAfter: t0}
+		jCancel := &domain.Job{Kind: domain.JobKindWriteBack, Payload: json.RawMessage(`{"mode":"cancel"}`), MaxAttempts: 2, CreatedAt: t0, RunAfter: t0}
+		for _, j := range []*domain.Job{jFail, jCancel} {
+			if _, err := repo.Enqueue(ctx, j); err != nil {
+				t.Fatalf("Enqueue: %v", err)
+			}
+			if _, err := repo.ClaimNext(ctx, domain.JobKindWriteBack, t0.Add(time.Second)); err != nil {
+				t.Fatalf("ClaimNext: %v", err)
+			}
+		}
+
+		runner := jobs.NewRunner(repo, jobs.RunnerOptions{Now: func() time.Time { return t0.Add(2 * time.Second) }})
+		if err := runner.RegisterKind(jobs.KindConfig{
+			Kind:               domain.JobKindWriteBack,
+			ResumePolicy:       domain.JobResumeRestart,
+			RequiresReconciler: true,
+			Reconciler: jobs.ReconcileFunc(func(_ context.Context, j domain.Job) (jobs.ReconcileOutcome, error) {
+				if strings.Contains(string(j.Payload), "cancel") {
+					return jobs.ReconcileOutcome{Action: jobs.ReconcileCancelled, Error: rawCancel}, nil
+				}
+				return jobs.ReconcileOutcome{Action: jobs.ReconcileFailed, Error: rawFail}, nil
+			}),
+		}); err != nil {
+			t.Fatalf("RegisterKind: %v", err)
+		}
+		if _, err := runner.Recover(ctx); err != nil {
+			t.Fatalf("Recover: %v", err)
+		}
+		gotFail, err := repo.GetJobByID(ctx, jFail.ID)
+		if err != nil || gotFail.State != domain.JobStateFailed || gotFail.LastError == nil || *gotFail.LastError != wantFail {
+			t.Fatalf("recovered fail job = (%+v, %v), want FAILED %q", gotFail, err, wantFail)
+		}
+		assertLatestEvent(jFail.ID, domain.EventJobFailed, domain.JobStateFailed, 1, wantFail)
+
+		gotCancel, err := repo.GetJobByID(ctx, jCancel.ID)
+		if err != nil || gotCancel.State != domain.JobStateCancelled || gotCancel.LastError == nil || *gotCancel.LastError != wantCancel {
+			t.Fatalf("recovered cancel job = (%+v, %v), want CANCELLED %q", gotCancel, err, wantCancel)
+		}
+		assertLatestEvent(jCancel.ID, domain.EventJobCancelled, domain.JobStateCancelled, 1, wantCancel)
+	})
+
+	t.Run("genuine persistence failure remains fatal", func(t *testing.T) {
+		persistErr := errors.New("simulated database write failure")
+		wrappedRepo := &failingMarkFailedRepo{JobRepository: repo, failErr: persistErr}
+		fatalCh := make(chan error, 1)
+		runner := jobs.NewRunner(wrappedRepo, jobs.RunnerOptions{
+			Now:             func() time.Time { return t0 },
+			DefaultPoolSize: 1,
+			PollInterval:    5 * time.Millisecond,
+			OnFatal: func(err error) {
+				select {
+				case fatalCh <- err:
+				default:
+				}
+			},
+		})
+		if err := runner.RegisterKind(jobs.KindConfig{
+			Kind:         domain.JobKindPurge,
+			ResumePolicy: domain.JobResumeRestart,
+			Handler: jobs.HandlerFunc(func(context.Context, *jobs.Execution) error {
+				return fmt.Errorf("%w: valid failure", jobs.ErrPermanentFailure)
+			}),
+		}); err != nil {
+			t.Fatalf("RegisterKind: %v", err)
+		}
+		if _, err := runner.Recover(ctx); err != nil {
+			t.Fatalf("Recover: %v", err)
+		}
+		j := &domain.Job{Kind: domain.JobKindPurge, MaxAttempts: 2, CreatedAt: t0, RunAfter: t0}
+		if _, err := repo.Enqueue(ctx, j); err != nil {
+			t.Fatalf("Enqueue: %v", err)
+		}
+		if err := runner.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer runner.Stop()
+
+		select {
+		case err := <-fatalCh:
+			if !errors.Is(err, jobs.ErrOutcomePersistenceFailed) || !errors.Is(err, persistErr) {
+				t.Fatalf("OnFatal err = %v, want ErrOutcomePersistenceFailed wrapping %v", err, persistErr)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for OnFatal on genuine persistence failure")
+		}
+
+		got, err := repo.GetJobByID(ctx, j.ID)
+		if err != nil {
+			t.Fatalf("GetJobByID: %v", err)
+		}
+		if got.State != domain.JobStateRunning || got.Attempts != 1 {
+			t.Fatalf("job after fatal persistence failure = %+v, want RUNNING attempt=1", got)
+		}
 	})
 }
