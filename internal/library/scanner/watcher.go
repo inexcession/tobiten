@@ -1141,7 +1141,8 @@ func (w *Watcher) pollWatchedRoot(ctx context.Context, wr *watchedRoot) bool {
 			w.applyWatchMode(wr, resolved)
 		}
 		wr.unreadable = false
-		changed := wasUnreadable || (hadBaseline && !snapshotsEqual(wr.snapshot, snap))
+		tempAliasChanged := w.tempAliasChangedSinceDiscovery(wr.root.ID, snap)
+		changed := wasUnreadable || (hadBaseline && !snapshotsEqual(wr.snapshot, snap)) || (!hadBaseline && tempAliasChanged)
 		wr.snapshot = snap
 		wr.hasBaseline = true
 		return changed
@@ -1150,12 +1151,30 @@ func (w *Watcher) pollWatchedRoot(ctx context.Context, wr *watchedRoot) bool {
 	if !wr.hasBaseline {
 		wr.snapshot = snap
 		wr.hasBaseline = true
-		return false
+		return w.tempAliasChangedSinceDiscovery(wr.root.ID, snap)
 	}
 
-	changed := !snapshotsEqual(wr.snapshot, snap)
+	tempAliasChanged := w.tempAliasChangedSinceDiscovery(wr.root.ID, snap)
+	changed := tempAliasChanged || !snapshotsEqual(wr.snapshot, snap)
 	wr.snapshot = snap
 	return changed
+}
+
+type pendingTempAliasConsumer interface {
+	consumePendingTempAliases(rootID string) []string
+}
+
+func (w *Watcher) tempAliasChangedSinceDiscovery(rootID string, snap rootSnapshot) bool {
+	consumer, ok := w.osWatcher.(pendingTempAliasConsumer)
+	if !ok {
+		return false
+	}
+	for _, relKey := range consumer.consumePendingTempAliases(rootID) {
+		if _, exists := snap.entries[relKey]; exists {
+			return true
+		}
+	}
+	return false
 }
 
 func (w *Watcher) captureRootSnapshot(

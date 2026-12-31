@@ -1,6 +1,7 @@
 package scanner
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -3660,4 +3661,259 @@ func (d watcherSyntheticDirEntry) IsDir() bool       { return d.mode.IsDir() }
 func (d watcherSyntheticDirEntry) Type() fs.FileMode { return d.mode.Type() }
 func (d watcherSyntheticDirEntry) Info() (fs.FileInfo, error) {
 	return watcherSyntheticFileInfo(d), nil
+}
+
+func TestWatcher_TempNamedAliasTargetTypeChangeTriggersWatcher(t *testing.T) {
+	writeCBZ := func(name string) {
+		var data bytes.Buffer
+		zw := zip.NewWriter(&data)
+		f, err := zw.Create("001.jpg")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.Write([]byte("page")); err != nil {
+			t.Fatal(err)
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		writeWatcherFile(t, name, data.Bytes(), time.Time{})
+	}
+
+	for _, name := range []string{
+		"initial_alias",
+		"runtime_alias",
+		"runtime_subtree",
+		"runtime_alias_before_first_poll",
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			dir := t.TempDir()
+			external := filepath.Join(t.TempDir(), "target")
+			writeWatcherFile(t, external, []byte("temporary regular file"), time.Time{})
+			writeCBZ(filepath.Join(dir, "keep.cbz"))
+
+			link := filepath.Join(dir, "Series.part")
+			if name == "runtime_subtree" {
+				link = filepath.Join(dir, "NewFolder~", "Series.part")
+			}
+			if name == "initial_alias" {
+				if err := os.Symlink(external, link); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			root := makeWatcherTestRoot(t, "lib-alias-type", "root-alias-type", dir)
+			h := &depthTestHandle{paths: make(map[string]bool)}
+			w, err := NewWatcher(WatcherOptions{
+				StaticRoots: []domain.LibraryRoot{root},
+				Trigger:     &recordedTrigger{},
+				MountDetector: MountDetectorFunc(func([]byte) (mount.FilesystemInfo, error) {
+					return mount.FilesystemInfo{Type: "local", DeviceID: "device-1"}, nil
+				}),
+				newFSNotify: func() (fsnotifyHandle, error) { return h, nil },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer w.Stop()
+			defer func() { _ = w.osWatcher.Close() }()
+
+			pending := make(map[string]*pendingScan)
+			w.pollStep(ctx, pending)
+			st, ok := w.RootStatus(root.ID)
+			if !ok || st.Mode != WatchModeOS {
+				t.Fatalf("expected WatchModeOS, got %+v %v", st, ok)
+			}
+
+			backend := w.osWatcher.(*fsnotifyOSWatcher)
+			if name != "initial_alias" {
+				if err := os.MkdirAll(filepath.Dir(link), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(external, link); err != nil {
+					t.Fatal(err)
+				}
+				evPath := link
+				if name == "runtime_subtree" {
+					evPath = filepath.Dir(link)
+				}
+				backend.handleEvent(h, fsnotify.Event{Name: evPath, Op: fsnotify.Create})
+			}
+
+			if !w.rootHasFileSymlinks(root.ID) {
+				t.Fatalf("temp-named regular alias must stay tracked for polling fallback (watched=%v)", w.WatchedPaths())
+			}
+			if slices.Contains(w.WatchedPaths(), link) {
+				t.Fatalf("temp-named regular alias must not consume a kernel watch: %v", w.WatchedPaths())
+			}
+
+			if name != "runtime_alias_before_first_poll" {
+				w.pollStep(ctx, pending)
+				w.pollStep(ctx, pending)
+				clear(pending)
+				// Regular temp target update and repeated symlink event must not schedule a scan,
+				// while preserving poll tracking.
+				writeWatcherFile(t, external, []byte("updated temporary regular file"), time.Time{})
+				backend.handleEvent(h, fsnotify.Event{Name: link, Op: fsnotify.Write})
+				if !w.rootHasFileSymlinks(root.ID) {
+					t.Fatal("repeated event on temp-named regular alias dropped poll tracking")
+				}
+				w.pollStep(ctx, pending)
+				if _, dirty := pending[root.LibraryID]; dirty {
+					t.Fatal("ordinary update of a temporary regular target must not schedule scan")
+				}
+			}
+
+			// Replace external target with a directory containing valid media (no in-root event).
+			if err := os.Remove(external); err != nil {
+				t.Fatal(err)
+			}
+			writeCBZ(filepath.Join(external, "v01.cbz"))
+			w.pollStep(ctx, pending)
+			w.pollStep(ctx, pending)
+			if _, dirty := pending[root.LibraryID]; !dirty {
+				t.Fatalf("directory behind unchanged temp-named alias did not schedule scan (poll=%v watched=%v)",
+					w.rootHasFileSymlinks(root.ID), w.WatchedPaths())
+			}
+
+			// Later nested content behind the alias continues to be detected.
+			clear(pending)
+			writeCBZ(filepath.Join(external, "nested~", "v02.cbz"))
+			w.pollStep(ctx, pending)
+			if _, dirty := pending[root.LibraryID]; !dirty {
+				t.Fatal("later nested content behind eligible alias was not detected")
+			}
+
+			// Removing the alias cleans tracking.
+			if err := os.Remove(link); err != nil {
+				t.Fatal(err)
+			}
+			backend.handleEvent(h, fsnotify.Event{Name: link, Op: fsnotify.Remove})
+			if w.rootHasFileSymlinks(root.ID) {
+				t.Fatal("removed temp-named alias remained tracked")
+			}
+		})
+	}
+
+	t.Run("replacing alias with plain regular file and excluding hidden/reserved symlinks", func(t *testing.T) {
+		ctx := t.Context()
+		dir := t.TempDir()
+		ext := filepath.Join(t.TempDir(), "target")
+		writeWatcherFile(t, ext, []byte("tmp"), time.Time{})
+		writeCBZ(filepath.Join(dir, "keep.cbz"))
+		if err := os.Symlink(ext, filepath.Join(dir, ".hidden.part")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(ext, filepath.Join(dir, ".tobiten-tmp-1")); err != nil {
+			t.Fatal(err)
+		}
+		root := makeWatcherTestRoot(t, "lib-alias-clean", "root-alias-clean", dir)
+		h := &depthTestHandle{paths: make(map[string]bool)}
+		w, err := NewWatcher(WatcherOptions{
+			StaticRoots: []domain.LibraryRoot{root},
+			Trigger:     &recordedTrigger{},
+			MountDetector: MountDetectorFunc(func([]byte) (mount.FilesystemInfo, error) {
+				return mount.FilesystemInfo{Type: "local", DeviceID: "device-1"}, nil
+			}),
+			newFSNotify: func() (fsnotifyHandle, error) { return h, nil },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer w.Stop()
+		defer func() { _ = w.osWatcher.Close() }()
+
+		pending := make(map[string]*pendingScan)
+		w.pollStep(ctx, pending)
+		if w.rootHasFileSymlinks(root.ID) {
+			t.Fatal("hidden/reserved temp-named symlinks must not enable polling")
+		}
+
+		backend := w.osWatcher.(*fsnotifyOSWatcher)
+		link := filepath.Join(dir, "Draft.part")
+		if err := os.Symlink(ext, link); err != nil {
+			t.Fatal(err)
+		}
+		backend.handleEvent(h, fsnotify.Event{Name: link, Op: fsnotify.Create})
+		if !w.rootHasFileSymlinks(root.ID) {
+			t.Fatal("expected Draft.part symlink tracked")
+		}
+		// Replace symlink with an ordinary regular temp file -> tracking cleared.
+		if err := os.Remove(link); err != nil {
+			t.Fatal(err)
+		}
+		writeWatcherFile(t, link, []byte("plain regular temp"), time.Time{})
+		backend.handleEvent(h, fsnotify.Event{Name: link, Op: fsnotify.Create})
+		if w.rootHasFileSymlinks(root.ID) {
+			t.Fatal("plain regular temp file replacement should clear symlink tracking")
+		}
+	})
+}
+
+func TestWatcher_RealLocalFSNotifyTempNamedAliasBecomesDirectoryAndAddsChild(t *testing.T) {
+	dir := t.TempDir()
+	extDir := t.TempDir()
+	extTarget := filepath.Join(extDir, "target")
+	writeWatcherFile(t, filepath.Join(dir, "keep.cbz"), []byte("keep"), time.Time{})
+	writeWatcherFile(t, extTarget, []byte("temp-v1"), time.Time{})
+
+	aliasPath := filepath.Join(dir, "Series.part")
+	if err := os.Symlink(extTarget, aliasPath); err != nil {
+		t.Fatalf("Symlink(%s -> %s): %v", aliasPath, extTarget, err)
+	}
+
+	root := makeWatcherTestRoot(t, "lib-real-alias", "root-real-alias", dir)
+	trig := &recordedTrigger{}
+	w := startWatcher(t, WatcherOptions{
+		StaticRoots:    []domain.LibraryRoot{root},
+		Trigger:        trig,
+		PollInterval:   30 * time.Millisecond,
+		DebounceWindow: 35 * time.Millisecond,
+	})
+
+	waitForOSWatchedRoot(t, w, root.ID)
+	if !w.rootHasFileSymlinks(root.ID) {
+		t.Fatal("expected initial temp-named regular symlink tracked for polling fallback")
+	}
+	if slices.Contains(w.WatchedPaths(), aliasPath) || slices.Contains(w.WatchedPaths(), extTarget) {
+		t.Fatalf("temp-named regular alias must not be kernel-watched: %v", w.WatchedPaths())
+	}
+
+	// Ordinary updates to the external regular temporary target must not trigger scans.
+	writeWatcherFile(t, extTarget, []byte("temp-v2-modified"), time.Time{})
+	time.Sleep(110 * time.Millisecond)
+	if got := len(trig.snapshot()); got != 0 {
+		t.Fatalf("regular temp target update triggered %d scans, want 0", got)
+	}
+
+	// Replace external target with a directory containing eligible media -> scan triggers.
+	if err := os.Remove(extTarget); err != nil {
+		t.Fatalf("Remove(extTarget): %v", err)
+	}
+	writeWatcherFile(t, filepath.Join(extTarget, "v01.cbz"), []byte("v1"), time.Time{})
+	reqs := waitForTriggerCount(t, trig, 1)
+	assertAutomaticScanRequest(t, reqs[0], "lib-real-alias")
+	time.Sleep(80 * time.Millisecond)
+
+	// Later nested addition inside the aliased directory continues to trigger scans.
+	writeWatcherFile(t, filepath.Join(extTarget, "nested~", "v02.cbz"), []byte("v2"), time.Time{})
+	reqs = waitForTriggerCount(t, trig, 2)
+	assertAutomaticScanRequest(t, reqs[1], "lib-real-alias")
+
+	// Removing the alias cleans tracking and stops cleanly with no leaked watches.
+	if err := os.Remove(aliasPath); err != nil {
+		t.Fatalf("Remove(aliasPath): %v", err)
+	}
+	waitDeadline := time.Now().Add(2 * time.Second)
+	for w.rootHasFileSymlinks(root.ID) && time.Now().Before(waitDeadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if w.rootHasFileSymlinks(root.ID) {
+		t.Fatal("expected alias tracking cleared after removal")
+	}
+	w.Stop()
+	if got := w.WatchedPaths(); len(got) != 0 {
+		t.Fatalf("WatchedPaths after Stop = %v, want empty", got)
+	}
 }

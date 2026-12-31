@@ -49,12 +49,13 @@ func (r *realFSNotifyHandle) Events() <-chan fsnotify.Event { return r.w.Events 
 func (r *realFSNotifyHandle) Errors() <-chan error          { return r.w.Errors }
 
 type osRootEntry struct {
-	root      domain.LibraryRoot
-	rootPath  string
-	removed   bool
-	dirs      map[string]struct{}
-	watches   map[string]struct{}
-	fileLinks map[string]struct{}
+	root             domain.LibraryRoot
+	rootPath         string
+	removed          bool
+	dirs             map[string]struct{}
+	watches          map[string]struct{}
+	fileLinks        map[string]struct{}
+	tempRegularLinks map[string]struct{}
 }
 
 type fsnotifyOSWatcherOptions struct {
@@ -189,11 +190,12 @@ func (f *fsnotifyOSWatcher) beginRootRegistration(
 	}
 
 	candidate := &osRootEntry{
-		root:      root,
-		rootPath:  rootPath,
-		dirs:      make(map[string]struct{}),
-		watches:   make(map[string]struct{}),
-		fileLinks: make(map[string]struct{}),
+		root:             root,
+		rootPath:         rootPath,
+		dirs:             make(map[string]struct{}),
+		watches:          make(map[string]struct{}),
+		fileLinks:        make(map[string]struct{}),
+		tempRegularLinks: make(map[string]struct{}),
 	}
 	// Publish the candidate before adding kernel watches so events delivered while
 	// walking subdirectories are matched to root.ID rather than dropped.
@@ -246,6 +248,7 @@ func (f *fsnotifyOSWatcher) completeInitialWatch(
 	}
 	delete(candidate.dirs, path)
 	delete(candidate.fileLinks, path)
+	delete(candidate.tempRegularLinks, path)
 	delete(candidate.watches, path)
 	f.removeUnwatchedPathLocked(h, candidate, path)
 	if addErr != nil {
@@ -429,13 +432,33 @@ func (f *fsnotifyOSWatcher) visitInitialEntry(
 		return f.watchInitialDir(ctx, h, rootID, candidate, absChild, nextAncestry)
 	}
 	if info.Mode().IsRegular() {
-		if isTemporaryFileName(nameBytes) {
+		if !isSymlinkEntry(absChild, entryType) {
 			return nil
 		}
-		if isSymlinkEntry(absChild, entryType) {
-			return f.watchInitialFileSymlink(h, rootID, candidate, string(absChild))
+		if isTemporaryFileName(nameBytes) {
+			return f.recordInitialTempRegularSymlink(rootID, candidate, string(absChild))
 		}
+		return f.watchInitialFileSymlink(h, rootID, candidate, string(absChild))
 	}
+	return nil
+}
+
+func (f *fsnotifyOSWatcher) recordInitialTempRegularSymlink(
+	rootID string,
+	candidate *osRootEntry,
+	linkPath string,
+) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if f.closed || candidate.removed || f.roots[rootID] != candidate {
+		return fsnotify.ErrClosed
+	}
+	// Track temporary-named symlinks resolving to regular files for polling fallback only:
+	// regular-file updates stay suppressed by the snapshot, while an external replacement
+	// by a directory is detected without requiring an in-root event.
+	candidate.fileLinks[linkPath] = struct{}{}
+	candidate.tempRegularLinks[linkPath] = struct{}{}
 	return nil
 }
 
@@ -703,7 +726,9 @@ func (f *fsnotifyOSWatcher) handleChildRegularFileEvent(
 	wasFileLink bool,
 ) {
 	if isTemporaryFileName(baseNameBytes(evPath)) {
-		if wasFileLink {
+		if isSymlinkPath(evPath) {
+			f.recordTempRegularFileSymlink(h, rootID, evPath)
+		} else if wasFileLink {
 			f.removeWatchedFileSymlink(h, rootID, evPath)
 		}
 		return
@@ -862,10 +887,14 @@ func (f *fsnotifyOSWatcher) handleRuntimeRegularEntry(
 	nameBytes []byte,
 	entryType fs.FileMode,
 ) (bool, error) {
+	isLink := isSymlinkEntry(absChild, entryType)
 	if isTemporaryFileName(nameBytes) {
+		if isLink {
+			f.recordTempRegularFileSymlink(h, rootID, string(absChild))
+		}
 		return false, nil
 	}
-	if isSymlinkEntry(absChild, entryType) {
+	if isLink {
 		if err := f.watchRuntimeFileSymlink(h, rootID, string(absChild)); err != nil {
 			return true, err
 		}
@@ -892,6 +921,14 @@ func (f *fsnotifyOSWatcher) watchRuntimeFileSymlink(h fsnotifyHandle, rootID, li
 }
 
 func (f *fsnotifyOSWatcher) recordDanglingRuntimeSymlink(h fsnotifyHandle, rootID, linkPath string) {
+	f.recordPollOnlyFileSymlinkLocked(h, rootID, linkPath, false)
+}
+
+func (f *fsnotifyOSWatcher) recordTempRegularFileSymlink(h fsnotifyHandle, rootID, linkPath string) {
+	f.recordPollOnlyFileSymlinkLocked(h, rootID, linkPath, true)
+}
+
+func (f *fsnotifyOSWatcher) recordPollOnlyFileSymlinkLocked(h fsnotifyHandle, rootID, linkPath string, trackTempBaseline bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
@@ -903,10 +940,35 @@ func (f *fsnotifyOSWatcher) recordDanglingRuntimeSymlink(h fsnotifyHandle, rootI
 		return
 	}
 	entry.fileLinks[linkPath] = struct{}{}
+	if trackTempBaseline {
+		entry.tempRegularLinks[linkPath] = struct{}{}
+	}
 	if _, hadWatch := entry.watches[linkPath]; hadWatch {
 		delete(entry.watches, linkPath)
 		f.removeUnwatchedPathLocked(h, entry, linkPath)
 	}
+}
+
+func (f *fsnotifyOSWatcher) consumePendingTempAliases(rootID string) []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if f.closed {
+		return nil
+	}
+	entry, ok := f.roots[rootID]
+	if !ok || entry.removed || len(entry.tempRegularLinks) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(entry.tempRegularLinks))
+	for p := range entry.tempRegularLinks {
+		if p == entry.rootPath || !isSubpathOf(p, entry.rootPath) {
+			continue
+		}
+		out = append(out, relativeToRootPath(p, entry.rootPath))
+	}
+	clear(entry.tempRegularLinks)
+	return out
 }
 
 func (f *fsnotifyOSWatcher) stageRuntimeWatch(
@@ -1014,6 +1076,7 @@ func (f *fsnotifyOSWatcher) removeWatchedFileSymlink(h fsnotifyHandle, rootID, p
 		return
 	}
 	delete(entry.fileLinks, path)
+	delete(entry.tempRegularLinks, path)
 	if _, hadWatch := entry.watches[path]; hadWatch {
 		delete(entry.watches, path)
 		f.removeUnwatchedPathLocked(h, entry, path)
@@ -1032,6 +1095,7 @@ func (f *fsnotifyOSWatcher) clearRootWatches(h fsnotifyHandle, rootID string) {
 	clear(entry.dirs)
 	clear(entry.watches)
 	clear(entry.fileLinks)
+	clear(entry.tempRegularLinks)
 	f.removeUnwatchedPathsLocked(h, entry, toRemove)
 }
 
@@ -1051,6 +1115,11 @@ func (f *fsnotifyOSWatcher) removeWatchedPrefix(h fsnotifyHandle, rootID, prefix
 	for link := range entry.fileLinks {
 		if link == prefix || isSubpathOf(link, prefix) {
 			delete(entry.fileLinks, link)
+		}
+	}
+	for link := range entry.tempRegularLinks {
+		if link == prefix || isSubpathOf(link, prefix) {
+			delete(entry.tempRegularLinks, link)
 		}
 	}
 	var toRemove []string
