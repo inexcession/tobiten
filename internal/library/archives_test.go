@@ -9,6 +9,8 @@ import (
 	"hash/crc32"
 	"io"
 	"io/fs"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -19,7 +21,11 @@ import (
 	"time"
 	"unicode/utf16"
 
+	"github.com/inexcession/tobiten/internal/api"
+	"github.com/inexcession/tobiten/internal/api/komga"
+	"github.com/inexcession/tobiten/internal/api/transfer"
 	"github.com/inexcession/tobiten/internal/app"
+	"github.com/inexcession/tobiten/internal/config"
 	"github.com/inexcession/tobiten/internal/container"
 	"github.com/inexcession/tobiten/internal/container/cbz"
 	"github.com/inexcession/tobiten/internal/container/extractcache"
@@ -28,6 +34,7 @@ import (
 	"github.com/inexcession/tobiten/internal/domain"
 	"github.com/inexcession/tobiten/internal/library/paths"
 	"github.com/inexcession/tobiten/internal/library/scanner"
+	"github.com/inexcession/tobiten/internal/module"
 	"github.com/inexcession/tobiten/internal/storage"
 )
 
@@ -2759,4 +2766,324 @@ func (m *fakeStreamMember) Close() error {
 		m.closes.Add(1)
 	}
 	return m.closeErr
+}
+
+type libTransferZeroReader struct{}
+
+func (libTransferZeroReader) Read(p []byte) (int, error) { clear(p); return len(p), nil }
+
+type libTransferDirectArchive struct {
+	pageSize int64
+	payload  []byte
+}
+
+func (a libTransferDirectArchive) entries() []container.Entry {
+	sz := a.pageSize
+	if len(a.payload) > 0 {
+		sz = int64(len(a.payload))
+	}
+	return []container.Entry{{Index: 0, NameBytes: []byte("001.jpg"), Name: "001.jpg", Size: sz}}
+}
+func (a libTransferDirectArchive) Format() string             { return "cbr" }
+func (a libTransferDirectArchive) Entries() []container.Entry { return a.entries() }
+func (a libTransferDirectArchive) Pages() []container.Entry   { return a.entries() }
+func (a libTransferDirectArchive) ComicInfo() (container.Entry, bool) {
+	return container.Entry{}, false
+}
+func (a libTransferDirectArchive) Diagnostics() container.Diagnostics { return container.Diagnostics{} }
+func (a libTransferDirectArchive) Close() error                       { return nil }
+func (a libTransferDirectArchive) Open(i int) (io.ReadCloser, error) {
+	if i != 0 {
+		return nil, container.ErrEntryNotFound
+	}
+	if len(a.payload) > 0 {
+		return io.NopCloser(bytes.NewReader(a.payload)), nil
+	}
+	return io.NopCloser(io.LimitReader(libTransferZeroReader{}, a.pageSize)), nil
+}
+
+type libTransferPolicyModule struct {
+	name   string
+	prefix string
+	h      http.Handler
+	policy transfer.Policy
+}
+
+func (m libTransferPolicyModule) Name() string { return m.name }
+func (m libTransferPolicyModule) RouteMounts() []module.RouteMount {
+	return []module.RouteMount{{
+		ModuleName: m.name,
+		Prefix:     m.prefix,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			m.h.ServeHTTP(w, r.WithContext(transfer.WithPolicy(r.Context(), m.policy)))
+		}),
+	}}
+}
+
+type libTransferReaderAuth struct{}
+
+func (libTransferReaderAuth) Name() string { return "lib-test-reader" }
+func (libTransferReaderAuth) Authenticate(*http.Request) (module.AuthResult, error) {
+	return module.AuthSuccess(testPagePrincipal()), nil
+}
+
+func startLibTransferServer(t *testing.T, pages app.PageService, policy transfer.Policy) *api.Server {
+	t.Helper()
+	mod := komga.NewModule(&app.Services{Pages: pages}, komga.Options{})
+	mount := mod.RouteMounts()[0]
+	reg := module.NewRegistry()
+	if err := reg.Register(libTransferPolicyModule{name: mod.Name(), prefix: mount.Prefix, h: mount.Handler, policy: policy}); err != nil {
+		t.Fatalf("register komga: %v", err)
+	}
+	srv, err := api.NewServer(api.ServerOptions{
+		Config:         &config.Config{Host: "127.0.0.1", Port: 0},
+		Registry:       reg,
+		Authenticators: []module.Authenticator{libTransferReaderAuth{}},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go func() { _ = srv.Run(ctx) }()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		conn, err := net.DialTimeout("tcp", srv.Addr(), 50*time.Millisecond)
+		if err == nil {
+			_ = conn.Close()
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return srv
+}
+
+type libTransferSolidPages struct {
+	svc    *PageService
+	opener *ArchiveOpener
+	file   *storage.AuthorizedAssetFile
+}
+
+func (p libTransferSolidPages) ListVolumePages(ctx context.Context, pr *domain.Principal, id string) ([]app.PageEntry, error) {
+	return p.svc.ListVolumePages(ctx, pr, id)
+}
+func (p libTransferSolidPages) OpenVolumeFile(ctx context.Context, pr *domain.Principal, id string) (*app.FileStream, error) {
+	return p.svc.OpenVolumeFile(ctx, pr, id)
+}
+func (p libTransferSolidPages) OpenVolumePage(ctx context.Context, pr *domain.Principal, _ string, page int, _ app.PageReadOptions) (*app.PageStream, error) {
+	s, err := p.opener.OpenMember(ctx, p.file, OpenMemberRequest{Ordinal: page - 1})
+	if err != nil {
+		return nil, err
+	}
+	return &app.PageStream{
+		AssetID:    p.file.AssetID,
+		PageNumber: page,
+		FileName:   "001.jpg",
+		MediaType:  "image/jpeg",
+		SizeBytes:  s.Entry.Size,
+		Body:       s,
+	}, nil
+}
+
+func TestArchiveOpenerBoundedTransfer_DirectAndSolidCachePinRelease(t *testing.T) {
+	t.Run("direct CBR stalled and trickling clients free shared permits for inspect and 4th reader", func(t *testing.T) {
+		const pageSize = 16 << 20
+		magic := []byte("L03T212CBR")
+		var serveHealthy atomic.Bool
+		healthyPayload := []byte("healthy-cbr-page-bytes")
+
+		formats := container.NewFormatRegistry()
+		if err := formats.Register(container.Format{
+			Name:  "cbr",
+			Sniff: func(h []byte) bool { return bytes.HasPrefix(h, magic) },
+			Open: func(io.ReaderAt, int64) (container.ContainerReader, error) {
+				if serveHealthy.Load() {
+					return libTransferDirectArchive{payload: healthyPayload}, nil
+				}
+				return libTransferDirectArchive{pageSize: pageSize}, nil
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		lim := newTestLimiter(t, container.DecoderLimiterConfig{
+			Capacity:    3,
+			MaxWaiters:  32,
+			WaitTimeout: 200 * time.Millisecond,
+		})
+		opener, err := NewArchiveOpener(ArchiveOpenerOptions{Formats: formats, Limiter: lim})
+		if err != nil {
+			t.Fatal(err)
+		}
+		root := t.TempDir()
+		data := append(append([]byte(nil), magic...), make([]byte, 4096)...)
+		if err := os.WriteFile(filepath.Join(root, "book.cbr"), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		fp, err := scanner.PartialFingerprint(bytes.NewReader(data), int64(len(data)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		file := &storage.AuthorizedAssetFile{
+			AssetID: "ast-direct", VolumeID: "vol-1",
+			RootPathBytes: []byte(root), RootState: string(domain.LibraryRootStateOnline),
+			RelPathBytes: []byte("book.cbr"), FileSize: int64(len(data)),
+			Format: domain.MediaFormatCBR, DigestKind: domain.DigestKindXXH364Partial,
+			Digest: fp, PageCount: 1,
+		}
+		svc, err := NewPageService(stubPageReadTx{file: file}, PageServiceOptions{Formats: formats, ArchiveOpener: opener})
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := startLibTransferServer(t, svc, transfer.Policy{
+			IdleWriteTimeout: 120 * time.Millisecond,
+			MediaMaxDuration: 260 * time.Millisecond,
+		})
+
+		// Three stalled real TCP clients hold all 3 daemon-equivalent permits.
+		var conns []net.Conn
+		for range 3 {
+			c, err := net.Dial("tcp", srv.Addr())
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = c.(*net.TCPConn).SetReadBuffer(4096)
+			if _, err := io.WriteString(c, "GET /komga/api/v1/books/vol-1/pages/1 HTTP/1.1\r\nHost: x\r\n\r\n"); err != nil {
+				t.Fatal(err)
+			}
+			conns = append(conns, c)
+		}
+		defer func() {
+			for _, c := range conns {
+				_ = c.Close()
+			}
+		}()
+
+		// Wait until all 3 permits are freed automatically by the bounded idle write deadline.
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			st := lim.Stats()
+			if st.Active == 0 && st.Retained == 0 && st.PeakActive >= 1 {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if st := lim.Stats(); st.Active != 0 || st.Retained != 0 {
+			t.Fatalf("stalled CBR readers did not release permits: %+v", st)
+		}
+
+		// Independent scanner/cover path (opener.Inspect) and healthy 4th reader both succeed.
+		if _, err := opener.Inspect(t.Context(), file); err != nil {
+			t.Fatalf("opener.Inspect after stalled release failed: %v", err)
+		}
+		serveHealthy.Store(true)
+		resp, err := http.Get(srv.URL() + "/komga/api/v1/books/vol-1/pages/1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || !bytes.Equal(got, healthyPayload) {
+			t.Fatalf("healthy 4th CBR page = (%d, %q), want (200, %q)", resp.StatusCode, got, healthyPayload)
+		}
+
+		// Trickling client stops at MediaMaxDuration and frees its permit.
+		serveHealthy.Store(false)
+		respT, err := http.Get(srv.URL() + "/komga/api/v1/books/vol-1/pages/1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		buf := make([]byte, 8192)
+		var readErr error
+		for {
+			_, readErr = respT.Body.Read(buf)
+			if readErr != nil {
+				break
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		_ = respT.Body.Close()
+		if errors.Is(readErr, io.EOF) {
+			t.Fatal("expected trickling direct CBR reader to abort at MediaMaxDuration, got clean EOF")
+		}
+		assertNoLeakedResources(t, lim, nil, nil)
+	})
+
+	t.Run("solid extraction cache pin releases after stalled client deadline", func(t *testing.T) {
+		const solidPageSize = 8 << 20
+		magic := []byte("SOLIDT212CB7")
+		formats := container.NewFormatRegistry()
+		if err := formats.Register(container.Format{
+			Name:  "cb7",
+			Sniff: func(h []byte) bool { return bytes.HasPrefix(h, magic) },
+			Open: func(io.ReaderAt, int64) (container.ContainerReader, error) {
+				return nil, container.ErrExtractionRequired
+			},
+			ListSolid: func(context.Context, io.ReaderAt, int64) ([]container.Entry, error) {
+				return []container.Entry{{
+					Index: 0, Name: "001.jpg", NameBytes: []byte("001.jpg"), Size: solidPageSize,
+				}}, nil
+			},
+			VisitSolid: func(_ context.Context, _ io.ReaderAt, _, _ int64, visit container.MemberVisitor) error {
+				return visit(container.Entry{
+					Index: 0, Name: "001.jpg", NameBytes: []byte("001.jpg"), Size: solidPageSize,
+				}, io.LimitReader(libTransferZeroReader{}, solidPageSize))
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		lim := newTestLimiter(t, container.DecoderLimiterConfig{Capacity: 3, MaxWaiters: 32, WaitTimeout: 200 * time.Millisecond})
+		cache := newTestExtractCache(t, 64<<20, 1)
+		opener, err := NewArchiveOpener(ArchiveOpenerOptions{Formats: formats, Limiter: lim, ExtractCache: cache})
+		if err != nil {
+			t.Fatal(err)
+		}
+		root := t.TempDir()
+		data := append(append([]byte(nil), magic...), make([]byte, 4096)...)
+		if err := os.WriteFile(filepath.Join(root, "solid.cb7"), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		fp, err := scanner.PartialFingerprint(bytes.NewReader(data), int64(len(data)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		file := &storage.AuthorizedAssetFile{
+			AssetID: "ast-solid", VolumeID: "vol-solid",
+			RootPathBytes: []byte(root), RootState: string(domain.LibraryRootStateOnline),
+			RelPathBytes: []byte("solid.cb7"), FileSize: int64(len(data)),
+			Format: domain.MediaFormatCB7, DigestKind: domain.DigestKindXXH364Partial,
+			Digest: fp, PageCount: 1,
+		}
+		svc, err := NewPageService(stubPageReadTx{file: file}, PageServiceOptions{Formats: formats, ArchiveOpener: opener})
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := startLibTransferServer(t, libTransferSolidPages{svc: svc, opener: opener, file: file}, transfer.Policy{
+			IdleWriteTimeout: 120 * time.Millisecond,
+			MediaMaxDuration: 260 * time.Millisecond,
+		})
+
+		c, err := net.Dial("tcp", srv.Addr())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		_ = c.(*net.TCPConn).SetReadBuffer(4096)
+		if _, err := io.WriteString(c, "GET /komga/api/v1/books/vol-solid/pages/1 HTTP/1.1\r\nHost: x\r\n\r\n"); err != nil {
+			t.Fatal(err)
+		}
+
+		// Wait for extraction cache pin to be acquired and then released after bounded deadline.
+		deadline := time.Now().Add(4 * time.Second)
+		for time.Now().Before(deadline) {
+			u := cache.Budget().Usage()
+			if u.CommittedBytes > 0 && u.PinnedCount == 0 {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		assertNoLeakedResources(t, lim, cache, nil)
+		if u := cache.Budget().Usage(); u.CommittedBytes == 0 {
+			t.Fatalf("expected solid archive generation to have been extracted, usage=%+v", u)
+		}
+	})
 }

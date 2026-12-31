@@ -2,11 +2,13 @@ package openapi
 
 import (
 	"bytes"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/inexcession/tobiten/internal/api/middleware"
+	"github.com/inexcession/tobiten/internal/api/transfer"
 	"github.com/inexcession/tobiten/internal/app"
 	"github.com/inexcession/tobiten/internal/domain"
 )
@@ -57,8 +59,44 @@ func (m *Module) handleGetThumbnail(w http.ResponseWriter, r *http.Request, kind
 		contentType = "image/jpeg"
 	}
 
-	w.Header().Set("Content-Type", contentType)
-	w.Header().Set("Cache-Control", "private, no-cache")
-	w.Header().Set("ETag", rendition.ETag)
-	http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(rendition.Data))
+	sess := transfer.Start(w, r, transfer.MediaOptions(r.Context()))
+	sess.Header().Set("Content-Type", contentType)
+	sess.Header().Set("Cache-Control", "private, no-cache")
+	sess.Header().Set("ETag", rendition.ETag)
+	res := sess.ServeContent(r, "", time.Time{}, bytes.NewReader(rendition.Data))
+	switch res.Reason {
+	case transfer.ReasonNone:
+		return
+	case transfer.ReasonWriteError, transfer.ReasonCanceled:
+		slog.DebugContext(r.Context(), "thumbnail stream stopped",
+			slog.String("kind", string(kind)),
+			slog.String("target_id", id),
+			slog.Int64("bytes_written", res.BytesWritten),
+			slog.Any("error", res.Err),
+		)
+	case transfer.ReasonRetentionExceeded:
+		slog.WarnContext(r.Context(), "thumbnail stream retention deadline exceeded",
+			slog.String("kind", string(kind)),
+			slog.String("target_id", id),
+			slog.Int64("bytes_written", res.BytesWritten),
+			slog.Any("error", res.Err),
+		)
+		panic(http.ErrAbortHandler)
+	case transfer.ReasonFlushError:
+		slog.DebugContext(r.Context(), "thumbnail stream flush stopped",
+			slog.String("kind", string(kind)),
+			slog.String("target_id", id),
+			slog.Int64("bytes_written", res.BytesWritten),
+			slog.Any("error", res.Err),
+		)
+		panic(http.ErrAbortHandler)
+	default:
+		slog.ErrorContext(r.Context(), "thumbnail stream failed",
+			slog.String("kind", string(kind)),
+			slog.String("target_id", id),
+			slog.Int64("bytes_written", res.BytesWritten),
+			slog.Any("error", res.Err),
+		)
+		panic(http.ErrAbortHandler)
+	}
 }

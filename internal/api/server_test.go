@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/inexcession/tobiten/internal/api/openapi"
+	"github.com/inexcession/tobiten/internal/api/transfer"
 	"github.com/inexcession/tobiten/internal/app"
 	"github.com/inexcession/tobiten/internal/config"
 	"github.com/inexcession/tobiten/internal/domain"
@@ -2393,5 +2394,155 @@ func TestServer_PublicAuthEarlyRejectionClosesUnreadBody(t *testing.T) {
 	}
 	if session.calls.Load() != 0 || sealed.createCalls.Load() != 0 || sealFailure.createCalls.Load() != 0 {
 		t.Fatal("early rejection reached a credential or setup mutation service")
+	}
+}
+
+type zeroTransferReader struct{}
+
+func (zeroTransferReader) Read(p []byte) (int, error) { clear(p); return len(p), nil }
+
+type transferTestAuth struct {
+	principal *domain.Principal
+}
+
+func (a transferTestAuth) Name() string { return "transfer-test-auth" }
+func (a transferTestAuth) Authenticate(*http.Request) (module.AuthResult, error) {
+	return module.AuthSuccess(a.principal), nil
+}
+
+type transferProbeModule struct {
+	prefix    string
+	doneCh    chan transfer.Result
+	sseReady  chan struct{}
+	sseStop   chan struct{}
+	sseResult chan error
+}
+
+func (m *transferProbeModule) Name() string { return "transfer-probe" }
+func (m *transferProbeModule) RouteMounts() []module.RouteMount {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /probe/media", func(w http.ResponseWriter, r *http.Request) {
+		ctx := transfer.WithPolicy(r.Context(), transfer.Policy{
+			IdleWriteTimeout: 120 * time.Millisecond,
+			MediaMaxDuration: 250 * time.Millisecond,
+		})
+		sess := transfer.Start(w, r.WithContext(ctx), transfer.MediaOptions(ctx))
+		sess.Header().Set("Content-Type", "image/jpeg")
+		sess.WriteHeader(http.StatusOK)
+		res := sess.Copy(io.LimitReader(zeroTransferReader{}, 16<<20))
+		m.doneCh <- res
+		if res.Reason == transfer.ReasonRetentionExceeded || res.Reason == transfer.ReasonFlushError {
+			panic(http.ErrAbortHandler)
+		}
+	})
+	mux.HandleFunc("GET /probe/sse", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "data: hello\n\n")
+		rc := http.NewResponseController(w)
+		if err := rc.Flush(); err != nil {
+			m.sseResult <- err
+			return
+		}
+		close(m.sseReady)
+		select {
+		case <-m.sseStop:
+		case <-r.Context().Done():
+			m.sseResult <- r.Context().Err()
+			return
+		}
+		_, err := io.WriteString(w, "data: still-alive\n\n")
+		if err == nil {
+			err = rc.Flush()
+		}
+		m.sseResult <- err
+	})
+	return []module.RouteMount{{
+		ModuleName: m.Name(),
+		Prefix:     m.prefix,
+		Handler:    mux,
+	}}
+}
+
+func TestServer_TransferUnwrapThroughMiddlewareAndSubPath_SSEUnaffected(t *testing.T) {
+	probe := &transferProbeModule{
+		prefix:    "/probe",
+		doneCh:    make(chan transfer.Result, 1),
+		sseReady:  make(chan struct{}),
+		sseStop:   make(chan struct{}),
+		sseResult: make(chan error, 1),
+	}
+	reg := module.NewRegistry()
+	if err := reg.Register(probe); err != nil {
+		t.Fatalf("register probe: %v", err)
+	}
+	srv, err := NewServer(ServerOptions{
+		Config: &config.Config{
+			Host:    "127.0.0.1",
+			Port:    0,
+			BaseURL: "https://reader.example/sub",
+		},
+		Registry: reg,
+		Authenticators: []module.Authenticator{
+			transferTestAuth{principal: domain.NewPrincipal(
+				domain.User{ID: "u-1", Username: "reader"},
+				[]domain.Role{domain.BuiltInRoles()[1]},
+				domain.CredentialKindPassword,
+				"c-1",
+				nil,
+			)},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = srv.Run(ctx) }()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		conn, err := net.DialTimeout("tcp", srv.Addr(), 50*time.Millisecond)
+		if err == nil {
+			_ = conn.Close()
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Start an SSE stream on the same mounted server; it must stay alive past the media deadline.
+	sseResp, err := http.Get(srv.URL() + "/sub/probe/sse")
+	if err != nil {
+		t.Fatalf("GET sse: %v", err)
+	}
+	defer sseResp.Body.Close()
+	<-probe.sseReady
+
+	// Stalled media request through RequestLogger + fallbackRecorder (sub-path mount) hits deadline.
+	c, err := net.Dial("tcp", srv.Addr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	_ = c.(*net.TCPConn).SetReadBuffer(4096)
+	if _, err := io.WriteString(c, "GET /sub/probe/media HTTP/1.1\r\nHost: x\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case res := <-probe.doneCh:
+		if res.OK() || !transfer.IsTimeout(res.Err) {
+			t.Fatalf("sub-path stalled media result = %+v, want timeout", res)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("sub-path stalled media request did not time out through middleware/fallbackRecorder chain")
+	}
+
+	// SSE stream remained open and delivers its second event cleanly.
+	close(probe.sseStop)
+	if err := <-probe.sseResult; err != nil {
+		t.Fatalf("SSE stream affected by media transfer deadline: %v", err)
+	}
+	body, err := io.ReadAll(sseResp.Body)
+	if err != nil || !strings.Contains(string(body), "data: still-alive") {
+		t.Fatalf("SSE body = (%q, %v), want second event", body, err)
 	}
 }

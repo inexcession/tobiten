@@ -4,11 +4,15 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/inexcession/tobiten/internal/api/transfer"
 	"github.com/inexcession/tobiten/internal/app"
 	"github.com/inexcession/tobiten/internal/domain"
 )
@@ -268,4 +272,55 @@ func TestThumbnailRoutes_AuthPermissionsCachingAndErrors(t *testing.T) {
 			t.Fatalf("authorized GetCover = (%+v, %v)", got, err)
 		}
 	})
+}
+
+func TestThumbnailRoutes_BoundedTransferTricklingAndStalled(t *testing.T) {
+	bigCover := bytes.Repeat([]byte("C"), 16<<20)
+	recSvc := &recordingCurationService{
+		renditions: map[string]*app.CoverRendition{
+			"vol-big": {TargetID: "vol-big", ContentType: "image/jpeg", Data: bigCover, ETag: `"vol-big-etag"`},
+		},
+	}
+	mod := NewModule(app.NewAuthorizingServices(&app.Services{Curation: recSvc}))
+	reader := libraryTestPrincipal(domain.PermissionLibraryRead)
+	policy := transfer.Policy{
+		IdleWriteTimeout: 120 * time.Millisecond,
+		MediaMaxDuration: 220 * time.Millisecond,
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{
+		ReadHeaderTimeout: 5 * time.Second,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ctx := transfer.WithPolicy(domain.ContextWithPrincipal(r.Context(), reader), policy)
+			mod.router.ServeHTTP(w, r.WithContext(ctx))
+		}),
+	}
+	go func() { _ = srv.Serve(ln) }()
+	defer srv.Close()
+
+	resp, err := http.Get("http://" + ln.Addr().String() + "/api/v1/volumes/vol-big/thumbnail")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Header.Get("ETag") != `"vol-big-etag"` || resp.Header.Get("Cache-Control") != "private, no-cache" {
+		_ = resp.Body.Close()
+		t.Fatalf("unexpected headers: ETag=%q Cache-Control=%q", resp.Header.Get("ETag"), resp.Header.Get("Cache-Control"))
+	}
+	buf := make([]byte, 8192)
+	var readErr error
+	for {
+		_, readErr = resp.Body.Read(buf)
+		if readErr != nil {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	_ = resp.Body.Close()
+	if errors.Is(readErr, io.EOF) {
+		t.Fatal("expected trickling native thumbnail to abort at MediaMaxDuration, got clean EOF")
+	}
 }

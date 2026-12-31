@@ -4,13 +4,18 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/inexcession/tobiten/internal/api/transfer"
 	"github.com/inexcession/tobiten/internal/app"
 	"github.com/inexcession/tobiten/internal/domain"
 )
@@ -155,3 +160,126 @@ func TestOpenAPIEPUBRoutes_IsolationHeadersBaseURLAndAuth(t *testing.T) {
 		t.Fatalf("missing path = %d, want 400", badRec.Code)
 	}
 }
+
+type epubZeroReader struct{}
+
+func (epubZeroReader) Read(p []byte) (int, error) { clear(p); return len(p), nil }
+
+type epubTrackingCloser struct {
+	r      io.Reader
+	closes atomic.Int64
+}
+
+func (c *epubTrackingCloser) Read(p []byte) (int, error) { return c.r.Read(p) }
+func (c *epubTrackingCloser) Close() error               { c.closes.Add(1); return nil }
+
+type dynamicEPUBService struct {
+	open func(ctx context.Context) (*app.EPUBResourceStream, error)
+}
+
+func (d *dynamicEPUBService) GetPublication(context.Context, *domain.Principal, string) (*app.EPUBPublication, error) {
+	return nil, app.ErrNotFound
+}
+func (d *dynamicEPUBService) OpenSpineItem(ctx context.Context, _ *domain.Principal, _ string, _ int, _ app.EPUBReadOptions) (*app.EPUBResourceStream, error) {
+	return d.open(ctx)
+}
+func (d *dynamicEPUBService) OpenResource(ctx context.Context, _ *domain.Principal, _, _, _ string, _ app.EPUBReadOptions) (*app.EPUBResourceStream, error) {
+	return d.open(ctx)
+}
+
+func TestOpenAPIEPUBRoutes_BoundedTransferStalledTricklingAndSandbox(t *testing.T) {
+	reader := libraryTestPrincipal(domain.PermissionLibraryRead)
+	var closes atomic.Int64
+	const streamSize = 16 << 20
+	policy := transfer.Policy{
+		IdleWriteTimeout: 120 * time.Millisecond,
+		MediaMaxDuration: 250 * time.Millisecond,
+	}
+	svc := &dynamicEPUBService{
+		open: func(context.Context) (*app.EPUBResourceStream, error) {
+			rc := &epubTrackingCloser{r: io.LimitReader(epubZeroReader{}, streamSize)}
+			return &app.EPUBResourceStream{
+				AssetID:   "ast-epub",
+				Path:      "OEBPS/text/ch1.xhtml",
+				MediaType: "application/xhtml+xml",
+				SizeBytes: streamSize,
+				ETag:      `W/"e-bounded"`,
+				Body: epubCloseFuncReader{Reader: rc, closeFn: func() error {
+					closes.Add(1)
+					return rc.Close()
+				}},
+			}, nil
+		},
+	}
+	mod := NewModule(app.NewAuthorizingServices(&app.Services{EPUB: svc}))
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{
+		ReadHeaderTimeout: 5 * time.Second,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ctx := transfer.WithPolicy(domain.ContextWithPrincipal(r.Context(), reader), policy)
+			mod.router.ServeHTTP(w, r.WithContext(ctx))
+		}),
+	}
+	go func() { _ = srv.Serve(ln) }()
+	defer srv.Close()
+
+	// 1. Stalled spine item closes body at IdleWriteTimeout.
+	c, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	_ = c.(*net.TCPConn).SetReadBuffer(4096)
+	if _, err := io.WriteString(c, "GET /api/v1/volumes/vol-1/epub/spine/0 HTTP/1.1\r\nHost: x\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for closes.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if closes.Load() != 1 {
+		t.Fatalf("stalled EPUB spine close count = %d, want 1", closes.Load())
+	}
+
+	// 2. Trickling resource aborts at MediaMaxDuration while preserving sandbox headers.
+	closes.Store(0)
+	resp, err := http.Get("http://" + ln.Addr().String() + "/api/v1/volumes/vol-1/epub/resource?path=OEBPS%2Fimg.png")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if csp := resp.Header.Get("Content-Security-Policy"); !strings.HasPrefix(csp, "sandbox;") {
+		_ = resp.Body.Close()
+		t.Fatalf("missing sandbox CSP header: %q", csp)
+	}
+	buf := make([]byte, 8192)
+	var readErr error
+	for {
+		_, readErr = resp.Body.Read(buf)
+		if readErr != nil {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	_ = resp.Body.Close()
+	if errors.Is(readErr, io.EOF) {
+		t.Fatal("expected trickling EPUB resource to abort at MediaMaxDuration, got clean EOF")
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for closes.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if closes.Load() != 1 {
+		t.Fatalf("trickling EPUB resource close count = %d, want 1", closes.Load())
+	}
+}
+
+type epubCloseFuncReader struct {
+	io.Reader
+	closeFn func() error
+}
+
+func (r epubCloseFuncReader) Close() error { return r.closeFn() }

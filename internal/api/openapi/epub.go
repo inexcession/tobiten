@@ -2,7 +2,6 @@ package openapi
 
 import (
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -10,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/inexcession/tobiten/internal/api/middleware"
+	"github.com/inexcession/tobiten/internal/api/transfer"
 	"github.com/inexcession/tobiten/internal/app"
 	"github.com/inexcession/tobiten/internal/domain"
 )
@@ -137,35 +137,67 @@ func writeEPUBStream(w http.ResponseWriter, r *http.Request, stream *app.EPUBRes
 	if stream.Body != nil {
 		defer func() { _ = stream.Body.Close() }()
 	}
-	w.Header().Set("Content-Security-Policy", epubSandboxCSP)
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
-	w.Header().Set("Referrer-Policy", "no-referrer")
-	w.Header().Set("Cache-Control", "private, no-cache")
+	sess := transfer.Start(w, r, transfer.MediaOptions(r.Context()))
+	sess.Header().Set("Content-Security-Policy", epubSandboxCSP)
+	sess.Header().Set("X-Content-Type-Options", "nosniff")
+	sess.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
+	sess.Header().Set("Referrer-Policy", "no-referrer")
+	sess.Header().Set("Cache-Control", "private, no-cache")
 	if stream.ETag != "" {
-		w.Header().Set("ETag", stream.ETag)
+		sess.Header().Set("ETag", stream.ETag)
 	}
 	if stream.NotModified {
-		w.WriteHeader(http.StatusNotModified)
+		sess.WriteHeader(http.StatusNotModified)
+		logEPUBTransferResult(r, sess.FinishForMethod(r.Method, nil))
 		return
 	}
 	ct := strings.TrimSpace(stream.MediaType)
 	if ct == "" {
 		ct = "application/octet-stream"
 	}
-	w.Header().Set("Content-Type", ct)
+	sess.Header().Set("Content-Type", ct)
 	if stream.SizeBytes >= 0 {
-		w.Header().Set("Content-Length", strconv.FormatInt(stream.SizeBytes, 10))
+		sess.Header().Set("Content-Length", strconv.FormatInt(stream.SizeBytes, 10))
 	}
-	w.WriteHeader(http.StatusOK)
+	sess.WriteHeader(http.StatusOK)
 	if r.Method == http.MethodHead || stream.Body == nil {
+		logEPUBTransferResult(r, sess.FinishForMethod(r.Method, nil))
 		return
 	}
-	if _, err := io.Copy(w, stream.Body); err != nil {
+	logEPUBTransferResult(r, sess.Copy(stream.Body))
+}
+
+func logEPUBTransferResult(r *http.Request, res transfer.Result) {
+	switch res.Reason {
+	case transfer.ReasonNone:
+		return
+	case transfer.ReasonWriteError, transfer.ReasonCanceled:
+		slog.DebugContext(r.Context(), "epub stream stopped",
+			slog.String("path", r.URL.Path),
+			slog.Int64("bytes_written", res.BytesWritten),
+			slog.Any("error", res.Err),
+		)
+	case transfer.ReasonRetentionExceeded:
+		slog.WarnContext(r.Context(), "epub stream retention deadline exceeded",
+			slog.String("path", r.URL.Path),
+			slog.Int64("bytes_written", res.BytesWritten),
+			slog.Any("error", res.Err),
+		)
+		panic(http.ErrAbortHandler)
+	case transfer.ReasonFlushError:
+		slog.DebugContext(r.Context(), "epub stream flush stopped",
+			slog.String("path", r.URL.Path),
+			slog.Int64("bytes_written", res.BytesWritten),
+			slog.Any("error", res.Err),
+		)
+		panic(http.ErrAbortHandler)
+	default:
 		slog.WarnContext(r.Context(), "epub stream write failed",
 			slog.String("path", r.URL.Path),
-			slog.Any("error", err),
+			slog.Int64("bytes_written", res.BytesWritten),
+			slog.Any("error", res.Err),
 		)
+		panic(http.ErrAbortHandler)
 	}
 }
 

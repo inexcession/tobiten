@@ -12,6 +12,7 @@ import (
 	"math"
 	"mime"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -19,14 +20,17 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/inexcession/tobiten/internal/api"
 	"github.com/inexcession/tobiten/internal/api/komga"
 	"github.com/inexcession/tobiten/internal/api/middleware"
+	"github.com/inexcession/tobiten/internal/api/transfer"
 	"github.com/inexcession/tobiten/internal/app"
 	"github.com/inexcession/tobiten/internal/config"
+	"github.com/inexcession/tobiten/internal/container"
 	"github.com/inexcession/tobiten/internal/domain"
 	"github.com/inexcession/tobiten/internal/module"
 )
@@ -4011,5 +4015,372 @@ func TestKomgaStandaloneDisplayTitle_StripsArchiveSuffixes(t *testing.T) {
 				t.Fatalf("Name = %q, want %q", dto.Name, tc.want)
 			}
 		})
+	}
+}
+
+type zeroPageReader struct{}
+
+func (zeroPageReader) Read(p []byte) (int, error) { clear(p); return len(p), nil }
+
+type trackingCloseReader struct {
+	r      io.Reader
+	closes atomic.Int64
+	onDone func()
+}
+
+func (c *trackingCloseReader) Read(p []byte) (int, error) { return c.r.Read(p) }
+func (c *trackingCloseReader) Close() error {
+	if c.closes.Add(1) == 1 && c.onDone != nil {
+		c.onDone()
+	}
+	return nil
+}
+
+type trackingCloseReadSeeker struct {
+	rs     io.ReadSeeker
+	closes atomic.Int64
+	onDone func()
+}
+
+func (c *trackingCloseReadSeeker) Read(p []byte) (int, error) { return c.rs.Read(p) }
+func (c *trackingCloseReadSeeker) Seek(off int64, whence int) (int64, error) {
+	return c.rs.Seek(off, whence)
+}
+func (c *trackingCloseReadSeeker) Close() error {
+	if c.closes.Add(1) == 1 && c.onDone != nil {
+		c.onDone()
+	}
+	return nil
+}
+
+type policyWrapModule struct {
+	name   string
+	prefix string
+	h      http.Handler
+	policy transfer.Policy
+}
+
+func (m policyWrapModule) Name() string { return m.name }
+func (m policyWrapModule) RouteMounts() []module.RouteMount {
+	return []module.RouteMount{{
+		ModuleName: m.name,
+		Prefix:     m.prefix,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			m.h.ServeHTTP(w, r.WithContext(transfer.WithPolicy(r.Context(), m.policy)))
+		}),
+	}}
+}
+
+type staticReaderAuth struct{}
+
+func (staticReaderAuth) Name() string { return "test-reader" }
+func (staticReaderAuth) Authenticate(*http.Request) (module.AuthResult, error) {
+	return module.AuthSuccess(domain.NewPrincipal(
+		domain.User{ID: "u-reader", Username: "reader"},
+		[]domain.Role{domain.BuiltInRoles()[1]},
+		domain.CredentialKindPassword,
+		"cred-1",
+		nil,
+	)), nil
+}
+
+type boundedTransferPageService struct {
+	openPage func(ctx context.Context) (*app.PageStream, error)
+	openFile func(ctx context.Context) (*app.FileStream, error)
+}
+
+func (s *boundedTransferPageService) ListVolumePages(context.Context, *domain.Principal, string) ([]app.PageEntry, error) {
+	return nil, app.ErrNotFound
+}
+func (s *boundedTransferPageService) OpenVolumePage(ctx context.Context, _ *domain.Principal, _ string, _ int, _ app.PageReadOptions) (*app.PageStream, error) {
+	return s.openPage(ctx)
+}
+func (s *boundedTransferPageService) OpenVolumeFile(ctx context.Context, _ *domain.Principal, _ string) (*app.FileStream, error) {
+	return s.openFile(ctx)
+}
+
+type staticBigCurationService struct {
+	data []byte
+}
+
+func (s *staticBigCurationService) GetCover(context.Context, *domain.Principal, domain.ItemType, string) (*app.CoverRendition, error) {
+	return &app.CoverRendition{TargetID: "vol-1", ContentType: "image/jpeg", Data: s.data, ETag: `"thumb-big"`}, nil
+}
+func (s *staticBigCurationService) HidePage(context.Context, *domain.Principal, app.HidePageRequest) error {
+	return app.ErrNotImplemented
+}
+func (s *staticBigCurationService) StageTrash(context.Context, *domain.Principal, app.StageTrashRequest) error {
+	return app.ErrNotImplemented
+}
+func (s *staticBigCurationService) ListTrash(context.Context, *domain.Principal) ([]app.TrashItem, error) {
+	return nil, app.ErrNotImplemented
+}
+func (s *staticBigCurationService) RestoreTrash(context.Context, *domain.Principal, string) error {
+	return app.ErrNotImplemented
+}
+func (s *staticBigCurationService) PurgeTrash(context.Context, *domain.Principal, app.PurgeTrashRequest) (string, error) {
+	return "", app.ErrNotImplemented
+}
+
+type dummyFakeArchive struct{ size int64 }
+
+func (a dummyFakeArchive) Format() string { return "cbr" }
+func (a dummyFakeArchive) Entries() []container.Entry {
+	return []container.Entry{{Index: 0, Name: "001.jpg", NameBytes: []byte("001.jpg"), Size: a.size}}
+}
+func (a dummyFakeArchive) Pages() []container.Entry           { return a.Entries() }
+func (a dummyFakeArchive) ComicInfo() (container.Entry, bool) { return container.Entry{}, false }
+func (a dummyFakeArchive) Diagnostics() container.Diagnostics { return container.Diagnostics{} }
+func (a dummyFakeArchive) Close() error                       { return nil }
+func (a dummyFakeArchive) Open(int) (io.ReadCloser, error) {
+	return io.NopCloser(io.LimitReader(zeroPageReader{}, a.size)), nil
+}
+
+func startBoundedKomgaServer(t *testing.T, policy transfer.Policy, svcs *app.Services) *api.Server {
+	t.Helper()
+	mod := komga.NewModule(svcs, komga.Options{})
+	mount := mod.RouteMounts()[0]
+	reg := module.NewRegistry()
+	if err := reg.Register(policyWrapModule{name: mod.Name(), prefix: mount.Prefix, h: mount.Handler, policy: policy}); err != nil {
+		t.Fatalf("register komga: %v", err)
+	}
+	srv, err := api.NewServer(api.ServerOptions{
+		Config:         &config.Config{Host: "127.0.0.1", Port: 0},
+		Registry:       reg,
+		Authenticators: []module.Authenticator{staticReaderAuth{}},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go func() { _ = srv.Run(ctx) }()
+	// Wait until listener accepts connections.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		conn, err := net.DialTimeout("tcp", srv.Addr(), 50*time.Millisecond)
+		if err == nil {
+			_ = conn.Close()
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return srv
+}
+
+func TestKomgaBoundedMediaTransfer_StalledAndTricklingReleasePermits(t *testing.T) {
+	const pageSize = 16 << 20
+	lim, err := container.NewDecoderLimiter(container.DecoderLimiterConfig{
+		Capacity:    3,
+		MaxWaiters:  32,
+		WaitTimeout: 150 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	format := container.Format{
+		Name:  "cbr",
+		Sniff: func([]byte) bool { return true },
+		Open: func(io.ReaderAt, int64) (container.ContainerReader, error) {
+			return dummyFakeArchive{size: pageSize}, nil
+		},
+	}
+	var closedBodies atomic.Int64
+	var serveSmall atomic.Bool
+	smallPage := []byte("healthy-4th-page")
+
+	srv := startBoundedKomgaServer(t, transfer.Policy{
+		IdleWriteTimeout: 120 * time.Millisecond,
+		MediaMaxDuration: 300 * time.Millisecond,
+	}, &app.Services{
+		Library: &fakeLibraryService{},
+		Pages: &boundedTransferPageService{
+			openPage: func(ctx context.Context) (*app.PageStream, error) {
+				rc, err := lim.OpenMember(ctx, format, bytes.NewReader([]byte("x")), 1, 0)
+				if err != nil {
+					return nil, app.ErrServiceBusy
+				}
+				if serveSmall.Load() {
+					return &app.PageStream{
+						AssetID: "a-ok", PageNumber: 1, FileName: "001.jpg", MediaType: "image/jpeg",
+						SizeBytes: int64(len(smallPage)), Converted: true,
+						Body: &trackingCloseReader{r: bytes.NewReader(smallPage), onDone: func() { _ = rc.Close(); closedBodies.Add(1) }},
+					}, nil
+				}
+				return &app.PageStream{
+					AssetID: "a-stall", PageNumber: 1, FileName: "001.jpg", MediaType: "image/jpeg",
+					SizeBytes: pageSize,
+					Body:      &trackingCloseReader{r: rc, onDone: func() { _ = rc.Close(); closedBodies.Add(1) }},
+				}, nil
+			},
+			openFile: func(context.Context) (*app.FileStream, error) { return nil, app.ErrNotFound },
+		},
+	})
+
+	// 1. Three stalled readers hold all 3 permits; bounded idle deadline releases all 3.
+	var conns []net.Conn
+	for range 3 {
+		c, err := net.Dial("tcp", srv.Addr())
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = c.(*net.TCPConn).SetReadBuffer(4096)
+		if _, err := io.WriteString(c, "GET /komga/api/v1/books/vol-1/pages/1 HTTP/1.1\r\nHost: x\r\n\r\n"); err != nil {
+			t.Fatal(err)
+		}
+		conns = append(conns, c)
+	}
+	defer func() {
+		for _, c := range conns {
+			_ = c.Close()
+		}
+	}()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for lim.Stats().Active != 0 && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if closedBodies.Load() != 3 || lim.Stats().Active != 0 || lim.Stats().Retained != 0 {
+		t.Fatalf("expected all 3 stalled bodies closed and permits released, closed=%d stats=%+v", closedBodies.Load(), lim.Stats())
+	}
+
+	// Healthy 4th request succeeds immediately after stalled readers release permits.
+	serveSmall.Store(true)
+	resp, err := http.Get(srv.URL() + "/komga/api/v1/books/vol-1/pages/1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !bytes.Equal(body, smallPage) {
+		t.Fatalf("healthy 4th request = (%d, %q), want (200, %q)", resp.StatusCode, body, smallPage)
+	}
+
+	// 2. Trickling reader keeps pulling data under idle timeout, stops at MediaMaxDuration.
+	serveSmall.Store(false)
+	beforeClose := closedBodies.Load()
+	respT, err := http.Get(srv.URL() + "/komga/api/v1/books/vol-1/pages/1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 8192)
+	var readErr error
+	for {
+		_, readErr = respT.Body.Read(buf)
+		if readErr != nil {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	_ = respT.Body.Close()
+	if errors.Is(readErr, io.EOF) {
+		t.Fatal("expected trickling page reader to be aborted at absolute retention deadline, got clean EOF")
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for (closedBodies.Load() != beforeClose+1 || lim.Stats().Active != 0) && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if closedBodies.Load() != beforeClose+1 || lim.Stats().Active != 0 {
+		t.Fatalf("trickling body not released cleanly: closed=%d stats=%+v", closedBodies.Load(), lim.Stats())
+	}
+}
+
+func TestKomgaBoundedOriginalAndThumbnail_IdleOnlyVsAbsoluteCap(t *testing.T) {
+	origPayload := bytes.Repeat([]byte("O"), 512*1024)
+	thumbPayload := bytes.Repeat([]byte("T"), 16<<20)
+	var origClosed atomic.Int64
+
+	srv := startBoundedKomgaServer(t, transfer.Policy{
+		IdleWriteTimeout: 140 * time.Millisecond,
+		MediaMaxDuration: 180 * time.Millisecond,
+	}, &app.Services{
+		Library:  &fakeLibraryService{},
+		Curation: &staticBigCurationService{data: thumbPayload},
+		Pages: &boundedTransferPageService{
+			openPage: func(context.Context) (*app.PageStream, error) { return nil, app.ErrNotFound },
+			openFile: func(context.Context) (*app.FileStream, error) {
+				return &app.FileStream{
+					AssetID: "ast-orig", FileName: "big.cbz", MediaType: "application/zip",
+					SizeBytes: int64(len(origPayload)), ModTime: time.Date(2026, 12, 31, 0, 0, 0, 0, time.UTC),
+					ETag: `"orig-etag"`,
+					Content: &trackingCloseReadSeeker{
+						rs:     bytes.NewReader(origPayload),
+						onDone: func() { origClosed.Add(1) },
+					},
+				}, nil
+			},
+		},
+	})
+
+	// 1. Slow-but-steady original download takes >2x MediaMaxDuration and still completes byte-exact.
+	resp, err := http.Get(srv.URL() + "/komga/api/v1/books/vol-1/file")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got bytes.Buffer
+	chunk := make([]byte, 32*1024)
+	start := time.Now()
+	for {
+		n, rerr := resp.Body.Read(chunk)
+		if n > 0 {
+			got.Write(chunk[:n])
+		}
+		if rerr != nil {
+			if !errors.Is(rerr, io.EOF) {
+				_ = resp.Body.Close()
+				t.Fatalf("slow original download failed: %v after %s", rerr, time.Since(start))
+			}
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	_ = resp.Body.Close()
+	if elapsed := time.Since(start); elapsed < 250*time.Millisecond {
+		t.Fatalf("expected slow original download to run past 180ms MediaMaxDuration, took %s", elapsed)
+	}
+	if !bytes.Equal(got.Bytes(), origPayload) {
+		t.Fatalf("original download byte mismatch: got %d want %d", got.Len(), len(origPayload))
+	}
+	if origClosed.Load() != 1 {
+		t.Fatalf("original close count = %d, want 1", origClosed.Load())
+	}
+
+	// 2. Stalled original download (multipart range) still terminates at IdleWriteTimeout.
+	origClosed.Store(0)
+	c, err := net.Dial("tcp", srv.Addr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	_ = c.(*net.TCPConn).SetReadBuffer(4096)
+	_, err = io.WriteString(c, "GET /komga/api/v1/books/vol-1/file HTTP/1.1\r\nHost: x\r\nRange: bytes=0-262143, 262144-524287\r\n\r\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for origClosed.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if origClosed.Load() != 1 {
+		t.Fatalf("stalled multipart original did not close at idle deadline: closes=%d", origClosed.Load())
+	}
+
+	// 3. Trickling thumbnail IS capped by MediaMaxDuration and aborts without clean EOF.
+	respThumb, err := http.Get(srv.URL() + "/komga/api/v1/books/vol-1/thumbnail")
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 8192)
+	var thumbErr error
+	for {
+		_, thumbErr = respThumb.Body.Read(buf)
+		if thumbErr != nil {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	_ = respThumb.Body.Close()
+	if errors.Is(thumbErr, io.EOF) {
+		t.Fatal("expected trickling thumbnail to abort at MediaMaxDuration, got clean EOF")
 	}
 }

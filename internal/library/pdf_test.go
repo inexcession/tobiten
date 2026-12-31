@@ -8,6 +8,8 @@ import (
 	"image/png"
 	"io"
 	"io/fs"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/inexcession/tobiten/internal/api/transfer"
 	"github.com/inexcession/tobiten/internal/app"
 	"github.com/inexcession/tobiten/internal/container"
 	"github.com/inexcession/tobiten/internal/container/extractcache"
@@ -758,5 +761,122 @@ func TestPDFLeaseReadCloser_ActiveReadBarrier(t *testing.T) {
 	}
 	if got := svc.Stats().RetainedBytes; got != 0 {
 		t.Fatalf("retained bytes after Close = %d, want 0", got)
+	}
+}
+
+type pdfTransferPaddedBody struct {
+	prefix     io.ReadCloser
+	padding    io.Reader
+	prefixDone bool
+	closes     atomic.Int64
+}
+
+func (b *pdfTransferPaddedBody) Read(p []byte) (int, error) {
+	if !b.prefixDone && b.prefix != nil {
+		n, err := b.prefix.Read(p)
+		if errors.Is(err, io.EOF) {
+			b.prefixDone = true
+			return n, nil
+		}
+		return n, err
+	}
+	return b.padding.Read(p)
+}
+
+func (b *pdfTransferPaddedBody) Close() error {
+	b.closes.Add(1)
+	if b.prefix != nil {
+		return b.prefix.Close()
+	}
+	return nil
+}
+
+type pdfTransferPages struct {
+	svc        *pdf.Service
+	data       []byte
+	lastBody   atomic.Pointer[pdfTransferPaddedBody]
+	serveSmall atomic.Bool
+}
+
+func (p *pdfTransferPages) ListVolumePages(context.Context, *domain.Principal, string) ([]app.PageEntry, error) {
+	return nil, app.ErrNotFound
+}
+func (p *pdfTransferPages) OpenVolumeFile(context.Context, *domain.Principal, string) (*app.FileStream, error) {
+	return nil, app.ErrNotFound
+}
+func (p *pdfTransferPages) OpenVolumePage(ctx context.Context, _ *domain.Principal, _ string, _ int, _ app.PageReadOptions) (*app.PageStream, error) {
+	lease, err := p.svc.RenderPage(ctx, "bounded-pdf-rev", pdf.RenderRequest{
+		PageIndex: 0, MaxWidth: 128, MaxHeight: 128, Format: pdf.RenderFormatPNG,
+	}, func(context.Context) (pdf.Source, error) {
+		return pdf.NewBytesSource(p.data), nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	rc := NewPDFLeaseReadCloser(lease)
+	if p.serveSmall.Load() {
+		return &app.PageStream{
+			AssetID: "ast-pdf-ok", PageNumber: 1, FileName: "page-0001.png",
+			MediaType: "image/png", SizeBytes: lease.Size(), Converted: true, Body: rc,
+		}, nil
+	}
+	body := &pdfTransferPaddedBody{
+		prefix:  rc,
+		padding: io.LimitReader(libTransferZeroReader{}, 16<<20),
+	}
+	p.lastBody.Store(body)
+	return &app.PageStream{
+		AssetID: "ast-pdf-stall", PageNumber: 1, FileName: "page-0001.png",
+		MediaType: "image/png", SizeBytes: 16 << 20, Body: body,
+	}, nil
+}
+
+func TestPDFPageService_BoundedTransferReleasesLease(t *testing.T) {
+	svc := startLibraryTestPDFService(t, pdf.ServiceOptions{
+		Pool: pdf.PoolOptions{Workers: 1, WaitTimeout: 10 * time.Second, JobTimeout: 60 * time.Second},
+	})
+	warmCtx, warmCancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer warmCancel()
+	if err := svc.Runtime().Warm(warmCtx); err != nil {
+		t.Fatalf("Warm: %v", err)
+	}
+	data := loadLibraryPDFFixture(t, "multipage.pdf")
+	pages := &pdfTransferPages{svc: svc, data: data}
+	srv := startLibTransferServer(t, pages, transfer.Policy{
+		IdleWriteTimeout: 120 * time.Millisecond,
+		MediaMaxDuration: 260 * time.Millisecond,
+	})
+
+	// 1. Stalled TCP client holding a real pdf.ResultLease releases lease at IdleWriteTimeout.
+	c, err := net.Dial("tcp", srv.Addr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	_ = c.(*net.TCPConn).SetReadBuffer(4096)
+	if _, err := io.WriteString(c, "GET /komga/api/v1/books/vol-pdf/pages/1 HTTP/1.1\r\nHost: x\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if b := pages.lastBody.Load(); b != nil && b.closes.Load() == 1 && svc.Stats().RetainedBytes == 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if b := pages.lastBody.Load(); b == nil || b.closes.Load() != 1 || svc.Stats().RetainedBytes != 0 {
+		t.Fatalf("stalled PDF lease not released: body=%v stats=%+v", b, svc.Stats())
+	}
+
+	// 2. Subsequent healthy PDF render succeeds and releases its lease cleanly.
+	pages.serveSmall.Store(true)
+	resp, err := http.Get(srv.URL() + "/komga/api/v1/books/vol-pdf/pages/1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pngBytes, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || len(pngBytes) == 0 || svc.Stats().RetainedBytes != 0 {
+		t.Fatalf("healthy PDF render = (%d, len=%d, retained=%d)", resp.StatusCode, len(pngBytes), svc.Stats().RetainedBytes)
 	}
 }

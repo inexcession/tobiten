@@ -16,11 +16,11 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/inexcession/tobiten/internal/api"
 	"github.com/inexcession/tobiten/internal/api/middleware"
+	"github.com/inexcession/tobiten/internal/api/transfer"
 	"github.com/inexcession/tobiten/internal/app"
 	"github.com/inexcession/tobiten/internal/domain"
 	"github.com/inexcession/tobiten/internal/module"
@@ -935,13 +935,15 @@ func (m *Module) handleGetBookPage(w http.ResponseWriter, r *http.Request) {
 	if stream.Body != nil {
 		defer func() { _ = stream.Body.Close() }()
 	}
+	sess := transfer.Start(w, r, transfer.MediaOptions(r.Context()))
 
-	w.Header().Set("Cache-Control", "private, no-cache")
+	sess.Header().Set("Cache-Control", "private, no-cache")
 	if stream.ETag != "" {
-		w.Header().Set("ETag", stream.ETag)
+		sess.Header().Set("ETag", stream.ETag)
 	}
 	if stream.NotModified {
-		w.WriteHeader(http.StatusNotModified)
+		sess.WriteHeader(http.StatusNotModified)
+		logPageTransferResult(r, id, pageNum, sess.FinishForMethod(r.Method, nil))
 		return
 	}
 
@@ -949,23 +951,25 @@ func (m *Module) handleGetBookPage(w http.ResponseWriter, r *http.Request) {
 	if contentType == "" {
 		contentType = "application/octet-stream"
 	}
-	w.Header().Set("Content-Type", contentType)
+	sess.Header().Set("Content-Type", contentType)
 	if stream.Width != nil && *stream.Width > 0 {
-		w.Header().Set("X-Page-Width", strconv.Itoa(*stream.Width))
+		sess.Header().Set("X-Page-Width", strconv.Itoa(*stream.Width))
 	}
 	if stream.Height != nil && *stream.Height > 0 {
-		w.Header().Set("X-Page-Height", strconv.Itoa(*stream.Height))
+		sess.Header().Set("X-Page-Height", strconv.Itoa(*stream.Height))
 	}
 	if stream.Width != nil && stream.Height != nil && *stream.Width > 0 && *stream.Height > 0 {
-		w.Header().Set("X-Aspect-Ratio", fmt.Sprintf("%.4f", float64(*stream.Width)/float64(*stream.Height)))
+		sess.Header().Set("X-Aspect-Ratio", fmt.Sprintf("%.4f", float64(*stream.Width)/float64(*stream.Height)))
 	}
 	if stream.Converted && stream.SizeBytes >= 0 {
-		w.Header().Set("Content-Length", strconv.FormatInt(stream.SizeBytes, 10))
+		sess.Header().Set("Content-Length", strconv.FormatInt(stream.SizeBytes, 10))
 	}
-	w.WriteHeader(http.StatusOK)
-	if r.Method != http.MethodHead && stream.Body != nil {
-		copyPageStream(w, r, id, pageNum, stream.Body)
+	sess.WriteHeader(http.StatusOK)
+	if r.Method == http.MethodHead || stream.Body == nil {
+		logPageTransferResult(r, id, pageNum, sess.FinishForMethod(r.Method, nil))
+		return
 	}
+	logPageTransferResult(r, id, pageNum, sess.Copy(stream.Body))
 }
 
 func (m *Module) handleGetBookFile(w http.ResponseWriter, r *http.Request) {
@@ -998,26 +1002,25 @@ func (m *Module) handleGetBookFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer func() { _ = stream.Content.Close() }()
+	sess := transfer.Start(w, r, transfer.OriginalOptions(r.Context()))
 
 	contentType := strings.TrimSpace(stream.MediaType)
 	if contentType == "" {
 		contentType = "application/octet-stream"
 	}
-	w.Header().Set("Content-Type", contentType)
-	w.Header().Set("Cache-Control", "private, no-cache")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
+	sess.Header().Set("Content-Type", contentType)
+	sess.Header().Set("Cache-Control", "private, no-cache")
+	sess.Header().Set("X-Content-Type-Options", "nosniff")
 	if stream.ETag != "" {
-		w.Header().Set("ETag", stream.ETag)
+		sess.Header().Set("ETag", stream.ETag)
 	}
 	if disp := formatContentDisposition(r.PathValue("name"), stream.FileName); disp != "" {
-		w.Header().Set("Content-Disposition", disp)
+		sess.Header().Set("Content-Disposition", disp)
 	}
 
 	req := prepareFileRequest(r, stream.ETag)
-	tr := &trackingReadSeeker{rs: stream.Content}
-	tw := &fileTransferWriter{ResponseWriter: w, contentLength: -1}
-	http.ServeContent(tw, req, "", stream.ModTime, tr)
-	checkFileTransferResult(r, id, stream.AssetID, tw, tr.ReadErr())
+	res := sess.ServeContent(req, "", stream.ModTime, stream.Content)
+	logFileTransferResult(r, id, stream.AssetID, res)
 }
 
 func isStrongETag(tag string) bool {
@@ -1067,148 +1070,70 @@ func prepareFileRequest(r *http.Request, etag string) *http.Request {
 	return cloned
 }
 
-type trackingReadSeeker struct {
-	rs      io.ReadSeeker
-	mu      sync.Mutex
-	readErr error
-}
-
-func (t *trackingReadSeeker) recordErr(err error) {
-	if err == nil {
+func logFileTransferResult(r *http.Request, bookID, assetID string, res transfer.Result) {
+	switch res.Reason {
+	case transfer.ReasonNone:
 		return
-	}
-	t.mu.Lock()
-	if t.readErr == nil {
-		t.readErr = err
-	}
-	t.mu.Unlock()
-}
-
-func (t *trackingReadSeeker) ReadErr() error {
-	t.mu.Lock()
-	err := t.readErr
-	t.mu.Unlock()
-	return err
-}
-
-func (t *trackingReadSeeker) Read(p []byte) (int, error) {
-	n, err := t.rs.Read(p)
-	t.recordErr(err)
-	return n, err
-}
-
-func (t *trackingReadSeeker) Seek(offset int64, whence int) (int64, error) {
-	n, err := t.rs.Seek(offset, whence)
-	t.recordErr(err)
-	return n, err
-}
-
-type fileTransferWriter struct {
-	http.ResponseWriter
-	statusCode    int
-	contentLength int64
-	bytesWritten  int64
-	wroteHeader   bool
-	writeErr      error
-	shortWrite    bool
-}
-
-func (tw *fileTransferWriter) WriteHeader(code int) {
-	if tw.wroteHeader {
-		return
-	}
-	if code >= 100 && code <= 199 && code != http.StatusSwitchingProtocols {
-		tw.ResponseWriter.WriteHeader(code)
-		return
-	}
-	tw.statusCode = code
-	tw.wroteHeader = true
-	if rawCL := strings.TrimSpace(tw.Header().Get("Content-Length")); rawCL != "" {
-		if cl, err := strconv.ParseInt(rawCL, 10, 64); err == nil && cl >= 0 {
-			tw.contentLength = cl
-		}
-	}
-	tw.ResponseWriter.WriteHeader(code)
-}
-
-func (tw *fileTransferWriter) Write(p []byte) (int, error) {
-	if !tw.wroteHeader {
-		tw.WriteHeader(http.StatusOK)
-	}
-	n, err := tw.ResponseWriter.Write(p)
-	if n > 0 {
-		tw.bytesWritten += int64(n)
-	}
-	if err != nil && tw.writeErr == nil {
-		tw.writeErr = err
-	}
-	if err == nil && n != len(p) {
-		tw.shortWrite = true
-	}
-	return n, err
-}
-
-func (tw *fileTransferWriter) Unwrap() http.ResponseWriter {
-	return tw.ResponseWriter
-}
-
-func checkFileTransferResult(r *http.Request, bookID, assetID string, tw *fileTransferWriter, readErr error) {
-	if r.Method == http.MethodHead {
-		return
-	}
-	if tw.statusCode != http.StatusOK && tw.statusCode != http.StatusPartialContent {
-		return
-	}
-	if tw.writeErr != nil {
+	case transfer.ReasonWriteError:
 		slog.DebugContext(r.Context(), "file stream write stopped",
 			slog.String("book_id", bookID),
 			slog.String("asset_id", assetID),
-			slog.Int64("bytes_written", tw.bytesWritten),
-			slog.Int64("bytes_expected", tw.contentLength),
-			slog.Any("error", tw.writeErr),
+			slog.Int64("bytes_written", res.BytesWritten),
+			slog.Int64("bytes_expected", res.ContentLength),
+			slog.Any("error", res.Err),
 		)
-		return
-	}
-	if tw.shortWrite {
+	case transfer.ReasonShortWrite:
 		slog.ErrorContext(r.Context(), "file stream short write",
 			slog.String("book_id", bookID),
 			slog.String("asset_id", assetID),
-			slog.Int64("bytes_written", tw.bytesWritten),
-			slog.Int64("bytes_expected", tw.contentLength),
+			slog.Int64("bytes_written", res.BytesWritten),
+			slog.Int64("bytes_expected", res.ContentLength),
 		)
 		panic(http.ErrAbortHandler)
-	}
-	shortRead := tw.contentLength >= 0 && tw.bytesWritten < tw.contentLength
-	if readErr == nil && !shortRead {
-		return
-	}
-	if r.Context().Err() != nil || errors.Is(readErr, context.Canceled) || errors.Is(readErr, context.DeadlineExceeded) {
+	case transfer.ReasonCanceled:
 		slog.DebugContext(r.Context(), "file stream canceled by client",
 			slog.String("book_id", bookID),
 			slog.String("asset_id", assetID),
-			slog.Int64("bytes_written", tw.bytesWritten),
-			slog.Int64("bytes_expected", tw.contentLength),
-			slog.Any("error", readErr),
+			slog.Int64("bytes_written", res.BytesWritten),
+			slog.Int64("bytes_expected", res.ContentLength),
+			slog.Any("error", res.Err),
 		)
-		return
-	}
-	if readErr == nil || errors.Is(readErr, io.EOF) {
+	case transfer.ReasonRetentionExceeded:
+		slog.WarnContext(r.Context(), "file stream retention deadline exceeded",
+			slog.String("book_id", bookID),
+			slog.String("asset_id", assetID),
+			slog.Int64("bytes_written", res.BytesWritten),
+			slog.Int64("bytes_expected", res.ContentLength),
+			slog.Any("error", res.Err),
+		)
+		panic(http.ErrAbortHandler)
+	case transfer.ReasonFlushError:
+		slog.DebugContext(r.Context(), "file stream flush stopped",
+			slog.String("book_id", bookID),
+			slog.String("asset_id", assetID),
+			slog.Int64("bytes_written", res.BytesWritten),
+			slog.Int64("bytes_expected", res.ContentLength),
+			slog.Any("error", res.Err),
+		)
+		panic(http.ErrAbortHandler)
+	case transfer.ReasonUnexpectedEOF:
 		slog.ErrorContext(r.Context(), "file stream unexpected eof",
 			slog.String("book_id", bookID),
 			slog.String("asset_id", assetID),
-			slog.Int64("bytes_written", tw.bytesWritten),
-			slog.Int64("bytes_expected", tw.contentLength),
+			slog.Int64("bytes_written", res.BytesWritten),
+			slog.Int64("bytes_expected", res.ContentLength),
+		)
+		panic(http.ErrAbortHandler)
+	default:
+		slog.ErrorContext(r.Context(), "file stream read failed",
+			slog.String("book_id", bookID),
+			slog.String("asset_id", assetID),
+			slog.Int64("bytes_written", res.BytesWritten),
+			slog.Int64("bytes_expected", res.ContentLength),
+			slog.Any("error", res.Err),
 		)
 		panic(http.ErrAbortHandler)
 	}
-	slog.ErrorContext(r.Context(), "file stream read failed",
-		slog.String("book_id", bookID),
-		slog.String("asset_id", assetID),
-		slog.Int64("bytes_written", tw.bytesWritten),
-		slog.Int64("bytes_expected", tw.contentLength),
-		slog.Any("error", readErr),
-	)
-	panic(http.ErrAbortHandler)
 }
 
 func sanitizePresentationFileName(raw string) string {
@@ -1241,55 +1166,55 @@ func formatContentDisposition(requestedName, fallbackName string) string {
 	return mime.FormatMediaType("attachment", map[string]string{"filename": name})
 }
 
-func copyPageStream(w http.ResponseWriter, r *http.Request, bookID string, pageNum int, src io.Reader) {
-	buf := make([]byte, 32*1024)
-	var written int64
-	for {
-		nr, rerr := src.Read(buf)
-		if nr > 0 {
-			nw, werr := w.Write(buf[:nr])
-			if nw > 0 {
-				written += int64(nw)
-			}
-			if werr != nil {
-				slog.DebugContext(r.Context(), "page stream write stopped",
-					slog.String("book_id", bookID),
-					slog.Int("page_number", pageNum),
-					slog.Int64("bytes_written", written),
-					slog.Any("error", werr),
-				)
-				return
-			}
-			if nw != nr {
-				slog.ErrorContext(r.Context(), "page stream short write",
-					slog.String("book_id", bookID),
-					slog.Int("page_number", pageNum),
-					slog.Int64("bytes_written", written),
-				)
-				panic(http.ErrAbortHandler)
-			}
-		}
-		if rerr != nil {
-			if errors.Is(rerr, io.EOF) {
-				return
-			}
-			if r.Context().Err() != nil || errors.Is(rerr, context.Canceled) || errors.Is(rerr, context.DeadlineExceeded) {
-				slog.DebugContext(r.Context(), "page stream canceled by client",
-					slog.String("book_id", bookID),
-					slog.Int("page_number", pageNum),
-					slog.Int64("bytes_written", written),
-					slog.Any("error", rerr),
-				)
-				return
-			}
-			slog.ErrorContext(r.Context(), "page stream read failed",
-				slog.String("book_id", bookID),
-				slog.Int("page_number", pageNum),
-				slog.Int64("bytes_written", written),
-				slog.Any("error", rerr),
-			)
-			panic(http.ErrAbortHandler)
-		}
+func logPageTransferResult(r *http.Request, bookID string, pageNum int, res transfer.Result) {
+	switch res.Reason {
+	case transfer.ReasonNone:
+		return
+	case transfer.ReasonWriteError:
+		slog.DebugContext(r.Context(), "page stream write stopped",
+			slog.String("book_id", bookID),
+			slog.Int("page_number", pageNum),
+			slog.Int64("bytes_written", res.BytesWritten),
+			slog.Any("error", res.Err),
+		)
+	case transfer.ReasonShortWrite:
+		slog.ErrorContext(r.Context(), "page stream short write",
+			slog.String("book_id", bookID),
+			slog.Int("page_number", pageNum),
+			slog.Int64("bytes_written", res.BytesWritten),
+		)
+		panic(http.ErrAbortHandler)
+	case transfer.ReasonCanceled:
+		slog.DebugContext(r.Context(), "page stream canceled by client",
+			slog.String("book_id", bookID),
+			slog.Int("page_number", pageNum),
+			slog.Int64("bytes_written", res.BytesWritten),
+			slog.Any("error", res.Err),
+		)
+	case transfer.ReasonRetentionExceeded:
+		slog.WarnContext(r.Context(), "page stream retention deadline exceeded",
+			slog.String("book_id", bookID),
+			slog.Int("page_number", pageNum),
+			slog.Int64("bytes_written", res.BytesWritten),
+			slog.Any("error", res.Err),
+		)
+		panic(http.ErrAbortHandler)
+	case transfer.ReasonFlushError:
+		slog.DebugContext(r.Context(), "page stream flush stopped",
+			slog.String("book_id", bookID),
+			slog.Int("page_number", pageNum),
+			slog.Int64("bytes_written", res.BytesWritten),
+			slog.Any("error", res.Err),
+		)
+		panic(http.ErrAbortHandler)
+	default:
+		slog.ErrorContext(r.Context(), "page stream read failed",
+			slog.String("book_id", bookID),
+			slog.Int("page_number", pageNum),
+			slog.Int64("bytes_written", res.BytesWritten),
+			slog.Any("error", res.Err),
+		)
+		panic(http.ErrAbortHandler)
 	}
 }
 
@@ -1437,10 +1362,50 @@ func (m *Module) handleGetThumbnail(w http.ResponseWriter, r *http.Request, kind
 	if contentType == "" {
 		contentType = "image/jpeg"
 	}
-	w.Header().Set("Content-Type", contentType)
-	w.Header().Set("Cache-Control", "private, no-cache")
-	w.Header().Set("ETag", rendition.ETag)
-	http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(rendition.Data))
+	sess := transfer.Start(w, r, transfer.MediaOptions(r.Context()))
+	sess.Header().Set("Content-Type", contentType)
+	sess.Header().Set("Cache-Control", "private, no-cache")
+	sess.Header().Set("ETag", rendition.ETag)
+	res := sess.ServeContent(r, "", time.Time{}, bytes.NewReader(rendition.Data))
+	if !res.OK() {
+		logThumbnailTransferResult(r, kind, id, res)
+	}
+}
+
+func logThumbnailTransferResult(r *http.Request, kind domain.ItemType, id string, res transfer.Result) {
+	switch res.Reason {
+	case transfer.ReasonWriteError, transfer.ReasonCanceled:
+		slog.DebugContext(r.Context(), "thumbnail stream stopped",
+			slog.String("kind", string(kind)),
+			slog.String("target_id", id),
+			slog.Int64("bytes_written", res.BytesWritten),
+			slog.Any("error", res.Err),
+		)
+	case transfer.ReasonRetentionExceeded:
+		slog.WarnContext(r.Context(), "thumbnail stream retention deadline exceeded",
+			slog.String("kind", string(kind)),
+			slog.String("target_id", id),
+			slog.Int64("bytes_written", res.BytesWritten),
+			slog.Any("error", res.Err),
+		)
+		panic(http.ErrAbortHandler)
+	case transfer.ReasonFlushError:
+		slog.DebugContext(r.Context(), "thumbnail stream flush stopped",
+			slog.String("kind", string(kind)),
+			slog.String("target_id", id),
+			slog.Int64("bytes_written", res.BytesWritten),
+			slog.Any("error", res.Err),
+		)
+		panic(http.ErrAbortHandler)
+	default:
+		slog.ErrorContext(r.Context(), "thumbnail stream failed",
+			slog.String("kind", string(kind)),
+			slog.String("target_id", id),
+			slog.Int64("bytes_written", res.BytesWritten),
+			slog.Any("error", res.Err),
+		)
+		panic(http.ErrAbortHandler)
+	}
 }
 
 func parseRawQuery(r *http.Request) url.Values {
