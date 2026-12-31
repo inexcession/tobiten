@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -568,7 +569,7 @@ func TestDaemonArchiveDelivery_SaturatedRuntimeStaleAndSuppressed(t *testing.T) 
 		"TOBITEN_DATA_DIR=" + filepath.Join(baseDir, "data"),
 		"TOBITEN_COVERS_DIR=" + filepath.Join(baseDir, "covers"),
 		"TOBITEN_CACHE_DIR=" + filepath.Join(baseDir, "cache"),
-		"TOBITEN_EXTRACT_WAIT_TIMEOUT=50ms",
+		"TOBITEN_EXTRACT_WAIT_TIMEOUT=10s",
 		"TOBITEN_BASE_URL=http://localhost:8080",
 		"TOBITEN_LOG_FORMAT=json",
 	}))
@@ -634,22 +635,60 @@ func TestDaemonArchiveDelivery_SaturatedRuntimeStaleAndSuppressed(t *testing.T) 
 	solidVol := volByName["SolidRAR4.cbr"]
 	suppressedVol := volByName["SuppressedComic.cbr"]
 
-	// Hold all 3 shared permits on the daemon's production DecoderLimiter.
+	// Hold all 3 shared permits AND fill the waiter queue on the daemon's production DecoderLimiter
+	// so saturated callers fail immediately with ErrDecoderSaturated (wrapping ErrDecoderBusy) without
+	// relying on a tiny shared wait timeout that can flake healthy recovery extraction under load.
 	cbrFmt, err := ds.archiveFormats.Sniff(bytes.NewReader(directRAR), int64(len(directRAR)))
 	if err != nil {
 		t.Fatalf("sniff cbr: %v", err)
 	}
-	held := make([]io.ReadCloser, 0, 3)
-	for i := range 3 {
+	held := make([]io.ReadCloser, 0, defaultDaemonDecoderCapacity)
+	var releaseOnce sync.Once
+	releaseHeld := func() {
+		releaseOnce.Do(func() {
+			for _, h := range held {
+				if cerr := h.Close(); cerr != nil {
+					t.Errorf("close held permit: %v", cerr)
+				}
+			}
+		})
+	}
+	defer releaseHeld()
+	for i := range defaultDaemonDecoderCapacity {
 		rc, err := ds.decoderLimiter.OpenMember(ctx, cbrFmt, bytes.NewReader(directRAR), int64(len(directRAR)), 0)
 		if err != nil {
-			for _, h := range held {
-				_ = h.Close()
-			}
 			t.Fatalf("OpenMember(%d): %v", i, err)
 		}
 		held = append(held, rc)
 	}
+
+	waiterCtx, cancelWaiters := context.WithCancel(ctx)
+	var waiterWG sync.WaitGroup
+	stopWaiters := func() {
+		cancelWaiters()
+		waiterWG.Wait()
+	}
+	defer stopWaiters()
+	for range defaultDaemonDecoderMaxWaiters {
+		waiterWG.Add(1)
+		go func() {
+			defer waiterWG.Done()
+			rc, err := ds.decoderLimiter.OpenMember(waiterCtx, cbrFmt, bytes.NewReader(directRAR), int64(len(directRAR)), 0)
+			if err == nil && rc != nil {
+				_ = rc.Close()
+			}
+		}()
+	}
+	waitTick := time.NewTicker(2 * time.Millisecond)
+	defer waitTick.Stop()
+	for ds.decoderLimiter.Stats().Waiting < defaultDaemonDecoderMaxWaiters {
+		select {
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for decoder waiter queue to fill: stats=%+v", ds.decoderLimiter.Stats())
+		case <-waitTick.C:
+		}
+	}
+	waitTick.Stop()
 
 	// Under full saturation: page, cover, and scanner must return typed busy errors with no content.
 	if s, err := ds.app.Pages.OpenVolumePage(ctx, admin, directVol.ID, 1, app.PageReadOptions{}); s != nil || !errors.Is(err, app.ErrServiceBusy) || !errors.Is(err, container.ErrDecoderBusy) {
@@ -686,11 +725,11 @@ func TestDaemonArchiveDelivery_SaturatedRuntimeStaleAndSuppressed(t *testing.T) 
 		t.Fatalf("restricted page = (stream=%v, err=%v), want nil + ErrNotFound", s != nil, err)
 	}
 
-	// Release all 3 permits: page, cover, and scanner must all recover cleanly.
-	for _, h := range held {
-		if cerr := h.Close(); cerr != nil {
-			t.Fatalf("close held permit: %v", cerr)
-		}
+	// Cancel waiters and release all 3 permits: limiter must be idle before recovery.
+	stopWaiters()
+	releaseHeld()
+	if st := ds.decoderLimiter.Stats(); st.Active != 0 || st.Retained != 0 || st.Waiting != 0 {
+		t.Fatalf("decoder limiter not idle before recovery: %+v", st)
 	}
 	recoveredPage, err := ds.app.Pages.OpenVolumePage(ctx, admin, directVol.ID, 1, app.PageReadOptions{})
 	if err != nil {
