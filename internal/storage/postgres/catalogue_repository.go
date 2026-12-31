@@ -96,26 +96,6 @@ const (
 		       a.retired_at, a.created_at, a.updated_at
 		FROM media_assets a`
 
-	selectAuthorizedAssetFileColumns = `
-		SELECT a.id, a.volume_id, r.library_id, a.library_root_id,
-		       r.path_bytes, r.path_display, r.state,
-		       a.rel_path_bytes, a.rel_path_display,
-		       a.file_size, a.format, COALESCE(d.kind, ''), COALESCE(d.value, ''),
-		       a.page_count, a.cover_page_index, a.suppressed_pages,
-		       a.missing_since, a.retired_at
-		FROM media_assets a
-		JOIN library_roots r ON r.id = a.library_root_id
-		LEFT JOIN LATERAL (
-			SELECT d.kind, d.value
-			FROM asset_digests d
-			WHERE d.asset_id = a.id
-			  AND d.is_current = TRUE
-			  AND btrim(d.kind) <> ''
-			  AND btrim(d.value) <> ''
-			ORDER BY (d.kind = 'XXH3_64_PARTIAL') DESC, d.recorded_at DESC, d.kind ASC
-			LIMIT 1
-		) d ON TRUE`
-
 	selectReadingProgressColumns = `
 		SELECT rp.user_id, rp.volume_id, rp.locator, rp.total_progression,
 		       rp.device, rp.source, rp.completed, rp.updated_at
@@ -1218,14 +1198,44 @@ func listAuthorizedAssetItemsByVolumeIDs[T any](
 	return byVol, nil
 }
 
+// validDigestTrimCharsSQL enumerates all 25 Go unicode.IsSpace code points so
+// PostgreSQL btrim matches domain.LocatorDigest.Validate (strings.TrimSpace)
+// regardless of server/libc locale.
+const validDigestTrimCharsSQL = `E' \t\n\v\f\r\u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000'`
+
+func validDigestPredicateSQL(alias string) string {
+	return fmt.Sprintf(
+		"%s.is_current = TRUE AND btrim(%s.kind, %s) <> '' AND btrim(%s.value, %s) <> ''",
+		alias, alias, validDigestTrimCharsSQL, alias, validDigestTrimCharsSQL,
+	)
+}
+
+var selectAuthorizedAssetFileColumns = `
+		SELECT a.id, a.volume_id, r.library_id, a.library_root_id,
+		       r.path_bytes, r.path_display, r.state,
+		       a.rel_path_bytes, a.rel_path_display,
+		       a.file_size, a.format, COALESCE(d.kind, ''), COALESCE(d.value, ''),
+		       a.page_count, a.cover_page_index, a.suppressed_pages,
+		       a.missing_since, a.retired_at
+		FROM media_assets a
+		JOIN library_roots r ON r.id = a.library_root_id
+		LEFT JOIN LATERAL (
+			SELECT d.kind, d.value
+			FROM asset_digests d
+			WHERE d.asset_id = a.id
+			  AND ` + validDigestPredicateSQL("d") + `
+			ORDER BY (d.kind = 'XXH3_64_PARTIAL') DESC, d.recorded_at DESC, d.kind ASC
+			LIMIT 1
+		) d ON TRUE`
+
 // locatorEligibleAssetSQL mirrors domain.IsLocatorEligibleAsset for guarded SQL
 // queries across CountSeriesVolumes, ListSeriesTrackerBooks, and standalone
 // lateral served-file selection.
 func locatorEligibleAssetSQL(assetAlias, digestAlias string) string {
 	return fmt.Sprintf(
-		"(((%s.format IN ('CBZ', 'CBR', 'CB7', 'PDF') AND %s.page_count > 0) OR %s.format = 'EPUB') AND EXISTS (SELECT 1 FROM asset_digests %s WHERE %s.asset_id = %s.id AND %s.is_current = TRUE AND btrim(%s.kind) <> '' AND btrim(%s.value) <> ''))",
+		"(((%s.format IN ('CBZ', 'CBR', 'CB7', 'PDF') AND %s.page_count > 0) OR %s.format = 'EPUB') AND EXISTS (SELECT 1 FROM asset_digests %s WHERE %s.asset_id = %s.id AND %s))",
 		assetAlias, assetAlias, assetAlias,
-		digestAlias, digestAlias, assetAlias, digestAlias, digestAlias, digestAlias,
+		digestAlias, digestAlias, assetAlias, validDigestPredicateSQL(digestAlias),
 	)
 }
 
@@ -1619,9 +1629,7 @@ func (r *CatalogueRepository) listCurrentAssetDigestsByAssetIDsWithPredicate(
 			"a.id = ANY($1::text[])",
 			"a.missing_since IS NULL",
 			"a.retired_at IS NULL",
-			"d.is_current = TRUE",
-			"btrim(d.kind) <> ''",
-			"btrim(d.value) <> ''",
+			validDigestPredicateSQL("d"),
 		},
 		args:       []any{assetIDs},
 		predicates: []predicateClause{{alias: "a", fragmentFn: (*LabelPredicate).AssetFragment}},

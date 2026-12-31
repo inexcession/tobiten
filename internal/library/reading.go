@@ -71,7 +71,7 @@ func (s *ReadingService) loadEPUBSpine(ctx context.Context, file *storage.Author
 	if err != nil {
 		return nil, err
 	}
-	if meta == nil || len(meta.Items) == 0 {
+	if meta == nil || len(selectSpinePaths(meta)) == 0 {
 		return nil, fmt.Errorf("%w: epub has empty spine", app.ErrNotFound)
 	}
 	if meta.AssetID != file.AssetID || meta.DigestKind != file.DigestKind || meta.Digest != file.Digest {
@@ -360,8 +360,8 @@ func neededEPUBSpineForUpdate(locType string, completed *bool, existing *domain.
 	}
 	served := usable[0]
 	needForCompletion := locType == "" && completed != nil &&
-		((*completed && (existing == nil || (!existing.Completed && !locatorValidForAsset(&existing.Locator, served)))) ||
-			(!*completed && existing != nil && existing.Completed && !locatorValidForAsset(&existing.Locator, served)))
+		((*completed && (existing == nil || !locatorValidForAsset(&existing.Locator, served))) ||
+			(!*completed && existing != nil && !locatorValidForAsset(&existing.Locator, served)))
 	if locType != string(domain.LocatorTypeText) && !needForCompletion {
 		return nil, nil
 	}
@@ -487,16 +487,15 @@ func (s *ReadingService) MarkAsUnreadWithSource(ctx context.Context, principal *
 	}
 	scope := catalogueReadScope(principal)
 	resolvedSpines := make(map[epubRevisionKey]*EPUBSpineMetadata)
-	attemptedSpines := make(map[epubRevisionKey]bool)
 
 	for range maxEPUBSpineRetries {
-		deleted, needSpine, err := s.markAsUnreadAttempt(ctx, principal.User.ID, scope, trimmedVolID, evSource, resolvedSpines, attemptedSpines)
+		deleted, needSpine, err := s.markAsUnreadAttempt(ctx, principal.User.ID, scope, trimmedVolID, evSource, resolvedSpines)
 		if errors.Is(err, errNeedEPUBSpine) && needSpine != nil {
-			key := makeEPUBRevisionKey(*needSpine)
-			attemptedSpines[key] = true
-			if meta, loadErr := s.loadEPUBSpine(ctx, needSpine); loadErr == nil {
-				resolvedSpines[key] = meta
+			meta, loadErr := s.loadEPUBSpine(ctx, needSpine)
+			if loadErr != nil {
+				return loadErr
 			}
+			resolvedSpines[makeEPUBRevisionKey(*needSpine)] = meta
 			continue
 		}
 		if err != nil {
@@ -516,7 +515,6 @@ func (s *ReadingService) markAsUnreadAttempt(
 	scope storage.CatalogueReadScope,
 	volumeID, evSource string,
 	resolvedSpines map[epubRevisionKey]*EPUBSpineMetadata,
-	attemptedSpines map[epubRevisionKey]bool,
 ) (bool, *storage.AuthorizedAssetFile, error) {
 	var (
 		deleted   bool
@@ -537,7 +535,7 @@ func (s *ReadingService) markAsUnreadAttempt(
 		usable := filterUsableTrackerAssets(files)
 		if len(usable) > 0 && usable[0].Format == domain.MediaFormatEPUB {
 			key := makeEPUBRevisionKey(usable[0])
-			if _, ok := resolvedSpines[key]; !ok && !attemptedSpines[key] {
+			if _, ok := resolvedSpines[key]; !ok {
 				cp := usable[0]
 				needSpine = &cp
 				return errNeedEPUBSpine
@@ -550,7 +548,10 @@ func (s *ReadingService) markAsUnreadAttempt(
 		if !ok {
 			return nil
 		}
-		loc := buildUnreadEventLocator(existing, usable, resolvedSpines)
+		loc, err := buildUnreadEventLocator(existing, usable, resolvedSpines)
+		if err != nil {
+			return err
+		}
 		if err := s.appendProgressUpdatedEvent(ctx, eventRepo, domain.ProgressUpdatedPayloadV1{
 			UserID:           userID,
 			VolumeID:         volumeID,
@@ -1097,30 +1098,25 @@ func buildUnreadEventLocator(
 	existing *domain.ReadingProgress,
 	usable []storage.AuthorizedAssetFile,
 	spines map[epubRevisionKey]*EPUBSpineMetadata,
-) domain.Locator {
+) (domain.Locator, error) {
 	if len(usable) > 0 {
 		served := usable[0]
 		digest := &domain.LocatorDigest{Kind: served.DigestKind, Value: served.Digest}
 		if served.Format == domain.MediaFormatEPUB {
-			if paths := selectSpinePaths(spines[makeEPUBRevisionKey(served)]); len(paths) > 0 {
-				return domain.NewTextLocator(paths[0], 0.0, nil, served.AssetID, digest)
+			paths := selectSpinePaths(spines[makeEPUBRevisionKey(served)])
+			if len(paths) == 0 {
+				return domain.Locator{}, fmt.Errorf("%w: epub spine metadata unavailable", app.ErrConflict)
 			}
-			zero := 0.0
-			return domain.Locator{
-				Type:        domain.LocatorTypeText,
-				AssetID:     served.AssetID,
-				AssetDigest: digest,
-				Progression: &zero,
-			}
+			return domain.NewTextLocator(paths[0], 0.0, nil, served.AssetID, digest), nil
 		}
-		return domain.NewPageLocator(0, served.PageCount, served.AssetID, digest)
+		return domain.NewPageLocator(0, served.PageCount, served.AssetID, digest), nil
 	}
 	if existing != nil && existing.Locator.Type == domain.LocatorTypeText {
 		zero := 0.0
-		return domain.Locator{Type: domain.LocatorTypeText, Progression: &zero}
+		return domain.Locator{Type: domain.LocatorTypeText, Progression: &zero}, nil
 	}
 	zero := 0
-	return domain.Locator{Type: domain.LocatorTypePage, Page: &zero}
+	return domain.Locator{Type: domain.LocatorTypePage, Page: &zero}, nil
 }
 
 func applyCompletionOnlyUpdate(
@@ -1250,9 +1246,16 @@ func applyTextUpdate(
 	if !ok {
 		return nil, false, fmt.Errorf("%w: href %q is not in the selected EPUB spine", app.ErrInvalidInput, req.Locator.Href)
 	}
-	newProg := domain.FractionForTextPosition(idx, total, req.Locator.Progression)
+	itemProg := req.Locator.Progression
+	if itemProg == 0 {
+		itemProg = 0 // normalize -0.0
+	}
+	newProg := domain.FractionForTextPosition(idx, total, itemProg)
 	if req.TotalProgressionSet {
 		newProg = req.TotalProgression
+	}
+	if newProg == 0 {
+		newProg = 0 // normalize -0.0
 	}
 	newCompleted := newProg >= 1.0
 	if req.Completed != nil {
@@ -1264,9 +1267,9 @@ func applyTextUpdate(
 		locatorValidForAsset(&existing.Locator, served) &&
 		existing.Locator.Href == req.Locator.Href &&
 		existing.Locator.Progression != nil &&
-		math.Abs(*existing.Locator.Progression-req.Locator.Progression) <= 1e-6 &&
+		*existing.Locator.Progression == itemProg &&
 		sameOptionalString(existing.Locator.CFI, req.Locator.CFI) &&
-		math.Abs(existing.TotalProgression-newProg) <= 1e-6 &&
+		existing.TotalProgression == newProg &&
 		sameOptionalString(existing.Device, device) {
 		return existing, false, nil
 	}
@@ -1274,7 +1277,7 @@ func applyTextUpdate(
 	return &domain.ReadingProgress{
 		UserID:           userID,
 		VolumeID:         volumeID,
-		Locator:          domain.NewTextLocator(req.Locator.Href, req.Locator.Progression, req.Locator.CFI, served.AssetID, digest),
+		Locator:          domain.NewTextLocator(req.Locator.Href, itemProg, req.Locator.CFI, served.AssetID, digest),
 		TotalProgression: newProg,
 		Device:           device,
 		Source:           source,
@@ -1342,19 +1345,21 @@ func projectProgressForFilesWithSpines(
 		}
 		return out
 	}
-	authorized := false
-	for i := range files {
-		if files[i].AssetID != "" && files[i].AssetID == rp.Locator.AssetID {
-			authorized = true
-			break
+	if rp.Locator.Type == domain.LocatorTypeText {
+		prog := rp.TotalProgression
+		if !domain.IsValidProgression(prog) {
+			prog = 0.0
 		}
-	}
-	if !authorized {
-		out.Locator.AssetID = ""
-		out.Locator.AssetDigest = nil
-		out.Locator.PageCount = nil
-		out.Locator.Href = ""
-		out.Locator.CFI = nil
+		out.Locator = domain.Locator{
+			Type:        domain.LocatorTypeText,
+			Progression: &prog,
+		}
+	} else {
+		zero := 0
+		out.Locator = domain.Locator{
+			Type: domain.LocatorTypePage,
+			Page: &zero,
+		}
 	}
 	return out
 }

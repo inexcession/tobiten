@@ -187,15 +187,23 @@ func TestNativeProgressRoutes_ZeroRoundTripValidationAndNoOp(t *testing.T) {
 	for _, badBody := range []string{
 		`{}`,
 		`{"total_progression":0.5}`,
+		`{"completed":true,"total_progression":0.5}`,
 		`{"locator":{"type":"page"}}`,
 		`{"locator":{"type":"page","page":-1}}`,
 		`{"locator":{"type":"page","page":0,"href":"ch1.xhtml"}}`,
+		`{"locator":{"type":"page","page":0,"href":null}}`,
 		`{"locator":{"type":"page","page":0,"progression":0}}`,
+		`{"locator":{"type":"page","page":0,"progression":null}}`,
+		`{"locator":{"type":"page","page":0,"cfi":null}}`,
 		`{"locator":{"type":"page","page":0,"page_count":0}}`,
 		`{"locator":{"type":"text","href":"ch1.xhtml"}}`,
 		`{"locator":{"type":"text","href":" ","progression":0}}`,
+		`{"locator":{"type":"text","href":"ch1.xhtml","progression":-0.5}}`,
 		`{"locator":{"type":"text","href":"ch1.xhtml","progression":1.5}}`,
+		`{"locator":{"type":"text","href":"ch1.xhtml","progression":0.5},"total_progression":-0.5}`,
 		`{"locator":{"type":"text","href":"ch1.xhtml","progression":0,"page":0}}`,
+		`{"locator":{"type":"text","href":"ch1.xhtml","progression":0,"page":null}}`,
+		`{"locator":{"type":"text","href":"ch1.xhtml","progression":0,"page_count":null}}`,
 		`{"locator":{"type":"text","href":"ch1.xhtml","progression":0,"cfi":" "}}`,
 		`{"locator":{"type":"text","href":"ch1.xhtml","progression":0,"asset_digest":"bad"}}`,
 		`{"locator":{"type":"audio","progression":0}}`,
@@ -210,8 +218,33 @@ func TestNativeProgressRoutes_ZeroRoundTripValidationAndNoOp(t *testing.T) {
 			t.Errorf("PUT %s = %d, want 400 (body=%s)", badBody, rec.Code, rec.Body.String())
 		}
 	}
+	// Invalid UTF-8 bytes in JSON body -> 400 without calling service.
+	badUTF8 := append(append([]byte(`{"completed":true,"device":"`), 0xff), []byte(`"}`)...)
+	reqUTF8 := httptest.NewRequest(http.MethodPut, "/api/v1/volumes/vol-1/progress", bytes.NewReader(badUTF8))
+	reqUTF8 = reqUTF8.WithContext(domain.ContextWithPrincipal(reqUTF8.Context(), writer))
+	recUTF8 := httptest.NewRecorder()
+	mod.router.ServeHTTP(recUTF8, reqUTF8)
+	if recUTF8.Code != http.StatusBadRequest {
+		t.Fatalf("invalid UTF-8 PUT = %d, want 400", recUTF8.Code)
+	}
 	if svc.updateCalls != callsBefore {
 		t.Fatalf("invalid PUT bodies invoked UpdateProgress (%d -> %d)", callsBefore, svc.updateCalls)
+	}
+
+	// Optional recognized nulls succeed.
+	svc.updateResp = nil
+	for _, okBody := range []string{
+		`{"completed":true,"total_progression":null,"locator":null,"device":null}`,
+		`{"locator":{"type":"page","page":0,"page_count":null,"asset_id":null,"asset_digest":null}}`,
+		`{"locator":{"type":"text","href":"ch1.xhtml","progression":0,"cfi":null,"asset_id":null,"asset_digest":null}}`,
+	} {
+		req := httptest.NewRequest(http.MethodPut, "/api/v1/volumes/vol-1/progress", strings.NewReader(okBody))
+		req = req.WithContext(domain.ContextWithPrincipal(req.Context(), writer))
+		rec := httptest.NewRecorder()
+		mod.router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNoContent {
+			t.Errorf("valid optional-null PUT %s = %d, want 204 (body=%s)", okBody, rec.Code, rec.Body.String())
+		}
 	}
 
 	// 6. Oversized body -> 413.

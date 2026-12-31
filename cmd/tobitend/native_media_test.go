@@ -264,6 +264,20 @@ func TestDaemonNativeMedia_AllFormatsConditionalRangeAndPassiveReads(t *testing.
 			if f304.Code != http.StatusNotModified || f304.Body.Len() != 0 {
 				t.Fatalf("file 304 = (%d, len=%d)", f304.Code, f304.Body.Len())
 			}
+			if lastMod := fRec.Header().Get("Last-Modified"); lastMod != "" {
+				fIMS := doReq(http.MethodGet, "/api/v1/volumes/"+vol.ID+"/file", map[string]string{"If-Modified-Since": lastMod})
+				if fIMS.Code != http.StatusNotModified {
+					t.Fatalf("If-Modified-Since = %d, want 304", fIMS.Code)
+				}
+				lmTime, perr := http.ParseTime(lastMod)
+				if perr != nil {
+					t.Fatalf("parse Last-Modified %q: %v", lastMod, perr)
+				}
+				fIUS := doReq(http.MethodGet, "/api/v1/volumes/"+vol.ID+"/file", map[string]string{"If-Unmodified-Since": lmTime.Add(-time.Hour).Format(http.TimeFormat)})
+				if fIUS.Code != http.StatusPreconditionFailed || fIUS.Header().Get("Last-Modified") != lastMod {
+					t.Fatalf("If-Unmodified-Since = (%d, LM=%q)", fIUS.Code, fIUS.Header().Get("Last-Modified"))
+				}
+			}
 			f416 := doReq(http.MethodGet, "/api/v1/volumes/"+vol.ID+"/file", map[string]string{"Range": "bytes=99999999-99999999"})
 			if f416.Code != http.StatusRequestedRangeNotSatisfiable {
 				t.Fatalf("file 416 = %d, want 416", f416.Code)
@@ -575,6 +589,18 @@ func TestDaemonNativeProgress_TypedZeroVariantsVisibilityAndMixedWatermark(t *te
 		t.Fatalf("EPUB PUT text 0 = (%d, %s)", epubPut.Code, epubPut.Body.String())
 	}
 
+	// Exact tiny text progression change (0 -> 0.0000005 -> 0) and identical repeat idempotence.
+	tinyPut := doCookie(http.MethodPut, "/api/v1/volumes/"+epubVol.ID+"/progress",
+		`{"locator":{"type":"text","href":"OEBPS/text/ch 1.xhtml","progression":0.0000005,"cfi":"epubcfi(/6/4!/2/1:0)"},"total_progression":0.0000005,"completed":false}`, true)
+	if tinyPut.Code != http.StatusOK || !strings.Contains(tinyPut.Body.String(), `"progression":0.0000005`) {
+		t.Fatalf("EPUB PUT tiny = (%d, %s)", tinyPut.Code, tinyPut.Body.String())
+	}
+	backZero := doCookie(http.MethodPut, "/api/v1/volumes/"+epubVol.ID+"/progress",
+		`{"locator":{"type":"text","href":"OEBPS/text/ch 1.xhtml","progression":0,"cfi":"epubcfi(/6/4!/2/1:0)"},"total_progression":0,"completed":false}`, true)
+	if backZero.Code != http.StatusOK || !strings.Contains(backZero.Body.String(), `"progression":0`) || !strings.Contains(backZero.Body.String(), `"total_progression":0`) {
+		t.Fatalf("EPUB PUT back-to-zero = (%d, %s)", backZero.Code, backZero.Body.String())
+	}
+
 	// Unread EPUB completion-only resolves real linear spine anchor with progression 1.0.
 	epubDoneRec := doCookie(http.MethodPut, "/api/v1/volumes/"+epubCompleteOnlyVol.ID+"/progress", `{"completed":true}`, true)
 	if epubDoneRec.Code != http.StatusOK {
@@ -683,6 +709,20 @@ func TestDaemonNativeProgress_TypedZeroVariantsVisibilityAndMixedWatermark(t *te
 		mvEPUBProg.Locator.CFI != nil || mvEPUBProg.Locator.AssetID != mvEPUBVol.Diagnostics.AssetID {
 		t.Fatalf("expected CBZ->EPUB translated text locator, got %+v", mvEPUBProg.Locator)
 	}
+	// No-op completion PUT after cross-format switch returns translated real EPUB linear anchor
+	// with zero DB writes and zero progress.updated events.
+	noopAfterSwitch := doCookie(http.MethodPut, "/api/v1/volumes/"+mvCBZVol.ID+"/progress", `{"completed":false}`, true)
+	if noopAfterSwitch.Code != http.StatusOK {
+		t.Fatalf("MultiVar no-op PUT completed=false = (%d, %s)", noopAfterSwitch.Code, noopAfterSwitch.Body.String())
+	}
+	var noopEPUBProg app.ReadingProgress
+	if err := json.Unmarshal(noopAfterSwitch.Body.Bytes(), &noopEPUBProg); err != nil {
+		t.Fatal(err)
+	}
+	if noopEPUBProg.Locator.Type != "text" || noopEPUBProg.Locator.Href != "OEBPS/text/ch 1.xhtml" ||
+		noopEPUBProg.Locator.CFI != nil || noopEPUBProg.Locator.AssetID != mvEPUBVol.Diagnostics.AssetID {
+		t.Fatalf("no-op PUT after cross-format switch returned stale/incomplete locator: %+v", noopEPUBProg.Locator)
+	}
 	// Now write a text locator with CFI against EPUB, switch back to CBZ -> GET translates text -> page with no CFI.
 	mvTextPut := doCookie(http.MethodPut, "/api/v1/volumes/"+mvCBZVol.ID+"/progress",
 		`{"locator":{"type":"text","href":"OEBPS/text/ch 1.xhtml","progression":0.5,"cfi":"epubcfi(/6/4!/2/1:2)"},"completed":false}`, true)
@@ -705,7 +745,7 @@ func TestDaemonNativeProgress_TypedZeroVariantsVisibilityAndMixedWatermark(t *te
 	if mvCBZProg.Locator.Type != "page" || mvCBZProg.Locator.CFI != nil || mvCBZProg.Locator.AssetID != mvCBZVol.Diagnostics.AssetID {
 		t.Fatalf("expected EPUB->CBZ translated page locator with cleared CFI, got %+v", mvCBZProg.Locator)
 	}
-	// Verify the cross-format GET calls emitted zero extra progress.updated outbox events and did not overwrite stored locator.
+	// Verify the cross-format GET and no-op PUT emitted zero extra progress.updated outbox events and did not overwrite stored locator.
 	var mvEvAfter, mvProgAfter int
 	var storedLocatorType string
 	if err := db.QueryRow(ctx, `SELECT COUNT(*) FROM reading_progress WHERE volume_id = $1`, mvCBZVol.ID).Scan(&mvProgAfter); err != nil {
@@ -736,8 +776,8 @@ func TestDaemonNativeProgress_TypedZeroVariantsVisibilityAndMixedWatermark(t *te
 	if err := db.QueryRow(ctx, `SELECT COUNT(*) FROM domain_events WHERE kind = 'progress.updated' AND aggregate_id = $1`, epubVol.ID).Scan(&delEvents); err != nil {
 		t.Fatal(err)
 	}
-	if delEvents != 3 {
-		t.Fatalf("EPUB progress.updated events = %d, want 3 (set, watermark, delete)", delEvents)
+	if delEvents != 5 {
+		t.Fatalf("EPUB progress.updated events = %d, want 5 (set, tiny, back-to-zero, watermark, delete)", delEvents)
 	}
 }
 

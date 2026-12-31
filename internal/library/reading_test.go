@@ -1469,19 +1469,18 @@ func TestReadingService_EPUBFormatAwareEligibilityAndTextHelpers(t *testing.T) {
 		t.Fatalf("CBZ->EPUB translation mismatch: %+v", translated.Locator)
 	}
 
-	// MarkAsUnread event payload emits text for EPUB (with anchor when available, no href when unavailable)
+	// MarkAsUnread event payload emits text for EPUB (with valid anchor when available, error when unavailable)
 	// and hides asset metadata when no usable asset exists.
-	evEPUB := buildUnreadEventLocator(&stored, []storage.AuthorizedAssetFile{epub}, spines)
-	if evEPUB.Type != domain.LocatorTypeText || evEPUB.Href != "OEBPS/ch1.xhtml" || evEPUB.AssetID != "asset-epub" || evEPUB.Progression == nil || *evEPUB.Progression != 0.0 {
-		t.Fatalf("unread EPUB event locator = %+v", evEPUB)
+	evEPUB, err := buildUnreadEventLocator(&stored, []storage.AuthorizedAssetFile{epub}, spines)
+	if err != nil || evEPUB.Type != domain.LocatorTypeText || evEPUB.Href != "OEBPS/ch1.xhtml" || evEPUB.AssetID != "asset-epub" || evEPUB.Progression == nil || *evEPUB.Progression != 0.0 || evEPUB.Validate() != nil {
+		t.Fatalf("unread EPUB event locator = (%+v, %v)", evEPUB, err)
 	}
-	evEPUBNoSpine := buildUnreadEventLocator(&stored, []storage.AuthorizedAssetFile{epub}, nil)
-	if evEPUBNoSpine.Type != domain.LocatorTypeText || evEPUBNoSpine.Href != "" || evEPUBNoSpine.AssetID != "asset-epub" {
-		t.Fatalf("unread EPUB no-spine event locator = %+v", evEPUBNoSpine)
+	if _, err := buildUnreadEventLocator(&stored, []storage.AuthorizedAssetFile{epub}, nil); !errors.Is(err, app.ErrConflict) {
+		t.Fatalf("unread EPUB without spine = %v, want ErrConflict", err)
 	}
-	evHidden := buildUnreadEventLocator(&stored, nil, nil)
-	if evHidden.Type != domain.LocatorTypeText || evHidden.AssetID != "" || evHidden.AssetDigest != nil || evHidden.Href != "" || evHidden.CFI != nil {
-		t.Fatalf("unread hidden event locator leaked data: %+v", evHidden)
+	evHidden, err := buildUnreadEventLocator(&stored, nil, nil)
+	if err != nil || evHidden.Type != domain.LocatorTypeText || evHidden.AssetID != "" || evHidden.AssetDigest != nil || evHidden.Href != "" || evHidden.CFI != nil {
+		t.Fatalf("unread hidden event locator leaked data: (%+v, %v)", evHidden, err)
 	}
 }
 
@@ -1677,16 +1676,130 @@ func TestReadingService_MixedEPUBAndCBZPostgresRoundTripAndWatermark(t *testing.
 		t.Fatalf("CBZ resume position not preserved after watermark: (%+v, %v)", cbzAfter, err)
 	}
 
-	// Revision bump + spine resolver failure leaves old progress untouched and returns error.
+	// Exact tiny text/total progression transitions (0.0 -> 0.0000005 -> 0.0) and identical repeat idempotence.
+	var epubEvBeforeTiny int
+	if err := db.QueryRow(ctx, `SELECT COUNT(*) FROM domain_events WHERE kind = 'progress.updated' AND aggregate_id = 'vol-mx-epub'`).Scan(&epubEvBeforeTiny); err != nil {
+		t.Fatal(err)
+	}
+	tTrue := true
+	gotTinyItem, err := svc.UpdateProgress(ctx, p, app.UpdateProgressRequest{
+		VolumeID:            "vol-mx-epub",
+		Completed:           &tTrue,
+		TotalProgression:    0.0,
+		TotalProgressionSet: true,
+		Locator: app.Locator{
+			Type:        "text",
+			Href:        "OEBPS/ch1.xhtml",
+			Progression: 0.0000005,
+			CFI:         &cfi,
+		},
+		Source: "REST",
+	})
+	if err != nil || gotTinyItem.Locator.Progression != 0.0000005 || gotTinyItem.TotalProgression != 0.0 {
+		t.Fatalf("tiny item delta failed: (%+v, %v)", gotTinyItem, err)
+	}
+	gotTinyTotal, err := svc.UpdateProgress(ctx, p, app.UpdateProgressRequest{
+		VolumeID:            "vol-mx-epub",
+		Completed:           &tTrue,
+		TotalProgression:    0.0000005,
+		TotalProgressionSet: true,
+		Locator: app.Locator{
+			Type:        "text",
+			Href:        "OEBPS/ch1.xhtml",
+			Progression: 0.0000005,
+			CFI:         &cfi,
+		},
+		Source: "REST",
+	})
+	if err != nil || gotTinyTotal.Locator.Progression != 0.0000005 || gotTinyTotal.TotalProgression != 0.0000005 {
+		t.Fatalf("tiny total delta failed: (%+v, %v)", gotTinyTotal, err)
+	}
+	// Identical repeat emits zero extra events.
+	if _, err := svc.UpdateProgress(ctx, p, app.UpdateProgressRequest{
+		VolumeID:            "vol-mx-epub",
+		Completed:           &tTrue,
+		TotalProgression:    0.0000005,
+		TotalProgressionSet: true,
+		Locator: app.Locator{
+			Type:        "text",
+			Href:        "OEBPS/ch1.xhtml",
+			Progression: 0.0000005,
+			CFI:         &cfi,
+		},
+		Source: "REST",
+	}); err != nil {
+		t.Fatalf("identical repeat failed: %v", err)
+	}
+	// Explicit return to exact zero persists and emits.
+	gotBackZero, err := svc.UpdateProgress(ctx, p, app.UpdateProgressRequest{
+		VolumeID:            "vol-mx-epub",
+		Completed:           &tTrue,
+		TotalProgression:    0.0,
+		TotalProgressionSet: true,
+		Locator: app.Locator{
+			Type:        "text",
+			Href:        "OEBPS/ch1.xhtml",
+			Progression: 0.0,
+			CFI:         &cfi,
+		},
+		Source: "REST",
+	})
+	if err != nil || gotBackZero.Locator.Progression != 0.0 || gotBackZero.TotalProgression != 0.0 {
+		t.Fatalf("tiny->0 failed: (%+v, %v)", gotBackZero, err)
+	}
+	var epubEvAfterTiny int
+	if err := db.QueryRow(ctx, `SELECT COUNT(*) FROM domain_events WHERE kind = 'progress.updated' AND aggregate_id = 'vol-mx-epub'`).Scan(&epubEvAfterTiny); err != nil {
+		t.Fatal(err)
+	}
+	if epubEvAfterTiny != epubEvBeforeTiny+3 {
+		t.Fatalf("tiny text event count = %d, want %d (+3: item, total, back-to-zero)", epubEvAfterTiny, epubEvBeforeTiny+3)
+	}
+
+	// Revision bump + spine resolver failure leaves old progress untouched on GET, no-op PUT, and MarkAsUnread.
 	mustExec(`UPDATE asset_digests SET is_current = FALSE WHERE asset_id = 'ast-mx-epub'`)
 	mustExec(`INSERT INTO asset_digests (asset_id, kind, value, is_current, reason, recorded_at)
 		VALUES ('ast-mx-epub', 'XXH3_64_PARTIAL', '00000000eeeeeeee', TRUE, 'REPACK', $1)`, now.Add(time.Minute))
+	resolver.meta["ast-mx-epub"].Digest = "00000000eeeeeeee"
 	resolver.err = errors.New("spine read boom")
 	if _, err := svc.GetProgress(ctx, p, "vol-mx-epub"); err == nil {
 		t.Fatal("expected error when spine resolver fails on changed revision")
 	}
+	if _, err := svc.UpdateProgress(ctx, p, app.UpdateProgressRequest{VolumeID: "vol-mx-epub", Completed: &tTrue}); err == nil {
+		t.Fatal("expected error when spine resolver fails on no-op completion PUT")
+	}
+	if err := svc.MarkAsUnreadWithSource(ctx, p, "vol-mx-epub", "REST"); err == nil {
+		t.Fatal("expected error when spine resolver fails on MarkAsUnreadWithSource")
+	}
+	var evAfterFail int
+	if err := db.QueryRow(ctx, `SELECT COUNT(*) FROM domain_events WHERE kind = 'progress.updated' AND aggregate_id = 'vol-mx-epub'`).Scan(&evAfterFail); err != nil {
+		t.Fatal(err)
+	}
+	var rowCountAfterFail int
+	if err := db.QueryRow(ctx, `SELECT COUNT(*) FROM reading_progress WHERE user_id = $1 AND volume_id = 'vol-mx-epub'`, u.ID).Scan(&rowCountAfterFail); err != nil {
+		t.Fatal(err)
+	}
+	if rowCountAfterFail != 1 || evAfterFail != epubEvAfterTiny {
+		t.Fatalf("failed MarkAsUnread mutated DB: rows=%d events=%d want 1/%d", rowCountAfterFail, evAfterFail, epubEvAfterTiny)
+	}
 
-	// MarkAsUnread deletes row and emits text event without inventing an href when spine is unavailable.
+	// Clear resolver error: no-op completion PUT resolves current linear anchor with zero writes/events.
+	resolver.err = nil
+	noopDone, err := svc.UpdateProgress(ctx, p, app.UpdateProgressRequest{VolumeID: "vol-mx-epub", Completed: &tTrue})
+	if err != nil {
+		t.Fatalf("no-op completed=true PUT after revision bump: %v", err)
+	}
+	if noopDone.Locator.Type != "text" || noopDone.Locator.Href != "OEBPS/ch1.xhtml" || noopDone.Locator.AssetDigest != "XXH3_64_PARTIAL:00000000eeeeeeee" {
+		t.Fatalf("no-op completed=true returned stale/incomplete locator: %+v", noopDone.Locator)
+	}
+	var evAfterNoop int
+	if err := db.QueryRow(ctx, `SELECT COUNT(*) FROM domain_events WHERE kind = 'progress.updated' AND aggregate_id = 'vol-mx-epub'`).Scan(&evAfterNoop); err != nil {
+		t.Fatal(err)
+	}
+	if evAfterNoop != epubEvAfterTiny {
+		t.Fatalf("no-op completed=true emitted event: %d -> %d", epubEvAfterTiny, evAfterNoop)
+	}
+
+	// MarkAsUnread succeeds when spine resolves: deletes row and emits valid linear anchor event.
 	if err := svc.MarkAsUnreadWithSource(ctx, p, "vol-mx-epub", "REST"); err != nil {
 		t.Fatalf("MarkAsUnreadWithSource EPUB: %v", err)
 	}
@@ -1701,7 +1814,40 @@ func TestReadingService_MixedEPUBAndCBZPostgresRoundTripAndWatermark(t *testing.
 	if err := json.Unmarshal(rawUnread, &unreadPayload); err != nil {
 		t.Fatalf("unmarshal unread event: %v", err)
 	}
-	if unreadPayload.Completed || unreadPayload.TotalProgression != 0.0 || unreadPayload.Locator.Type != domain.LocatorTypeText || unreadPayload.Locator.Href != "" {
-		t.Fatalf("unexpected unread EPUB event payload: %+v", unreadPayload)
+	if unreadPayload.Completed || unreadPayload.TotalProgression != 0.0 ||
+		unreadPayload.Locator.Type != domain.LocatorTypeText || unreadPayload.Locator.Href != "OEBPS/ch1.xhtml" ||
+		unreadPayload.Locator.Validate() != nil {
+		t.Fatalf("unexpected unread EPUB event payload: %+v (validate=%v)", unreadPayload, unreadPayload.Locator.Validate())
+	}
+	// Repeat MarkAsUnread on absent row does not call spine or emit event.
+	callsBeforeDel2 := resolver.calls
+	if err := svc.MarkAsUnreadWithSource(ctx, p, "vol-mx-epub", "REST"); err != nil {
+		t.Fatalf("second MarkAsUnreadWithSource: %v", err)
+	}
+	var evAfterDel2 int
+	if err := db.QueryRow(ctx, `SELECT COUNT(*) FROM domain_events WHERE kind = 'progress.updated' AND aggregate_id = 'vol-mx-epub'`).Scan(&evAfterDel2); err != nil {
+		t.Fatal(err)
+	}
+	if resolver.calls != callsBeforeDel2 || evAfterDel2 != evAfterNoop+1 {
+		t.Fatalf("repeat unread mutated state or read spine: calls=%d->%d ev=%d->%d", callsBeforeDel2, resolver.calls, evAfterNoop+1, evAfterDel2)
+	}
+
+	// Untrackable fallback: when CBZ digest is removed, GetProgress returns unbound summary
+	// while preserving the stored historical row; restoring a valid digest restores exact bound locator.
+	mustExec(`UPDATE asset_digests SET is_current = FALSE WHERE asset_id = 'ast-mx-cbz'`)
+	unboundCBZ, err := svc.GetProgress(ctx, p, "vol-mx-cbz")
+	if err != nil {
+		t.Fatalf("GetProgress untrackable CBZ: %v", err)
+	}
+	if !unboundCBZ.Completed || unboundCBZ.Locator.AssetID != "" || unboundCBZ.Locator.AssetDigest != "" || unboundCBZ.Locator.Page != 0 {
+		t.Fatalf("untrackable CBZ leaked stale asset/page: %+v (loc=%+v)", unboundCBZ, unboundCBZ.Locator)
+	}
+	mustExec(`UPDATE asset_digests SET is_current = TRUE WHERE asset_id = 'ast-mx-cbz' AND value = '00000000cafef00d'`)
+	restoredCBZ, err := svc.GetProgress(ctx, p, "vol-mx-cbz")
+	if err != nil {
+		t.Fatalf("GetProgress restored CBZ: %v", err)
+	}
+	if restoredCBZ.Locator.AssetID != "ast-mx-cbz" || restoredCBZ.Locator.Page != 3 {
+		t.Fatalf("restored CBZ did not recover bound locator: %+v", restoredCBZ.Locator)
 	}
 }

@@ -602,7 +602,7 @@ func addMediaAndProgressSchemas(out map[string]*Schema) {
 	out["TextLocator"] = objectSchema(map[string]*Schema{
 		"type":         {Type: "string", Enum: []string{"text"}},
 		"href":         nonEmptyStrSchema(),
-		"progression":  numberSchema(),
+		"progression":  {Type: "number", Minimum: &zero, Maximum: &one},
 		"cfi":          nullableNonEmptyStrSchema(),
 		"asset_id":     nonEmptyStrSchema(),
 		"asset_digest": nonEmptyStrSchema(),
@@ -617,7 +617,7 @@ func addMediaAndProgressSchemas(out map[string]*Schema) {
 		"user_id":           strSchema(),
 		"volume_id":         strSchema(),
 		"completed":         boolSchema(),
-		"total_progression": numberSchema(),
+		"total_progression": {Type: "number", Minimum: &zero, Maximum: &one},
 		"locator":           schemaRef("ReadingLocator"),
 		"device":            strSchema(),
 		"source":            strSchema(),
@@ -627,17 +627,17 @@ func addMediaAndProgressSchemas(out map[string]*Schema) {
 	out["PageLocatorInput"] = objectSchema(map[string]*Schema{
 		"type":         {Type: "string", Enum: []string{"page"}},
 		"page":         {Type: "integer", Minimum: &zero},
-		"page_count":   {Type: "integer", Minimum: &one},
-		"asset_id":     nonEmptyStrSchema(),
-		"asset_digest": nonEmptyStrSchema(),
+		"page_count":   {Type: []string{"integer", "null"}, Minimum: &one},
+		"asset_id":     nullableNonEmptyStrSchema(),
+		"asset_digest": nullableNonEmptyStrSchema(),
 	}, "type", "page")
 	out["TextLocatorInput"] = objectSchema(map[string]*Schema{
 		"type":         {Type: "string", Enum: []string{"text"}},
 		"href":         nonEmptyStrSchema(),
-		"progression":  numberSchema(),
+		"progression":  {Type: "number", Minimum: &zero, Maximum: &one},
 		"cfi":          nullableNonEmptyStrSchema(),
-		"asset_id":     nonEmptyStrSchema(),
-		"asset_digest": nonEmptyStrSchema(),
+		"asset_id":     nullableNonEmptyStrSchema(),
+		"asset_digest": nullableNonEmptyStrSchema(),
 	}, "type", "href", "progression")
 	out["ReadingLocatorInput"] = &Schema{
 		OneOf: []*Schema{
@@ -649,7 +649,7 @@ func addMediaAndProgressSchemas(out map[string]*Schema) {
 		Type: "object",
 		Properties: map[string]*Schema{
 			"completed":         nullableBoolSchema(),
-			"total_progression": nullableNumberSchema(),
+			"total_progression": {Type: []string{"number", "null"}, Minimum: &zero, Maximum: &one},
 			"locator":           nullableRef("ReadingLocatorInput"),
 			"device":            nullableStrSchema(),
 		},
@@ -672,8 +672,9 @@ func addMediaAndProgressSchemas(out map[string]*Schema) {
 			{
 				Required: []string{"completed"},
 				Properties: map[string]*Schema{
-					"completed": boolSchema(),
-					"locator":   nullSchema(),
+					"completed":         boolSchema(),
+					"locator":           nullSchema(),
+					"total_progression": nullSchema(),
 				},
 			},
 		},

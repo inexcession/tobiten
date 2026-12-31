@@ -251,16 +251,14 @@ func projectVolumeReadingProgress(rp *domain.ReadingProgress, selectedAssetID st
 				Progression: prog,
 			}
 		}
-	case selectedAssetID != "" && pageCount > 0:
+	case selectedAssetID != "" && domain.IsLocatorEligibleAsset(selectedFormat, pageCount, selectedAssetDigest):
 		resolvedPage, _ := domain.ResolvePageProgressForAsset(rp, selectedAssetID, selectedAssetDigest, pageCount)
 		loc = Locator{
-			Type:      string(domain.LocatorTypePage),
-			Page:      resolvedPage,
-			AssetID:   selectedAssetID,
-			PageCount: pageCount,
-		}
-		if selectedAssetDigest != nil && selectedAssetDigest.Validate() == nil {
-			loc.AssetDigest = selectedAssetDigest.String()
+			Type:        string(domain.LocatorTypePage),
+			Page:        resolvedPage,
+			AssetID:     selectedAssetID,
+			PageCount:   pageCount,
+			AssetDigest: selectedAssetDigest.String(),
 		}
 	default:
 		if rp.Locator.Type == domain.LocatorTypeText {
@@ -273,10 +271,9 @@ func projectVolumeReadingProgress(rp *domain.ReadingProgress, selectedAssetID st
 				Progression: prog,
 			}
 		} else {
-			resolvedPage, _ := domain.ResolvePageProgressForAsset(rp, "", nil, 0)
 			loc = Locator{
 				Type: string(domain.LocatorTypePage),
-				Page: resolvedPage,
+				Page: 0,
 			}
 		}
 	}

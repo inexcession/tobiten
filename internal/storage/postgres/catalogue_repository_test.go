@@ -2777,6 +2777,22 @@ func TestCatalogueRepository_FormatAwareServedAssetAgreement(t *testing.T) {
 	insertVol("vol-fe-epub-blankdig", 8, "ser-fe")
 	insertAsset("ast-fe-epub-blankdig", "vol-fe-epub-blankdig", "EPUB", 0, "   ", t0)
 
+	// Whitespace-only current digests (TAB, CRLF, NBSP, ideographic space) must be excluded identically to Go TrimSpace.
+	insertVol("vol-fe-epub-tabdig", 11, "ser-fe")
+	insertAsset("ast-fe-epub-tabdig", "vol-fe-epub-tabdig", "EPUB", 0, "\t", t0)
+	insertVol("vol-fe-epub-crlfkind", 12, "ser-fe")
+	insertAsset("ast-fe-epub-crlfkind", "vol-fe-epub-crlfkind", "EPUB", 0, "", t0)
+	mustExec(`INSERT INTO asset_digests (asset_id, kind, value, is_current, reason, recorded_at)
+		VALUES ('ast-fe-epub-crlfkind', E'\r\n', '00000000000000ff', TRUE, 'SCAN', $1)`, t0)
+	insertVol("vol-fe-epub-nbspdig", 13, "ser-fe")
+	insertAsset("ast-fe-epub-nbspdig", "vol-fe-epub-nbspdig", "EPUB", 0, "\u00a0\u3000", t0)
+
+	// Invalid preferred XXH3_64_PARTIAL (TAB value) must NOT mask a valid current XXH3_128_FULL digest.
+	insertVol("vol-fe-fallback-full", 14, "ser-fe")
+	insertAsset("ast-fe-fallback-full", "vol-fe-fallback-full", "EPUB", 0, "\t", t0)
+	mustExec(`INSERT INTO asset_digests (asset_id, kind, value, is_current, reason, recorded_at)
+		VALUES ('ast-fe-fallback-full', 'XXH3_128_FULL', '000000000000000000000000000000f1', TRUE, 'DEDUPE', $1)`, t0)
+
 	insertVol("vol-fe-restr-only", 9, "ser-fe")
 	insertAsset("ast-fe-restr-only", "vol-fe-restr-only", "EPUB", 0, "00000000000000e9", t0)
 	if err := labelRepo.AssignItemLabel(ctx, &domain.ItemLabel{LabelID: "lbl-fe-restr", ItemType: domain.ItemTypeAsset, ItemID: "ast-fe-restr-only"}); err != nil {
@@ -2795,7 +2811,7 @@ func TestCatalogueRepository_FormatAwareServedAssetAgreement(t *testing.T) {
 	insertAsset("ast-fe-st-epub", "vol-fe-st", "EPUB", 0, "00000000000000ea", t0.Add(time.Minute))
 	mustExec(`UPDATE volumes SET title = NULL WHERE id = 'vol-fe-st'`)
 
-	// Check CountSeriesVolumes == ListSeriesTrackerBooks count (5 eligible primary volumes).
+	// Check CountSeriesVolumes == ListSeriesTrackerBooks count (6 eligible primary volumes).
 	counts, err := repo.CountSeriesVolumes(ctx, scope, []string{"ser-fe", "ser-fe-sec"})
 	if err != nil {
 		t.Fatalf("CountSeriesVolumes: %v", err)
@@ -2804,8 +2820,8 @@ func TestCatalogueRepository_FormatAwareServedAssetAgreement(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListSeriesTrackerBooks: %v", err)
 	}
-	if counts["ser-fe"].Total != 5 || int64(len(snap.Books)) != 5 {
-		t.Fatalf("counts[ser-fe]=%+v tracker=%d, want 5", counts["ser-fe"], len(snap.Books))
+	if counts["ser-fe"].Total != 6 || int64(len(snap.Books)) != 6 {
+		t.Fatalf("counts[ser-fe]=%+v tracker=%d, want 6", counts["ser-fe"], len(snap.Books))
 	}
 	if counts["ser-fe-sec"].Total != 0 {
 		t.Fatalf("secondary-only ser-fe-sec count = %d, want 0", counts["ser-fe-sec"].Total)
@@ -2813,12 +2829,13 @@ func TestCatalogueRepository_FormatAwareServedAssetAgreement(t *testing.T) {
 
 	// Verify SelectServedAsset (Go) agrees with SelectPreferredAssetFileForVolume (repo) on every volume.
 	wantSelected := map[string]string{
-		"vol-fe-epub":    "ast-fe-epub",
-		"vol-fe-mix-old": "ast-fe-mix-epub",
-		"vol-fe-tie":     "ast-fe-tie-a",
-		"vol-fe-pref":    "ast-fe-pref-epub",
-		"vol-fe-loc":     "ast-fe-loc-epub",
-		"vol-fe-st":      "ast-fe-st-epub",
+		"vol-fe-epub":          "ast-fe-epub",
+		"vol-fe-mix-old":       "ast-fe-mix-epub",
+		"vol-fe-tie":           "ast-fe-tie-a",
+		"vol-fe-pref":          "ast-fe-pref-epub",
+		"vol-fe-loc":           "ast-fe-loc-epub",
+		"vol-fe-st":            "ast-fe-st-epub",
+		"vol-fe-fallback-full": "ast-fe-fallback-full",
 	}
 	for vid, wantAsset := range wantSelected {
 		vol, err := repo.GetVolumeByID(ctx, scope, vid)
@@ -2832,6 +2849,12 @@ func TestCatalogueRepository_FormatAwareServedAssetAgreement(t *testing.T) {
 		repoChosen, err := repo.SelectPreferredAssetFileForVolume(ctx, scope, vid)
 		if err != nil || repoChosen.AssetID != wantAsset {
 			t.Fatalf("%s: repo SelectPreferredAssetFileForVolume = (%+v, %v), want %s", vid, repoChosen, err, wantAsset)
+		}
+		if vid == "vol-fe-fallback-full" {
+			if repoChosen.DigestKind != domain.DigestKindXXH3128Full || repoChosen.Digest != "000000000000000000000000000000f1" ||
+				goChosen.ResolvedDigest == nil || goChosen.ResolvedDigest.Kind != domain.DigestKindXXH3128Full {
+				t.Fatalf("fallback-full digest mismatch: repo=(%s:%s) go=%+v", repoChosen.DigestKind, repoChosen.Digest, goChosen.ResolvedDigest)
+			}
 		}
 	}
 

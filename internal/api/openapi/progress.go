@@ -8,28 +8,39 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/inexcession/tobiten/internal/api/middleware"
 	"github.com/inexcession/tobiten/internal/app"
 	"github.com/inexcession/tobiten/internal/domain"
 )
 
-type readingLocatorHTTPInput struct {
+type locatorTypeHTTPProbe struct {
+	Type *string `json:"type"`
+}
+
+type pageLocatorHTTPInput struct {
+	Type        *string `json:"type"`
+	AssetID     *string `json:"asset_id"`
+	AssetDigest *string `json:"asset_digest"`
+	Page        *int    `json:"page"`
+	PageCount   *int    `json:"page_count"`
+}
+
+type textLocatorHTTPInput struct {
 	Type        *string  `json:"type"`
 	AssetID     *string  `json:"asset_id"`
 	AssetDigest *string  `json:"asset_digest"`
-	Page        *int     `json:"page"`
-	PageCount   *int     `json:"page_count"`
 	Href        *string  `json:"href"`
 	Progression *float64 `json:"progression"`
 	CFI         *string  `json:"cfi"`
 }
 
 type updateReadingProgressHTTPRequest struct {
-	Completed        *bool                    `json:"completed"`
-	TotalProgression *float64                 `json:"total_progression"`
-	Locator          *readingLocatorHTTPInput `json:"locator"`
-	Device           *string                  `json:"device"`
+	Completed        *bool           `json:"completed"`
+	TotalProgression *float64        `json:"total_progression"`
+	Locator          json.RawMessage `json:"locator"`
+	Device           *string         `json:"device"`
 }
 
 func (m *Module) readingService() app.ReadingService {
@@ -131,12 +142,20 @@ func (m *Module) handleDeleteVolumeProgress(w http.ResponseWriter, r *http.Reque
 }
 
 func decodeProgressJSONBody(w http.ResponseWriter, r *http.Request, dst any) error {
-	if r.Body == nil || r.Body == http.NoBody {
-		return fmt.Errorf("%w: empty request body", app.ErrInvalidInput)
+	body := r.Body
+	if body == nil {
+		body = http.NoBody
 	}
-	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxLibraryJSONBodyBytes))
+	raw, err := io.ReadAll(http.MaxBytesReader(w, body, maxLibraryJSONBodyBytes))
 	if err != nil {
-		return err
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			return err
+		}
+		return fmt.Errorf("%w: reading request body: %v", app.ErrInvalidInput, err)
+	}
+	if !utf8.Valid(raw) {
+		return fmt.Errorf("%w: request body must be valid UTF-8", app.ErrInvalidInput)
 	}
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
@@ -154,8 +173,27 @@ func decodeProgressJSONBody(w http.ResponseWriter, r *http.Request, dst any) err
 	return nil
 }
 
+func decodeStrictJSONObject(raw []byte, dst any) error {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return fmt.Errorf("%w: locator must be a JSON object", app.ErrInvalidInput)
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return fmt.Errorf("%w: %v", app.ErrInvalidInput, err)
+	}
+	var extra any
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		return fmt.Errorf("%w: unexpected trailing json data in locator", app.ErrInvalidInput)
+	}
+	return nil
+}
+
 func buildUpdateProgressRequest(volumeID string, body updateReadingProgressHTTPRequest) (app.UpdateProgressRequest, error) {
-	if body.Locator == nil && body.Completed == nil {
+	rawLocator := bytes.TrimSpace(body.Locator)
+	hasLocator := len(rawLocator) > 0 && !bytes.Equal(rawLocator, []byte("null"))
+	if !hasLocator && body.Completed == nil {
 		return app.UpdateProgressRequest{}, fmt.Errorf("%w: locator or completed is required", app.ErrInvalidInput)
 	}
 	req := app.UpdateProgressRequest{
@@ -167,7 +205,7 @@ func buildUpdateProgressRequest(volumeID string, body updateReadingProgressHTTPR
 		req.Device = strings.TrimSpace(*body.Device)
 	}
 	if body.TotalProgression != nil {
-		if body.Locator == nil {
+		if !hasLocator {
 			return app.UpdateProgressRequest{}, fmt.Errorf("%w: total_progression requires locator", app.ErrInvalidInput)
 		}
 		if !domain.IsValidProgression(*body.TotalProgression) {
@@ -176,10 +214,10 @@ func buildUpdateProgressRequest(volumeID string, body updateReadingProgressHTTPR
 		req.TotalProgression = *body.TotalProgression
 		req.TotalProgressionSet = true
 	}
-	if body.Locator == nil {
+	if !hasLocator {
 		return req, nil
 	}
-	loc, err := parseProgressLocatorInput(body.Locator)
+	loc, err := parseProgressLocatorInput(rawLocator)
 	if err != nil {
 		return app.UpdateProgressRequest{}, err
 	}
@@ -187,35 +225,47 @@ func buildUpdateProgressRequest(volumeID string, body updateReadingProgressHTTPR
 	return req, nil
 }
 
-func parseProgressLocatorInput(in *readingLocatorHTTPInput) (app.Locator, error) {
-	loc, err := parseLocatorCommon(in)
-	if err != nil {
-		return app.Locator{}, err
+func parseProgressLocatorInput(raw []byte) (app.Locator, error) {
+	var probe locatorTypeHTTPProbe
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return app.Locator{}, fmt.Errorf("%w: locator must be a JSON object", app.ErrInvalidInput)
 	}
-	switch loc.Type {
+	if err := json.Unmarshal(trimmed, &probe); err != nil {
+		return app.Locator{}, fmt.Errorf("%w: %v", app.ErrInvalidInput, err)
+	}
+	if probe.Type == nil || strings.TrimSpace(*probe.Type) == "" {
+		return app.Locator{}, fmt.Errorf("%w: locator type is required", app.ErrInvalidInput)
+	}
+	switch strings.TrimSpace(*probe.Type) {
 	case string(domain.LocatorTypePage):
-		return parsePageLocatorInput(loc, in)
+		var in pageLocatorHTTPInput
+		if err := decodeStrictJSONObject(trimmed, &in); err != nil {
+			return app.Locator{}, err
+		}
+		return parsePageLocatorInput(in)
 	case string(domain.LocatorTypeText):
-		return parseTextLocatorInput(loc, in)
+		var in textLocatorHTTPInput
+		if err := decodeStrictJSONObject(trimmed, &in); err != nil {
+			return app.Locator{}, err
+		}
+		return parseTextLocatorInput(in)
 	default:
-		return app.Locator{}, fmt.Errorf("%w: unsupported locator type %q", app.ErrInvalidInput, loc.Type)
+		return app.Locator{}, fmt.Errorf("%w: unsupported locator type %q", app.ErrInvalidInput, strings.TrimSpace(*probe.Type))
 	}
 }
 
-func parseLocatorCommon(in *readingLocatorHTTPInput) (app.Locator, error) {
-	if in.Type == nil || strings.TrimSpace(*in.Type) == "" {
-		return app.Locator{}, fmt.Errorf("%w: locator type is required", app.ErrInvalidInput)
-	}
-	loc := app.Locator{Type: strings.TrimSpace(*in.Type)}
-	if in.AssetID != nil {
-		assetID := strings.TrimSpace(*in.AssetID)
-		if assetID == "" {
+func populateLocatorCommon(locType string, assetID, assetDigest *string) (app.Locator, error) {
+	loc := app.Locator{Type: locType}
+	if assetID != nil {
+		trimmed := strings.TrimSpace(*assetID)
+		if trimmed == "" {
 			return app.Locator{}, fmt.Errorf("%w: asset_id cannot be blank", app.ErrInvalidInput)
 		}
-		loc.AssetID = assetID
+		loc.AssetID = trimmed
 	}
-	if in.AssetDigest != nil {
-		rawDigest := strings.TrimSpace(*in.AssetDigest)
+	if assetDigest != nil {
+		rawDigest := strings.TrimSpace(*assetDigest)
 		if rawDigest == "" {
 			return app.Locator{}, fmt.Errorf("%w: asset_digest cannot be blank", app.ErrInvalidInput)
 		}
@@ -228,9 +278,10 @@ func parseLocatorCommon(in *readingLocatorHTTPInput) (app.Locator, error) {
 	return loc, nil
 }
 
-func parsePageLocatorInput(loc app.Locator, in *readingLocatorHTTPInput) (app.Locator, error) {
-	if in.Href != nil || in.Progression != nil || in.CFI != nil {
-		return app.Locator{}, fmt.Errorf("%w: unexpected text locator fields on page locator", app.ErrInvalidInput)
+func parsePageLocatorInput(in pageLocatorHTTPInput) (app.Locator, error) {
+	loc, err := populateLocatorCommon(string(domain.LocatorTypePage), in.AssetID, in.AssetDigest)
+	if err != nil {
+		return app.Locator{}, err
 	}
 	if in.Page == nil || *in.Page < 0 {
 		return app.Locator{}, fmt.Errorf("%w: page locator requires non-negative page", app.ErrInvalidInput)
@@ -245,9 +296,10 @@ func parsePageLocatorInput(loc app.Locator, in *readingLocatorHTTPInput) (app.Lo
 	return loc, nil
 }
 
-func parseTextLocatorInput(loc app.Locator, in *readingLocatorHTTPInput) (app.Locator, error) {
-	if in.Page != nil || in.PageCount != nil {
-		return app.Locator{}, fmt.Errorf("%w: unexpected page locator fields on text locator", app.ErrInvalidInput)
+func parseTextLocatorInput(in textLocatorHTTPInput) (app.Locator, error) {
+	loc, err := populateLocatorCommon(string(domain.LocatorTypeText), in.AssetID, in.AssetDigest)
+	if err != nil {
+		return app.Locator{}, err
 	}
 	if in.Href == nil || strings.TrimSpace(*in.Href) == "" {
 		return app.Locator{}, fmt.Errorf("%w: text locator requires non-empty href", app.ErrInvalidInput)

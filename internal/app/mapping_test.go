@@ -304,6 +304,38 @@ func TestVolumeFromDomain_EPUBTextProgressProjection(t *testing.T) {
 		dtoHidden.ReadProgress.Locator.CFI != nil || dtoHidden.ReadProgress.Locator.Progression != 0.3 {
 		t.Fatalf("hidden asset leaked in projection: %+v", dtoHidden.ReadProgress.Locator)
 	}
+
+	// Digest-less CBZ fallback (displayable but not locator-eligible) returns unbound page/text locator.
+	cbzNoDigest := domain.MediaAsset{
+		ID: "ast-cbz-nodig", VolumeID: "vol-untrack", LibraryRootID: "r1",
+		RelPathBytes: []byte("nodig.cbz"), RelPathDisplay: "nodig.cbz",
+		Format: domain.MediaFormatCBZ, PageCount: 15, CreatedAt: t0,
+	}
+	volNoDigestPage := domain.Volume{
+		ID: "vol-untrack", LibraryID: "lib-1", Kind: domain.VolumeKindVolume,
+		Assets: []domain.MediaAsset{cbzNoDigest},
+		ReadingProgress: &domain.ReadingProgress{
+			UserID: "u1", VolumeID: "vol-untrack", Source: "REST", TotalProgression: 0.4, Completed: true, UpdatedAt: t0,
+			Locator: domain.NewPageLocator(6, 15, "ast-cbz-nodig", d1),
+		},
+	}
+	dtoNoDigPage := VolumeFromDomain(volNoDigestPage)
+	if dtoNoDigPage.PageCount != 15 || !dtoNoDigPage.ReadProgress.Completed ||
+		dtoNoDigPage.ReadProgress.Locator.AssetID != "" || dtoNoDigPage.ReadProgress.Locator.AssetDigest != "" ||
+		dtoNoDigPage.ReadProgress.Locator.Page != 0 || dtoNoDigPage.ReadProgress.Locator.PageCount != 0 {
+		t.Fatalf("digest-less CBZ leaked bound/old locator: %+v (rp=%+v)", dtoNoDigPage, dtoNoDigPage.ReadProgress.Locator)
+	}
+	volNoDigestText := volNoDigestPage
+	volNoDigestText.ReadingProgress = &domain.ReadingProgress{
+		UserID: "u1", VolumeID: "vol-untrack", Source: "REST", TotalProgression: 0.4, UpdatedAt: t0,
+		Locator: domain.NewTextLocator("OEBPS/old.xhtml", 0.5, &cfi, "ast-epub", d1),
+	}
+	dtoNoDigText := VolumeFromDomain(volNoDigestText)
+	if dtoNoDigText.ReadProgress.Locator.Type != "text" || dtoNoDigText.ReadProgress.Locator.AssetID != "" ||
+		dtoNoDigText.ReadProgress.Locator.Href != "" || dtoNoDigText.ReadProgress.Locator.CFI != nil ||
+		dtoNoDigText.ReadProgress.Locator.Progression != 0.4 {
+		t.Fatalf("digest-less fallback leaked old EPUB text locator: %+v", dtoNoDigText.ReadProgress.Locator)
+	}
 }
 
 func TestReadingProgressAndJobInfoMappings(t *testing.T) {

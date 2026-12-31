@@ -236,11 +236,15 @@ func TestNativeMediaRoutes_ManifestPageAndFileContracts(t *testing.T) {
 		{"weak range 206", "application/zip", "vol 1.cbz", weakETag, map[string]string{"Range": "bytes=2-5"}, http.MethodGet, http.StatusPartialContent, "2345"},
 		{"weak If-Range falls back to 200", "application/zip", "vol 1.cbz", weakETag, map[string]string{"Range": "bytes=2-5", "If-Range": weakETag}, http.MethodGet, http.StatusOK, "0123456789"},
 		{"weak If-None-Match 304", "application/epub+zip", "book.epub", weakETag, map[string]string{"If-None-Match": weakETag}, http.MethodGet, http.StatusNotModified, ""},
+		{"If-Modified-Since 304", "application/zip", "vol 1.cbz", weakETag, map[string]string{"If-Modified-Since": modTime.Format(http.TimeFormat)}, http.MethodGet, http.StatusNotModified, ""},
+		{"If-Unmodified-Since 412", "application/zip", "vol 1.cbz", weakETag, map[string]string{"If-Unmodified-Since": modTime.Add(-time.Hour).Format(http.TimeFormat)}, http.MethodGet, http.StatusPreconditionFailed, ""},
 		{"strong If-Range match 206", "application/pdf", "doc.pdf", strongETag, map[string]string{"Range": "bytes=0-3", "If-Range": strongETag}, http.MethodGet, http.StatusPartialContent, "0123"},
 		{"strong If-Range mismatch 200", "application/pdf", "doc.pdf", strongETag, map[string]string{"Range": "bytes=0-3", "If-Range": `"other"`}, http.MethodGet, http.StatusOK, "0123456789"},
 		{"strong If-Match mismatch 412", "application/pdf", "doc.pdf", strongETag, map[string]string{"If-Match": `"other"`}, http.MethodGet, http.StatusPreconditionFailed, ""},
 		{"range out of bounds 416", "application/pdf", "doc.pdf", strongETag, map[string]string{"Range": "bytes=20-30"}, http.MethodGet, http.StatusRequestedRangeNotSatisfiable, ""},
 		{"HEAD returns empty body", "application/pdf", "doc.pdf", strongETag, nil, http.MethodHead, http.StatusOK, ""},
+		{"HEAD If-Modified-Since 304", "application/pdf", "doc.pdf", strongETag, map[string]string{"If-Modified-Since": modTime.Format(http.TimeFormat)}, http.MethodHead, http.StatusNotModified, ""},
+		{"HEAD If-Unmodified-Since 412", "application/pdf", "doc.pdf", strongETag, map[string]string{"If-Unmodified-Since": modTime.Add(-time.Hour).Format(http.TimeFormat)}, http.MethodHead, http.StatusPreconditionFailed, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rs := &spyCloseReadSeekCloser{Reader: bytes.NewReader([]byte("0123456789"))}
@@ -272,6 +276,11 @@ func TestNativeMediaRoutes_ManifestPageAndFileContracts(t *testing.T) {
 			}
 			if tc.wantStatus == http.StatusOK && !strings.Contains(rec.Header().Get("Content-Disposition"), "attachment") {
 				t.Fatalf("missing attachment Content-Disposition: %q", rec.Header().Get("Content-Disposition"))
+			}
+			if tc.wantStatus == http.StatusOK || tc.wantStatus == http.StatusPartialContent || tc.wantStatus == http.StatusPreconditionFailed {
+				if rec.Header().Get("Last-Modified") != modTime.Format(http.TimeFormat) {
+					t.Fatalf("Last-Modified = %q, want %q", rec.Header().Get("Last-Modified"), modTime.Format(http.TimeFormat))
+				}
 			}
 			if rs.closed != 1 {
 				t.Fatalf("file content closed %d times, want 1", rs.closed)

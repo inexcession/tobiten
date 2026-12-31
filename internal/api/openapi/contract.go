@@ -806,6 +806,17 @@ func getVolumePageOperation(m *Module, libReadAccess AccessRule) Operation {
 	}
 }
 
+func originalFileHeaderParams() []ParameterSpec {
+	return []ParameterSpec{
+		headerParam("If-Match", "Optional strong ETag precondition; mismatch returns 412 Precondition Failed with an empty body."),
+		headerParam("If-None-Match", "Optional ETag validator; match returns 304 Not Modified with an empty body."),
+		headerParam("If-Modified-Since", "Optional HTTP-date validator; unmodified content returns 304 Not Modified."),
+		headerParam("If-Unmodified-Since", "Optional HTTP-date precondition; modified content returns 412 Precondition Failed."),
+		headerParam("Range", "Optional HTTP byte range specifier (e.g. bytes=0-1)."),
+		headerParam("If-Range", "Optional strong ETag condition gating whether Range is honored (206) or full content is returned (200)."),
+	}
+}
+
 func getVolumeFileOperation(m *Module, libReadAccess AccessRule) Operation {
 	fileMediaContent := map[string]MediaContent{
 		"application/epub+zip":         {Schema: binaryBytesSchema()},
@@ -824,12 +835,26 @@ func getVolumeFileOperation(m *Module, libReadAccess AccessRule) Operation {
 		"application/zip":              {Schema: binaryBytesSchema()},
 		"multipart/byteranges":         {Schema: binaryBytesSchema()},
 	}
+	fileNotModifiedHeaders := map[string]HeaderSpec{
+		"Cache-Control":          stringHeader("Set to private, no-cache."),
+		"Content-Disposition":    stringHeader("Attachment filename for original acquisition."),
+		"ETag":                   stringHeader("Weak validator for archives/EPUB; strong validator for PDF."),
+		"X-Content-Type-Options": stringHeader("Set to nosniff."),
+	}
+	fileValidatorHeaders := map[string]HeaderSpec{
+		"Cache-Control":          stringHeader("Set to private, no-cache."),
+		"Content-Disposition":    stringHeader("Attachment filename for original acquisition."),
+		"ETag":                   stringHeader("Weak validator for archives/EPUB; strong validator for PDF."),
+		"Last-Modified":          stringHeader("HTTP-date modification timestamp of the original file when non-zero."),
+		"X-Content-Type-Options": stringHeader("Set to nosniff."),
+	}
 	fileOKHeaders := map[string]HeaderSpec{
 		"Accept-Ranges":          stringHeader("Set to bytes."),
 		"Cache-Control":          stringHeader("Set to private, no-cache."),
 		"Content-Disposition":    stringHeader("Attachment filename for original acquisition."),
 		"Content-Length":         stringHeader("Total byte length of the original file."),
 		"ETag":                   stringHeader("Weak validator for archives/EPUB; strong validator for PDF."),
+		"Last-Modified":          stringHeader("HTTP-date modification timestamp of the original file when non-zero."),
 		"X-Content-Type-Options": stringHeader("Set to nosniff."),
 	}
 	filePartialHeaders := map[string]HeaderSpec{
@@ -838,6 +863,14 @@ func getVolumeFileOperation(m *Module, libReadAccess AccessRule) Operation {
 		"Content-Disposition":    stringHeader("Attachment filename for original acquisition."),
 		"Content-Length":         stringHeader("Byte length of the partial response payload."),
 		"Content-Range":          stringHeader("Single-range bounds (bytes <start>-<end>/<size>); omitted for multipart/byteranges."),
+		"ETag":                   stringHeader("Weak validator for archives/EPUB; strong validator for PDF."),
+		"Last-Modified":          stringHeader("HTTP-date modification timestamp of the original file when non-zero."),
+		"X-Content-Type-Options": stringHeader("Set to nosniff."),
+	}
+	fileRangeErrHeaders := map[string]HeaderSpec{
+		"Cache-Control":          stringHeader("Set to private, no-cache."),
+		"Content-Disposition":    stringHeader("Attachment filename for original acquisition."),
+		"Content-Range":          stringHeader("Set to bytes */<size> when the requested range does not overlap."),
 		"ETag":                   stringHeader("Weak validator for archives/EPUB; strong validator for PDF."),
 		"X-Content-Type-Options": stringHeader("Set to nosniff."),
 	}
@@ -849,7 +882,7 @@ func getVolumeFileOperation(m *Module, libReadAccess AccessRule) Operation {
 		Summary:     "Download original volume file",
 		Description: "Streams the original container file for the selected permitted asset with HTTP range and conditional semantics. Passive downloads never mutate progress.",
 		Access:      libReadAccess,
-		Parameters:  append([]ParameterSpec{pathIDParam("id", "Opaque volume identifier.")}, thumbnailHeaderParams()...),
+		Parameters:  append([]ParameterSpec{pathIDParam("id", "Opaque volume identifier.")}, originalFileHeaderParams()...),
 		Responses: []ResponseSpec{
 			{
 				Status:      http.StatusOK,
@@ -865,13 +898,8 @@ func getVolumeFileOperation(m *Module, libReadAccess AccessRule) Operation {
 			},
 			{
 				Status:      http.StatusNotModified,
-				Description: "Original file matches If-None-Match.",
-				Headers: map[string]HeaderSpec{
-					"Cache-Control":          stringHeader("Set to private, no-cache."),
-					"Content-Disposition":    stringHeader("Attachment filename for original acquisition."),
-					"ETag":                   stringHeader("Weak validator for archives/EPUB; strong validator for PDF."),
-					"X-Content-Type-Options": stringHeader("Set to nosniff."),
-				},
+				Description: "Original file matches If-None-Match or If-Modified-Since.",
+				Headers:     fileNotModifiedHeaders,
 			},
 			errorJSONResponse(http.StatusBadRequest, "Invalid volume identifier."),
 			errorJSONResponse(http.StatusUnauthorized, "Authentication required."),
@@ -879,14 +907,13 @@ func getVolumeFileOperation(m *Module, libReadAccess AccessRule) Operation {
 			errorJSONResponse(http.StatusNotFound, "Volume or original file not found or not visible."),
 			{
 				Status:      http.StatusPreconditionFailed,
-				Description: "Precondition failed (If-Match did not match current ETag).",
+				Description: "Precondition failed (If-Match or If-Unmodified-Since failed).",
+				Headers:     fileValidatorHeaders,
 			},
 			{
 				Status:      http.StatusRequestedRangeNotSatisfiable,
 				Description: "Requested byte range is invalid or does not overlap the original file.",
-				Headers: map[string]HeaderSpec{
-					"Content-Range": stringHeader("Set to bytes */<size> when the requested range does not overlap."),
-				},
+				Headers:     fileRangeErrHeaders,
 				Content: map[string]MediaContent{
 					"text/plain": {Schema: strSchema()},
 				},

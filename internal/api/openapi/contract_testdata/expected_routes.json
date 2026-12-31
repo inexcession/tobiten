@@ -490,6 +490,8 @@
         { "name": "id", "in": "path", "required": true },
         { "name": "If-Match", "in": "header", "required": false },
         { "name": "If-None-Match", "in": "header", "required": false },
+        { "name": "If-Modified-Since", "in": "header", "required": false },
+        { "name": "If-Unmodified-Since", "in": "header", "required": false },
         { "name": "Range", "in": "header", "required": false },
         { "name": "If-Range", "in": "header", "required": false }
       ],
@@ -523,10 +525,11 @@
         "503": ["application/json"]
       },
       "response_headers": {
-        "200": ["Accept-Ranges", "Cache-Control", "Content-Disposition", "Content-Length", "ETag", "X-Content-Type-Options"],
-        "206": ["Accept-Ranges", "Cache-Control", "Content-Disposition", "Content-Length", "Content-Range", "ETag", "X-Content-Type-Options"],
+        "200": ["Accept-Ranges", "Cache-Control", "Content-Disposition", "Content-Length", "ETag", "Last-Modified", "X-Content-Type-Options"],
+        "206": ["Accept-Ranges", "Cache-Control", "Content-Disposition", "Content-Length", "Content-Range", "ETag", "Last-Modified", "X-Content-Type-Options"],
         "304": ["Cache-Control", "Content-Disposition", "ETag", "X-Content-Type-Options"],
-        "416": ["Content-Range"]
+        "412": ["Cache-Control", "Content-Disposition", "ETag", "Last-Modified", "X-Content-Type-Options"],
+        "416": ["Cache-Control", "Content-Disposition", "Content-Range", "ETag", "X-Content-Type-Options"]
       }
     },
     {
