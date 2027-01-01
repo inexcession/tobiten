@@ -19,6 +19,7 @@ type CatalogueWriteRepository interface {
 	GetSeriesByResolverKey(ctx context.Context, libraryID, resolverKey string) (*domain.Series, error)
 	FindOrCreateSeriesByResolverKey(ctx context.Context, series *domain.Series) (created bool, err error)
 	AcquireSeriesVariantLock(ctx context.Context, seriesID string, kind domain.VolumeKind, number float64) error
+	AcquireDirSidecarLock(ctx context.Context, libraryRootID string, parentDir []byte) error
 	UpdateSeries(ctx context.Context, series *domain.Series) error
 	UpdateSeriesMetadata(ctx context.Context, series *domain.Series) error
 

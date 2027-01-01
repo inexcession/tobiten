@@ -1713,6 +1713,18 @@ func (s *Scanner) reconcileComponentSidecars(
 	eventsToEmit []pendingMoveEvent,
 	now time.Time,
 ) error {
+	var lockTargets []dirLockTarget
+	for i, mv := range comp {
+		oldDir := parentDirBytes(mv.Asset.RelPathBytes)
+		newDir := parentDirBytes(eventsToEmit[i].asset.RelPathBytes)
+		lockTargets = append(lockTargets, dirLockTarget{rootID: mv.Asset.LibraryRootID, parentDir: oldDir})
+		if mv.Asset.LibraryRootID != eventsToEmit[i].asset.LibraryRootID || !bytes.Equal(oldDir, newDir) {
+			lockTargets = append(lockTargets, dirLockTarget{rootID: eventsToEmit[i].asset.LibraryRootID, parentDir: newDir})
+		}
+	}
+	if err := acquireSortedDirSidecarLocks(ctx, cw, lockTargets); err != nil {
+		return err
+	}
 	for i, mv := range comp {
 		if err := s.reconcileMovedAssetSidecars(ctx, tx, cw, libraryID, lockedVolumes[mv.Asset.VolumeID], eventsToEmit[i].asset, mv.Inspected, now); err != nil {
 			return err
@@ -1794,6 +1806,9 @@ func (s *Scanner) reconcileMovedAssetSidecars(
 	}
 	if curDigest != "" {
 		nextState.MediaDigest = curDigest
+	}
+	if err := cw.AcquireDirSidecarLock(ctx, movedAsset.LibraryRootID, parentDirBytes(movedAsset.RelPathBytes)); err != nil {
+		return err
 	}
 	_, primarySeries, err := findPrimarySeriesForUpdate(ctx, tx, cw, vol.ID)
 	if err != nil {
@@ -2084,7 +2099,7 @@ func (s *Scanner) executeModifies(
 }
 
 func verifyInspectedBundleChecked(checkedRoots []RootCheckResult, rootID string, relBytes []byte, inspected InspectedFile) (InspectedFile, bool) {
-	if inspected.Sidecars == nil || !inspected.Sidecars.hasActionableChange() {
+	if inspected.Sidecars == nil || !inspected.Sidecars.needsPrecommitVerification() {
 		return inspected, false
 	}
 	rootBytes := findCheckedRootBytes(checkedRoots, rootID)
@@ -2118,7 +2133,15 @@ func (s *Scanner) applyExternalModifyCatalogue(
 	verifiedInspected InspectedFile,
 	now time.Time,
 ) error {
-	useSidecarAtomic, prevState, prevTargets, err := shouldUseAtomicSidecarModify(ctx, cw, updatedAsset.ID, vol.ID, verifiedInspected)
+	parentDir := parentDirBytes(relPath.Bytes)
+	dirHasMylar, err := dirHasMylarState(ctx, cw, updatedAsset.LibraryRootID, parentDir)
+	if err != nil {
+		return err
+	}
+	if err := cw.AcquireDirSidecarLock(ctx, updatedAsset.LibraryRootID, parentDir); err != nil {
+		return err
+	}
+	useSidecarAtomic, prevState, prevTargets, err := shouldUseAtomicSidecarModify(ctx, tx, cw, updatedAsset.ID, vol.ID, verifiedInspected)
 	if err != nil {
 		return err
 	}
@@ -2128,7 +2151,13 @@ func (s *Scanner) applyExternalModifyCatalogue(
 	if err := refreshModifiedCatalogue(ctx, tx, cw, lib, vol, relPath, verifiedInspected, now); err != nil {
 		return err
 	}
-	return persistEmbeddedOnlyModifyState(ctx, tx, cw, updatedAsset, verifiedInspected, now)
+	if err := persistEmbeddedOnlyModifyState(ctx, tx, cw, updatedAsset, verifiedInspected, prevState, now); err != nil {
+		return err
+	}
+	if !dirHasMylar {
+		return nil
+	}
+	return reconcileDirMylarPeers(ctx, tx, cw, s.outbox, lib.ID, updatedAsset.LibraryRootID, parentDir, nil, false, now)
 }
 
 func (s *Scanner) applyExternalModify(
@@ -2188,6 +2217,7 @@ func (s *Scanner) applyExternalModify(
 
 func shouldUseAtomicSidecarModify(
 	ctx context.Context,
+	tx storage.Tx,
 	cw storage.CatalogueWriteRepository,
 	assetID, volumeID string,
 	inspected InspectedFile,
@@ -2199,10 +2229,25 @@ func shouldUseAtomicSidecarModify(
 	if (inspected.Sidecars != nil && inspected.Sidecars.hasActionableChange()) || prevState.hasPersistedEvidence() {
 		return true, prevState, prevTargets, nil
 	}
-	if volOwn, oErr := cw.GetVolumeMetadataOwnershipForUpdate(ctx, volumeID); oErr == nil && volOwn != nil {
+	volOwns, err := volumeParticipatesInSidecarOwnership(ctx, cw, volumeID)
+	if err != nil {
+		return false, AssetSidecarState{}, nil, err
+	}
+	if volOwns {
 		return true, prevState, prevTargets, nil
-	} else if oErr != nil && !errors.Is(oErr, storage.ErrNotFound) {
-		return false, AssetSidecarState{}, nil, oErr
+	}
+	_, primarySeries, err := findPrimarySeriesForUpdate(ctx, tx, cw, volumeID)
+	if err != nil {
+		return false, AssetSidecarState{}, nil, err
+	}
+	if primarySeries != nil {
+		serOwns, err := seriesParticipatesInSidecarOwnership(ctx, cw, primarySeries.ID)
+		if err != nil {
+			return false, AssetSidecarState{}, nil, err
+		}
+		if serOwns {
+			return true, prevState, prevTargets, nil
+		}
 	}
 	return false, prevState, prevTargets, nil
 }
@@ -2213,21 +2258,33 @@ func persistEmbeddedOnlyModifyState(
 	cw storage.CatalogueWriteRepository,
 	updatedAsset domain.MediaAsset,
 	inspected InspectedFile,
+	prevState AssetSidecarState,
 	now time.Time,
 ) error {
-	if inspected.ComicInfo == nil && inspected.OPFMetadata == nil {
-		return nil
-	}
-	embState := buildAssetSidecarStateFromInspected(inspected, newAssetSidecarState())
+	// Always persist the verified revision state — including confirmed embedded absence
+	// (Embedded == nil) — so subsequent sidecar additions never reconcile stale cached
+	// embedded metadata from a prior revision.
+	embState := buildAssetSidecarStateFromInspected(inspected, prevState)
 	embState.VolumeID = updatedAsset.VolumeID
 	if _, primarySeries, err := findPrimarySeriesForUpdate(ctx, tx, cw, updatedAsset.VolumeID); err == nil && primarySeries != nil {
 		embState.PrimarySeriesID = primarySeries.ID
 		if primarySeries.ResolverKey != nil {
 			embState.PrimarySeriesKey = *primarySeries.ResolverKey
 		}
-		embState.TargetSeriesIDs = []string{primarySeries.ID}
+		if embState.Embedded != nil || embState.hasPersistedEvidence() {
+			embState.TargetSeriesIDs = []string{primarySeries.ID}
+		} else {
+			embState.TargetSeriesIDs = nil
+		}
 	} else if err != nil {
 		return err
+	} else {
+		embState.PrimarySeriesID = ""
+		embState.PrimarySeriesKey = ""
+		embState.TargetSeriesIDs = nil
+	}
+	if !embState.HasEmbedded && embState.Embedded == nil && !embState.hasPersistedEvidence() && !prevState.HasEmbedded {
+		return nil
 	}
 	return persistAssetSidecarState(ctx, cw, updatedAsset.ID, embState, now)
 }
@@ -2860,6 +2917,9 @@ func (s *Scanner) applySidecarRefresh(
 			nextState := applyBundleToState(prevState, &verifiedBundle)
 			now := s.now().UTC().Truncate(time.Microsecond)
 
+			if err := cw.AcquireDirSidecarLock(ctx, asset.LibraryRootID, parentDirBytes(asset.RelPathBytes)); err != nil {
+				return err
+			}
 			_, primarySeries, err := findPrimarySeriesForUpdate(ctx, tx, cw, vol.ID)
 			if err != nil {
 				return err
@@ -3001,6 +3061,9 @@ func (s *Scanner) applyMarkMissing(
 			asset.MissingSince = &ts
 			asset.UpdatedAt = ts
 			if err := cw.UpdateAsset(ctx, asset); err != nil {
+				return err
+			}
+			if err := cw.AcquireDirSidecarLock(ctx, asset.LibraryRootID, parentDirBytes(asset.RelPathBytes)); err != nil {
 				return err
 			}
 			if err := reconcileDirMylarPeers(ctx, tx, cw, s.outbox, libraryID, asset.LibraryRootID, parentDirBytes(asset.RelPathBytes), nil, true, ts); err != nil {

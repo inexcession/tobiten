@@ -85,6 +85,12 @@ SELECT pg_advisory_xact_lock(
     hashtext(sqlc.arg(variant_key)::text)
 );
 
+-- name: AcquireDirSidecarLock :exec
+SELECT pg_advisory_xact_lock(
+    1414747725,
+    hashtext(sqlc.arg(dir_key)::text)
+);
+
 -- name: GetSeriesByIDForWrite :one
 SELECT id, library_id, title, title_sort, language, original_title, romaji_title,
        franchise, edition_name, publisher, imprint, status, summary, age_rating,

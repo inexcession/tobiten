@@ -221,8 +221,23 @@ func (idx *Indexer) indexFileWithValidatedPath(
 		return nil, err
 	}
 
+	parentDir := parentDirBytes(relPath.Bytes)
+	dirHasMylar, err := dirHasMylarState(ctx, cw, root.ID, parentDir)
+	if err != nil {
+		return nil, err
+	}
+	// Acquire the directory sidecar lock BEFORE locking any series row so concurrent
+	// indexes into distinct series within the same Mylar-participating directory
+	// serialize peer checks and cannot form a cross-series lock cycle.
+	if hasSidecars || useSidecarVol || dirHasMylar {
+		if err := cw.AcquireDirSidecarLock(ctx, root.ID, parentDir); err != nil {
+			return nil, err
+		}
+	}
+
 	// Lock and decide ownership for an already-existing series only AFTER resolving/locking
-	// the volume so lock order stays volumes -> series_memberships -> series -> ownership.
+	// the volume (and directory sidecar lock when needed) so lock order stays
+	// volumes -> dir_sidecar_lock -> series -> ownership.
 	series, useSidecarSer, err := lockOrSyncExistingSeriesOwnershipAware(ctx, cw, series, seriesCreated, hasSidecars || useSidecarVol, proposedSeries, now)
 	if err != nil {
 		return nil, err
@@ -242,7 +257,7 @@ func (idx *Indexer) indexFileWithValidatedPath(
 		return nil, err
 	}
 
-	if err := idx.persistIndexedSidecarEvidence(ctx, tx, cw, lib.ID, root.ID, relPath, asset, vol, series, seriesCreated, volCreated, useOwnershipPath, in.Inspected, initialState, now); err != nil {
+	if err := idx.persistIndexedSidecarEvidence(ctx, tx, cw, lib.ID, root.ID, relPath, asset, vol, series, seriesCreated, volCreated, useOwnershipPath, dirHasMylar, in.Inspected, initialState, now); err != nil {
 		return nil, err
 	}
 
@@ -1229,7 +1244,7 @@ func (idx *Indexer) persistIndexedSidecarEvidence(
 	asset domain.MediaAsset,
 	vol domain.Volume,
 	series *domain.Series,
-	seriesCreated, volCreated, useOwnershipPath bool,
+	seriesCreated, volCreated, useOwnershipPath, dirHasMylar bool,
 	inspected InspectedFile,
 	initialState AssetSidecarState,
 	now time.Time,
@@ -1258,5 +1273,9 @@ func (idx *Indexer) persistIndexedSidecarEvidence(
 			return err
 		}
 	}
+	if !dirHasMylar {
+		return nil
+	}
+	// Every directory peer already exists in DB, so emit metadata_changed on effective peer changes.
 	return reconcileDirMylarPeers(ctx, tx, cw, idx.outbox, libraryID, rootID, parentDirBytes(relPath.Bytes), series, false, now)
 }

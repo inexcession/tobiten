@@ -158,3 +158,143 @@ func TestPrecommitMediaChangedRejectedAcrossPaths(t *testing.T) {
 		t.Fatalf("stale precommit paths mutated digest: %s -> %s", origDigest, curDig)
 	}
 }
+
+func TestEmptyDestinationMovePrecommitRejectsChangedMediaAndDirIdentity(t *testing.T) {
+	db := testdb.NewMigrated(t)
+	ctx := context.Background()
+	rootDir := t.TempDir()
+	oldDir := filepath.Join(rootDir, "Old")
+	destDir := filepath.Join(rootDir, "New")
+	oldPath := filepath.Join(oldDir, "Book.cbz")
+	oldXML := filepath.Join(oldDir, "Book.xml")
+	writeTestFile(t, oldPath, makeMinimalCBZBytes(t, `<ComicInfo><Series>Saga</Series><Number>1</Number></ComicInfo>`))
+	writeTestFile(t, oldXML, []byte(`<ComicInfo><Series>Saga</Series><Title>Old Owned Title</Title></ComicInfo>`))
+
+	tx := postgres.NewTransactor(db.Pool)
+	var lib domain.Library
+	var root domain.LibraryRoot
+	if err := tx.WithTx(ctx, func(stx storage.Tx) error {
+		lib = domain.Library{
+			Name:          "Empty Dest Move Precommit",
+			Mode:          domain.LibraryModeVirtual,
+			ResolverChain: domain.DefaultResolverChain(),
+		}
+		if err := stx.Libraries().CreateLibrary(ctx, &lib); err != nil {
+			return err
+		}
+		root = domain.LibraryRoot{
+			LibraryID: lib.ID,
+			Path:      domain.NewPathIdentity([]byte(rootDir)),
+			State:     domain.LibraryRootStateOnline,
+		}
+		return stx.Libraries().CreateLibraryRoot(ctx, &root)
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	sc, err := NewScanner(tx, Options{Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := container.NewFormatRegistry()
+	if err := reg.Register(cbz.Format()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sc.ScanLibrary(ctx, lib.ID, ScanOptions{Formats: reg}); err != nil {
+		t.Fatal(err)
+	}
+	pre, err := sc.PreCheckLibrary(ctx, lib.ID, PreCheckOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cw := postgres.NewCatalogueWriteRepository(db.Pool)
+	assets, err := cw.ListAssetsByRoot(ctx, root.ID)
+	if err != nil || len(assets) != 1 {
+		t.Fatalf("expected 1 asset, got %d (err=%v)", len(assets), err)
+	}
+	asset := assets[0]
+	origDigest := testdb.QueryVal[string](ctx, t, db, `SELECT value FROM asset_digests WHERE asset_id = $1 AND is_current = TRUE`, asset.ID)
+
+	// Move file into empty destination New/Book.cbz and capture a complete empty bundle.
+	if err := os.MkdirAll(destDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	destPath := filepath.Join(destDir, "Book.cbz")
+	if err := os.Rename(oldPath, destPath); err != nil {
+		t.Fatal(err)
+	}
+	captureEmpty := func() InspectedFile {
+		t.Helper()
+		entries, err := os.ReadDir(destDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rel := domain.NewPathIdentity([]byte("New/Book.cbz"))
+		b := buildDirSidecarIndex([]byte("New"), []byte(destDir), entries, eligibleSuffixesForRegistry(reg), nil).collectForAsset(rel, KnownSidecarState{})
+		if !b.DirComplete || b.hasActionableChange() {
+			t.Fatalf("expected complete empty destination bundle, got %+v", b)
+		}
+		fi, err := os.Stat(destPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return InspectedFile{
+			RelPath:    rel,
+			Format:     domain.MediaFormatCBZ,
+			Size:       fi.Size(),
+			Mtime:      normalizeMtime(fi.ModTime()),
+			DigestKind: domain.DigestKindXXH364Partial,
+			Digest:     origDigest,
+			PageCount:  1,
+			Sidecars:   &b,
+		}
+	}
+
+	// (a) Replaced media before commit MUST fail with ErrStaleAssetState without mutating DB.
+	staleMedia := captureEmpty()
+	origBytes, err := os.ReadFile(destPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, destPath, append(append([]byte{}, origBytes...), []byte("replaced-larger")...))
+	if err := sc.applyMoveComponent(ctx, lib.ID, pre.Roots, []plannedMove{{
+		Asset: asset, TargetRootID: root.ID, Inspected: staleMedia,
+	}}); !errors.Is(err, ErrStaleAssetState) {
+		t.Fatalf("changed media in empty destination: got err=%v, want ErrStaleAssetState", err)
+	}
+	writeTestFile(t, destPath, origBytes)
+	if vol, _ := cw.GetVolumeByID(ctx, asset.VolumeID); vol.Title == nil || *vol.Title != "Old Owned Title" {
+		t.Fatalf("failed move mutated volume title: %+v", vol)
+	}
+
+	// (b) Replaced destination directory inode with SAME media inode MUST downgrade DirComplete=false
+	// and MUST NOT prune Old/Book.xml's owned title.
+	staleDir := captureEmpty()
+	tmpDir := filepath.Join(rootDir, "ReplacedNew")
+	if err := os.Rename(destDir, tmpDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(destDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(filepath.Join(tmpDir, "Book.cbz"), destPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := sc.applyMoveComponent(ctx, lib.ID, pre.Roots, []plannedMove{{
+		Asset: asset, TargetRootID: root.ID, Inspected: staleDir,
+	}}); err != nil {
+		t.Fatalf("unexpected error on dir-identity-changed move: %v", err)
+	}
+	if vol, _ := cw.GetVolumeByID(ctx, asset.VolumeID); vol.Title == nil || *vol.Title != "Old Owned Title" {
+		t.Fatalf("dir-identity-changed empty destination wrongly pruned old owned title: %+v", vol)
+	}
+
+	// (c) Stable empty destination control (next clean scan) releases Old/Book.xml owned title!
+	if _, err := sc.ScanLibrary(ctx, lib.ID, ScanOptions{Formats: reg}); err != nil {
+		t.Fatal(err)
+	}
+	if vol, _ := cw.GetVolumeByID(ctx, asset.VolumeID); vol.Title != nil {
+		t.Fatalf("stable empty destination control should release old owned title, got %q", *vol.Title)
+	}
+}

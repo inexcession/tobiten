@@ -990,6 +990,15 @@ func (b AssetSidecarBundle) hasActionableChange() bool {
 	return len(b.Metadata) > 0 || len(b.Artwork) > 0
 }
 
+// needsPrecommitVerification reports whether b carries observations OR a verified
+// real-directory identity (including complete observation-free destinations used
+// to confirm non-applicability on moves) that must be re-verified before commit.
+// Synthetic fake-filesystem bundles with neither observations nor a real DirFileInfo
+// return false.
+func (b AssetSidecarBundle) needsPrecommitVerification() bool {
+	return b.hasActionableChange() || b.DirFileInfo != nil
+}
+
 func defaultEligibleArchiveSuffixes() [][]byte {
 	return [][]byte{
 		[]byte(".cbz"),
@@ -1133,7 +1142,7 @@ func reconcileVerifiedBundle(prev, fresh AssetSidecarBundle, absDir, rootBytes [
 	}
 
 	for i, obs := range out.Metadata {
-		out.Metadata[i] = verifyOneMetadataAgainstFresh(obs, freshMeta[obs.Slot], absDir, rootBytes)
+		out.Metadata[i] = verifyOneMetadataAgainstFresh(obs, freshMeta[obs.Slot], out.DirRelPath, out.AssetRelPath, absDir, rootBytes)
 	}
 	for i, obs := range out.Artwork {
 		out.Artwork[i] = verifyOneArtworkAgainstFresh(obs, freshArt[obs.Slot])
@@ -1141,13 +1150,32 @@ func reconcileVerifiedBundle(prev, fresh AssetSidecarBundle, absDir, rootBytes [
 	return out
 }
 
-func verifyOneMetadataAgainstFresh(obs, freshObs SidecarObservation, absDir, rootBytes []byte) SidecarObservation {
+func sidecarBelongsToCurrentLocation(obs SidecarObservation, curDirRel, curAssetRel []byte) bool {
+	if !bytes.Equal(parentDirBytes(obs.RelPath.Bytes), curDirRel) {
+		return false
+	}
+	if len(curAssetRel) > 0 && isBasenameSidecarKind(obs.Kind) {
+		assetStem := rawMediaStemBytes(baseNameBytesFromRel(curAssetRel))
+		scStem := sidecarStemBytes(baseNameBytesFromRel(obs.RelPath.Bytes), obs.Kind)
+		if !bytes.Equal(assetStem, scStem) {
+			return false
+		}
+	}
+	return true
+}
+
+func verifyOneMetadataAgainstFresh(obs, freshObs SidecarObservation, curDirRel, curAssetRel, absDir, rootBytes []byte) SidecarObservation {
 	if obs.Status == SidecarStatusIndeterminate {
 		return obs
 	}
 	if obs.Status == SidecarStatusAbsent {
 		if freshObs.Slot != "" && freshObs.Status != SidecarStatusAbsent {
 			return indeterminateObservation(obs.Slot, obs.Kind, obs.RelPath, "source_changed", nil)
+		}
+		// If the asset moved/renamed away from obs's previous directory or basename stem,
+		// the old sidecar file remaining on disk is confirmed non-applicable to this asset.
+		if !sidecarBelongsToCurrentLocation(obs, curDirRel, curAssetRel) {
+			return obs
 		}
 		return reverifyAbsentMetadataPath(absDir, rootBytes, obs)
 	}

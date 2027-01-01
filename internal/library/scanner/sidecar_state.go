@@ -1646,6 +1646,75 @@ func seriesParticipatesInSidecarOwnership(ctx context.Context, cw storage.Catalo
 	return entriesHaveSidecarEvidence(entries)
 }
 
+type dirLockTarget struct {
+	rootID    string
+	parentDir []byte
+}
+
+func acquireSortedDirSidecarLocks(ctx context.Context, cw storage.CatalogueWriteRepository, targets []dirLockTarget) error {
+	if len(targets) == 0 {
+		return nil
+	}
+	seen := make(map[string]dirLockTarget, len(targets))
+	for _, t := range targets {
+		if strings.TrimSpace(t.rootID) == "" {
+			continue
+		}
+		key := t.rootID + "\x00" + string(t.parentDir)
+		if _, dup := seen[key]; !dup {
+			seen[key] = dirLockTarget{rootID: t.rootID, parentDir: slices.Clone(t.parentDir)}
+		}
+	}
+	for _, key := range sortedMapKeys(seen) {
+		t := seen[key]
+		if err := cw.AcquireDirSidecarLock(ctx, t.rootID, t.parentDir); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func dirHasMylarState(ctx context.Context, cw storage.CatalogueWriteRepository, rootID string, parentDir []byte) (bool, error) {
+	rows, err := cw.ListAssetSeriesContextByLibraryRootDir(ctx, rootID, parentDir)
+	if err != nil {
+		return false, err
+	}
+	for _, row := range rows {
+		if len(row.SidecarState) == 0 {
+			continue
+		}
+		if st, err := decodeAssetSidecarState(row.SidecarState); err == nil {
+			if src, ok := st.Sources[string(SidecarKindMylar)]; ok && (src.LastGood != nil || src.Status == SidecarStatusPresent || src.Status == SidecarStatusIndeterminate) {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
+func lockSeriesIDsCanonical(ctx context.Context, cw storage.CatalogueWriteRepository, seriesIDs []string, alreadyLocked map[string]*domain.Series) (map[string]*domain.Series, error) {
+	locked := make(map[string]*domain.Series, len(seriesIDs)+len(alreadyLocked))
+	for id, s := range alreadyLocked {
+		if s != nil {
+			locked[id] = s
+		}
+	}
+	for _, sid := range uniqueSortedStrings(seriesIDs) {
+		if _, ok := locked[sid]; ok {
+			continue
+		}
+		s, err := cw.GetSeriesByIDForUpdate(ctx, sid)
+		if errors.Is(err, storage.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		locked[sid] = s
+	}
+	return locked, nil
+}
+
 // listDirMylarPeerSeriesIDs inspects live assets in the immediate directory
 // (rootID, parentDir) and returns primary series IDs that need Mylar
 // re-evaluation when a sibling enters, changes, moves out, or goes missing.
@@ -2146,15 +2215,26 @@ func reconcileAssetSidecarStateAndTargets(
 	if err := persistAssetSidecarState(ctx, cw, asset.ID, nextState, now); err != nil {
 		return err
 	}
-	if err := reconcileVolumeSidecarMetadata(ctx, tx, cw, outbox, libraryID, vol, primarySeries, volCreated, emitMetadataEvents, true, now); err != nil {
+	if err := reconcileVolumeSidecarMetadata(ctx, tx, cw, outbox, libraryID, vol, primarySeries, volCreated, emitMetadataEvents || !volCreated, true, now); err != nil {
 		return err
 	}
 	dirPeerSeriesIDs, err := listDirMylarPeerSeriesIDs(ctx, cw, asset.LibraryRootID, parentDirBytes(asset.RelPathBytes), false)
 	if err != nil {
 		return err
 	}
-	for _, seriesID := range uniqueSortedStrings(prevTargetSeriesIDs, nextState.TargetSeriesIDs, dirPeerSeriesIDs) {
-		if err := reconcileOneSeriesSidecarMetadata(ctx, tx, cw, outbox, libraryID, seriesID, primarySeries, primarySeriesCreated, emitMetadataEvents, now); err != nil {
+	allSeriesIDs := uniqueSortedStrings(prevTargetSeriesIDs, nextState.TargetSeriesIDs, dirPeerSeriesIDs)
+	alreadyLocked := map[string]*domain.Series{}
+	if primarySeries != nil {
+		alreadyLocked[primarySeries.ID] = primarySeries
+	}
+	lockedMap, err := lockSeriesIDsCanonical(ctx, cw, allSeriesIDs, alreadyLocked)
+	if err != nil {
+		return err
+	}
+	for _, seriesID := range allSeriesIDs {
+		isNewPrimary := primarySeriesCreated && primarySeries != nil && seriesID == primarySeries.ID
+		emitSeriesEv := emitMetadataEvents || !isNewPrimary
+		if err := reconcileOneSeriesSidecarMetadata(ctx, tx, cw, outbox, libraryID, seriesID, lockedMap[seriesID], primarySeries, primarySeriesCreated, emitSeriesEv, now); err != nil {
 			return err
 		}
 	}
@@ -2170,15 +2250,26 @@ func reconcileDirMylarPeers(
 	rootID string,
 	parentDir []byte,
 	primarySeries *domain.Series,
-	emitMetadataEvents bool,
+	includeAllCandidates bool,
 	now time.Time,
 ) error {
-	peerSeriesIDs, err := listDirMylarPeerSeriesIDs(ctx, cw, rootID, parentDir, true)
+	peerSeriesIDs, err := listDirMylarPeerSeriesIDs(ctx, cw, rootID, parentDir, includeAllCandidates)
+	if err != nil {
+		return err
+	}
+	if len(peerSeriesIDs) == 0 {
+		return nil
+	}
+	alreadyLocked := map[string]*domain.Series{}
+	if primarySeries != nil {
+		alreadyLocked[primarySeries.ID] = primarySeries
+	}
+	lockedMap, err := lockSeriesIDsCanonical(ctx, cw, peerSeriesIDs, alreadyLocked)
 	if err != nil {
 		return err
 	}
 	for _, seriesID := range peerSeriesIDs {
-		if err := reconcileOneSeriesSidecarMetadata(ctx, tx, cw, outbox, libraryID, seriesID, primarySeries, false, emitMetadataEvents, now); err != nil {
+		if err := reconcileOneSeriesSidecarMetadata(ctx, tx, cw, outbox, libraryID, seriesID, lockedMap[seriesID], primarySeries, false, true, now); err != nil {
 			return err
 		}
 	}
@@ -2470,12 +2561,12 @@ func reconcileOneSeriesSidecarMetadata(
 	outbox *events.Outbox,
 	libraryID string,
 	seriesID string,
+	lockedSeries *domain.Series,
 	primarySeries *domain.Series,
 	primarySeriesCreated bool,
 	emitMetadataEvents bool,
 	now time.Time,
 ) error {
-	lockedSeries := primarySeries
 	if lockedSeries == nil || lockedSeries.ID != seriesID {
 		var err error
 		lockedSeries, err = cw.GetSeriesByIDForUpdate(ctx, seriesID)

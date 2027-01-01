@@ -12,6 +12,18 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const acquireDirSidecarLock = `-- name: AcquireDirSidecarLock :exec
+SELECT pg_advisory_xact_lock(
+    1414747725,
+    hashtext($1::text)
+)
+`
+
+func (q *Queries) AcquireDirSidecarLock(ctx context.Context, dirKey string) error {
+	_, err := q.db.Exec(ctx, acquireDirSidecarLock, dirKey)
+	return err
+}
+
 const acquireSeriesVariantLock = `-- name: AcquireSeriesVariantLock :exec
 SELECT pg_advisory_xact_lock(
     1414747724,

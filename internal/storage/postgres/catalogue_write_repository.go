@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -115,6 +116,25 @@ func validateSeriesResolverKeyArgs(libraryID, resolverKey string) error {
 		return domain.ErrEmptyResolverKey
 	}
 	return nil
+}
+
+// AcquireDirSidecarLock acquires a transaction-scoped advisory lock on
+// (libraryRootID, parentDir) so concurrent indexers, moves, and modifies in
+// the same Mylar-participating directory serialize peer series locking and
+// conflict evaluation in a deadlock-free canonical order.
+func (r *CatalogueWriteRepository) AcquireDirSidecarLock(
+	ctx context.Context,
+	libraryRootID string,
+	parentDir []byte,
+) error {
+	if r.scope == nil {
+		return storage.ErrTransactionRequired
+	}
+	if strings.TrimSpace(libraryRootID) == "" {
+		return domain.ErrEmptyLibraryRootID
+	}
+	dirKey := libraryRootID + ":" + hex.EncodeToString(parentDir)
+	return mapPgError(r.q.AcquireDirSidecarLock(ctx, dirKey))
 }
 
 // AcquireSeriesVariantLock acquires a transaction-scoped advisory lock on

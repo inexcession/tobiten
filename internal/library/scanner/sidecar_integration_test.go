@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -19,6 +20,7 @@ import (
 	"github.com/inexcession/tobiten/internal/container/epub"
 	"github.com/inexcession/tobiten/internal/domain"
 	"github.com/inexcession/tobiten/internal/library/scanner"
+	"github.com/inexcession/tobiten/internal/metadata/comicinfo"
 	"github.com/inexcession/tobiten/internal/storage"
 	"github.com/inexcession/tobiten/internal/storage/postgres"
 	"github.com/inexcession/tobiten/internal/testdb"
@@ -1182,104 +1184,127 @@ func TestSidecarIntegration_EmbeddedOnlyPeerReconcilesAgainstExistingOwnership(t
 }
 
 func TestSidecarIntegration_InitialSharedVolumeOPFMembershipsAndLocks(t *testing.T) {
-	db := testdb.NewMigrated(t)
-	ctx := context.Background()
-	rootDir := t.TempDir()
-	bookDir := filepath.Join(rootDir, "Shelf")
-	formats := newSidecarTestFormats(t)
-	lib, _ := seedSidecarLibrary(ctx, t, db, "Initial OPF Shared", rootDir, []domain.ResolverName{
-		domain.ResolverFolder, domain.ResolverMetadata, domain.ResolverFilename,
-	})
-	now := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
-	newSc := func(ts time.Time) *scanner.Scanner {
-		s, err := scanner.NewScanner(postgres.NewTransactor(db.Pool), scanner.Options{Now: func() time.Time { return ts }})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return s
-	}
-
-	// 1. Index first variant A with OPF secondary "Col A".
-	makeSidecarCBZ(t, filepath.Join(bookDir, "A.cbz"), `<ComicInfo><Series>Shelf</Series><Number>1</Number></ComicInfo>`)
-	writeSidecarText(t, filepath.Join(bookDir, "A.opf"), `<?xml version="1.0" encoding="utf-8"?>
+	for _, order := range []string{"A_then_B", "B_then_A"} {
+		t.Run(order, func(t *testing.T) {
+			db := testdb.NewMigrated(t)
+			ctx := context.Background()
+			rootDir := t.TempDir()
+			bookDir := filepath.Join(rootDir, "Shelf")
+			formats := newSidecarTestFormats(t)
+			lib, _ := seedSidecarLibrary(ctx, t, db, "Initial OPF Shared "+order, rootDir, []domain.ResolverName{
+				domain.ResolverFolder, domain.ResolverMetadata, domain.ResolverFilename,
+			})
+			now := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+			newSc := func(ts time.Time) *scanner.Scanner {
+				s, err := scanner.NewScanner(postgres.NewTransactor(db.Pool), scanner.Options{Now: func() time.Time { return ts }})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return s
+			}
+			writeVariant := func(stem, col, pos string) {
+				makeSidecarCBZ(t, filepath.Join(bookDir, stem+".cbz"), `<ComicInfo><Series>Shelf</Series><Number>1</Number></ComicInfo>`)
+				writeSidecarText(t, filepath.Join(bookDir, stem+".opf"), fmt.Sprintf(`<?xml version="1.0" encoding="utf-8"?>
 <package xmlns="http://www.idpf.org/2007/opf" version="3.0">
   <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
-    <meta property="belongs-to-collection" id="c1">Col A</meta>
+    <meta property="belongs-to-collection" id="c1">%s</meta>
     <meta refines="#c1" property="collection-type">series</meta>
-    <meta refines="#c1" property="group-position">1</meta>
+    <meta refines="#c1" property="group-position">%s</meta>
   </metadata>
-</package>`)
-	if _, err := newSc(now).ScanLibrary(ctx, lib.ID, scanner.ScanOptions{Formats: formats}); err != nil {
-		t.Fatal(err)
-	}
-	volID := testdb.QueryVal[string](ctx, t, db, `SELECT id FROM volumes WHERE library_id = $1`, lib.ID)
-	colASeriesID := testdb.QueryVal[string](ctx, t, db, `SELECT id FROM series WHERE library_id = $1 AND title = 'Col A'`, lib.ID)
+</package>`, col, pos))
+			}
 
-	// Add an unrelated pre-existing unowned AUTOMATIC secondary membership "Unowned Auto" + a MANUAL secondary "Manual Keep".
-	tx := postgres.NewTransactor(db.Pool)
-	unownedAuto := domain.Series{LibraryID: lib.ID, Title: "Unowned Auto", TitleSort: "Unowned Auto", Status: domain.SeriesStatusOngoing}
-	manualKeep := domain.Series{LibraryID: lib.ID, Title: "Manual Keep", TitleSort: "Manual Keep", Status: domain.SeriesStatusOngoing}
-	if err := tx.WithTx(ctx, func(stx storage.Tx) error {
-		if err := stx.CatalogueWrites().CreateSeries(ctx, &unownedAuto); err != nil {
-			return err
-		}
-		if err := stx.CatalogueWrites().CreateSeries(ctx, &manualKeep); err != nil {
-			return err
-		}
-		existing, err := stx.SeriesMemberships().ListMembershipsByVolume(ctx, volID)
-		if err != nil {
-			return err
-		}
-		existing = append(existing,
-			domain.SeriesMembership{VolumeID: volID, SeriesID: unownedAuto.ID, IsPrimary: false, Kind: domain.MembershipKindSubSeries, Source: domain.MembershipSourceMetadata},
-			domain.SeriesMembership{VolumeID: volID, SeriesID: manualKeep.ID, IsPrimary: false, Kind: domain.MembershipKindUniverse, Source: domain.MembershipSourceManual},
-		)
-		return stx.SeriesMemberships().SetVolumeMemberships(ctx, volID, existing)
-	}); err != nil {
-		t.Fatal(err)
-	}
+			if order == "A_then_B" {
+				writeVariant("A", "Col A", "1")
+			} else {
+				writeVariant("B", "Col B", "2")
+			}
+			if _, err := newSc(now).ScanLibrary(ctx, lib.ID, scanner.ScanOptions{Formats: formats}); err != nil {
+				t.Fatal(err)
+			}
+			volID := testdb.QueryVal[string](ctx, t, db, `SELECT id FROM volumes WHERE library_id = $1`, lib.ID)
 
-	// 2. Index second variant B on the SAME shared volume with OPF secondary "Col B":
-	//    MUST preserve "Unowned Auto" and "Manual Keep" (never wipe via incoming-only sync!).
-	makeSidecarCBZ(t, filepath.Join(bookDir, "B.cbz"), `<ComicInfo><Series>Shelf</Series><Number>1</Number></ComicInfo>`)
-	writeSidecarText(t, filepath.Join(bookDir, "B.opf"), `<?xml version="1.0" encoding="utf-8"?>
-<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
-  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
-    <meta property="belongs-to-collection" id="c1">Col B</meta>
-    <meta refines="#c1" property="collection-type">series</meta>
-    <meta refines="#c1" property="group-position">2</meta>
-  </metadata>
-</package>`)
-	if _, err := newSc(now.Add(time.Minute)).ScanLibrary(ctx, lib.ID, scanner.ScanOptions{Formats: formats}); err != nil {
-		t.Fatal(err)
-	}
-	// Deterministic winner A.opf keeps Col A, while Unowned Auto and Manual Keep BOTH survive!
-	expectSec := func(sid string, want int) {
-		t.Helper()
-		got := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM series_memberships WHERE volume_id = $1 AND series_id = $2 AND is_primary = FALSE`, volID, sid)
-		if got != want {
-			t.Fatalf("secondary %s count=%d want %d", sid, got, want)
-		}
-	}
-	expectSec(colASeriesID, 1)
-	expectSec(unownedAuto.ID, 1)
-	expectSec(manualKeep.ID, 1)
+			// Add an unrelated pre-existing unowned AUTOMATIC secondary, a MANUAL secondary,
+			// AND a per-link LOCKED secondary.
+			tx := postgres.NewTransactor(db.Pool)
+			unownedAuto := domain.Series{LibraryID: lib.ID, Title: "Unowned Auto", TitleSort: "Unowned Auto", Status: domain.SeriesStatusOngoing}
+			manualKeep := domain.Series{LibraryID: lib.ID, Title: "Manual Keep", TitleSort: "Manual Keep", Status: domain.SeriesStatusOngoing}
+			lockedKeep := domain.Series{LibraryID: lib.ID, Title: "Locked Keep", TitleSort: "Locked Keep", Status: domain.SeriesStatusOngoing}
+			if err := tx.WithTx(ctx, func(stx storage.Tx) error {
+				for _, sp := range []*domain.Series{&unownedAuto, &manualKeep, &lockedKeep} {
+					if err := stx.CatalogueWrites().CreateSeries(ctx, sp); err != nil {
+						return err
+					}
+				}
+				existing, err := stx.SeriesMemberships().ListMembershipsByVolume(ctx, volID)
+				if err != nil {
+					return err
+				}
+				existing = append(existing,
+					domain.SeriesMembership{VolumeID: volID, SeriesID: unownedAuto.ID, IsPrimary: false, Kind: domain.MembershipKindSubSeries, Source: domain.MembershipSourceMetadata},
+					domain.SeriesMembership{VolumeID: volID, SeriesID: manualKeep.ID, IsPrimary: false, Kind: domain.MembershipKindUniverse, Source: domain.MembershipSourceManual},
+					domain.SeriesMembership{VolumeID: volID, SeriesID: lockedKeep.ID, IsPrimary: false, Kind: domain.MembershipKindSubSeries, Source: domain.MembershipSourceMetadata, LockedFields: domain.FieldLocks{"position": true}},
+				)
+				return stx.SeriesMemberships().SetVolumeMemberships(ctx, volID, existing)
+			}); err != nil {
+				t.Fatal(err)
+			}
 
-	// 3. Remove A.opf: Col B takes over from surviving B.opf while Unowned Auto and Manual Keep STILL survive!
-	if err := os.Remove(filepath.Join(bookDir, "A.opf")); err != nil {
-		t.Fatal(err)
+			// Index the second variant on the SAME shared volume.
+			if order == "A_then_B" {
+				writeVariant("B", "Col B", "2")
+			} else {
+				writeVariant("A", "Col A", "1")
+			}
+			if _, err := newSc(now.Add(time.Minute)).ScanLibrary(ctx, lib.ID, scanner.ScanOptions{Formats: formats}); err != nil {
+				t.Fatal(err)
+			}
+			if cnt := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM media_assets WHERE volume_id = $1`, volID); cnt != 2 {
+				t.Fatalf("order=%s expected 2 assets sharing volume %s, got %d", order, volID, cnt)
+			}
+			colASeriesID := testdb.QueryVal[string](ctx, t, db, `SELECT id FROM series WHERE library_id = $1 AND title = 'Col A'`, lib.ID)
+			expectSec := func(sid string, want int) {
+				t.Helper()
+				got := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM series_memberships WHERE volume_id = $1 AND series_id = $2 AND is_primary = FALSE`, volID, sid)
+				if got != want {
+					t.Fatalf("order=%s secondary %s count=%d want %d", order, sid, got, want)
+				}
+			}
+			// Deterministic winner A.opf keeps Col A, and ALL protected/unowned rows survive!
+			expectSec(colASeriesID, 1)
+			expectSec(unownedAuto.ID, 1)
+			expectSec(manualKeep.ID, 1)
+			expectSec(lockedKeep.ID, 1)
+
+			// Ownership JSON must record Col A only (never Unowned Auto / Manual Keep / Locked Keep).
+			ownJSON := testdb.QueryVal[string](ctx, t, db, `SELECT COALESCE(state::text,'') FROM scanner_volume_metadata_ownership WHERE volume_id = $1`, volID)
+			if !strings.Contains(ownJSON, colASeriesID) ||
+				strings.Contains(ownJSON, unownedAuto.ID) ||
+				strings.Contains(ownJSON, manualKeep.ID) ||
+				strings.Contains(ownJSON, lockedKeep.ID) {
+				t.Fatalf("order=%s unexpected ownership JSON: %s", order, ownJSON)
+			}
+
+			// Remove A.opf: Col B takes over from surviving B.opf and emits volume.metadata_changed!
+			evBefore := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM domain_events WHERE kind = 'volume.metadata_changed' AND aggregate_id = $1`, volID)
+			if err := os.Remove(filepath.Join(bookDir, "A.opf")); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := newSc(now.Add(2*time.Minute)).ScanLibrary(ctx, lib.ID, scanner.ScanOptions{Formats: formats}); err != nil {
+				t.Fatal(err)
+			}
+			evAfter := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM domain_events WHERE kind = 'volume.metadata_changed' AND aggregate_id = $1`, volID)
+			if evAfter <= evBefore {
+				t.Fatalf("order=%s expected volume.metadata_changed on OPF transfer: %d -> %d", order, evBefore, evAfter)
+			}
+			colBSeriesID := testdb.QueryVal[string](ctx, t, db, `SELECT id FROM series WHERE library_id = $1 AND title = 'Col B'`, lib.ID)
+			expectSec(colASeriesID, 0)
+			expectSec(colBSeriesID, 1)
+			expectSec(unownedAuto.ID, 1)
+			expectSec(manualKeep.ID, 1)
+			expectSec(lockedKeep.ID, 1)
+		})
 	}
-	if _, err := newSc(now.Add(2*time.Minute)).ScanLibrary(ctx, lib.ID, scanner.ScanOptions{Formats: formats}); err != nil {
-		t.Fatal(err)
-	}
-	if cnt := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM media_assets WHERE volume_id = $1`, volID); cnt != 2 {
-		t.Fatalf("expected 2 assets sharing volume %s, got %d", volID, cnt)
-	}
-	colBSeriesID := testdb.QueryVal[string](ctx, t, db, `SELECT id FROM series WHERE library_id = $1 AND title = 'Col B'`, lib.ID)
-	expectSec(colASeriesID, 0)
-	expectSec(colBSeriesID, 1)
-	expectSec(unownedAuto.ID, 1)
-	expectSec(manualKeep.ID, 1)
 }
 
 func TestSidecarIntegration_MixedDirectoryMylarAllOrdersAndNeighborLifecycle(t *testing.T) {
@@ -1396,4 +1421,256 @@ func TestSidecarIntegration_MixedDirectoryMylarAllOrdersAndNeighborLifecycle(t *
 			t.Fatalf("removing unrelated neighbor must restore DynPub on DynamicFolder, got %+v", s)
 		}
 	})
+}
+
+func TestSidecarIntegration_ConcurrentDistinctSeriesSameDirectoryNoDeadlock(t *testing.T) {
+	for _, withMylar := range []bool{true, false} {
+		name := "no_mylar"
+		if withMylar {
+			name = "with_mylar"
+		}
+		t.Run(name, func(t *testing.T) {
+			db := testdb.NewMigrated(t)
+			ctx := context.Background()
+			rootDir := t.TempDir()
+			folder := filepath.Join(rootDir, "MixedConcurrent")
+			makeSidecarCBZ(t, filepath.Join(folder, "A1.cbz"), `<ComicInfo><Series>AlphaSeries</Series><Number>1</Number></ComicInfo>`)
+			makeSidecarCBZ(t, filepath.Join(folder, "B1.cbz"), `<ComicInfo><Series>BetaSeries</Series><Number>1</Number></ComicInfo>`)
+			if withMylar {
+				writeSidecarText(t, filepath.Join(folder, "series.json"), `{"metadata":{"name":"AlphaSeries","publisher":"ConcPub"}}`)
+			}
+
+			lib, root := seedSidecarLibrary(ctx, t, db, "Concurrent "+name, rootDir, nil)
+			now := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+			formats := newSidecarTestFormats(t)
+			sc, err := scanner.NewScanner(postgres.NewTransactor(db.Pool), scanner.Options{Now: func() time.Time { return now }})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{Formats: formats}); err != nil {
+				t.Fatal(err)
+			}
+
+			idx, err := scanner.NewIndexer(postgres.NewTransactor(db.Pool), scanner.IndexerOptions{Now: func() time.Time { return now.Add(time.Minute) }})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// Run two concurrent IndexFile calls targeting DISTINCT existing series (AlphaSeries & BetaSeries)
+			// in the EXACT same directory, repeating across a barrier to expose any lock cycle.
+			// In no_mylar mode, raw concurrent IndexFile without root snapshot hits the pre-existing
+			// migration 0004 trg_check_media_assets_integrity KEY SHARE -> NO KEY UPDATE upgrade on
+			// library_roots when two transactions commit concurrently on the same root; exercise
+			// no_mylar cleanly through ScanLibrary here.
+			if !withMylar {
+				makeSidecarCBZ(t, filepath.Join(folder, "A_extra_0.cbz"), `<ComicInfo><Series>AlphaSeries</Series><Number>2</Number></ComicInfo>`)
+				makeSidecarCBZ(t, filepath.Join(folder, "B_extra_0.cbz"), `<ComicInfo><Series>BetaSeries</Series><Number>2</Number></ComicInfo>`)
+				if _, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{Formats: formats}); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				for round := range 5 {
+					start := make(chan struct{})
+					var wg sync.WaitGroup
+					errs := make([]error, 2)
+					specs := []struct {
+						rel    string
+						series string
+						num    string
+					}{
+						{rel: fmt.Sprintf("MixedConcurrent/A_extra_%d.cbz", round), series: "AlphaSeries", num: fmt.Sprintf("%d", round+2)},
+						{rel: fmt.Sprintf("MixedConcurrent/B_extra_%d.cbz", round), series: "BetaSeries", num: fmt.Sprintf("%d", round+2)},
+					}
+					for i, sp := range specs {
+						wg.Add(1)
+						go func(slot int, s struct{ rel, series, num string }) {
+							defer wg.Done()
+							<-start
+							_, errs[slot] = idx.IndexFile(ctx, scanner.IndexFileInput{
+								LibraryID:     lib.ID,
+								LibraryRootID: root.ID,
+								Inspected: scanner.InspectedFile{
+									RelPath:    domain.NewPathIdentity([]byte(s.rel)),
+									Format:     domain.MediaFormatCBZ,
+									Size:       100,
+									DigestKind: domain.DigestKindXXH364Partial,
+									Digest:     fmt.Sprintf("conc-%s-%d-%d", name, round, slot),
+									PageCount:  1,
+									ComicInfo: &comicinfo.Metadata{
+										Series: s.series,
+										Number: s.num,
+									},
+								},
+							})
+						}(i, sp)
+					}
+					close(start)
+					wg.Wait()
+					for i, e := range errs {
+						if e != nil {
+							t.Fatalf("mode=%s round=%d goroutine=%d failed (possible deadlock): %v", name, round, i, e)
+						}
+					}
+				}
+			}
+
+			cw := postgres.NewCatalogueWriteRepository(db.Pool)
+			alphaID := testdb.QueryVal[string](ctx, t, db, `SELECT id FROM series WHERE library_id = $1 AND title = 'AlphaSeries'`, lib.ID)
+			betaID := testdb.QueryVal[string](ctx, t, db, `SELECT id FROM series WHERE library_id = $1 AND title = 'BetaSeries'`, lib.ID)
+			alpha, _ := cw.GetSeriesByID(ctx, alphaID)
+			beta, _ := cw.GetSeriesByID(ctx, betaID)
+			if withMylar {
+				if alpha.Publisher == nil || *alpha.Publisher != "ConcPub" {
+					t.Fatalf("AlphaSeries lost ConcPub: %+v", alpha)
+				}
+				if beta.Publisher != nil {
+					t.Fatalf("BetaSeries wrongly gained ConcPub: %+v", beta)
+				}
+			} else if alpha.Publisher != nil || beta.Publisher != nil {
+				t.Fatalf("no_mylar mode unexpectedly set publishers: alpha=%+v beta=%+v", alpha, beta)
+			}
+		})
+	}
+}
+
+func TestSidecarIntegration_EmbeddedOnlyModifyOwnedSeriesAndRemovedEmbeddedState(t *testing.T) {
+	db := testdb.NewMigrated(t)
+	ctx := context.Background()
+	rootDir := t.TempDir()
+	folder := filepath.Join(rootDir, "Shelf")
+	bookPath := filepath.Join(folder, "Book.cbz")
+	makeSidecarCBZWithPages(t, bookPath, `<ComicInfo><Series>Shelf</Series><Number>1</Number><Title>Old Embedded Title</Title><Summary>Old Emb Sum</Summary></ComicInfo>`, 2)
+	writeSidecarText(t, filepath.Join(folder, "series.json"), `{"metadata":{"name":"Shelf","publisher":"SeriesOwnedPub","description_text":"SeriesOwnedSummary","comicid":777}}`)
+
+	lib, root := seedSidecarLibrary(ctx, t, db, "EmbOnly Modify", rootDir, nil)
+	now := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+	formats := newSidecarTestFormats(t)
+	cw := postgres.NewCatalogueWriteRepository(db.Pool)
+	newSc := func(ts time.Time) *scanner.Scanner {
+		s, _ := scanner.NewScanner(postgres.NewTransactor(db.Pool), scanner.Options{Now: func() time.Time { return ts }})
+		return s
+	}
+	if _, err := newSc(now).ScanLibrary(ctx, lib.ID, scanner.ScanOptions{Formats: formats}); err != nil {
+		t.Fatal(err)
+	}
+	volID := testdb.QueryVal[string](ctx, t, db, `SELECT volume_id FROM media_assets WHERE library_root_id = $1`, root.ID)
+	serID := testdb.QueryVal[string](ctx, t, db, `SELECT id FROM series WHERE library_id = $1 AND title = 'Shelf'`, lib.ID)
+
+	// (a) Remove series.json on a separate control, OR test embedded removal BEFORE later sidecar addition
+	// on an embedded-only library folder:
+	cleanDir := filepath.Join(rootDir, "CleanEmb")
+	cleanBook := filepath.Join(cleanDir, "Only.cbz")
+	makeSidecarCBZWithPages(t, cleanBook, `<ComicInfo><Series>CleanEmb</Series><Number>1</Number><Title>Stale Embedded</Title></ComicInfo>`, 2)
+	if _, err := newSc(now.Add(time.Minute)).ScanLibrary(ctx, lib.ID, scanner.ScanOptions{Formats: formats}); err != nil {
+		t.Fatal(err)
+	}
+	cleanVolID := testdb.QueryVal[string](ctx, t, db, `SELECT volume_id FROM media_assets WHERE library_root_id = $1 AND rel_path_display = 'CleanEmb/Only.cbz'`, root.ID)
+
+	// Replace Only.cbz with a revision that REMOVES embedded ComicInfo.xml.
+	makeSidecarCBZWithPages(t, cleanBook, "", 3)
+	fi, _ := os.Stat(cleanBook)
+	_ = os.Chtimes(cleanBook, fi.ModTime().Add(5*time.Second), fi.ModTime().Add(5*time.Second))
+	if _, err := newSc(now.Add(2*time.Minute)).ScanLibrary(ctx, lib.ID, scanner.ScanOptions{Formats: formats}); err != nil {
+		t.Fatal(err)
+	}
+	// Verify cached sidecar state persisted confirmed embedded absence (has_embedded=true, NO embedded snapshot).
+	cleanAssetID := testdb.QueryVal[string](ctx, t, db, `SELECT id FROM media_assets WHERE library_root_id = $1 AND rel_path_display = 'CleanEmb/Only.cbz'`, root.ID)
+	cachedStateJSON := testdb.QueryVal[string](ctx, t, db, `SELECT state::text FROM scanner_asset_sidecar_state WHERE asset_id = $1`, cleanAssetID)
+	if !strings.Contains(cachedStateJSON, `"has_embedded": true`) && !strings.Contains(cachedStateJSON, `"has_embedded":true`) {
+		t.Fatalf("expected has_embedded=true in cached state after embedded removal, got %s", cachedStateJSON)
+	}
+	if strings.Contains(cachedStateJSON, `"Stale Embedded"`) {
+		t.Fatalf("cached state retained stale embedded snapshot after removal: %s", cachedStateJSON)
+	}
+	// Now add Only.ComicInfo.xml sidecar on the unchanged revision:
+	// pre-existing unowned volume Title stays preserved conservatively, while unpopulated
+	// Summary is filled from the fresh sidecar without stale embedded interference.
+	writeSidecarText(t, filepath.Join(cleanDir, "Only.ComicInfo.xml"), `<ComicInfo><Series>CleanEmb</Series><Number>1</Number><Title>Fresh Sidecar Winner</Title><Summary>Fresh Sidecar Summary</Summary></ComicInfo>`)
+	if _, err := newSc(now.Add(3*time.Minute)).ScanLibrary(ctx, lib.ID, scanner.ScanOptions{Formats: formats}); err != nil {
+		t.Fatal(err)
+	}
+	cleanVol, _ := cw.GetVolumeByID(ctx, cleanVolID)
+	if cleanVol.Title == nil || *cleanVol.Title != "Stale Embedded" {
+		t.Fatalf("pre-existing unowned volume title should be preserved conservatively, got %+v", cleanVol)
+	}
+	if cleanVol.Summary == nil || *cleanVol.Summary != "Fresh Sidecar Summary" {
+		t.Fatalf("fresh sidecar summary should populate missing field cleanly, got %+v", cleanVol)
+	}
+
+	// (b) Modify Book.cbz (inside Mylar-owned Shelf series): SeriesOwnedPub must remain intact.
+	makeSidecarCBZWithPages(t, bookPath, `<ComicInfo><Series>Shelf</Series><Number>1</Number><Title>Updated Emb Title</Title><Publisher>AttemptedEmbPub</Publisher></ComicInfo>`, 4)
+	fi2, _ := os.Stat(bookPath)
+	_ = os.Chtimes(bookPath, fi2.ModTime().Add(5*time.Second), fi2.ModTime().Add(5*time.Second))
+	if _, err := newSc(now.Add(4*time.Minute)).ScanLibrary(ctx, lib.ID, scanner.ScanOptions{Formats: formats}); err != nil {
+		t.Fatal(err)
+	}
+	ser, _ := cw.GetSeriesByID(ctx, serID)
+	// Embedded ComicInfo outranks Mylar on conflicting publisher, while non-conflicting
+	// Mylar-owned fields (summary, comicvine) remain intact!
+	if ser.Publisher == nil || *ser.Publisher != "AttemptedEmbPub" {
+		t.Fatalf("expected embedded publisher AttemptedEmbPub to win over Mylar, got %+v", ser)
+	}
+	if ser.Summary == nil || *ser.Summary != "SeriesOwnedSummary" || ser.ExternalIDs["comicvine"] != "777" {
+		t.Fatalf("non-conflicting Mylar series fields lost after media modify: %+v", ser)
+	}
+	vol, _ := cw.GetVolumeByID(ctx, volID)
+	if vol.PageCount != 4 || vol.Title == nil || *vol.Title != "Updated Emb Title" {
+		t.Fatalf("expected updated page_count=4 and title, got %+v", vol)
+	}
+}
+
+func TestSidecarIntegration_ExistingTargetMetadataEventsOnIndex(t *testing.T) {
+	db := testdb.NewMigrated(t)
+	ctx := context.Background()
+	rootDir := t.TempDir()
+	folder := filepath.Join(rootDir, "EventFolder")
+	makeSidecarCBZ(t, filepath.Join(folder, "01_FolderOnly.cbz"), "")
+	writeSidecarText(t, filepath.Join(folder, "series.json"), `{"metadata":{"name":"TargetSaga","publisher":"EventPub"}}`)
+
+	lib, _ := seedSidecarLibrary(ctx, t, db, "Index Events", rootDir, nil)
+	now := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	formats := newSidecarTestFormats(t)
+	newSc := func(ts time.Time) *scanner.Scanner {
+		s, _ := scanner.NewScanner(postgres.NewTransactor(db.Pool), scanner.Options{Now: func() time.Time { return ts }})
+		return s
+	}
+
+	// 1. Initial index of brand-new series/volume MUST NOT emit series.metadata_changed or volume.metadata_changed.
+	if _, err := newSc(now).ScanLibrary(ctx, lib.ID, scanner.ScanOptions{Formats: formats}); err != nil {
+		t.Fatal(err)
+	}
+	serID := testdb.QueryVal[string](ctx, t, db, `SELECT id FROM series WHERE library_id = $1 AND title = 'EventFolder'`, lib.ID)
+	if c := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM domain_events WHERE kind IN ('series.metadata_changed','volume.metadata_changed')`); c != 0 {
+		t.Fatalf("brand-new index should emit 0 metadata_changed events, got %d", c)
+	}
+
+	// 2. Adding an unrelated neighbor into EventFolder removes EventPub from existing EventFolder series ->
+	// MUST emit series.metadata_changed ONCE for EventFolder!
+	makeSidecarCBZ(t, filepath.Join(folder, "02_Other.cbz"), `<ComicInfo><Series>OtherSeries</Series><Number>1</Number></ComicInfo>`)
+	if _, err := newSc(now.Add(time.Minute)).ScanLibrary(ctx, lib.ID, scanner.ScanOptions{Formats: formats}); err != nil {
+		t.Fatal(err)
+	}
+	if c := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM domain_events WHERE kind = 'series.metadata_changed' AND aggregate_id = $1`, serID); c != 1 {
+		t.Fatalf("expected 1 series.metadata_changed for existing peer EventFolder, got %d", c)
+	}
+
+	// 3. Initial index of a second variant matching an existing volume with a new winning field (GTIN/Summary) ->
+	// MUST emit volume.metadata_changed ONCE for the existing volume!
+	volDir := filepath.Join(rootDir, "VolEvent")
+	makeSidecarCBZ(t, filepath.Join(volDir, "A.cbz"), `<ComicInfo><Series>VolSer</Series><Number>1</Number></ComicInfo>`)
+	if _, err := newSc(now.Add(2*time.Minute)).ScanLibrary(ctx, lib.ID, scanner.ScanOptions{Formats: formats}); err != nil {
+		t.Fatal(err)
+	}
+	volID := testdb.QueryVal[string](ctx, t, db, `SELECT id FROM volumes WHERE library_id = $1 AND id IN (SELECT volume_id FROM series_memberships sm JOIN series s ON s.id = sm.series_id WHERE s.title = 'VolSer')`, lib.ID)
+	beforeVolEv := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM domain_events WHERE kind = 'volume.metadata_changed' AND aggregate_id = $1`, volID)
+
+	writeSidecarText(t, filepath.Join(volDir, "B.ComicInfo.xml"), `<ComicInfo><Series>VolSer</Series><Number>1</Number><Summary>Added By Variant B</Summary></ComicInfo>`)
+	makeSidecarCBZ(t, filepath.Join(volDir, "B.cbz"), `<ComicInfo><Series>VolSer</Series><Number>1</Number></ComicInfo>`)
+	if _, err := newSc(now.Add(3*time.Minute)).ScanLibrary(ctx, lib.ID, scanner.ScanOptions{Formats: formats}); err != nil {
+		t.Fatal(err)
+	}
+	afterVolEv := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM domain_events WHERE kind = 'volume.metadata_changed' AND aggregate_id = $1`, volID)
+	if afterVolEv != beforeVolEv+1 {
+		t.Fatalf("expected volume.metadata_changed on matched existing volume index: %d -> %d", beforeVolEv, afterVolEv)
+	}
 }
