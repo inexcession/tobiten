@@ -1651,56 +1651,76 @@ func (s *Scanner) applyMoveComponent(
 		return err
 	}
 	return s.tx.WithReadCommittedTx(ctx, func(tx storage.Tx) error {
-		// Global lock order:
-		// libraries (FOR UPDATE) -> library_roots (id ASC, FOR NO KEY UPDATE) ->
-		// volumes (id ASC, FOR UPDATE) -> media_assets (id ASC, FOR UPDATE).
-		if err := lockAndVerifyRootSnapshot(ctx, tx, libraryID, checkedRoots); err != nil {
-			return err
-		}
-
-		cw := tx.CatalogueWrites()
-		appender := tx.Events()
-		if cw == nil || appender == nil {
-			return errors.New("scanner: catalogue write and event repositories are required")
-		}
-		if len(verifiedComp) > 1 {
-			if err := cw.DeferAssetPathUniqueness(ctx); err != nil {
-				return err
-			}
-		}
-
-		lockedVolumes, err := lockComponentVolumes(ctx, cw, verifiedComp)
-		if err != nil {
-			return err
-		}
-		lockedAssets, err := lockComponentAssets(ctx, cw, verifiedComp)
-		if err != nil {
-			return err
-		}
-
-		now := s.now().UTC().Truncate(time.Microsecond)
-		eventsToEmit, err := applyComponentAssetUpdates(ctx, cw, verifiedComp, lockedVolumes, lockedAssets, now)
-		if err != nil {
-			return err
-		}
-
-		if len(verifiedComp) > 1 {
-			if err := cw.CheckAssetPathUniqueness(ctx); err != nil {
-				return err
-			}
-		}
-
-		if err := s.reconcileComponentSidecars(ctx, tx, cw, libraryID, verifiedComp, lockedVolumes, eventsToEmit, now); err != nil {
-			return err
-		}
-
-		for _, ev := range eventsToEmit {
-			if err := s.appendMoveEvents(ctx, appender, libraryID, ev); err != nil {
-				return err
-			}
-		}
-		return nil
+		return s.applyMoveComponentTx(ctx, tx, libraryID, checkedRoots, verifiedComp)
 	})
+}
+
+func (s *Scanner) applyMoveComponentTx(
+	ctx context.Context,
+	tx storage.Tx,
+	libraryID string,
+	checkedRoots []RootCheckResult,
+	verifiedComp []plannedMove,
+) error {
+	// Canonical global lock order shared by Indexer and Scanner:
+	//  1. libraries (FOR UPDATE)
+	//  2. library_roots (id ASC, FOR NO KEY UPDATE)
+	//  3. library_sidecar_lock (EXCLUSIVE)
+	//  4. series resolver-key insertion & AcquireSeriesVariantLock
+	//  5. volumes (id ASC, FOR UPDATE)
+	//  6. media_assets (id ASC, FOR UPDATE)
+	//  7. series_memberships (FOR UPDATE / sync)
+	//  8. series (id ASC, FOR UPDATE)
+	//  9. ownership (FOR UPDATE)
+	if err := lockAndVerifyRootSnapshot(ctx, tx, libraryID, checkedRoots); err != nil {
+		return err
+	}
+
+	cw := tx.CatalogueWrites()
+	appender := tx.Events()
+	if cw == nil || appender == nil {
+		return errors.New("scanner: catalogue write and event repositories are required")
+	}
+	if err := cw.AcquireLibrarySidecarLock(ctx, libraryID); err != nil {
+		return err
+	}
+	if len(verifiedComp) > 1 {
+		if err := cw.DeferAssetPathUniqueness(ctx); err != nil {
+			return err
+		}
+	}
+
+	lockedVolumes, err := lockComponentVolumes(ctx, cw, verifiedComp)
+	if err != nil {
+		return err
+	}
+	lockedAssets, err := lockComponentAssets(ctx, cw, verifiedComp)
+	if err != nil {
+		return err
+	}
+
+	now := s.now().UTC().Truncate(time.Microsecond)
+	eventsToEmit, err := applyComponentAssetUpdates(ctx, cw, verifiedComp, lockedVolumes, lockedAssets, now)
+	if err != nil {
+		return err
+	}
+
+	if len(verifiedComp) > 1 {
+		if err := cw.CheckAssetPathUniqueness(ctx); err != nil {
+			return err
+		}
+	}
+
+	if err := s.reconcileComponentSidecars(ctx, tx, cw, libraryID, verifiedComp, lockedVolumes, eventsToEmit, now); err != nil {
+		return err
+	}
+
+	for _, ev := range eventsToEmit {
+		if err := s.appendMoveEvents(ctx, appender, libraryID, ev); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Scanner) reconcileComponentSidecars(
@@ -1713,9 +1733,6 @@ func (s *Scanner) reconcileComponentSidecars(
 	eventsToEmit []pendingMoveEvent,
 	now time.Time,
 ) error {
-	if err := cw.AcquireLibrarySidecarLock(ctx, libraryID); err != nil {
-		return err
-	}
 	for i, mv := range comp {
 		if err := s.reconcileMovedAssetSidecars(ctx, tx, cw, libraryID, lockedVolumes[mv.Asset.VolumeID], eventsToEmit[i].asset, mv.Inspected, now); err != nil {
 			return err
@@ -1797,9 +1814,6 @@ func (s *Scanner) reconcileMovedAssetSidecars(
 	}
 	if curDigest != "" {
 		nextState.MediaDigest = curDigest
-	}
-	if err := cw.AcquireLibrarySidecarLock(ctx, libraryID); err != nil {
-		return err
 	}
 	_, primarySeries, err := findPrimarySeriesForUpdate(ctx, tx, cw, vol.ID)
 	if err != nil {
@@ -2124,9 +2138,6 @@ func (s *Scanner) applyExternalModifyCatalogue(
 	verifiedInspected InspectedFile,
 	now time.Time,
 ) error {
-	if err := cw.AcquireLibrarySidecarLock(ctx, lib.ID); err != nil {
-		return err
-	}
 	parentDir := parentDirBytes(relPath.Bytes)
 	dirHasMylar, err := dirHasMylarState(ctx, cw, updatedAsset.LibraryRootID, parentDir)
 	if err != nil {
@@ -2745,15 +2756,25 @@ func (s *Scanner) withLockedAssetSnapshot(
 	fn func(tx storage.Tx, cw storage.CatalogueWriteRepository, vol *domain.Volume, asset *domain.MediaAsset) error,
 ) error {
 	return s.tx.WithReadCommittedTx(ctx, func(tx storage.Tx) error {
-		// Global lock order:
-		// libraries (FOR UPDATE) -> library_roots (id ASC, FOR NO KEY UPDATE) ->
-		// volumes (FOR UPDATE) -> media_assets (FOR UPDATE).
+		// Canonical global lock order shared by Indexer and Scanner:
+		//  1. libraries (FOR UPDATE)
+		//  2. library_roots (id ASC, FOR NO KEY UPDATE)
+		//  3. library_sidecar_lock (EXCLUSIVE)
+		//  4. series resolver-key insertion & AcquireSeriesVariantLock
+		//  5. volumes (FOR UPDATE)
+		//  6. media_assets (FOR UPDATE)
+		//  7. series_memberships (FOR UPDATE / sync)
+		//  8. series (FOR UPDATE)
+		//  9. ownership (FOR UPDATE)
 		if err := lockAndVerifyRootSnapshot(ctx, tx, libraryID, checkedRoots); err != nil {
 			return err
 		}
 		cw := tx.CatalogueWrites()
 		if cw == nil {
 			return errors.New("scanner: catalogue write repository is required")
+		}
+		if err := cw.AcquireLibrarySidecarLock(ctx, libraryID); err != nil {
+			return err
 		}
 		vol, err := cw.GetVolumeByIDForUpdate(ctx, expected.VolumeID)
 		if err != nil {
@@ -2908,9 +2929,6 @@ func (s *Scanner) applySidecarRefresh(
 			nextState := applyBundleToState(prevState, &verifiedBundle)
 			now := s.now().UTC().Truncate(time.Microsecond)
 
-			if err := cw.AcquireLibrarySidecarLock(ctx, libraryID); err != nil {
-				return err
-			}
 			_, primarySeries, err := findPrimarySeriesForUpdate(ctx, tx, cw, vol.ID)
 			if err != nil {
 				return err
@@ -3052,9 +3070,6 @@ func (s *Scanner) applyMarkMissing(
 			asset.MissingSince = &ts
 			asset.UpdatedAt = ts
 			if err := cw.UpdateAsset(ctx, asset); err != nil {
-				return err
-			}
-			if err := cw.AcquireLibrarySidecarLock(ctx, libraryID); err != nil {
 				return err
 			}
 			if err := reconcileDirMylarPeers(ctx, tx, cw, s.outbox, libraryID, asset.LibraryRootID, parentDirBytes(asset.RelPathBytes), nil, true, ts); err != nil {

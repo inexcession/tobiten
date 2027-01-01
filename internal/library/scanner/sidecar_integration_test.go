@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1884,4 +1885,628 @@ func TestSidecarIntegration_FirstMylarAndOrdinaryPeerConcurrentTwoRoots(t *testi
 			}
 		}
 	}
+}
+
+type stepBarrierTransactor struct {
+	inner                   storage.Transactor
+	txAttempts              atomic.Int64
+	afterAcquireSidecarLock func(ctx context.Context, libraryID string) error
+	afterFindOrCreateSeries func(ctx context.Context, series *domain.Series, created bool) error
+	preCommit               func(ctx context.Context) error
+}
+
+func (b *stepBarrierTransactor) WithTx(ctx context.Context, fn func(tx storage.Tx) error) error {
+	b.txAttempts.Add(1)
+	return b.inner.WithTx(ctx, func(tx storage.Tx) error {
+		if err := fn(&stepBarrierTx{Tx: tx, parent: b}); err != nil {
+			return err
+		}
+		if b.preCommit != nil {
+			return b.preCommit(ctx)
+		}
+		return nil
+	})
+}
+
+func (b *stepBarrierTransactor) WithReadCommittedTx(ctx context.Context, fn func(tx storage.Tx) error) error {
+	b.txAttempts.Add(1)
+	return b.inner.WithReadCommittedTx(ctx, func(tx storage.Tx) error {
+		if err := fn(&stepBarrierTx{Tx: tx, parent: b}); err != nil {
+			return err
+		}
+		if b.preCommit != nil {
+			return b.preCommit(ctx)
+		}
+		return nil
+	})
+}
+
+type stepBarrierTx struct {
+	storage.Tx
+	parent *stepBarrierTransactor
+}
+
+func (t *stepBarrierTx) CatalogueWrites() storage.CatalogueWriteRepository {
+	cw := t.Tx.CatalogueWrites()
+	if cw == nil {
+		return nil
+	}
+	return &stepBarrierCatalogueWrites{CatalogueWriteRepository: cw, parent: t.parent}
+}
+
+type stepBarrierCatalogueWrites struct {
+	storage.CatalogueWriteRepository
+	parent *stepBarrierTransactor
+}
+
+func (c *stepBarrierCatalogueWrites) AcquireLibrarySidecarLock(ctx context.Context, libraryID string) error {
+	if err := c.CatalogueWriteRepository.AcquireLibrarySidecarLock(ctx, libraryID); err != nil {
+		return err
+	}
+	if c.parent.afterAcquireSidecarLock != nil {
+		return c.parent.afterAcquireSidecarLock(ctx, libraryID)
+	}
+	return nil
+}
+
+func (c *stepBarrierCatalogueWrites) FindOrCreateSeriesByResolverKey(ctx context.Context, series *domain.Series) (bool, error) {
+	created, err := c.CatalogueWriteRepository.FindOrCreateSeriesByResolverKey(ctx, series)
+	if err != nil {
+		return created, err
+	}
+	if c.parent.afterFindOrCreateSeries != nil {
+		if hErr := c.parent.afterFindOrCreateSeries(ctx, series, created); hErr != nil {
+			return created, hErr
+		}
+	}
+	return created, nil
+}
+
+func waitForBlockedAdvisoryLock(ctx context.Context, t *testing.T, db *testdb.TestDB) {
+	t.Helper()
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		var count int
+		if err := db.Pool.QueryRow(ctx, `SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted`).Scan(&count); err == nil && count > 0 {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("context cancelled waiting for blocked advisory lock: %v", ctx.Err())
+		case <-time.After(15 * time.Millisecond):
+		}
+	}
+	t.Fatalf("timed out waiting for blocked advisory lock in pg_locks")
+}
+
+func makeOPFSecondaryBundle(relDir, relOPF, sha, secondaryTitle string) *scanner.AssetSidecarBundle {
+	pos := 1.0
+	return &scanner.AssetSidecarBundle{
+		DirComplete: true,
+		DirRelPath:  []byte(relDir),
+		Metadata: []scanner.SidecarObservation{{
+			Slot:          string(scanner.SidecarKindOPFBase),
+			Kind:          scanner.SidecarKindOPFBase,
+			Status:        scanner.SidecarStatusPresent,
+			RelPath:       domain.NewPathIdentity([]byte(relOPF)),
+			ContentSHA256: sha,
+			Metadata: &sidecar.Metadata{
+				Source: sidecar.SourceOPF,
+				Memberships: []sidecar.Membership{{
+					SeriesTitle: secondaryTitle,
+					Kind:        domain.MembershipKindSeries,
+					Source:      domain.MembershipSourceMetadata,
+					Position:    &pos,
+				}},
+			},
+		}},
+	}
+}
+
+func TestSidecarIntegration_ConcurrentNewPrimaryAndOPFSecondaryResolverKeyNoDeadlock(t *testing.T) {
+	seedTwoRootLib := func(ctx context.Context, t *testing.T, db *testdb.TestDB, name string) (domain.Library, domain.LibraryRoot, domain.LibraryRoot) {
+		t.Helper()
+		tx := postgres.NewTransactor(db.Pool)
+		r1Dir := t.TempDir()
+		r2Dir := t.TempDir()
+		var lib domain.Library
+		var r1, r2 domain.LibraryRoot
+		if err := tx.WithTx(ctx, func(stx storage.Tx) error {
+			lib = domain.Library{Name: name, Mode: domain.LibraryModeVirtual, ResolverChain: domain.DefaultResolverChain()}
+			if err := stx.Libraries().CreateLibrary(ctx, &lib); err != nil {
+				return err
+			}
+			r1 = domain.LibraryRoot{LibraryID: lib.ID, Path: domain.NewPathIdentity([]byte(r1Dir)), State: domain.LibraryRootStateOnline}
+			r2 = domain.LibraryRoot{LibraryID: lib.ID, Path: domain.NewPathIdentity([]byte(r2Dir)), State: domain.LibraryRootStateOnline}
+			if err := stx.Libraries().CreateLibraryRoot(ctx, &r1); err != nil {
+				return err
+			}
+			return stx.Libraries().CreateLibraryRoot(ctx, &r2)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return lib, r1, r2
+	}
+
+	assertSharedKeyResult := func(ctx context.Context, t *testing.T, db *testdb.TestDB, libID, sharedTitle, volAID, volBID string) {
+		t.Helper()
+		serCount := testdb.QueryVal[int](ctx, t, db, `SELECT count(*) FROM series WHERE library_id = $1 AND title = $2`, libID, sharedTitle)
+		if serCount != 1 {
+			t.Fatalf("expected exactly 1 series row for %q, got %d", sharedTitle, serCount)
+		}
+		serID := testdb.QueryVal[string](ctx, t, db, `SELECT id FROM series WHERE library_id = $1 AND title = $2`, libID, sharedTitle)
+		if prim := testdb.QueryVal[int](ctx, t, db, `SELECT count(*) FROM series_memberships WHERE volume_id = $1 AND series_id = $2 AND is_primary = TRUE`, volBID, serID); prim != 1 {
+			t.Fatalf("expected primary membership for B on %s, got %d", serID, prim)
+		}
+		if sec := testdb.QueryVal[int](ctx, t, db, `SELECT count(*) FROM series_memberships WHERE volume_id = $1 AND series_id = $2 AND is_primary = FALSE`, volAID, serID); sec != 1 {
+			t.Fatalf("expected secondary membership for A on %s, got %d", serID, sec)
+		}
+		ownJSON := testdb.QueryVal[string](ctx, t, db, `SELECT state::text FROM scanner_volume_metadata_ownership WHERE volume_id = $1`, volAID)
+		if !strings.Contains(ownJSON, `"owned_secondary_series_ids"`) || !strings.Contains(ownJSON, serID) {
+			t.Fatalf("expected owned_secondary_series_ids containing %s for A's secondary membership, got %s", serID, ownJSON)
+		}
+		if evs := testdb.QueryVal[int](ctx, t, db, `SELECT count(*) FROM domain_events WHERE kind = $1`, string(domain.EventAssetAdded)); evs != 2 {
+			t.Fatalf("expected 2 asset.added domain events persisted, got %d", evs)
+		}
+	}
+
+	runCase := func(t *testing.T, name, sharedTitle string, primaryFirst, sidecarAwarePrimary bool) {
+		t.Helper()
+		db := testdb.NewMigrated(t)
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		lib, r1, r2 := seedTwoRootLib(ctx, t, db, name)
+		baseTx := postgres.NewTransactor(db.Pool)
+		now := time.Date(2026, 12, 30, 14, 0, 0, 0, time.UTC)
+
+		opfInput := scanner.IndexFileInput{
+			LibraryID:     lib.ID,
+			LibraryRootID: r1.ID,
+			Inspected: scanner.InspectedFile{
+				RelPath:    domain.NewPathIdentity([]byte("A/BookA.cbz")),
+				Format:     domain.MediaFormatCBZ,
+				Size:       100,
+				DigestKind: domain.DigestKindXXH364Partial,
+				Digest:     "newkey-opf-a-" + name,
+				PageCount:  1,
+				ComicInfo:  &comicinfo.Metadata{Series: "PrimaryOfA", Number: "1"},
+				Sidecars:   makeOPFSecondaryBundle("A", "A/BookA.opf", "opf-sha-"+name, sharedTitle),
+			},
+		}
+		primaryInput := scanner.IndexFileInput{
+			LibraryID:     lib.ID,
+			LibraryRootID: r2.ID,
+			Inspected: scanner.InspectedFile{
+				RelPath:    domain.NewPathIdentity([]byte("B/BookB.cbz")),
+				Format:     domain.MediaFormatCBZ,
+				Size:       100,
+				DigestKind: domain.DigestKindXXH364Partial,
+				Digest:     "newkey-pri-b-" + name,
+				PageCount:  1,
+				ComicInfo:  &comicinfo.Metadata{Series: sharedTitle, Number: "1"},
+			},
+		}
+		if sidecarAwarePrimary {
+			primaryInput.Inspected.Sidecars = &scanner.AssetSidecarBundle{
+				DirComplete: true,
+				DirRelPath:  []byte("B"),
+				Metadata: []scanner.SidecarObservation{{
+					Slot:          string(scanner.SidecarKindComicInfoBase),
+					Kind:          scanner.SidecarKindComicInfoBase,
+					Status:        scanner.SidecarStatusPresent,
+					RelPath:       domain.NewPathIdentity([]byte("B/BookB.ComicInfo.xml")),
+					ContentSHA256: "ci-sha-" + name,
+					Metadata: &sidecar.Metadata{
+						Source: sidecar.SourceComicInfo,
+						Series: sidecar.SeriesMetadata{Title: sharedTitle},
+						Volume: sidecar.VolumeMetadata{Title: "Primary Sidecar Title"},
+					},
+				}},
+			}
+		}
+
+		paused := make(chan struct{})
+		release := make(chan struct{})
+		var pauseOnce, relOnce sync.Once
+		closePause := func() { pauseOnce.Do(func() { close(paused) }) }
+		closeRelease := func() { relOnce.Do(func() { close(release) }) }
+		defer closeRelease()
+
+		waitRelease := func(ctx context.Context) error {
+			closePause()
+			select {
+			case <-release:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+
+		type outcome struct {
+			res *scanner.IndexFileResult
+			err error
+		}
+		chA := make(chan outcome, 1)
+		chB := make(chan outcome, 1)
+
+		if primaryFirst {
+			bTx := &stepBarrierTransactor{
+				inner: baseTx,
+				afterFindOrCreateSeries: func(ctx context.Context, _ *domain.Series, created bool) error {
+					if created {
+						return waitRelease(ctx)
+					}
+					return nil
+				},
+			}
+			idxA, err := scanner.NewIndexer(baseTx, scanner.IndexerOptions{Now: func() time.Time { return now }})
+			if err != nil {
+				t.Fatal(err)
+			}
+			idxB, err := scanner.NewIndexer(bTx, scanner.IndexerOptions{Now: func() time.Time { return now }})
+			if err != nil {
+				t.Fatal(err)
+			}
+			go func() { r, err := idxB.IndexFile(ctx, primaryInput); chB <- outcome{r, err} }()
+			select {
+			case <-paused:
+			case outB := <-chB:
+				t.Fatalf("B finished before barrier: %+v err=%v", outB.res, outB.err)
+			case <-ctx.Done():
+				t.Fatalf("timed out waiting for B barrier: %v", ctx.Err())
+			}
+			go func() { r, err := idxA.IndexFile(ctx, opfInput); chA <- outcome{r, err} }()
+			waitForBlockedAdvisoryLock(ctx, t, db)
+			closeRelease()
+		} else {
+			aTx := &stepBarrierTransactor{
+				inner: baseTx,
+				afterAcquireSidecarLock: func(ctx context.Context, _ string) error {
+					return waitRelease(ctx)
+				},
+			}
+			idxA, err := scanner.NewIndexer(aTx, scanner.IndexerOptions{Now: func() time.Time { return now }})
+			if err != nil {
+				t.Fatal(err)
+			}
+			idxB, err := scanner.NewIndexer(baseTx, scanner.IndexerOptions{Now: func() time.Time { return now }})
+			if err != nil {
+				t.Fatal(err)
+			}
+			go func() { r, err := idxA.IndexFile(ctx, opfInput); chA <- outcome{r, err} }()
+			select {
+			case <-paused:
+			case outA := <-chA:
+				t.Fatalf("A finished before barrier: %+v err=%v", outA.res, outA.err)
+			case <-ctx.Done():
+				t.Fatalf("timed out waiting for A barrier: %v", ctx.Err())
+			}
+			go func() { r, err := idxB.IndexFile(ctx, primaryInput); chB <- outcome{r, err} }()
+			waitForBlockedAdvisoryLock(ctx, t, db)
+			closeRelease()
+		}
+
+		outA := <-chA
+		outB := <-chB
+		if outA.err != nil {
+			t.Fatalf("OPF secondary index A failed: %v", outA.err)
+		}
+		if outB.err != nil {
+			t.Fatalf("primary index B failed: %v", outB.err)
+		}
+		assertSharedKeyResult(ctx, t, db, lib.ID, sharedTitle, outA.res.Volume.ID, outB.res.Volume.ID)
+	}
+
+	t.Run("ordinary_primary_first_vs_opf_secondary", func(t *testing.T) {
+		runCase(t, "OrdPriFirst", "SharedNewKeyOrd", true, false)
+	})
+	t.Run("opf_secondary_first_vs_ordinary_primary", func(t *testing.T) {
+		runCase(t, "OPFFirstOrd", "SharedNewKeyOPFOrd", false, false)
+	})
+	t.Run("sidecar_aware_primary_first_vs_opf_secondary", func(t *testing.T) {
+		runCase(t, "SidePriFirst", "SharedNewKeySidePri", true, true)
+	})
+	t.Run("opf_secondary_first_vs_sidecar_aware_primary", func(t *testing.T) {
+		runCase(t, "OPFFirstSide", "SharedNewKeyOPFSide", false, true)
+	})
+}
+
+func TestSidecarIntegration_FirstMylarAndOrdinaryNeighborSameDirectoryConcurrent(t *testing.T) {
+	seedSingleRootLib := func(ctx context.Context, t *testing.T, db *testdb.TestDB, name string) (domain.Library, domain.LibraryRoot, string) {
+		t.Helper()
+		tx := postgres.NewTransactor(db.Pool)
+		rDir := t.TempDir()
+		var lib domain.Library
+		var r domain.LibraryRoot
+		if err := tx.WithTx(ctx, func(stx storage.Tx) error {
+			lib = domain.Library{Name: name, Mode: domain.LibraryModeVirtual, ResolverChain: domain.DefaultResolverChain()}
+			if err := stx.Libraries().CreateLibrary(ctx, &lib); err != nil {
+				return err
+			}
+			r = domain.LibraryRoot{LibraryID: lib.ID, Path: domain.NewPathIdentity([]byte(rDir)), State: domain.LibraryRootStateOnline}
+			return stx.Libraries().CreateLibraryRoot(ctx, &r)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return lib, r, rDir
+	}
+
+	makeInputs := func(libID, rootID, dir, seriesA, seriesB, pub, sha, digSuffix string, aFolderResolved bool) (scanner.IndexFileInput, scanner.IndexFileInput) {
+		mylarBundle := scanner.AssetSidecarBundle{
+			DirComplete: true,
+			DirRelPath:  []byte(dir),
+			Metadata: []scanner.SidecarObservation{{
+				Slot:          string(scanner.SidecarKindMylar),
+				Kind:          scanner.SidecarKindMylar,
+				Status:        scanner.SidecarStatusPresent,
+				RelPath:       domain.NewPathIdentity([]byte(dir + "/series.json")),
+				ContentSHA256: sha,
+				Metadata: &sidecar.Metadata{
+					Source: sidecar.SourceMylar,
+					Series: sidecar.SeriesMetadata{Title: seriesA, Publisher: pub},
+				},
+			}},
+		}
+		var comicInfoA *comicinfo.Metadata
+		if !aFolderResolved {
+			comicInfoA = &comicinfo.Metadata{Series: seriesA, Number: "1"}
+		}
+		inA := scanner.IndexFileInput{
+			LibraryID:     libID,
+			LibraryRootID: rootID,
+			Inspected: scanner.InspectedFile{
+				RelPath:    domain.NewPathIdentity([]byte(dir + "/A.cbz")),
+				Format:     domain.MediaFormatCBZ,
+				Size:       100,
+				DigestKind: domain.DigestKindXXH364Partial,
+				Digest:     "same-dir-a-" + digSuffix,
+				PageCount:  1,
+				ComicInfo:  comicInfoA,
+				Sidecars:   &mylarBundle,
+			},
+		}
+		inB := scanner.IndexFileInput{
+			LibraryID:     libID,
+			LibraryRootID: rootID,
+			Inspected: scanner.InspectedFile{
+				RelPath:    domain.NewPathIdentity([]byte(dir + "/B.cbz")),
+				Format:     domain.MediaFormatCBZ,
+				Size:       100,
+				DigestKind: domain.DigestKindXXH364Partial,
+				Digest:     "same-dir-b-" + digSuffix,
+				PageCount:  1,
+				ComicInfo:  &comicinfo.Metadata{Series: seriesB, Number: "1"},
+			},
+		}
+		return inA, inB
+	}
+
+	t.Run("first_mylar_holds_before_commit_mixed_ordinary_neighbor_retries", func(t *testing.T) {
+		db := testdb.NewMigrated(t)
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		lib, root, _ := seedSingleRootLib(ctx, t, db, "SameDir MylarFirst Mixed")
+		baseTx := postgres.NewTransactor(db.Pool)
+		now := time.Date(2026, 12, 30, 15, 0, 0, 0, time.UTC)
+
+		paused := make(chan struct{})
+		release := make(chan struct{})
+		var pauseOnce, relOnce sync.Once
+		defer relOnce.Do(func() { close(release) })
+
+		aTx := &stepBarrierTransactor{
+			inner: baseTx,
+			preCommit: func(ctx context.Context) error {
+				pauseOnce.Do(func() { close(paused) })
+				select {
+				case <-release:
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			},
+		}
+		bTx := &stepBarrierTransactor{inner: baseTx}
+		idxA, _ := scanner.NewIndexer(aTx, scanner.IndexerOptions{Now: func() time.Time { return now }})
+		idxB, _ := scanner.NewIndexer(bTx, scanner.IndexerOptions{Now: func() time.Time { return now }})
+		// Book A is folder-resolved ("SharedDir") while Book B carries an unrelated
+		// embedded series ("OtherFolderSeries"). When B commits after retrying with
+		// EXCLUSIVE, reconcileDirMylarPeers must clear stale Mylar enrichment from SharedDir.
+		inA, inB := makeInputs(lib.ID, root.ID, "SharedDir", "SharedDir", "OtherFolderSeries", "FirstMylarPub", "mylar-mixed-1", "mixed1", true)
+
+		type outcome struct{ err error }
+		chA := make(chan outcome, 1)
+		chB := make(chan outcome, 1)
+		go func() { _, err := idxA.IndexFile(ctx, inA); chA <- outcome{err} }()
+		select {
+		case <-paused:
+		case outA := <-chA:
+			t.Fatalf("A finished before preCommit barrier: %v", outA.err)
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for A preCommit: %v", ctx.Err())
+		}
+		go func() { _, err := idxB.IndexFile(ctx, inB); chB <- outcome{err} }()
+		waitForBlockedAdvisoryLock(ctx, t, db)
+		relOnce.Do(func() { close(release) })
+
+		if err := (<-chA).err; err != nil {
+			t.Fatalf("first-Mylar A failed: %v", err)
+		}
+		if err := (<-chB).err; err != nil {
+			t.Fatalf("ordinary neighbor B failed: %v", err)
+		}
+		if got := bTx.txAttempts.Load(); got != 2 {
+			t.Fatalf("expected ordinary neighbor B to retry once with exclusive lock (txAttempts=2), got %d", got)
+		}
+		cw := postgres.NewCatalogueWriteRepository(db.Pool)
+		serAID := testdb.QueryVal[string](ctx, t, db, `SELECT id FROM series WHERE library_id = $1 AND title = 'SharedDir'`, lib.ID)
+		serBID := testdb.QueryVal[string](ctx, t, db, `SELECT id FROM series WHERE library_id = $1 AND title = 'OtherFolderSeries'`, lib.ID)
+		if serA, _ := cw.GetSeriesByID(ctx, serAID); serA.Publisher != nil {
+			t.Fatalf("mixed directory must release stale Mylar publisher on folder-resolved SharedDir, got %q", *serA.Publisher)
+		}
+		if serB, _ := cw.GetSeriesByID(ctx, serBID); serB.Publisher != nil {
+			t.Fatalf("mixed directory must never leak Mylar publisher onto OtherFolderSeries, got %q", *serB.Publisher)
+		}
+	})
+
+	t.Run("ordinary_neighbor_holds_before_commit_then_first_mylar_sees_mixed", func(t *testing.T) {
+		db := testdb.NewMigrated(t)
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		lib, root, rDir := seedSingleRootLib(ctx, t, db, "SameDir OrdFirst Mixed")
+		baseTx := postgres.NewTransactor(db.Pool)
+		now := time.Date(2026, 12, 30, 15, 10, 0, 0, time.UTC)
+
+		paused := make(chan struct{})
+		release := make(chan struct{})
+		var pauseOnce, relOnce sync.Once
+		defer relOnce.Do(func() { close(release) })
+
+		bTx := &stepBarrierTransactor{
+			inner: baseTx,
+			preCommit: func(ctx context.Context) error {
+				pauseOnce.Do(func() { close(paused) })
+				select {
+				case <-release:
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			},
+		}
+		idxA, _ := scanner.NewIndexer(baseTx, scanner.IndexerOptions{Now: func() time.Time { return now }})
+		idxB, _ := scanner.NewIndexer(bTx, scanner.IndexerOptions{Now: func() time.Time { return now }})
+		inA, inB := makeInputs(lib.ID, root.ID, "SharedDir2", "SharedDir2", "OtherFolderSeries2", "FirstMylarPub2", "mylar-mixed-2", "mixed2", true)
+
+		type outcome struct{ err error }
+		chA := make(chan outcome, 1)
+		chB := make(chan outcome, 1)
+		go func() { _, err := idxB.IndexFile(ctx, inB); chB <- outcome{err} }()
+		select {
+		case <-paused:
+		case outB := <-chB:
+			t.Fatalf("B finished before preCommit barrier: %v", outB.err)
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for B preCommit: %v", ctx.Err())
+		}
+		go func() { _, err := idxA.IndexFile(ctx, inA); chA <- outcome{err} }()
+		waitForBlockedAdvisoryLock(ctx, t, db)
+		relOnce.Do(func() { close(release) })
+
+		if err := (<-chB).err; err != nil {
+			t.Fatalf("ordinary neighbor B failed: %v", err)
+		}
+		if err := (<-chA).err; err != nil {
+			t.Fatalf("first-Mylar A failed: %v", err)
+		}
+		cw := postgres.NewCatalogueWriteRepository(db.Pool)
+		for _, title := range []string{"SharedDir2", "OtherFolderSeries2"} {
+			sid := testdb.QueryVal[string](ctx, t, db, `SELECT id FROM series WHERE library_id = $1 AND title = $2`, lib.ID, title)
+			if ser, _ := cw.GetSeriesByID(ctx, sid); ser.Publisher != nil {
+				t.Fatalf("mixed directory must not apply FirstMylarPub2 to %s, got %q", title, *ser.Publisher)
+			}
+		}
+
+		// Repeat scan against matching on-disk mixed fixture is idempotent.
+		makeSidecarCBZ(t, filepath.Join(rDir, "SharedDir2", "A.cbz"), "")
+		makeSidecarCBZ(t, filepath.Join(rDir, "SharedDir2", "B.cbz"), `<ComicInfo><Series>OtherFolderSeries2</Series><Number>1</Number></ComicInfo>`)
+		writeSidecarText(t, filepath.Join(rDir, "SharedDir2", "series.json"), `{"metadata":{"name":"SharedDir2","publisher":"FirstMylarPub2"}}`)
+		sc, _ := scanner.NewScanner(baseTx, scanner.Options{Now: func() time.Time { return now.Add(time.Minute) }})
+		if _, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{Formats: newSidecarTestFormats(t)}); err != nil {
+			t.Fatal(err)
+		}
+		for _, title := range []string{"SharedDir2", "OtherFolderSeries2"} {
+			sid := testdb.QueryVal[string](ctx, t, db, `SELECT id FROM series WHERE library_id = $1 AND title = $2`, lib.ID, title)
+			if ser, _ := cw.GetSeriesByID(ctx, sid); ser.Publisher != nil {
+				t.Fatalf("idempotent rescan must keep %s publisher nil, got %q", title, *ser.Publisher)
+			}
+		}
+	})
+
+	t.Run("same_series_first_mylar_and_ordinary_neighbor_both_orders", func(t *testing.T) {
+		for _, mylarFirst := range []bool{true, false} {
+			subName := "ordinary_first"
+			if mylarFirst {
+				subName = "mylar_first"
+			}
+			t.Run(subName, func(t *testing.T) {
+				db := testdb.NewMigrated(t)
+				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+				defer cancel()
+				lib, root, rDir := seedSingleRootLib(ctx, t, db, "SameDir SameSeries "+subName)
+				baseTx := postgres.NewTransactor(db.Pool)
+				now := time.Date(2026, 12, 30, 15, 20, 0, 0, time.UTC)
+
+				paused := make(chan struct{})
+				release := make(chan struct{})
+				var pauseOnce, relOnce sync.Once
+				defer relOnce.Do(func() { close(release) })
+				holdTx := &stepBarrierTransactor{
+					inner: baseTx,
+					preCommit: func(ctx context.Context) error {
+						pauseOnce.Do(func() { close(paused) })
+						select {
+						case <-release:
+							return nil
+						case <-ctx.Done():
+							return ctx.Err()
+						}
+					},
+				}
+				inA, inB := makeInputs(lib.ID, root.ID, "SharedDirSame", "SameHero", "SameHero", "SameHeroPub", "mylar-same-"+subName, subName, false)
+				type outcome struct{ err error }
+				chA := make(chan outcome, 1)
+				chB := make(chan outcome, 1)
+				if mylarFirst {
+					idxA, _ := scanner.NewIndexer(holdTx, scanner.IndexerOptions{Now: func() time.Time { return now }})
+					bTx := &stepBarrierTransactor{inner: baseTx}
+					idxB, _ := scanner.NewIndexer(bTx, scanner.IndexerOptions{Now: func() time.Time { return now }})
+					go func() { _, err := idxA.IndexFile(ctx, inA); chA <- outcome{err} }()
+					<-paused
+					go func() { _, err := idxB.IndexFile(ctx, inB); chB <- outcome{err} }()
+					waitForBlockedAdvisoryLock(ctx, t, db)
+					relOnce.Do(func() { close(release) })
+					if err := (<-chA).err; err != nil {
+						t.Fatalf("A failed: %v", err)
+					}
+					if err := (<-chB).err; err != nil {
+						t.Fatalf("B failed: %v", err)
+					}
+					if got := bTx.txAttempts.Load(); got != 2 {
+						t.Fatalf("expected B retry txAttempts=2, got %d", got)
+					}
+				} else {
+					idxB, _ := scanner.NewIndexer(holdTx, scanner.IndexerOptions{Now: func() time.Time { return now }})
+					idxA, _ := scanner.NewIndexer(baseTx, scanner.IndexerOptions{Now: func() time.Time { return now }})
+					go func() { _, err := idxB.IndexFile(ctx, inB); chB <- outcome{err} }()
+					<-paused
+					go func() { _, err := idxA.IndexFile(ctx, inA); chA <- outcome{err} }()
+					waitForBlockedAdvisoryLock(ctx, t, db)
+					relOnce.Do(func() { close(release) })
+					if err := (<-chB).err; err != nil {
+						t.Fatalf("B failed: %v", err)
+					}
+					if err := (<-chA).err; err != nil {
+						t.Fatalf("A failed: %v", err)
+					}
+				}
+
+				cw := postgres.NewCatalogueWriteRepository(db.Pool)
+				sid := testdb.QueryVal[string](ctx, t, db, `SELECT id FROM series WHERE library_id = $1 AND title = 'SameHero'`, lib.ID)
+				if ser, _ := cw.GetSeriesByID(ctx, sid); ser.Publisher == nil || *ser.Publisher != "SameHeroPub" {
+					t.Fatalf("expected SameHeroPub preserved on SameHero, got %+v", ser)
+				}
+				makeSidecarCBZ(t, filepath.Join(rDir, "SharedDirSame", "A.cbz"), `<ComicInfo><Series>SameHero</Series><Number>1</Number></ComicInfo>`)
+				makeSidecarCBZ(t, filepath.Join(rDir, "SharedDirSame", "B.cbz"), `<ComicInfo><Series>SameHero</Series><Number>1</Number></ComicInfo>`)
+				writeSidecarText(t, filepath.Join(rDir, "SharedDirSame", "series.json"), `{"metadata":{"name":"SameHero","publisher":"SameHeroPub"}}`)
+				sc, _ := scanner.NewScanner(baseTx, scanner.Options{Now: func() time.Time { return now.Add(time.Minute) }})
+				if _, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{Formats: newSidecarTestFormats(t)}); err != nil {
+					t.Fatal(err)
+				}
+				if ser, _ := cw.GetSeriesByID(ctx, sid); ser.Publisher == nil || *ser.Publisher != "SameHeroPub" {
+					t.Fatalf("idempotent rescan must keep SameHeroPub, got %+v", ser)
+				}
+			})
+		}
+	})
 }

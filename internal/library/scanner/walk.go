@@ -556,7 +556,18 @@ func (rt *walkRuntime) walkDir(
 		return err
 	}
 
-	entries, err := rt.readDir(absDir)
+	var (
+		entries      []os.DirEntry
+		dirFI        os.FileInfo
+		hasRealDirFI bool
+		err          error
+	)
+	if rt.opts.ReadDir == nil && (rt.opts.DiscoverSidecars || rt.opts.KnownSidecars != nil) {
+		entries, dirFI, err = readDirWithIdentity(absDir)
+		hasRealDirFI = true
+	} else {
+		entries, err = rt.readDir(absDir)
+	}
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
@@ -584,10 +595,14 @@ func (rt *walkRuntime) walkDir(
 
 	var dirSidecars *dirSidecarIndex
 	if rt.opts.DiscoverSidecars || rt.opts.KnownSidecars != nil {
-		dirSidecars = buildDirSidecarIndex(relDir, absDir, entries, rt.eligibleSuffixes, rt.stat)
-		if (rt.opts.ReadDir != nil || rt.opts.Stat != nil) && dirSidecars.dirFileInfo == nil {
-			dirSidecars.syntheticFS = true
-			dirSidecars.complete = true
+		if hasRealDirFI {
+			dirSidecars = buildDirSidecarIndexWithIdentity(relDir, absDir, entries, rt.eligibleSuffixes, rt.stat, dirFI, true)
+		} else {
+			dirSidecars = buildDirSidecarIndex(relDir, absDir, entries, rt.eligibleSuffixes, rt.stat)
+			if (rt.opts.ReadDir != nil || rt.opts.Stat != nil) && dirSidecars.dirFileInfo == nil {
+				dirSidecars.syntheticFS = true
+				dirSidecars.complete = true
+			}
 		}
 	}
 

@@ -114,9 +114,19 @@ func (idx *Indexer) indexFile(
 	forceExclusive := false
 	for attempt := range 2 {
 		err = idx.tx.WithReadCommittedTx(ctx, func(tx storage.Tx) error {
-			// Align both indexer entry points with the reconciliation lock order:
-			// libraries (FOR UPDATE in reconciliation, FOR KEY SHARE here) before
-			// library_roots, volumes, media_assets, library_sidecar_lock, and series.
+			// Canonical global lock order shared by Indexer and Scanner:
+			//  1. libraries (FOR UPDATE in scanner/snapshot; FOR KEY SHARE in public IndexFile)
+			//  2. library_roots (id ASC, FOR NO KEY UPDATE in scanner/snapshot; FOR KEY SHARE / commit check in public IndexFile)
+			//  3. library_sidecar_lock (EXCLUSIVE in scanner and sidecar/Mylar/owned indexer paths;
+			//     SHARED in ordinary no-sidecar/no-Mylar public IndexFile; never upgraded in-place —
+			//     rollback and retry from Step 1 with EXCLUSIVE if later locked inspection requires it)
+			//  4. series resolver-key insertion (FindOrCreateSeriesByResolverKey, sorted for secondaries)
+			//     & AcquireSeriesVariantLock
+			//  5. volumes (id ASC, FOR UPDATE)
+			//  6. media_assets (id ASC, FOR UPDATE)
+			//  7. series_memberships (FOR UPDATE / sync)
+			//  8. series (id ASC, FOR UPDATE)
+			//  9. ownership (FOR UPDATE)
 			if verifySnapshot {
 				if err := lockAndVerifyRootSnapshot(ctx, tx, in.LibraryID, checkedRoots); err != nil {
 					return err
@@ -210,6 +220,14 @@ func (idx *Indexer) indexFileWithValidatedPath(
 		return nil, err
 	}
 	cw := tx.CatalogueWrites()
+	// Acquire library_sidecar_lock (Step 3) BEFORE any series resolver-key insert,
+	// variant advisory lock, volume lock/write, or series row lock so overlapping
+	// primary/secondary resolver keys across roots cannot form a unique-key <-> advisory cycle.
+	dirHasMylar, needExclusive, err := acquireIndexLibrarySidecarLock(ctx, cw, lib.ID, root.ID, parentDirBytes(relPath.Bytes), hasSidecars, forceExclusiveSidecarLock)
+	if err != nil {
+		return nil, err
+	}
+
 	series, proposedSeries, seriesCreated, err := resolveOrCreateSeriesFromInspected(ctx, cw, lib.ID, res, effectiveInspected, now)
 	if err != nil {
 		return nil, err
@@ -227,19 +245,13 @@ func (idx *Indexer) indexFileWithValidatedPath(
 			return nil, err
 		}
 	}
-	vol, volCreated, useSidecarVol, err := findOrCreateVolumeOwnershipAware(ctx, cw, lib.ID, seriesID, res, effectiveInspected, in.TargetVolumeID, hasSidecars, now)
+	vol, volCreated, useSidecarVol, err := findOrCreateVolumeOwnershipAware(ctx, cw, lib.ID, seriesID, res, effectiveInspected, in.TargetVolumeID, hasSidecars, !needExclusive, now)
 	if err != nil {
 		return nil, err
 	}
 
-	dirHasMylar, needExclusive, err := acquireIndexLibrarySidecarLock(ctx, cw, lib.ID, root.ID, parentDirBytes(relPath.Bytes), vol.ID, volCreated, hasSidecars, useSidecarVol, forceExclusiveSidecarLock)
-	if err != nil {
-		return nil, err
-	}
-
-	// Lock and decide ownership for an already-existing series only AFTER resolving/locking
-	// the volume and library_sidecar_lock so lock order stays
-	// volumes -> library_sidecar_lock -> series -> ownership.
+	// Lock and decide ownership for an already-existing series only AFTER Step 3
+	// (library_sidecar_lock), Step 4 (series insert/variant lock), and Step 5 (volumes).
 	series, useSidecarSer, err := lockOrSyncExistingSeriesOwnershipAware(ctx, cw, series, seriesCreated, hasSidecars || useSidecarVol, !needExclusive, proposedSeries, now)
 	if err != nil {
 		return nil, err
@@ -278,26 +290,26 @@ func (idx *Indexer) indexFileWithValidatedPath(
 	}, nil
 }
 
-// acquireIndexLibrarySidecarLock acquires the library-scoped sidecar lock BEFORE
-// any series row lock:
-//   - multi-series sidecar/Mylar operations across overlapping directories and roots
-//     serialize strictly above series row locks (no cross-directory A<->B cycles),
+// acquireIndexLibrarySidecarLock acquires the library-scoped sidecar lock at Step 3,
+// BEFORE any series resolver-key insert, variant lock, volume lock/write, or series row lock:
+//   - multi-series sidecar/Mylar/owned operations across overlapping directories and roots
+//     serialize strictly above series inserts and row locks (no unique-key or A<->B cycles),
 //   - ordinary no-sidecar/no-Mylar indexes run concurrently under the shared lock,
-//   - if a first-Mylar writer commits right as a shared lock is acquired, we roll
-//     back cleanly and retry once with the exclusive lock (never upgrading in-place).
+//   - if a first-Mylar writer commits right as a shared lock is acquired, or if locked
+//     volume/series inspection discovers sidecar ownership, we roll back cleanly and retry
+//     once from Step 1 with the exclusive lock (never upgrading in-place).
 func acquireIndexLibrarySidecarLock(
 	ctx context.Context,
 	cw storage.CatalogueWriteRepository,
 	libraryID, rootID string,
 	parentDir []byte,
-	volumeID string,
-	volCreated, hasSidecars, useSidecarVol, forceExclusive bool,
+	hasSidecars, forceExclusive bool,
 ) (bool, bool, error) {
 	dirHasMylar, err := dirHasMylarState(ctx, cw, rootID, parentDir)
 	if err != nil {
 		return false, false, err
 	}
-	needExclusive := forceExclusive || hasSidecars || useSidecarVol || dirHasMylar
+	needExclusive := forceExclusive || hasSidecars || dirHasMylar
 	if needExclusive {
 		if err := cw.AcquireLibrarySidecarLock(ctx, libraryID); err != nil {
 			return false, false, err
@@ -314,15 +326,6 @@ func acquireIndexLibrarySidecarLock(
 	}
 	if dirHasMylar {
 		return false, false, errRetryWithExclusiveSidecarLock
-	}
-	if !volCreated {
-		volOwns, oErr := volumeParticipatesInSidecarOwnership(ctx, cw, volumeID)
-		if oErr != nil {
-			return false, false, oErr
-		}
-		if volOwns {
-			return false, false, errRetryWithExclusiveSidecarLock
-		}
 	}
 	return false, false, nil
 }
@@ -360,7 +363,7 @@ func findOrCreateVolumeOwnershipAware(
 	res resolver.Result,
 	inspected InspectedFile,
 	targetVolumeID string,
-	hasSidecars bool,
+	hasSidecars, retryIfOwned bool,
 	now time.Time,
 ) (domain.Volume, bool, bool, error) {
 	var proposed domain.Volume
@@ -378,6 +381,9 @@ func findOrCreateVolumeOwnershipAware(
 			return domain.Volume{}, false, false, err
 		}
 		if owns {
+			if retryIfOwned {
+				return domain.Volume{}, false, false, errRetryWithExclusiveSidecarLock
+			}
 			return existing, false, true, nil
 		}
 		merged, err := updateMatchedVolume(ctx, cw, existing, proposed, now)

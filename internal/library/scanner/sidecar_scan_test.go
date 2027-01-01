@@ -2,9 +2,11 @@ package scanner
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -432,5 +434,329 @@ func TestFailedDirectoryIdentityCapturePreservesOwnedFieldsAndRetries(t *testing
 	}
 	if vol, _ := cw.GetVolumeByID(ctx, bookAsset.VolumeID); vol.Title != nil {
 		t.Fatalf("clean retry scan should release old owned title, got %q", *vol.Title)
+	}
+}
+
+func TestListedDirectoryReplacedWithSidecarBeforeIdentityCaptureAndRetry(t *testing.T) {
+	db := testdb.NewMigrated(t)
+	ctx := context.Background()
+	rootDir := t.TempDir()
+	reg := container.NewFormatRegistry()
+	if err := reg.Register(cbz.Format()); err != nil {
+		t.Fatal(err)
+	}
+	suffixes := eligibleSuffixesForRegistry(reg)
+
+	// 1. Replaced destination directory with NEW owned Book.ComicInfo.xml between
+	// directory listing and identity capture; healthy neighbor in same root.
+	oldDir := filepath.Join(rootDir, "Old")
+	destDir := filepath.Join(rootDir, "New")
+	healthyDir := filepath.Join(rootDir, "Healthy")
+	oldPath := filepath.Join(oldDir, "Book.cbz")
+	oldXML := filepath.Join(oldDir, "Book.xml")
+	healthyPath := filepath.Join(healthyDir, "H.cbz")
+	healthyXML := filepath.Join(healthyDir, "H.xml")
+	writeTestFile(t, oldPath, makeMinimalCBZBytes(t, `<ComicInfo><Series>KeepSeries</Series><Number>1</Number></ComicInfo>`))
+	writeTestFile(t, oldXML, []byte(`<ComicInfo><Series>KeepSeries</Series><Title>Keep On Stale Listing</Title></ComicInfo>`))
+	writeTestFile(t, healthyPath, makeMinimalCBZBytes(t, `<ComicInfo><Series>Healthy</Series><Number>1</Number></ComicInfo>`))
+	writeTestFile(t, healthyXML, []byte(`<ComicInfo><Series>Healthy</Series><Title>Healthy V1</Title></ComicInfo>`))
+
+	// 2. Directory alias setup (RealA and RealB with identical Book.cbz size/mtime).
+	realADir := filepath.Join(rootDir, "RealA")
+	realBDir := filepath.Join(rootDir, "RealB")
+	aliasDir := filepath.Join(rootDir, "Alias")
+	aliasCBZBytes := makeMinimalCBZBytes(t, `<ComicInfo><Series>AliasSeries</Series><Number>1</Number></ComicInfo>`)
+	fixedMT := time.Date(2026, 12, 24, 9, 0, 0, 0, time.UTC)
+	for _, pair := range []struct {
+		dir, title string
+	}{
+		{realADir, "AliasA"},
+		{realBDir, "AliasB"},
+	} {
+		p := filepath.Join(pair.dir, "Book.cbz")
+		writeTestFile(t, p, aliasCBZBytes)
+		if err := os.Chtimes(p, fixedMT, fixedMT); err != nil {
+			t.Fatal(err)
+		}
+		writeTestFile(t, filepath.Join(pair.dir, "Book.ComicInfo.xml"), []byte(`<ComicInfo><Series>AliasSeries</Series><Title>`+pair.title+`</Title></ComicInfo>`))
+	}
+	if err := os.Symlink(realADir, aliasDir); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Move source for new metadata & artwork slots appearing during precommit verification.
+	old2Dir := filepath.Join(rootDir, "Old2")
+	dest2Dir := filepath.Join(rootDir, "Dest2")
+	old2Path := filepath.Join(old2Dir, "Book2.cbz")
+	writeTestFile(t, old2Path, makeMinimalCBZBytes(t, `<ComicInfo><Series>SlotSeries</Series><Number>1</Number></ComicInfo>`))
+	writeTestFile(t, filepath.Join(old2Dir, "Book2.xml"), []byte(`<ComicInfo><Series>SlotSeries</Series><Title>Keep Until Slot Retry</Title></ComicInfo>`))
+
+	// 4. Move source for stable empty destination control.
+	old3Dir := filepath.Join(rootDir, "Old3")
+	emptyDestDir := filepath.Join(rootDir, "EmptyDest")
+	old3Path := filepath.Join(old3Dir, "Book3.cbz")
+	writeTestFile(t, old3Path, makeMinimalCBZBytes(t, `<ComicInfo><Series>EmptyCtrlSeries</Series><Number>1</Number></ComicInfo>`))
+	writeTestFile(t, filepath.Join(old3Dir, "Book3.xml"), []byte(`<ComicInfo><Series>EmptyCtrlSeries</Series><Title>Prune Stable Empty</Title></ComicInfo>`))
+
+	tx := postgres.NewTransactor(db.Pool)
+	var lib domain.Library
+	var root domain.LibraryRoot
+	if err := tx.WithTx(ctx, func(stx storage.Tx) error {
+		lib = domain.Library{
+			Name:          "Listed Dir Replacement",
+			Mode:          domain.LibraryModeVirtual,
+			ResolverChain: domain.DefaultResolverChain(),
+		}
+		if err := stx.Libraries().CreateLibrary(ctx, &lib); err != nil {
+			return err
+		}
+		root = domain.LibraryRoot{
+			LibraryID: lib.ID,
+			Path:      domain.NewPathIdentity([]byte(rootDir)),
+			State:     domain.LibraryRootStateOnline,
+		}
+		return stx.Libraries().CreateLibraryRoot(ctx, &root)
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	sc, err := NewScanner(tx, Options{Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sc.ScanLibrary(ctx, lib.ID, ScanOptions{Formats: reg}); err != nil {
+		t.Fatal(err)
+	}
+	pre, err := sc.PreCheckLibrary(ctx, lib.ID, PreCheckOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cw := postgres.NewCatalogueWriteRepository(db.Pool)
+	assets, err := cw.ListAssetsByRoot(ctx, root.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byRel := make(map[string]domain.MediaAsset, len(assets))
+	for _, a := range assets {
+		byRel[a.RelPathDisplay] = a
+	}
+	digestOf := func(assetID string) string {
+		return testdb.QueryVal[string](ctx, t, db, `SELECT value FROM asset_digests WHERE asset_id = $1 AND is_current = TRUE`, assetID)
+	}
+
+	// --- Subcase 1: Replaced destination before identity capture (stale listing + new Book.ComicInfo.xml) ---
+	bookAsset := byRel["Old/Book.cbz"]
+	healthyVolID := byRel["Healthy/H.cbz"].VolumeID
+	bookDigest := digestOf(bookAsset.ID)
+	if err := os.MkdirAll(destDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	destPath := filepath.Join(destDir, "Book.cbz")
+	if err := os.Rename(oldPath, destPath); err != nil {
+		t.Fatal(err)
+	}
+	staleEntries, err := os.ReadDir(destDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	displaced := filepath.Join(rootDir, "Displaced")
+	if err := os.Rename(destDir, displaced); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(destDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(filepath.Join(displaced, "Book.cbz"), destPath); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(destDir, "Book.ComicInfo.xml"), []byte(`<ComicInfo><Series>KeepSeries</Series><Title>Replacement Dest Title</Title></ComicInfo>`))
+	staleRel := domain.NewPathIdentity([]byte("New/Book.cbz"))
+	staleBundle := buildDirSidecarIndex([]byte("New"), []byte(destDir), staleEntries, suffixes, nil).collectForAsset(staleRel, KnownSidecarState{})
+	destFI, err := os.Stat(destPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sc.applyMoveComponent(ctx, lib.ID, pre.Roots, []plannedMove{{
+		Asset: bookAsset, TargetRootID: root.ID,
+		Inspected: InspectedFile{
+			RelPath: staleRel, Format: domain.MediaFormatCBZ, Size: destFI.Size(),
+			Mtime: normalizeMtime(destFI.ModTime()), DigestKind: domain.DigestKindXXH364Partial,
+			Digest: bookDigest, PageCount: 1, Sidecars: &staleBundle,
+		},
+	}}); err != nil {
+		t.Fatalf("subcase 1 applyMoveComponent: %v", err)
+	}
+	if vol, _ := cw.GetVolumeByID(ctx, bookAsset.VolumeID); vol.Title == nil || *vol.Title != "Keep On Stale Listing" {
+		t.Fatalf("subcase 1: stale listing wrongly pruned old owned title: %+v", vol)
+	}
+
+	// --- Subcase 2: Directory alias replacement at collection & precommit verification boundaries ---
+	aliasAsset := byRel["Alias/Book.cbz"]
+	aliasRel := domain.NewPathIdentity([]byte("Alias/Book.cbz"))
+	aliasKnown := KnownSidecarState{
+		HasState: true,
+		Slots: map[string]KnownSidecarSlot{
+			string(SidecarKindComicInfoBase): {
+				Kind:         SidecarKindComicInfoBase,
+				RelPathBytes: []byte("Alias/Book.ComicInfo.xml"),
+				Status:       SidecarStatusPresent,
+			},
+		},
+	}
+	aliasEntries, aliasDirFI, err := readDirWithIdentity([]byte(aliasDir))
+	if err != nil || aliasDirFI == nil {
+		t.Fatalf("subcase 2a readDirWithIdentity: err=%v dirFI=%v", err, aliasDirFI)
+	}
+	aliasIdx := buildDirSidecarIndexWithIdentity([]byte("Alias"), []byte(aliasDir), aliasEntries, suffixes, nil, aliasDirFI, true)
+	if err := os.Remove(aliasDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(realBDir, aliasDir); err != nil {
+		t.Fatal(err)
+	}
+	replacedAtCollect := aliasIdx.collectForAsset(aliasRel, aliasKnown)
+	if replacedAtCollect.DirComplete || len(replacedAtCollect.Metadata) != 1 ||
+		replacedAtCollect.Metadata[0].Status != SidecarStatusIndeterminate ||
+		replacedAtCollect.Metadata[0].Reason != "dir_identity_changed" {
+		t.Fatalf("subcase 2a: expected dir_identity_changed at collectForAsset boundary, got %+v", replacedAtCollect)
+	}
+
+	// Subcase 2b: Retarget Alias between collectForAsset and applySidecarRefresh -> preserves AliasA.
+	if err := os.Remove(aliasDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(realADir, aliasDir); err != nil {
+		t.Fatal(err)
+	}
+	aliasEntries, aliasDirFI, err = readDirWithIdentity([]byte(aliasDir))
+	if err != nil || aliasDirFI == nil {
+		t.Fatalf("subcase 2b readDirWithIdentity: err=%v dirFI=%v", err, aliasDirFI)
+	}
+	aliasBundle := buildDirSidecarIndexWithIdentity([]byte("Alias"), []byte(aliasDir), aliasEntries, suffixes, nil, aliasDirFI, true).collectForAsset(aliasRel, aliasKnown)
+	aliasInfo, err := os.Stat(filepath.Join(aliasDir, "Book.cbz"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(aliasDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(realBDir, aliasDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := sc.applySidecarRefresh(ctx, lib.ID, pre.Roots, plannedSidecarRefresh{
+		RootID: root.ID, Existing: aliasAsset, Size: aliasInfo.Size(), Mtime: normalizeMtime(aliasInfo.ModTime()), Sidecars: aliasBundle,
+	}); err != nil {
+		t.Fatalf("subcase 2b applySidecarRefresh: %v", err)
+	}
+	if vol, _ := cw.GetVolumeByID(ctx, aliasAsset.VolumeID); vol.Title == nil || *vol.Title != "AliasA" {
+		t.Fatalf("subcase 2b: alias retarget before verify must preserve AliasA, got %+v", vol)
+	}
+
+	// --- Subcase 3: New metadata & artwork slots appearing during precommit verification (same dir inode) ---
+	book2Asset := byRel["Old2/Book2.cbz"]
+	book2Digest := digestOf(book2Asset.ID)
+	if err := os.MkdirAll(dest2Dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dest2Path := filepath.Join(dest2Dir, "Book2.cbz")
+	if err := os.Rename(old2Path, dest2Path); err != nil {
+		t.Fatal(err)
+	}
+	dest2Entries, dest2DirFI, err := readDirWithIdentity([]byte(dest2Dir))
+	if err != nil || dest2DirFI == nil {
+		t.Fatalf("subcase 3 readDirWithIdentity: err=%v dirFI=%v", err, dest2DirFI)
+	}
+	rel2 := domain.NewPathIdentity([]byte("Dest2/Book2.cbz"))
+	bundle2 := buildDirSidecarIndexWithIdentity([]byte("Dest2"), []byte(dest2Dir), dest2Entries, suffixes, nil, dest2DirFI, true).collectForAsset(rel2, KnownSidecarState{})
+	if !bundle2.DirComplete || bundle2.hasActionableChange() {
+		t.Fatalf("subcase 3: expected empty complete bundle before new slots, got %+v", bundle2)
+	}
+	// Write new metadata + artwork slots into the SAME directory inode before verification.
+	writeTestFile(t, filepath.Join(dest2Dir, "Book2.ComicInfo.xml"), []byte(`<ComicInfo><Series>SlotSeries</Series><Title>Appeared During Verify</Title></ComicInfo>`))
+	writeTestFile(t, filepath.Join(dest2Dir, "Book2.jpg"), []byte("\xff\xd8\xff\xd9"))
+	fi2, err := os.Stat(dest2Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inspected2 := InspectedFile{
+		RelPath: rel2, Format: domain.MediaFormatCBZ, Size: fi2.Size(),
+		Mtime: normalizeMtime(fi2.ModTime()), DigestKind: domain.DigestKindXXH364Partial,
+		Digest: book2Digest, PageCount: 1, Sidecars: &bundle2,
+	}
+	verified2, mediaChanged2 := verifyInspectedBundleChecked(pre.Roots, root.ID, rel2.Bytes, inspected2)
+	if mediaChanged2 || verified2.Sidecars == nil || verified2.Sidecars.DirComplete {
+		t.Fatalf("subcase 3: expected DirComplete=false after new slots appeared, got mediaChanged=%v sidecars=%+v", mediaChanged2, verified2.Sidecars)
+	}
+	if len(verified2.Sidecars.Metadata) != 1 || verified2.Sidecars.Metadata[0].Status != SidecarStatusIndeterminate || verified2.Sidecars.Metadata[0].Reason != "source_changed" {
+		t.Fatalf("subcase 3: expected new metadata slot flagged source_changed, got %+v", verified2.Sidecars.Metadata)
+	}
+	if len(verified2.Sidecars.Artwork) != 1 || verified2.Sidecars.Artwork[0].Status != SidecarStatusIndeterminate || verified2.Sidecars.Artwork[0].Reason != "source_changed" {
+		t.Fatalf("subcase 3: expected new artwork slot flagged source_changed, got %+v", verified2.Sidecars.Artwork)
+	}
+	if err := sc.applyMoveComponent(ctx, lib.ID, pre.Roots, []plannedMove{{
+		Asset: book2Asset, TargetRootID: root.ID, Inspected: inspected2,
+	}}); err != nil {
+		t.Fatalf("subcase 3 applyMoveComponent: %v", err)
+	}
+	if vol, _ := cw.GetVolumeByID(ctx, book2Asset.VolumeID); vol.Title == nil || *vol.Title != "Keep Until Slot Retry" {
+		t.Fatalf("subcase 3: new slots during verify wrongly pruned old owned title: %+v", vol)
+	}
+
+	// --- Subcase 4: Stable empty destination control releases old owned title ---
+	book3Asset := byRel["Old3/Book3.cbz"]
+	book3Digest := digestOf(book3Asset.ID)
+	if err := os.MkdirAll(emptyDestDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	emptyDestPath := filepath.Join(emptyDestDir, "Book3.cbz")
+	if err := os.Rename(old3Path, emptyDestPath); err != nil {
+		t.Fatal(err)
+	}
+	emptyEntries, emptyDirFI, err := readDirWithIdentity([]byte(emptyDestDir))
+	if err != nil || emptyDirFI == nil {
+		t.Fatalf("subcase 4 readDirWithIdentity: err=%v dirFI=%v", err, emptyDirFI)
+	}
+	rel3 := domain.NewPathIdentity([]byte("EmptyDest/Book3.cbz"))
+	bundle3 := buildDirSidecarIndexWithIdentity([]byte("EmptyDest"), []byte(emptyDestDir), emptyEntries, suffixes, nil, emptyDirFI, true).collectForAsset(rel3, KnownSidecarState{})
+	fi3, err := os.Stat(emptyDestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sc.applyMoveComponent(ctx, lib.ID, pre.Roots, []plannedMove{{
+		Asset: book3Asset, TargetRootID: root.ID,
+		Inspected: InspectedFile{
+			RelPath: rel3, Format: domain.MediaFormatCBZ, Size: fi3.Size(),
+			Mtime: normalizeMtime(fi3.ModTime()), DigestKind: domain.DigestKindXXH364Partial,
+			Digest: book3Digest, PageCount: 1, Sidecars: &bundle3,
+		},
+	}}); err != nil {
+		t.Fatalf("subcase 4 applyMoveComponent: %v", err)
+	}
+	if vol, _ := cw.GetVolumeByID(ctx, book3Asset.VolumeID); vol.Title != nil {
+		t.Fatalf("subcase 4: stable empty destination should release old owned title, got %q", *vol.Title)
+	}
+
+	// Clean retry scan applies Replacement Dest Title, AliasB, Appeared During Verify + Book2.jpg, and Healthy V2.
+	writeTestFile(t, healthyXML, []byte(`<ComicInfo><Series>Healthy</Series><Title>Healthy V2</Title></ComicInfo>`))
+	if _, err := sc.ScanLibrary(ctx, lib.ID, ScanOptions{Formats: reg}); err != nil {
+		t.Fatal(err)
+	}
+	if vol, _ := cw.GetVolumeByID(ctx, bookAsset.VolumeID); vol.Title == nil || *vol.Title != "Replacement Dest Title" {
+		t.Fatalf("retry subcase 1: want Replacement Dest Title, got %+v", vol)
+	}
+	if vol, _ := cw.GetVolumeByID(ctx, aliasAsset.VolumeID); vol.Title == nil || *vol.Title != "AliasB" {
+		t.Fatalf("retry subcase 2: want AliasB, got %+v", vol)
+	}
+	if vol, _ := cw.GetVolumeByID(ctx, book2Asset.VolumeID); vol.Title == nil || *vol.Title != "Appeared During Verify" {
+		t.Fatalf("retry subcase 3: want Appeared During Verify, got %+v", vol)
+	}
+	book2State := testdb.QueryVal[string](ctx, t, db, `SELECT state::text FROM scanner_asset_sidecar_state WHERE asset_id = $1`, book2Asset.ID)
+	wantArtHex := hex.EncodeToString([]byte("Dest2/Book2.jpg"))
+	if !strings.Contains(book2State, wantArtHex) || !strings.Contains(book2State, `"artwork_book"`) {
+		t.Fatalf("retry subcase 3: expected Dest2/Book2.jpg (%s) persisted in sidecar state, got %s", wantArtHex, book2State)
+	}
+	if hv, _ := cw.GetVolumeByID(ctx, healthyVolID); hv.Title == nil || *hv.Title != "Healthy V2" {
+		t.Fatalf("retry healthy neighbor: want Healthy V2, got %+v", hv)
 	}
 }

@@ -232,6 +232,35 @@ func cloneByteSlices(in [][]byte) [][]byte {
 	return out
 }
 
+func readDirWithIdentity(absDir []byte) ([]os.DirEntry, os.FileInfo, error) {
+	f, err := os.Open(string(absDir))
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() { _ = f.Close() }()
+
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, nil, err
+	}
+	if !fi.IsDir() {
+		return nil, nil, fmt.Errorf("scanner: %q is not a directory", string(absDir))
+	}
+
+	entries, err := f.ReadDir(-1)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	afterFI, statErr := os.Stat(string(absDir))
+	if statErr != nil || !afterFI.IsDir() || !os.SameFile(fi, afterFI) {
+		// Return listing entries so walking can continue safely, while clearing
+		// dirFI so callers treat completeness and absence as unverified.
+		return entries, nil, nil
+	}
+	return entries, fi, nil
+}
+
 func buildDirSidecarIndex(
 	relDir []byte,
 	absDir []byte,
@@ -239,9 +268,25 @@ func buildDirSidecarIndex(
 	eligibleSuffixes [][]byte,
 	statFn func([]byte) (os.FileInfo, error),
 ) *dirSidecarIndex {
-	var dirFI os.FileInfo
+	return buildDirSidecarIndexWithIdentity(relDir, absDir, entries, eligibleSuffixes, statFn, nil, false)
+}
+
+func buildDirSidecarIndexWithIdentity(
+	relDir []byte,
+	absDir []byte,
+	entries []os.DirEntry,
+	eligibleSuffixes [][]byte,
+	statFn func([]byte) (os.FileInfo, error),
+	dirFI os.FileInfo,
+	hasExplicitDirFI bool,
+) *dirSidecarIndex {
 	complete := true
-	if len(absDir) > 0 {
+	if hasExplicitDirFI {
+		if dirFI == nil || !dirFI.IsDir() {
+			dirFI = nil
+			complete = false
+		}
+	} else if len(absDir) > 0 {
 		if fi, err := os.Stat(string(absDir)); err == nil && fi.IsDir() {
 			dirFI = fi
 		} else {
@@ -422,6 +467,41 @@ func (idx *dirSidecarIndex) collectForAsset(relID domain.PathIdentity, known Kno
 	if idx == nil {
 		return bundle
 	}
+	checkDirIdentity := func() (bool, error) {
+		if idx.syntheticFS || len(idx.absDir) == 0 || idx.dirFileInfo == nil {
+			return true, nil
+		}
+		curFI, err := os.Stat(string(idx.absDir))
+		if err != nil || !curFI.IsDir() || !os.SameFile(idx.dirFileInfo, curFI) {
+			return false, err
+		}
+		return true, nil
+	}
+	if ok, err := checkDirIdentity(); !ok {
+		bundle.DirComplete = false
+		for _, slot := range sortedMapKeys(known.Slots) {
+			prev := known.Slots[slot]
+			bundle.Metadata = append(bundle.Metadata, indeterminateObservation(slot, prev.Kind, domain.NewPathIdentity(prev.RelPathBytes), "dir_identity_changed", err))
+		}
+		for _, slot := range sortedMapKeys(known.Artwork) {
+			prev := known.Artwork[slot]
+			scope := ArtworkScopeFolder
+			if prev.Kind == SidecarKindArtworkBook {
+				scope = ArtworkScopeBook
+			}
+			obs := indeterminateObservation(slot, prev.Kind, domain.NewPathIdentity(prev.RelPathBytes), "dir_identity_changed", err)
+			obs.ArtworkScope = scope
+			bundle.Artwork = append(bundle.Artwork, obs)
+		}
+		slices.SortFunc(bundle.Metadata, func(a, b SidecarObservation) int {
+			return strings.Compare(a.Slot, b.Slot)
+		})
+		slices.SortFunc(bundle.Artwork, func(a, b SidecarObservation) int {
+			return strings.Compare(a.Slot, b.Slot)
+		})
+		return bundle
+	}
+
 	nameBytes := baseNameBytesFromRel(relID.Bytes)
 	stemBytes := rawMediaStemBytes(nameBytes)
 	stemMultiOwner := len(idx.mediaByStem[string(stemBytes)]) > 1
@@ -440,6 +520,9 @@ func (idx *dirSidecarIndex) collectForAsset(relID domain.PathIdentity, known Kno
 	slices.SortFunc(bundle.Artwork, func(a, b SidecarObservation) int {
 		return strings.Compare(a.Slot, b.Slot)
 	})
+	if ok, err := checkDirIdentity(); !ok {
+		return downgradeBundleIndeterminate(bundle, "dir_identity_changed", err)
+	}
 	return bundle
 }
 
@@ -1063,9 +1146,12 @@ func verifyBundleBeforeCommitWithSuffixes(
 			return downgradeBundleIndeterminate(bundle, "dir_unreadable", err), false
 		}
 	}
-	dirInfo, err := os.Stat(string(absDir))
-	if err != nil || !dirInfo.IsDir() {
+	entries, dirInfo, err := readDirWithIdentity(absDir)
+	if err != nil {
 		return downgradeBundleIndeterminate(bundle, "dir_unreadable", err), false
+	}
+	if dirInfo == nil {
+		return downgradeBundleIndeterminate(bundle, "dir_identity_changed", nil), false
 	}
 	if bundle.DirFileInfo == nil && !bundle.SyntheticFS {
 		return downgradeBundleIndeterminate(bundle, "dir_identity_missing", nil), false
@@ -1073,18 +1159,18 @@ func verifyBundleBeforeCommitWithSuffixes(
 	if bundle.DirFileInfo != nil && !os.SameFile(bundle.DirFileInfo, dirInfo) {
 		return downgradeBundleIndeterminate(bundle, "dir_identity_changed", nil), false
 	}
-	entries, err := os.ReadDir(string(absDir))
-	if err != nil {
-		return downgradeBundleIndeterminate(bundle, "dir_unreadable", err), false
-	}
 	if len(eligibleSuffixes) == 0 {
 		eligibleSuffixes = defaultEligibleArchiveSuffixes()
 	}
-	freshIdx := buildDirSidecarIndex(bundle.DirRelPath, absDir, entries, eligibleSuffixes, func(p []byte) (os.FileInfo, error) {
+	freshIdx := buildDirSidecarIndexWithIdentity(bundle.DirRelPath, absDir, entries, eligibleSuffixes, func(p []byte) (os.FileInfo, error) {
 		return os.Stat(string(p))
-	})
+	}, dirInfo, true)
 	mediaRelID := domain.NewPathIdentity(relMediaBytes)
 	freshBundle := freshIdx.collectForAsset(mediaRelID, knownFromBundle(bundle))
+	afterFI, statErr := os.Stat(string(absDir))
+	if statErr != nil || !afterFI.IsDir() || !os.SameFile(dirInfo, afterFI) {
+		return downgradeBundleIndeterminate(bundle, "dir_identity_changed", statErr), false
+	}
 	return reconcileVerifiedBundle(bundle, freshBundle, absDir, rootBytes), false
 }
 
@@ -1136,7 +1222,10 @@ func downgradeBundleIndeterminate(bundle AssetSidecarBundle, reason string, err 
 
 func reconcileVerifiedBundle(prev, fresh AssetSidecarBundle, absDir, rootBytes []byte) AssetSidecarBundle {
 	out := prev
-	out.DirComplete = fresh.DirComplete
+	out.DirComplete = prev.DirComplete && fresh.DirComplete
+	if prev.DirMediaCount != fresh.DirMediaCount {
+		out.DirComplete = false
+	}
 	out.DirMediaCount = fresh.DirMediaCount
 	out.AssetRelPath = slices.Clone(fresh.AssetRelPath)
 	out.Metadata = slices.Clone(prev.Metadata)
@@ -1151,12 +1240,47 @@ func reconcileVerifiedBundle(prev, fresh AssetSidecarBundle, absDir, rootBytes [
 		freshArt[o.Slot] = o
 	}
 
+	prevMetaSlots := make(map[string]struct{}, len(out.Metadata))
 	for i, obs := range out.Metadata {
+		prevMetaSlots[obs.Slot] = struct{}{}
 		out.Metadata[i] = verifyOneMetadataAgainstFresh(obs, freshMeta[obs.Slot], out.DirRelPath, out.AssetRelPath, absDir, rootBytes)
 	}
+	for _, o := range fresh.Metadata {
+		if _, exists := prevMetaSlots[o.Slot]; exists || o.Status == SidecarStatusAbsent {
+			continue
+		}
+		out.DirComplete = false
+		reason := "source_changed"
+		if o.Status == SidecarStatusIndeterminate && o.Reason != "" {
+			reason = o.Reason
+		}
+		out.Metadata = append(out.Metadata, indeterminateObservation(o.Slot, o.Kind, o.RelPath, reason, o.Err))
+	}
+	slices.SortFunc(out.Metadata, func(a, b SidecarObservation) int {
+		return strings.Compare(a.Slot, b.Slot)
+	})
+
+	prevArtSlots := make(map[string]struct{}, len(out.Artwork))
 	for i, obs := range out.Artwork {
+		prevArtSlots[obs.Slot] = struct{}{}
 		out.Artwork[i] = verifyOneArtworkAgainstFresh(obs, freshArt[obs.Slot])
 	}
+	for _, o := range fresh.Artwork {
+		if _, exists := prevArtSlots[o.Slot]; exists || o.Status == SidecarStatusAbsent {
+			continue
+		}
+		out.DirComplete = false
+		reason := "source_changed"
+		if o.Status == SidecarStatusIndeterminate && o.Reason != "" {
+			reason = o.Reason
+		}
+		res := indeterminateObservation(o.Slot, o.Kind, o.RelPath, reason, o.Err)
+		res.ArtworkScope = o.ArtworkScope
+		out.Artwork = append(out.Artwork, res)
+	}
+	slices.SortFunc(out.Artwork, func(a, b SidecarObservation) int {
+		return strings.Compare(a.Slot, b.Slot)
+	})
 	return out
 }
 
