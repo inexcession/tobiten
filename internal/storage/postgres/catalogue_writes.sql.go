@@ -1137,6 +1137,74 @@ func (q *Queries) ListAssetSeriesContextByLibraryRoot(ctx context.Context, libra
 	return items, nil
 }
 
+const listAssetSeriesContextByLibraryRootDir = `-- name: ListAssetSeriesContextByLibraryRootDir :many
+SELECT a.id AS asset_id,
+       a.library_root_id,
+       a.rel_path_bytes,
+       a.format,
+       sm.series_id AS primary_series_id,
+       ser.title AS primary_series_title,
+       s.state AS sidecar_state_json
+FROM media_assets a
+LEFT JOIN series_memberships sm ON sm.volume_id = a.volume_id AND sm.is_primary = TRUE
+LEFT JOIN series ser ON ser.id = sm.series_id
+LEFT JOIN scanner_asset_sidecar_state s ON s.asset_id = a.id
+WHERE a.library_root_id = $1
+  AND a.missing_since IS NULL
+  AND (
+      (octet_length($2::bytea) = 0 AND position(decode('2f', 'hex') IN a.rel_path_bytes) = 0)
+      OR (
+          octet_length($2::bytea) > 0
+          AND position($2::bytea IN a.rel_path_bytes) = 1
+          AND position(decode('2f', 'hex') IN substr(a.rel_path_bytes, octet_length($2::bytea) + 1)) = 0
+      )
+  )
+ORDER BY a.rel_path_bytes ASC, a.id ASC
+`
+
+type ListAssetSeriesContextByLibraryRootDirParams struct {
+	LibraryRootID string
+	DirPrefix     []byte
+}
+
+type ListAssetSeriesContextByLibraryRootDirRow struct {
+	AssetID            string
+	LibraryRootID      string
+	RelPathBytes       []byte
+	Format             string
+	PrimarySeriesID    *string
+	PrimarySeriesTitle *string
+	SidecarStateJson   []byte
+}
+
+func (q *Queries) ListAssetSeriesContextByLibraryRootDir(ctx context.Context, arg ListAssetSeriesContextByLibraryRootDirParams) ([]ListAssetSeriesContextByLibraryRootDirRow, error) {
+	rows, err := q.db.Query(ctx, listAssetSeriesContextByLibraryRootDir, arg.LibraryRootID, arg.DirPrefix)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListAssetSeriesContextByLibraryRootDirRow
+	for rows.Next() {
+		var i ListAssetSeriesContextByLibraryRootDirRow
+		if err := rows.Scan(
+			&i.AssetID,
+			&i.LibraryRootID,
+			&i.RelPathBytes,
+			&i.Format,
+			&i.PrimarySeriesID,
+			&i.PrimarySeriesTitle,
+			&i.SidecarStateJson,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listAssetSidecarStatesByLibrary = `-- name: ListAssetSidecarStatesByLibrary :many
 SELECT s.asset_id, s.version, s.target_series_ids, s.state, s.updated_at
 FROM scanner_asset_sidecar_state s

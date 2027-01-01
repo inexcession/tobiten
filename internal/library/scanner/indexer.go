@@ -208,11 +208,6 @@ func (idx *Indexer) indexFileWithValidatedPath(
 	if series != nil {
 		seriesID = series.ID
 	}
-	var secondaryMemberships []domain.SeriesMembership
-	secondaryMemberships, err = resolveIndexSecondaryMemberships(ctx, cw, lib.ID, in.Inspected.Format, hasSidecars, res, effectiveInspected, initialState, seriesID, now)
-	if err != nil {
-		return nil, err
-	}
 	// Serialize concurrent indexers on the same (series, kind, number) variant from
 	// zero-match volume lookup through membership creation so two workers do not create
 	// duplicate volumes for a newly seen number.
@@ -221,19 +216,24 @@ func (idx *Indexer) indexFileWithValidatedPath(
 			return nil, err
 		}
 	}
-	vol, volCreated, err := resolveOrCreateVolumeForIndex(ctx, cw, lib.ID, seriesID, res, effectiveInspected, in.TargetVolumeID, hasSidecars, now)
+	vol, volCreated, useSidecarVol, err := findOrCreateVolumeOwnershipAware(ctx, cw, lib.ID, seriesID, res, effectiveInspected, in.TargetVolumeID, hasSidecars, now)
 	if err != nil {
 		return nil, err
 	}
 
-	// Lock and sync an already-existing series only AFTER resolving/locking the
-	// volume so the lock order matches volumes -> series_memberships -> series.
-	series, err = lockOrSyncExistingSeries(ctx, cw, series, seriesCreated, hasSidecars, proposedSeries, now)
+	// Lock and decide ownership for an already-existing series only AFTER resolving/locking
+	// the volume so lock order stays volumes -> series_memberships -> series -> ownership.
+	series, useSidecarSer, err := lockOrSyncExistingSeriesOwnershipAware(ctx, cw, series, seriesCreated, hasSidecars || useSidecarVol, proposedSeries, now)
 	if err != nil {
 		return nil, err
 	}
 
-	if err := syncIndexedVolumeMembershipsWithSecondary(ctx, tx, vol.ID, seriesID, res, secondaryMemberships, volCreated); err != nil {
+	useOwnershipPath := hasSidecars || useSidecarVol || useSidecarSer
+	if useOwnershipPath && !hasSidecars {
+		initialState = buildAssetSidecarStateFromInspected(in.Inspected, newAssetSidecarState())
+	}
+
+	if err := syncIndexMembershipsOwnershipAware(ctx, tx, cw, lib.ID, vol.ID, seriesID, res, effectiveInspected, volCreated, useOwnershipPath, now); err != nil {
 		return nil, err
 	}
 
@@ -242,7 +242,7 @@ func (idx *Indexer) indexFileWithValidatedPath(
 		return nil, err
 	}
 
-	if err := idx.persistIndexedSidecarEvidence(ctx, tx, cw, lib.ID, asset, vol, series, seriesCreated, volCreated, hasSidecars, in.Inspected, initialState, secondaryMemberships, now); err != nil {
+	if err := idx.persistIndexedSidecarEvidence(ctx, tx, cw, lib.ID, root.ID, relPath, asset, vol, series, seriesCreated, volCreated, useOwnershipPath, in.Inspected, initialState, now); err != nil {
 		return nil, err
 	}
 
@@ -287,7 +287,7 @@ func resolveIndexedEvidence(
 	return true, res, inspected, initialState, nil
 }
 
-func resolveOrCreateVolumeForIndex(
+func findOrCreateVolumeOwnershipAware(
 	ctx context.Context,
 	cw storage.CatalogueWriteRepository,
 	libraryID, seriesID string,
@@ -296,82 +296,159 @@ func resolveOrCreateVolumeForIndex(
 	targetVolumeID string,
 	hasSidecars bool,
 	now time.Time,
-) (domain.Volume, bool, error) {
-	if !hasSidecars {
-		return resolveOrCreateVolume(ctx, cw, libraryID, seriesID, res, inspected, targetVolumeID, now)
-	}
+) (domain.Volume, bool, bool, error) {
 	var proposed domain.Volume
 	if inspected.OPFMetadata != nil {
 		proposed = buildProposedVolumeFromSidecar(libraryID, res, inspected, now)
 	} else {
 		proposed = buildProposedVolume(libraryID, res, inspected, now)
 	}
+	matchExisting := func(existing domain.Volume) (domain.Volume, bool, bool, error) {
+		if hasSidecars {
+			return existing, false, true, nil
+		}
+		owns, err := volumeParticipatesInSidecarOwnership(ctx, cw, existing.ID)
+		if err != nil {
+			return domain.Volume{}, false, false, err
+		}
+		if owns {
+			return existing, false, true, nil
+		}
+		merged, err := updateMatchedVolume(ctx, cw, existing, proposed, now)
+		return merged, false, false, err
+	}
 	if strings.TrimSpace(targetVolumeID) != "" {
 		existing, err := cw.GetVolumeByIDForUpdate(ctx, targetVolumeID)
 		if err != nil {
-			return domain.Volume{}, false, err
+			return domain.Volume{}, false, false, err
 		}
 		if existing.LibraryID != libraryID {
-			return domain.Volume{}, false, fmt.Errorf("scanner: target volume %q belongs to library %q, expected %q", existing.ID, existing.LibraryID, libraryID)
+			return domain.Volume{}, false, false, fmt.Errorf("scanner: target volume %q belongs to library %q, expected %q", existing.ID, existing.LibraryID, libraryID)
 		}
-		return *existing, false, nil
+		return matchExisting(*existing)
 	}
 	if !res.Standalone && seriesID != "" && res.Number != nil {
 		matches, err := cw.FindVolumesByPrimarySeriesKindNumber(ctx, libraryID, seriesID, res.VolumeKind, *res.Number)
 		if err != nil {
-			return domain.Volume{}, false, err
+			return domain.Volume{}, false, false, err
 		}
 		if len(matches) == 1 {
-			return matches[0], false, nil
+			locked, err := cw.GetVolumeByIDForUpdate(ctx, matches[0].ID)
+			if err != nil {
+				return domain.Volume{}, false, false, err
+			}
+			return matchExisting(*locked)
 		}
 	}
 	vol := proposed
 	if err := cw.CreateVolume(ctx, &vol); err != nil {
-		return domain.Volume{}, false, err
+		return domain.Volume{}, false, false, err
 	}
-	return vol, true, nil
+	return vol, true, hasSidecars, nil
 }
 
-func recordInitialOwnedSecondaryMemberships(
-	ctx context.Context,
-	cw storage.CatalogueWriteRepository,
-	volumeID string,
-	secondary []domain.SeriesMembership,
-	now time.Time,
-) error {
-	own, err := loadTargetOwnershipForUpdate(ctx, cw, "volume", volumeID)
-	if err != nil {
-		return err
-	}
-	ids := make([]string, 0, len(secondary))
-	for _, m := range secondary {
-		if !m.IsPrimary && m.Source == domain.MembershipSourceMetadata {
-			ids = append(ids, m.SeriesID)
-		}
-	}
-	if len(ids) == 0 {
-		return nil
-	}
-	own.OwnedSecondarySeriesIDs = uniqueSortedStrings(own.OwnedSecondarySeriesIDs, ids)
-	return persistVolumeOwnership(ctx, cw, volumeID, own, now)
-}
-
-func lockOrSyncExistingSeries(
+func lockOrSyncExistingSeriesOwnershipAware(
 	ctx context.Context,
 	cw storage.CatalogueWriteRepository,
 	series *domain.Series,
 	seriesCreated bool,
-	hasSidecars bool,
+	forceOwnership bool,
 	proposedSeries domain.Series,
 	now time.Time,
-) (*domain.Series, error) {
+) (*domain.Series, bool, error) {
 	if seriesCreated || series == nil {
-		return series, nil
+		return series, forceOwnership, nil
 	}
-	if hasSidecars {
-		return cw.GetSeriesByIDForUpdate(ctx, series.ID)
+	locked, err := cw.GetSeriesByIDForUpdate(ctx, series.ID)
+	if err != nil {
+		return nil, false, err
 	}
-	return syncExistingSeries(ctx, cw, series.ID, proposedSeries, now)
+	if forceOwnership {
+		return locked, true, nil
+	}
+	owns, err := seriesParticipatesInSidecarOwnership(ctx, cw, locked.ID)
+	if err != nil {
+		return nil, false, err
+	}
+	if owns {
+		return locked, true, nil
+	}
+	synced, err := syncExistingSeries(ctx, cw, locked.ID, proposedSeries, now)
+	return synced, false, err
+}
+
+func syncIndexMembershipsOwnershipAware(
+	ctx context.Context,
+	tx storage.Tx,
+	cw storage.CatalogueWriteRepository,
+	libraryID, volumeID, seriesID string,
+	res resolver.Result,
+	effectiveInspected InspectedFile,
+	volCreated, useOwnershipPath bool,
+	now time.Time,
+) error {
+	if useOwnershipPath {
+		if volCreated {
+			// On a new ownership-managed volume, establish only the primary membership here;
+			// reconcileVolumeOPFSecondaryMemberships applies winning secondaries from all
+			// persisted contributors and records ownership only for unlocked actual rows.
+			return syncIndexedVolumeMembershipsWithSecondary(ctx, tx, volumeID, seriesID, res, nil, true)
+		}
+		return ensureExistingVolumePrimaryIfMissing(ctx, tx, volumeID, seriesID, res)
+	}
+	var secondaryMemberships []domain.SeriesMembership
+	if !res.Standalone && seriesID != "" && effectiveInspected.OPFMetadata != nil {
+		var err error
+		secondaryMemberships, err = resolveSecondaryMemberships(ctx, cw, libraryID, res.Series.Key, effectiveInspected.OPFMetadata, now)
+		if err != nil {
+			return err
+		}
+	}
+	return syncIndexedVolumeMembershipsWithSecondary(ctx, tx, volumeID, seriesID, res, secondaryMemberships, volCreated)
+}
+
+func ensureExistingVolumePrimaryIfMissing(
+	ctx context.Context,
+	tx storage.Tx,
+	volumeID, seriesID string,
+	res resolver.Result,
+) error {
+	if res.Standalone || seriesID == "" {
+		return nil
+	}
+	membershipRepo := tx.SeriesMemberships()
+	if membershipRepo == nil {
+		return nil
+	}
+	existing, err := membershipRepo.ListMembershipsByVolume(ctx, volumeID)
+	if err != nil {
+		return err
+	}
+	for _, m := range existing {
+		if m.IsPrimary {
+			return nil
+		}
+	}
+	var desired []domain.SeriesMembership
+	seen := map[string]struct{}{seriesID: {}}
+	desired = append(desired, domain.SeriesMembership{
+		VolumeID:  volumeID,
+		SeriesID:  seriesID,
+		IsPrimary: true,
+		Kind:      domain.MembershipKindSeries,
+		Position:  normalizeZeroFloatPtr(res.Number),
+		Source:    domain.MembershipSourceResolver,
+	})
+	for _, m := range existing {
+		if _, dup := seen[m.SeriesID]; dup {
+			continue
+		}
+		seen[m.SeriesID] = struct{}{}
+		if m.Source != domain.MembershipSourceManual && !m.LockedFields.HasAnyLock() {
+			desired = append(desired, m)
+		}
+	}
+	return membershipRepo.SyncResolverMemberships(ctx, volumeID, desired)
 }
 
 func loadLibraryAndRoot(
@@ -438,67 +515,24 @@ func syncExistingSeries(
 	return &merged, nil
 }
 
-func resolveOrCreateVolume(
-	ctx context.Context,
-	cw storage.CatalogueWriteRepository,
-	libraryID, seriesID string,
-	res resolver.Result,
-	inspected InspectedFile,
-	targetVolumeID string,
-	now time.Time,
-) (domain.Volume, bool, error) {
-	var proposed domain.Volume
-	if inspected.OPFMetadata != nil {
-		proposed = buildProposedVolumeFromSidecar(libraryID, res, inspected, now)
-	} else {
-		proposed = buildProposedVolume(libraryID, res, inspected, now)
-	}
-	if strings.TrimSpace(targetVolumeID) != "" {
-		existing, err := cw.GetVolumeByIDForUpdate(ctx, targetVolumeID)
-		if err != nil {
-			return domain.Volume{}, false, err
-		}
-		if existing.LibraryID != libraryID {
-			return domain.Volume{}, false, fmt.Errorf("scanner: target volume %q belongs to library %q, expected %q", existing.ID, existing.LibraryID, libraryID)
-		}
-		return updateMatchedVolume(ctx, cw, *existing, proposed, now)
-	}
-
-	if !res.Standalone && seriesID != "" && res.Number != nil {
-		matches, err := cw.FindVolumesByPrimarySeriesKindNumber(ctx, libraryID, seriesID, res.VolumeKind, *res.Number)
-		if err != nil {
-			return domain.Volume{}, false, err
-		}
-		if len(matches) == 1 {
-			return updateMatchedVolume(ctx, cw, matches[0], proposed, now)
-		}
-	}
-
-	vol := proposed
-	if err := cw.CreateVolume(ctx, &vol); err != nil {
-		return domain.Volume{}, false, err
-	}
-	return vol, true, nil
-}
-
 func updateMatchedVolume(
 	ctx context.Context,
 	cw storage.CatalogueWriteRepository,
 	existing domain.Volume,
 	proposed domain.Volume,
 	now time.Time,
-) (domain.Volume, bool, error) {
+) (domain.Volume, error) {
 	merged, changed, err := mergeVolumeForIndex(existing, proposed, now)
 	if err != nil {
-		return domain.Volume{}, false, err
+		return domain.Volume{}, err
 	}
 	if !changed {
-		return existing, false, nil
+		return existing, nil
 	}
 	if err := cw.UpdateVolume(ctx, &merged); err != nil {
-		return domain.Volume{}, false, err
+		return domain.Volume{}, err
 	}
-	return merged, false, nil
+	return merged, nil
 }
 
 func resolveInspectedFile(inspected InspectedFile, relPath domain.PathIdentity, chain []domain.ResolverName) (resolver.Result, error) {
@@ -1185,74 +1219,44 @@ func encodeJSONObject(m map[string]any) ([]byte, error) {
 	return json.Marshal(m)
 }
 
-func resolveIndexSecondaryMemberships(
-	ctx context.Context,
-	cw storage.CatalogueWriteRepository,
-	libraryID string,
-	format domain.MediaFormat,
-	hasSidecars bool,
-	res resolver.Result,
-	effectiveInspected InspectedFile,
-	initialState AssetSidecarState,
-	seriesID string,
-	now time.Time,
-) ([]domain.SeriesMembership, error) {
-	if res.Standalone || seriesID == "" {
-		return nil, nil
-	}
-	var secMeta *sidecar.Metadata
-	if hasSidecars {
-		secMeta = selectHighestRankedOPFMeta(format, initialState)
-	} else {
-		secMeta = effectiveInspected.OPFMetadata
-	}
-	if secMeta == nil {
-		return nil, nil
-	}
-	return resolveSecondaryMemberships(ctx, cw, libraryID, res.Series.Key, secMeta, now)
-}
-
 func (idx *Indexer) persistIndexedSidecarEvidence(
 	ctx context.Context,
 	tx storage.Tx,
 	cw storage.CatalogueWriteRepository,
 	libraryID string,
+	rootID string,
+	relPath domain.PathIdentity,
 	asset domain.MediaAsset,
 	vol domain.Volume,
 	series *domain.Series,
-	seriesCreated, volCreated, hasSidecars bool,
+	seriesCreated, volCreated, useOwnershipPath bool,
 	inspected InspectedFile,
 	initialState AssetSidecarState,
-	secondaryMemberships []domain.SeriesMembership,
 	now time.Time,
 ) error {
-	if hasSidecars {
-		if err := reconcileAssetSidecarStateAndTargets(
+	if useOwnershipPath {
+		return reconcileAssetSidecarStateAndTargets(
 			ctx, tx, cw, idx.outbox, libraryID, asset, vol,
 			series, seriesCreated, volCreated, initialState, nil,
-			false, false, now,
-		); err != nil {
-			return err
-		}
-		if len(secondaryMemberships) > 0 {
-			return recordInitialOwnedSecondaryMemberships(ctx, cw, vol.ID, secondaryMemberships, now)
-		}
-		return nil
+			false, now,
+		)
 	}
 	if err := importInspectedCreditsAndEntities(ctx, tx, vol.ID, inspected); err != nil {
 		return err
 	}
-	if inspected.ComicInfo == nil && inspected.OPFMetadata == nil {
-		return nil
-	}
-	embState := buildAssetSidecarStateFromInspected(inspected, newAssetSidecarState())
-	embState.VolumeID = vol.ID
-	if series != nil {
-		embState.PrimarySeriesID = series.ID
-		if series.ResolverKey != nil {
-			embState.PrimarySeriesKey = *series.ResolverKey
+	if inspected.ComicInfo != nil || inspected.OPFMetadata != nil {
+		embState := buildAssetSidecarStateFromInspected(inspected, newAssetSidecarState())
+		embState.VolumeID = vol.ID
+		if series != nil {
+			embState.PrimarySeriesID = series.ID
+			if series.ResolverKey != nil {
+				embState.PrimarySeriesKey = *series.ResolverKey
+			}
+			embState.TargetSeriesIDs = []string{series.ID}
 		}
-		embState.TargetSeriesIDs = []string{series.ID}
+		if err := persistAssetSidecarState(ctx, cw, asset.ID, embState, now); err != nil {
+			return err
+		}
 	}
-	return persistAssetSidecarState(ctx, cw, asset.ID, embState, now)
+	return reconcileDirMylarPeers(ctx, tx, cw, idx.outbox, libraryID, rootID, parentDirBytes(relPath.Bytes), series, false, now)
 }

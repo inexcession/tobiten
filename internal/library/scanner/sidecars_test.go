@@ -556,4 +556,64 @@ func TestVerifyBundleBeforeCommit_OwnershipDuplicatesSwapAndAlias(t *testing.T) 
 			t.Fatalf("reappearing sidecar before commit must downgrade absence to indeterminate: mediaChanged=%v meta=%+v", mediaChanged, verified.Metadata)
 		}
 	})
+
+	t.Run("directory alias retargeted to different directory downgrades to dir_identity_changed", func(t *testing.T) {
+		root := t.TempDir()
+		realA := filepath.Join(root, "realA")
+		realB := filepath.Join(root, "realB")
+		aliasDir := filepath.Join(root, "alias")
+		mediaBytes := makeMinimalCBZBytes(t, "")
+		fixedMT := time.Date(2026, 7, 1, 10, 0, 0, 0, time.UTC)
+		opfXML := []byte(`<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="2.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Same</dc:title></metadata></package>`)
+
+		for _, d := range []string{realA, realB} {
+			writeTestFile(t, filepath.Join(d, "Book.cbz"), mediaBytes)
+			_ = os.Chtimes(filepath.Join(d, "Book.cbz"), fixedMT, fixedMT)
+			writeTestFile(t, filepath.Join(d, "Book.opf"), opfXML)
+		}
+		if err := os.Symlink(realA, aliasDir); err != nil {
+			t.Fatal(err)
+		}
+		info, _ := os.Stat(filepath.Join(aliasDir, "Book.cbz"))
+		entries, _ := os.ReadDir(aliasDir)
+		idx := buildDirSidecarIndex([]byte("alias"), []byte(aliasDir), entries, [][]byte{[]byte(".cbz")}, nil)
+		bundle := idx.collectForAsset(domain.NewPathIdentity([]byte("alias/Book.cbz")), KnownSidecarState{})
+		if len(bundle.Metadata) != 1 || bundle.Metadata[0].Status != SidecarStatusPresent {
+			t.Fatalf("expected initial alias/Book.opf present, got %+v", bundle.Metadata)
+		}
+
+		// Retarget symlink directory alias from realA to realB (same filenames/sizes/mtime!).
+		if err := os.Remove(aliasDir); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(realB, aliasDir); err != nil {
+			t.Fatal(err)
+		}
+		mt := normalizeMtime(info.ModTime())
+		verified, mediaChanged := verifyBundleBeforeCommit([]byte(root), []byte("alias/Book.cbz"), info.Size(), mt, bundle)
+		if mediaChanged || len(verified.Metadata) != 1 || verified.Metadata[0].Status != SidecarStatusIndeterminate || verified.Metadata[0].Reason != "dir_identity_changed" {
+			t.Fatalf("expected dir_identity_changed after alias retarget, got mediaChanged=%v meta=%+v", mediaChanged, verified.Metadata)
+		}
+	})
+
+	t.Run("disabled archive suffix does not become phantom neighbor", func(t *testing.T) {
+		dir := t.TempDir()
+		book := filepath.Join(dir, "Only.cbz")
+		writeTestFile(t, book, makeMinimalCBZBytes(t, ""))
+		writeTestFile(t, filepath.Join(dir, "ComicInfo.xml"), []byte(`<ComicInfo><Series>Sole</Series></ComicInfo>`))
+		// Place a .cbr file in the folder while ONLY .cbz is registered/eligible.
+		writeTestFile(t, filepath.Join(dir, "Disabled.cbr"), []byte("not-eligible"))
+		info, _ := os.Stat(book)
+		entries, _ := os.ReadDir(dir)
+		idx := buildDirSidecarIndex(nil, []byte(dir), entries, [][]byte{[]byte(".cbz")}, nil)
+		bundle := idx.collectForAsset(domain.NewPathIdentity([]byte("Only.cbz")), KnownSidecarState{})
+		if len(bundle.Metadata) != 1 || bundle.Metadata[0].Status != SidecarStatusPresent {
+			t.Fatalf("expected sole-book generic ComicInfo present with disabled .cbr, got %+v", bundle.Metadata)
+		}
+		mt := normalizeMtime(info.ModTime())
+		verified, mediaChanged := verifyBundleBeforeCommit([]byte(dir), []byte("Only.cbz"), info.Size(), mt, bundle)
+		if mediaChanged || len(verified.Metadata) != 1 || verified.Metadata[0].Status != SidecarStatusPresent {
+			t.Fatalf("verifyBundleBeforeCommit must reuse bundle EligibleSuffixes (not hardcoded suffixes): mediaChanged=%v meta=%+v", mediaChanged, verified.Metadata)
+		}
+	})
 }

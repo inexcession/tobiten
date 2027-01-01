@@ -842,26 +842,6 @@ type assetContributor struct {
 	state AssetSidecarState
 }
 
-func selectHighestRankedOPFMeta(format domain.MediaFormat, st AssetSidecarState) *sidecar.Metadata {
-	var best *SidecarSnapshot
-	bestRank := 9999
-	if st.Embedded != nil && st.Embedded.Source == sidecar.SourceOPF {
-		best = st.Embedded
-		bestRank = 0
-	}
-	for _, slot := range sortedMapKeys(st.Sources) {
-		src := st.Sources[slot]
-		if src.LastGood == nil || src.LastGood.Source != sidecar.SourceOPF {
-			continue
-		}
-		if r := sourceRankForVolume(format, string(src.Kind)); r < bestRank {
-			bestRank = r
-			best = src.LastGood
-		}
-	}
-	return best.toSidecarMetadata()
-}
-
 func resolveSourceRelBytes(asset domain.MediaAsset, sourceKind, relPathHex string) []byte {
 	if sourceKind != SourceKindEmbedded {
 		if decoded, err := hex.DecodeString(relPathHex); err == nil && len(decoded) > 0 {
@@ -1579,34 +1559,37 @@ func persistAssetSidecarState(ctx context.Context, cw storage.CatalogueWriteRepo
 }
 
 // buildDirectoryConflictMapForSeries computes complete immediate-directory
-// Mylar conflict flags across ALL live assets in every root containing
+// Mylar conflict flags strictly scoped to the directories containing
 // contributors to targetSeries (including embedded-only and filename/folder-resolved
-// siblings that do not belong to targetSeries).
+// siblings that do not belong to targetSeries), without loading the full root.
 func buildDirectoryConflictMapForSeries(ctx context.Context, cw storage.CatalogueWriteRepository, contributors []assetContributor) (map[string]bool, error) {
-	roots := make(map[string]struct{})
-	dirs := make(map[string]struct{})
+	type dirRef struct {
+		rootID    string
+		parentDir []byte
+	}
+	dirs := make(map[string]dirRef)
 	for _, c := range contributors {
 		if c.asset.MissingSince != nil {
 			continue
 		}
-		roots[c.asset.LibraryRootID] = struct{}{}
-		dirs[c.asset.LibraryRootID+"\x00"+string(parentDirBytes(c.asset.RelPathBytes))] = struct{}{}
+		pd := parentDirBytes(c.asset.RelPathBytes)
+		key := c.asset.LibraryRootID + "\x00" + string(pd)
+		if _, exists := dirs[key]; !exists {
+			dirs[key] = dirRef{rootID: c.asset.LibraryRootID, parentDir: slices.Clone(pd)}
+		}
 	}
-	if len(roots) == 0 {
+	if len(dirs) == 0 {
 		return nil, nil
 	}
 	titlesByDir := make(map[string]map[string]struct{}, len(dirs))
 	seriesIDsByDir := make(map[string]map[string]struct{}, len(dirs))
-	for _, rootID := range sortedMapKeys(roots) {
-		ctxRows, err := cw.ListAssetSeriesContextByLibraryRoot(ctx, rootID)
+	for _, dirKey := range sortedMapKeys(dirs) {
+		ref := dirs[dirKey]
+		ctxRows, err := cw.ListAssetSeriesContextByLibraryRootDir(ctx, ref.rootID, ref.parentDir)
 		if err != nil {
 			return nil, err
 		}
 		for _, row := range ctxRows {
-			dirKey := row.LibraryRootID + "\x00" + string(parentDirBytes(row.RelPathBytes))
-			if _, needed := dirs[dirKey]; !needed {
-				continue
-			}
 			recordDirSeriesContext(row, dirKey, titlesByDir, seriesIDsByDir)
 		}
 	}
@@ -1615,6 +1598,83 @@ func buildDirectoryConflictMapForSeries(ctx context.Context, cw storage.Catalogu
 		out[dirKey] = len(titlesByDir[dirKey]) > 1 || len(seriesIDsByDir[dirKey]) > 1
 	}
 	return out, nil
+}
+
+func entriesHaveSidecarEvidence(entries []storage.AssetSidecarStateEntry) (bool, error) {
+	for _, e := range entries {
+		if len(e.Record.State) == 0 {
+			continue
+		}
+		st, err := decodeAssetSidecarState(e.Record.State)
+		if err != nil {
+			return false, err
+		}
+		if st.hasPersistedEvidence() {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// volumeParticipatesInSidecarOwnership reports whether volumeID already has
+// durable sidecar-managed ownership or any contributor with persisted sidecar evidence.
+func volumeParticipatesInSidecarOwnership(ctx context.Context, cw storage.CatalogueWriteRepository, volumeID string) (bool, error) {
+	if own, err := cw.GetVolumeMetadataOwnershipForUpdate(ctx, volumeID); err == nil && own != nil {
+		return true, nil
+	} else if err != nil && !errors.Is(err, storage.ErrNotFound) {
+		return false, err
+	}
+	entries, err := cw.ListAssetSidecarStatesByVolume(ctx, volumeID)
+	if err != nil {
+		return false, err
+	}
+	return entriesHaveSidecarEvidence(entries)
+}
+
+// seriesParticipatesInSidecarOwnership reports whether seriesID already has
+// durable sidecar-managed ownership or any contributor with persisted sidecar evidence.
+func seriesParticipatesInSidecarOwnership(ctx context.Context, cw storage.CatalogueWriteRepository, seriesID string) (bool, error) {
+	if own, err := cw.GetSeriesMetadataOwnershipForUpdate(ctx, seriesID); err == nil && own != nil {
+		return true, nil
+	} else if err != nil && !errors.Is(err, storage.ErrNotFound) {
+		return false, err
+	}
+	entries, err := cw.ListAssetSidecarStatesByTargetSeries(ctx, seriesID)
+	if err != nil {
+		return false, err
+	}
+	return entriesHaveSidecarEvidence(entries)
+}
+
+// listDirMylarPeerSeriesIDs inspects live assets in the immediate directory
+// (rootID, parentDir) and returns primary series IDs that need Mylar
+// re-evaluation when a sibling enters, changes, moves out, or goes missing.
+// When includeAllCandidates is false, it returns series only when the directory
+// contains Mylar state (avoiding unnecessary locks on unrelated directories).
+// It never acquires ownership locks before the caller locks series rows.
+func listDirMylarPeerSeriesIDs(ctx context.Context, cw storage.CatalogueWriteRepository, rootID string, parentDir []byte, includeAllCandidates bool) ([]string, error) {
+	rows, err := cw.ListAssetSeriesContextByLibraryRootDir(ctx, rootID, parentDir)
+	if err != nil {
+		return nil, err
+	}
+	dirHasMylar := includeAllCandidates
+	candidateSeries := make(map[string]struct{})
+	for _, row := range rows {
+		if row.PrimarySeriesID != nil && *row.PrimarySeriesID != "" {
+			candidateSeries[*row.PrimarySeriesID] = struct{}{}
+		}
+		if !dirHasMylar && len(row.SidecarState) > 0 {
+			if st, err := decodeAssetSidecarState(row.SidecarState); err == nil {
+				if src, ok := st.Sources[string(SidecarKindMylar)]; ok && (src.LastGood != nil || src.Status == SidecarStatusPresent || src.Status == SidecarStatusIndeterminate) {
+					dirHasMylar = true
+				}
+			}
+		}
+	}
+	if len(candidateSeries) == 0 || !dirHasMylar {
+		return nil, nil
+	}
+	return sortedMapKeys(candidateSeries), nil
 }
 
 func recordDirSeriesContext(row storage.AssetSeriesContext, dirKey string, titlesByDir, seriesIDsByDir map[string]map[string]struct{}) {
@@ -2066,7 +2126,6 @@ func reconcileAssetSidecarStateAndTargets(
 	nextState AssetSidecarState,
 	prevTargetSeriesIDs []string,
 	emitMetadataEvents bool,
-	syncMemberships bool,
 	now time.Time,
 ) error {
 	var primarySeriesID, primarySeriesKey string
@@ -2087,11 +2146,39 @@ func reconcileAssetSidecarStateAndTargets(
 	if err := persistAssetSidecarState(ctx, cw, asset.ID, nextState, now); err != nil {
 		return err
 	}
-	if err := reconcileVolumeSidecarMetadata(ctx, tx, cw, outbox, libraryID, vol, primarySeries, volCreated, emitMetadataEvents, syncMemberships, now); err != nil {
+	if err := reconcileVolumeSidecarMetadata(ctx, tx, cw, outbox, libraryID, vol, primarySeries, volCreated, emitMetadataEvents, true, now); err != nil {
 		return err
 	}
-	for _, seriesID := range uniqueSortedStrings(prevTargetSeriesIDs, nextState.TargetSeriesIDs) {
+	dirPeerSeriesIDs, err := listDirMylarPeerSeriesIDs(ctx, cw, asset.LibraryRootID, parentDirBytes(asset.RelPathBytes), false)
+	if err != nil {
+		return err
+	}
+	for _, seriesID := range uniqueSortedStrings(prevTargetSeriesIDs, nextState.TargetSeriesIDs, dirPeerSeriesIDs) {
 		if err := reconcileOneSeriesSidecarMetadata(ctx, tx, cw, outbox, libraryID, seriesID, primarySeries, primarySeriesCreated, emitMetadataEvents, now); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func reconcileDirMylarPeers(
+	ctx context.Context,
+	tx storage.Tx,
+	cw storage.CatalogueWriteRepository,
+	outbox *events.Outbox,
+	libraryID string,
+	rootID string,
+	parentDir []byte,
+	primarySeries *domain.Series,
+	emitMetadataEvents bool,
+	now time.Time,
+) error {
+	peerSeriesIDs, err := listDirMylarPeerSeriesIDs(ctx, cw, rootID, parentDir, true)
+	if err != nil {
+		return err
+	}
+	for _, seriesID := range peerSeriesIDs {
+		if err := reconcileOneSeriesSidecarMetadata(ctx, tx, cw, outbox, libraryID, seriesID, primarySeries, false, emitMetadataEvents, now); err != nil {
 			return err
 		}
 	}

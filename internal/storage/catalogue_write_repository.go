@@ -53,6 +53,7 @@ type CatalogueWriteRepository interface {
 	ListAssetSidecarStatesByVolume(ctx context.Context, volumeID string) ([]AssetSidecarStateEntry, error)
 	ListAssetSidecarStatesByTargetSeries(ctx context.Context, seriesID string) ([]AssetSidecarStateEntry, error)
 	ListAssetSeriesContextByLibraryRoot(ctx context.Context, libraryRootID string) ([]AssetSeriesContext, error)
+	ListAssetSeriesContextByLibraryRootDir(ctx context.Context, libraryRootID string, parentDir []byte) ([]AssetSeriesContext, error)
 	GetSeriesMetadataOwnershipForUpdate(ctx context.Context, seriesID string) (*SeriesMetadataOwnershipRecord, error)
 	UpsertSeriesMetadataOwnership(ctx context.Context, record *SeriesMetadataOwnershipRecord) error
 	DeleteSeriesMetadataOwnership(ctx context.Context, seriesID string) error

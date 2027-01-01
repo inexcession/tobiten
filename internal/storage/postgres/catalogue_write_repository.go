@@ -1547,6 +1547,42 @@ func (r *CatalogueWriteRepository) ListAssetSeriesContextByLibraryRoot(ctx conte
 	return out, nil
 }
 
+// ListAssetSeriesContextByLibraryRootDir returns live assets strictly inside the immediate
+// parentDir of libraryRootID (empty parentDir means the root directory itself), using raw-byte
+// prefix matching so invalid-UTF-8 paths remain exact without loading the full root.
+func (r *CatalogueWriteRepository) ListAssetSeriesContextByLibraryRootDir(ctx context.Context, libraryRootID string, parentDir []byte) ([]storage.AssetSeriesContext, error) {
+	if strings.TrimSpace(libraryRootID) == "" {
+		return nil, domain.ErrEmptyLibraryRootID
+	}
+	prefix := make([]byte, 0, len(parentDir)+1)
+	if len(parentDir) > 0 {
+		prefix = append(prefix, parentDir...)
+		if prefix[len(prefix)-1] != '/' {
+			prefix = append(prefix, '/')
+		}
+	}
+	rows, err := r.q.ListAssetSeriesContextByLibraryRootDir(ctx, ListAssetSeriesContextByLibraryRootDirParams{
+		LibraryRootID: libraryRootID,
+		DirPrefix:     prefix,
+	})
+	if err != nil {
+		return nil, mapPgError(err)
+	}
+	out := make([]storage.AssetSeriesContext, len(rows))
+	for i, row := range rows {
+		out[i] = storage.AssetSeriesContext{
+			AssetID:            row.AssetID,
+			LibraryRootID:      row.LibraryRootID,
+			RelPathBytes:       slices.Clone(row.RelPathBytes),
+			Format:             domain.MediaFormat(row.Format),
+			PrimarySeriesID:    cloneStringPtr(row.PrimarySeriesID),
+			PrimarySeriesTitle: cloneStringPtr(row.PrimarySeriesTitle),
+			SidecarState:       slices.Clone(row.SidecarStateJson),
+		}
+	}
+	return out, nil
+}
+
 func optionalSidecarStateToStorage(
 	assetID *string,
 	version pgtype.Int4,

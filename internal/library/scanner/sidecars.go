@@ -84,12 +84,14 @@ type SidecarObservation struct {
 // AssetSidecarBundle carries all sidecar observations associated with one media
 // file in its immediate containing directory.
 type AssetSidecarBundle struct {
-	DirComplete   bool
-	DirRelPath    []byte
-	AssetRelPath  []byte
-	DirMediaCount int
-	Metadata      []SidecarObservation
-	Artwork       []SidecarObservation
+	DirComplete      bool
+	DirRelPath       []byte
+	AssetRelPath     []byte
+	DirMediaCount    int
+	DirFileInfo      os.FileInfo
+	EligibleSuffixes [][]byte
+	Metadata         []SidecarObservation
+	Artwork          []SidecarObservation
 }
 
 // KnownSidecarSlot records the last persisted signature/status for one slot so
@@ -123,19 +125,21 @@ type sidecarCandidateEntry struct {
 }
 
 type dirSidecarIndex struct {
-	absDir        []byte
-	relDir        []byte
-	complete      bool
-	mediaCount    int
-	mediaByStem   map[string][]domain.PathIdentity
-	mylar         []sidecarCandidateEntry
-	genericCI     []sidecarCandidateEntry
-	genericOPF    []sidecarCandidateEntry
-	folderArtwork map[string][]sidecarCandidateEntry // keyed by lowercase stem ("cover"/"poster"/"folder")
-	baseCI        map[string][]sidecarCandidateEntry // keyed by exact raw stem bytes
-	baseXML       map[string][]sidecarCandidateEntry // keyed by exact raw stem bytes
-	baseOPF       map[string][]sidecarCandidateEntry // keyed by exact raw stem bytes
-	baseArtwork   map[string][]sidecarCandidateEntry // keyed by exact raw stem bytes
+	absDir           []byte
+	relDir           []byte
+	dirFileInfo      os.FileInfo
+	eligibleSuffixes [][]byte
+	complete         bool
+	mediaCount       int
+	mediaByStem      map[string][]domain.PathIdentity
+	mylar            []sidecarCandidateEntry
+	genericCI        []sidecarCandidateEntry
+	genericOPF       []sidecarCandidateEntry
+	folderArtwork    map[string][]sidecarCandidateEntry // keyed by lowercase stem ("cover"/"poster"/"folder")
+	baseCI           map[string][]sidecarCandidateEntry // keyed by exact raw stem bytes
+	baseXML          map[string][]sidecarCandidateEntry // keyed by exact raw stem bytes
+	baseOPF          map[string][]sidecarCandidateEntry // keyed by exact raw stem bytes
+	baseArtwork      map[string][]sidecarCandidateEntry // keyed by exact raw stem bytes
 	// One bounded read per observed directory/source.
 	cachedObs map[string]cachedSidecarResult
 	// Tracks XML files inspected and confirmed NOT to have ComicInfo root shape.
@@ -215,6 +219,17 @@ func hasASCIISuffixFold(name, suffix []byte) bool {
 	return bytes.EqualFold(name[len(name)-len(suffix):], suffix)
 }
 
+func cloneByteSlices(in [][]byte) [][]byte {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([][]byte, len(in))
+	for i, b := range in {
+		out[i] = slices.Clone(b)
+	}
+	return out
+}
+
 func buildDirSidecarIndex(
 	relDir []byte,
 	absDir []byte,
@@ -222,19 +237,27 @@ func buildDirSidecarIndex(
 	eligibleSuffixes [][]byte,
 	statFn func([]byte) (os.FileInfo, error),
 ) *dirSidecarIndex {
+	var dirFI os.FileInfo
+	if len(absDir) > 0 {
+		if fi, err := os.Stat(string(absDir)); err == nil && fi.IsDir() {
+			dirFI = fi
+		}
+	}
 	idx := &dirSidecarIndex{
-		absDir:          slices.Clone(absDir),
-		relDir:          slices.Clone(relDir),
-		complete:        true,
-		mediaByStem:     make(map[string][]domain.PathIdentity),
-		folderArtwork:   make(map[string][]sidecarCandidateEntry),
-		baseCI:          make(map[string][]sidecarCandidateEntry),
-		baseXML:         make(map[string][]sidecarCandidateEntry),
-		baseOPF:         make(map[string][]sidecarCandidateEntry),
-		baseArtwork:     make(map[string][]sidecarCandidateEntry),
-		cachedObs:       make(map[string]cachedSidecarResult),
-		nonComicInfoXML: make(map[string]bool),
-		statFn:          statFn,
+		absDir:           slices.Clone(absDir),
+		relDir:           slices.Clone(relDir),
+		dirFileInfo:      dirFI,
+		eligibleSuffixes: cloneByteSlices(eligibleSuffixes),
+		complete:         true,
+		mediaByStem:      make(map[string][]domain.PathIdentity),
+		folderArtwork:    make(map[string][]sidecarCandidateEntry),
+		baseCI:           make(map[string][]sidecarCandidateEntry),
+		baseXML:          make(map[string][]sidecarCandidateEntry),
+		baseOPF:          make(map[string][]sidecarCandidateEntry),
+		baseArtwork:      make(map[string][]sidecarCandidateEntry),
+		cachedObs:        make(map[string]cachedSidecarResult),
+		nonComicInfoXML:  make(map[string]bool),
+		statFn:           statFn,
 	}
 
 	for _, de := range entries {
@@ -381,10 +404,12 @@ func (idx *dirSidecarIndex) hasAnyCandidates() bool {
 // relID (exact raw stem match; sole-book generic rules; immediate-dir Mylar).
 func (idx *dirSidecarIndex) collectForAsset(relID domain.PathIdentity, known KnownSidecarState) AssetSidecarBundle {
 	bundle := AssetSidecarBundle{
-		DirComplete:   idx != nil && idx.complete,
-		DirRelPath:    slices.Clone(idx.relDir),
-		AssetRelPath:  slices.Clone(relID.Bytes),
-		DirMediaCount: idx.mediaCount,
+		DirComplete:      idx != nil && idx.complete,
+		DirRelPath:       slices.Clone(idx.relDir),
+		AssetRelPath:     slices.Clone(relID.Bytes),
+		DirMediaCount:    idx.mediaCount,
+		DirFileInfo:      idx.dirFileInfo,
+		EligibleSuffixes: cloneByteSlices(idx.eligibleSuffixes),
 	}
 	if idx == nil {
 		return bundle
@@ -988,7 +1013,11 @@ func verifyBundleBeforeCommit(
 	expectedMtime time.Time,
 	bundle AssetSidecarBundle,
 ) (AssetSidecarBundle, bool) {
-	return verifyBundleBeforeCommitWithSuffixes(rootBytes, relMediaBytes, expectedSize, expectedMtime, bundle, defaultEligibleArchiveSuffixes())
+	suffixes := bundle.EligibleSuffixes
+	if len(suffixes) == 0 {
+		suffixes = defaultEligibleArchiveSuffixes()
+	}
+	return verifyBundleBeforeCommitWithSuffixes(rootBytes, relMediaBytes, expectedSize, expectedMtime, bundle, suffixes)
 }
 
 func verifyBundleBeforeCommitWithSuffixes(
@@ -1018,9 +1047,19 @@ func verifyBundleBeforeCommitWithSuffixes(
 			return downgradeBundleIndeterminate(bundle, "dir_unreadable", err), false
 		}
 	}
+	dirInfo, err := os.Stat(string(absDir))
+	if err != nil || !dirInfo.IsDir() {
+		return downgradeBundleIndeterminate(bundle, "dir_unreadable", err), false
+	}
+	if bundle.DirFileInfo != nil && !os.SameFile(bundle.DirFileInfo, dirInfo) {
+		return downgradeBundleIndeterminate(bundle, "dir_identity_changed", nil), false
+	}
 	entries, err := os.ReadDir(string(absDir))
 	if err != nil {
 		return downgradeBundleIndeterminate(bundle, "dir_unreadable", err), false
+	}
+	if len(eligibleSuffixes) == 0 {
+		eligibleSuffixes = defaultEligibleArchiveSuffixes()
 	}
 	freshIdx := buildDirSidecarIndex(bundle.DirRelPath, absDir, entries, eligibleSuffixes, func(p []byte) (os.FileInfo, error) {
 		return os.Stat(string(p))

@@ -1628,20 +1628,16 @@ type pendingMoveEvent struct {
 	emitRestored        bool
 }
 
-func verifyMoveComponentBundles(checkedRoots []RootCheckResult, comp []plannedMove) []plannedMove {
+func verifyMoveComponentBundles(checkedRoots []RootCheckResult, comp []plannedMove) ([]plannedMove, error) {
 	verifiedComp := slices.Clone(comp)
 	for i := range verifiedComp {
-		if verifiedComp[i].Inspected.Sidecars == nil {
-			continue
+		vi, mediaChanged := verifyInspectedBundleChecked(checkedRoots, verifiedComp[i].TargetRootID, verifiedComp[i].Inspected.RelPath.Bytes, verifiedComp[i].Inspected)
+		if mediaChanged {
+			return nil, fmt.Errorf("%w: asset %q media changed before move", ErrStaleAssetState, verifiedComp[i].Asset.ID)
 		}
-		rootBytes := findCheckedRootBytes(checkedRoots, verifiedComp[i].TargetRootID)
-		if len(rootBytes) == 0 {
-			continue
-		}
-		vb, _ := verifyBundleBeforeCommit(rootBytes, verifiedComp[i].Inspected.RelPath.Bytes, verifiedComp[i].Inspected.Size, verifiedComp[i].Inspected.Mtime, *verifiedComp[i].Inspected.Sidecars)
-		verifiedComp[i].Inspected.Sidecars = &vb
+		verifiedComp[i].Inspected = vi
 	}
-	return verifiedComp
+	return verifiedComp, nil
 }
 
 func (s *Scanner) applyMoveComponent(
@@ -1650,7 +1646,10 @@ func (s *Scanner) applyMoveComponent(
 	checkedRoots []RootCheckResult,
 	comp []plannedMove,
 ) error {
-	verifiedComp := verifyMoveComponentBundles(checkedRoots, comp)
+	verifiedComp, err := verifyMoveComponentBundles(checkedRoots, comp)
+	if err != nil {
+		return err
+	}
 	return s.tx.WithReadCommittedTx(ctx, func(tx storage.Tx) error {
 		// Global lock order:
 		// libraries (FOR UPDATE) -> library_roots (id ASC, FOR NO KEY UPDATE) ->
@@ -1717,6 +1716,13 @@ func (s *Scanner) reconcileComponentSidecars(
 	for i, mv := range comp {
 		if err := s.reconcileMovedAssetSidecars(ctx, tx, cw, libraryID, lockedVolumes[mv.Asset.VolumeID], eventsToEmit[i].asset, mv.Inspected, now); err != nil {
 			return err
+		}
+		oldDir := parentDirBytes(mv.Asset.RelPathBytes)
+		newDir := parentDirBytes(eventsToEmit[i].asset.RelPathBytes)
+		if mv.Asset.LibraryRootID != eventsToEmit[i].asset.LibraryRootID || !bytes.Equal(oldDir, newDir) {
+			if err := reconcileDirMylarPeers(ctx, tx, cw, s.outbox, libraryID, mv.Asset.LibraryRootID, oldDir, nil, true, now); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -1796,7 +1802,7 @@ func (s *Scanner) reconcileMovedAssetSidecars(
 	return reconcileAssetSidecarStateAndTargets(
 		ctx, tx, cw, s.outbox, libraryID, movedAsset, vol,
 		primarySeries, false, false, nextState, prevTargets,
-		true, true, now,
+		true, now,
 	)
 }
 
@@ -2077,17 +2083,52 @@ func (s *Scanner) executeModifies(
 	)
 }
 
-func verifyInspectedBundleForRoot(checkedRoots []RootCheckResult, rootID string, relBytes []byte, inspected InspectedFile) InspectedFile {
-	if inspected.Sidecars == nil {
-		return inspected
+func verifyInspectedBundleChecked(checkedRoots []RootCheckResult, rootID string, relBytes []byte, inspected InspectedFile) (InspectedFile, bool) {
+	if inspected.Sidecars == nil || !inspected.Sidecars.hasActionableChange() {
+		return inspected, false
 	}
 	rootBytes := findCheckedRootBytes(checkedRoots, rootID)
 	if len(rootBytes) == 0 {
-		return inspected
+		return inspected, false
 	}
-	vb, _ := verifyBundleBeforeCommit(rootBytes, relBytes, inspected.Size, inspected.Mtime, *inspected.Sidecars)
+	vb, mediaChanged := verifyBundleBeforeCommit(rootBytes, relBytes, inspected.Size, inspected.Mtime, *inspected.Sidecars)
+	if mediaChanged {
+		downgraded := downgradeBundleIndeterminate(*inspected.Sidecars, "media_changed", nil)
+		inspected.Sidecars = &downgraded
+		return inspected, true
+	}
 	inspected.Sidecars = &vb
-	return inspected
+	return inspected, false
+}
+
+//nolint:unused // Retained for precommit single-bundle verification callers and regression probes.
+func verifyInspectedBundleForRoot(checkedRoots []RootCheckResult, rootID string, relBytes []byte, inspected InspectedFile) InspectedFile {
+	vi, _ := verifyInspectedBundleChecked(checkedRoots, rootID, relBytes, inspected)
+	return vi
+}
+
+func (s *Scanner) applyExternalModifyCatalogue(
+	ctx context.Context,
+	tx storage.Tx,
+	cw storage.CatalogueWriteRepository,
+	lib *domain.Library,
+	vol domain.Volume,
+	updatedAsset domain.MediaAsset,
+	relPath domain.PathIdentity,
+	verifiedInspected InspectedFile,
+	now time.Time,
+) error {
+	useSidecarAtomic, prevState, prevTargets, err := shouldUseAtomicSidecarModify(ctx, cw, updatedAsset.ID, vol.ID, verifiedInspected)
+	if err != nil {
+		return err
+	}
+	if useSidecarAtomic {
+		return s.refreshModifiedCatalogueWithSidecarOwnership(ctx, tx, cw, lib, vol, updatedAsset, relPath, verifiedInspected, prevState, prevTargets, now)
+	}
+	if err := refreshModifiedCatalogue(ctx, tx, cw, lib, vol, relPath, verifiedInspected, now); err != nil {
+		return err
+	}
+	return persistEmbeddedOnlyModifyState(ctx, tx, cw, updatedAsset, verifiedInspected, now)
 }
 
 func (s *Scanner) applyExternalModify(
@@ -2100,7 +2141,10 @@ func (s *Scanner) applyExternalModify(
 	if err != nil {
 		return false, false, err
 	}
-	verifiedInspected := verifyInspectedBundleForRoot(checkedRoots, mod.RootID, relPath.Bytes, mod.Inspected)
+	verifiedInspected, mediaChanged := verifyInspectedBundleChecked(checkedRoots, mod.RootID, relPath.Bytes, mod.Inspected)
+	if mediaChanged {
+		return false, false, fmt.Errorf("%w: asset %q changed concurrently before modify", ErrStaleAssetState, mod.Existing.ID)
+	}
 	var (
 		applied    bool
 		wasMissing bool
@@ -2129,21 +2173,8 @@ func (s *Scanner) applyExternalModify(
 			if err != nil {
 				return err
 			}
-			useSidecarAtomic, prevState, prevTargets, err := shouldUseAtomicSidecarModify(ctx, cw, updatedAsset.ID, vol.ID, verifiedInspected)
-			if err != nil {
+			if err := s.applyExternalModifyCatalogue(ctx, tx, cw, lib, *vol, updatedAsset, relPath, verifiedInspected, now); err != nil {
 				return err
-			}
-			if useSidecarAtomic {
-				if err := s.refreshModifiedCatalogueWithSidecarOwnership(ctx, tx, cw, lib, *vol, updatedAsset, relPath, verifiedInspected, prevState, prevTargets, now); err != nil {
-					return err
-				}
-			} else {
-				if err := refreshModifiedCatalogue(ctx, tx, cw, lib, *vol, relPath, verifiedInspected, now); err != nil {
-					return err
-				}
-				if err := persistEmbeddedOnlyModifyState(ctx, tx, cw, updatedAsset, verifiedInspected, now); err != nil {
-					return err
-				}
 			}
 			if err := s.appendExternalModifyEvents(ctx, appender, lib.ID, updatedAsset, wasMissing); err != nil {
 				return err
@@ -2254,7 +2285,7 @@ func (s *Scanner) refreshModifiedCatalogueWithSidecarOwnership(
 	return reconcileAssetSidecarStateAndTargets(
 		ctx, tx, cw, s.outbox, lib.ID, updatedAsset, updatedVol,
 		primarySeries, false, false, nextState, prevTargets,
-		true, true, now,
+		true, now,
 	)
 }
 
@@ -2366,7 +2397,7 @@ func refreshModifiedCatalogue(
 	} else {
 		proposedVol = buildProposedVolume(lib.ID, res, inspected, now)
 	}
-	if _, _, err := updateMatchedVolume(ctx, cw, vol, proposedVol, now); err != nil {
+	if _, err := updateMatchedVolume(ctx, cw, vol, proposedVol, now); err != nil {
 		return err
 	}
 
@@ -2730,12 +2761,9 @@ func (s *Scanner) applySamePathRestore(
 	if err != nil {
 		return err
 	}
-	verifiedInspected := r.Inspected
-	if verifiedInspected.Sidecars != nil {
-		if rootBytes := findCheckedRootBytes(checkedRoots, r.RootID); len(rootBytes) > 0 {
-			vb, _ := verifyBundleBeforeCommit(rootBytes, relPath.Bytes, verifiedInspected.Size, verifiedInspected.Mtime, *verifiedInspected.Sidecars)
-			verifiedInspected.Sidecars = &vb
-		}
+	verifiedInspected, mediaChanged := verifyInspectedBundleChecked(checkedRoots, r.RootID, relPath.Bytes, r.Inspected)
+	if mediaChanged {
+		return fmt.Errorf("%w: asset %q changed concurrently before restore", ErrStaleAssetState, r.Existing.ID)
 	}
 	return s.withLockedAssetSnapshot(ctx, libraryID, checkedRoots, r.Existing, "restore",
 		func(tx storage.Tx, cw storage.CatalogueWriteRepository, vol *domain.Volume, asset *domain.MediaAsset) error {
@@ -2839,7 +2867,7 @@ func (s *Scanner) applySidecarRefresh(
 			return reconcileAssetSidecarStateAndTargets(
 				ctx, tx, cw, s.outbox, libraryID, *asset, *vol,
 				primarySeries, false, false, nextState, prevTargets,
-				true, true, now,
+				true, now,
 			)
 		},
 	)
@@ -2902,12 +2930,9 @@ func (s *Scanner) applyMtimeRefresh(
 	checkedRoots []RootCheckResult,
 	ref plannedModify,
 ) error {
-	verifiedInspected := ref.Inspected
-	if verifiedInspected.Sidecars != nil {
-		if rootBytes := findCheckedRootBytes(checkedRoots, ref.RootID); len(rootBytes) > 0 {
-			vb, _ := verifyBundleBeforeCommit(rootBytes, verifiedInspected.RelPath.Bytes, verifiedInspected.Size, verifiedInspected.Mtime, *verifiedInspected.Sidecars)
-			verifiedInspected.Sidecars = &vb
-		}
+	verifiedInspected, mediaChanged := verifyInspectedBundleChecked(checkedRoots, ref.RootID, ref.Inspected.RelPath.Bytes, ref.Inspected)
+	if mediaChanged {
+		return fmt.Errorf("%w: asset %q changed concurrently before mtime refresh", ErrStaleAssetState, ref.Existing.ID)
 	}
 	return s.withLockedAssetSnapshot(ctx, libraryID, checkedRoots, ref.Existing, "mtime refresh",
 		func(tx storage.Tx, cw storage.CatalogueWriteRepository, vol *domain.Volume, asset *domain.MediaAsset) error {
@@ -2976,6 +3001,9 @@ func (s *Scanner) applyMarkMissing(
 			asset.MissingSince = &ts
 			asset.UpdatedAt = ts
 			if err := cw.UpdateAsset(ctx, asset); err != nil {
+				return err
+			}
+			if err := reconcileDirMylarPeers(ctx, tx, cw, s.outbox, libraryID, asset.LibraryRootID, parentDirBytes(asset.RelPathBytes), nil, true, ts); err != nil {
 				return err
 			}
 			return s.appendAssetEvent(ctx, appender, domain.EventAssetMissing, libraryID, *asset)
@@ -3048,12 +3076,14 @@ func (s *Scanner) executeDeferredIndexes(
 		if err := checkScanCancel(ctx, checkCancel); err != nil {
 			return err
 		}
-		verifiedInspected := item.inspected
-		if verifiedInspected.Sidecars != nil {
-			if rootBytes := findCheckedRootBytes(checkedRoots, item.rootID); len(rootBytes) > 0 {
-				vb, _ := verifyBundleBeforeCommit(rootBytes, verifiedInspected.RelPath.Bytes, verifiedInspected.Size, verifiedInspected.Mtime, *verifiedInspected.Sidecars)
-				verifiedInspected.Sidecars = &vb
-			}
+		verifiedInspected, mediaChanged := verifyInspectedBundleChecked(checkedRoots, item.rootID, item.inspected.RelPath.Bytes, item.inspected)
+		if mediaChanged {
+			res.recordReconcileSkipped(item.rootID, SkippedEntry{
+				RelPath: item.inspected.RelPath,
+				Reason:  SkipReasonIndexFailed,
+				Err:     fmt.Errorf("%w: media file changed before index", ErrStaleAssetState),
+			})
+			continue
 		}
 		_, err := s.indexer.indexFileWithRootSnapshot(ctx, IndexFileInput{
 			LibraryID:     libraryID,

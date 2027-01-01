@@ -527,6 +527,30 @@ WHERE a.library_root_id = $1
   AND a.missing_since IS NULL
 ORDER BY a.rel_path_bytes ASC, a.id ASC;
 
+-- name: ListAssetSeriesContextByLibraryRootDir :many
+SELECT a.id AS asset_id,
+       a.library_root_id,
+       a.rel_path_bytes,
+       a.format,
+       sm.series_id AS primary_series_id,
+       ser.title AS primary_series_title,
+       s.state AS sidecar_state_json
+FROM media_assets a
+LEFT JOIN series_memberships sm ON sm.volume_id = a.volume_id AND sm.is_primary = TRUE
+LEFT JOIN series ser ON ser.id = sm.series_id
+LEFT JOIN scanner_asset_sidecar_state s ON s.asset_id = a.id
+WHERE a.library_root_id = $1
+  AND a.missing_since IS NULL
+  AND (
+      (octet_length(sqlc.arg(dir_prefix)::bytea) = 0 AND position(decode('2f', 'hex') IN a.rel_path_bytes) = 0)
+      OR (
+          octet_length(sqlc.arg(dir_prefix)::bytea) > 0
+          AND position(sqlc.arg(dir_prefix)::bytea IN a.rel_path_bytes) = 1
+          AND position(decode('2f', 'hex') IN substr(a.rel_path_bytes, octet_length(sqlc.arg(dir_prefix)::bytea) + 1)) = 0
+      )
+  )
+ORDER BY a.rel_path_bytes ASC, a.id ASC;
+
 -- name: GetSeriesMetadataOwnershipForUpdate :one
 SELECT series_id, version, state, updated_at
 FROM scanner_series_metadata_ownership
