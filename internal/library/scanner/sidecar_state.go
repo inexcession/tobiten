@@ -1646,34 +1646,6 @@ func seriesParticipatesInSidecarOwnership(ctx context.Context, cw storage.Catalo
 	return entriesHaveSidecarEvidence(entries)
 }
 
-type dirLockTarget struct {
-	rootID    string
-	parentDir []byte
-}
-
-func acquireSortedDirSidecarLocks(ctx context.Context, cw storage.CatalogueWriteRepository, targets []dirLockTarget) error {
-	if len(targets) == 0 {
-		return nil
-	}
-	seen := make(map[string]dirLockTarget, len(targets))
-	for _, t := range targets {
-		if strings.TrimSpace(t.rootID) == "" {
-			continue
-		}
-		key := t.rootID + "\x00" + string(t.parentDir)
-		if _, dup := seen[key]; !dup {
-			seen[key] = dirLockTarget{rootID: t.rootID, parentDir: slices.Clone(t.parentDir)}
-		}
-	}
-	for _, key := range sortedMapKeys(seen) {
-		t := seen[key]
-		if err := cw.AcquireDirSidecarLock(ctx, t.rootID, t.parentDir); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 func dirHasMylarState(ctx context.Context, cw storage.CatalogueWriteRepository, rootID string, parentDir []byte) (bool, error) {
 	rows, err := cw.ListAssetSeriesContextByLibraryRootDir(ctx, rootID, parentDir)
 	if err != nil {

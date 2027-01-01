@@ -21,6 +21,7 @@ import (
 	"github.com/inexcession/tobiten/internal/domain"
 	"github.com/inexcession/tobiten/internal/library/scanner"
 	"github.com/inexcession/tobiten/internal/metadata/comicinfo"
+	"github.com/inexcession/tobiten/internal/metadata/sidecar"
 	"github.com/inexcession/tobiten/internal/storage"
 	"github.com/inexcession/tobiten/internal/storage/postgres"
 	"github.com/inexcession/tobiten/internal/testdb"
@@ -1672,5 +1673,215 @@ func TestSidecarIntegration_ExistingTargetMetadataEventsOnIndex(t *testing.T) {
 	afterVolEv := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM domain_events WHERE kind = 'volume.metadata_changed' AND aggregate_id = $1`, volID)
 	if afterVolEv != beforeVolEv+1 {
 		t.Fatalf("expected volume.metadata_changed on matched existing volume index: %d -> %d", beforeVolEv, afterVolEv)
+	}
+}
+
+func TestSidecarIntegration_CrossDirectoryTwoRootOverlappingSeriesNoDeadlock(t *testing.T) {
+	db := testdb.NewMigrated(t)
+	ctx := context.Background()
+	r1Dir := t.TempDir()
+	r2Dir := t.TempDir()
+
+	// Seed overlapping series A and B in Mylar directories on TWO DISTINCT roots
+	// (isolating root locks so only library_sidecar_lock prevents A<->B series cycles!).
+	makeSidecarCBZ(t, filepath.Join(r1Dir, "D1", "A1.cbz"), `<ComicInfo><Series>OverlapA</Series><Number>1</Number></ComicInfo>`)
+	makeSidecarCBZ(t, filepath.Join(r1Dir, "D1", "B1.cbz"), `<ComicInfo><Series>OverlapB</Series><Number>1</Number></ComicInfo>`)
+	writeSidecarText(t, filepath.Join(r1Dir, "D1", "series.json"), `{"metadata":{"name":"OverlapA","publisher":"CrossPubA"}}`)
+
+	makeSidecarCBZ(t, filepath.Join(r2Dir, "D2", "A2.cbz"), `<ComicInfo><Series>OverlapA</Series><Number>2</Number></ComicInfo>`)
+	makeSidecarCBZ(t, filepath.Join(r2Dir, "D2", "B2.cbz"), `<ComicInfo><Series>OverlapB</Series><Number>2</Number></ComicInfo>`)
+	writeSidecarText(t, filepath.Join(r2Dir, "D2", "series.json"), `{"metadata":{"name":"OverlapB","publisher":"CrossPubB"}}`)
+
+	tx := postgres.NewTransactor(db.Pool)
+	var lib domain.Library
+	var r1, r2 domain.LibraryRoot
+	if err := tx.WithTx(ctx, func(stx storage.Tx) error {
+		lib = domain.Library{Name: "CrossDir TwoRoot Overlap", Mode: domain.LibraryModeVirtual, ResolverChain: domain.DefaultResolverChain()}
+		if err := stx.Libraries().CreateLibrary(ctx, &lib); err != nil {
+			return err
+		}
+		r1 = domain.LibraryRoot{LibraryID: lib.ID, Path: domain.NewPathIdentity([]byte(r1Dir)), State: domain.LibraryRootStateOnline}
+		r2 = domain.LibraryRoot{LibraryID: lib.ID, Path: domain.NewPathIdentity([]byte(r2Dir)), State: domain.LibraryRootStateOnline}
+		if err := stx.Libraries().CreateLibraryRoot(ctx, &r1); err != nil {
+			return err
+		}
+		return stx.Libraries().CreateLibraryRoot(ctx, &r2)
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
+	formats := newSidecarTestFormats(t)
+	sc, err := scanner.NewScanner(tx, scanner.Options{Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{Formats: formats}); err != nil {
+		t.Fatal(err)
+	}
+
+	idx, err := scanner.NewIndexer(tx, scanner.IndexerOptions{Now: func() time.Time { return now.Add(time.Minute) }})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Repeated barrier rounds concurrently targeting EXISTING volume A (#1) on R1/D1
+	// and EXISTING volume B (#2) on R2/D2 via raw public Indexer.IndexFile.
+	for round := range 5 {
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		errs := make([]error, 2)
+		inputs := []scanner.IndexFileInput{
+			{
+				LibraryID:     lib.ID,
+				LibraryRootID: r1.ID,
+				Inspected: scanner.InspectedFile{
+					RelPath:    domain.NewPathIdentity([]byte(fmt.Sprintf("D1/A1_alt_%d.cbz", round))),
+					Format:     domain.MediaFormatCBZ,
+					Size:       100,
+					DigestKind: domain.DigestKindXXH364Partial,
+					Digest:     fmt.Sprintf("xdir-a-%d", round),
+					PageCount:  1,
+					ComicInfo:  &comicinfo.Metadata{Series: "OverlapA", Number: "1", Summary: fmt.Sprintf("SumA-%d", round)},
+				},
+			},
+			{
+				LibraryID:     lib.ID,
+				LibraryRootID: r2.ID,
+				Inspected: scanner.InspectedFile{
+					RelPath:    domain.NewPathIdentity([]byte(fmt.Sprintf("D2/B2_alt_%d.cbz", round))),
+					Format:     domain.MediaFormatCBZ,
+					Size:       100,
+					DigestKind: domain.DigestKindXXH364Partial,
+					Digest:     fmt.Sprintf("xdir-b-%d", round),
+					PageCount:  1,
+					ComicInfo:  &comicinfo.Metadata{Series: "OverlapB", Number: "2", Summary: fmt.Sprintf("SumB-%d", round)},
+				},
+			},
+		}
+		for i, in := range inputs {
+			wg.Add(1)
+			go func(slot int, inp scanner.IndexFileInput) {
+				defer wg.Done()
+				<-start
+				_, errs[slot] = idx.IndexFile(ctx, inp)
+			}(i, in)
+		}
+		close(start)
+		wg.Wait()
+		for i, e := range errs {
+			if e != nil {
+				t.Fatalf("cross-dir round=%d goroutine=%d failed: %v", round, i, e)
+			}
+		}
+	}
+
+	cw := postgres.NewCatalogueWriteRepository(db.Pool)
+	serAID := testdb.QueryVal[string](ctx, t, db, `SELECT id FROM series WHERE library_id = $1 AND title = 'OverlapA'`, lib.ID)
+	serBID := testdb.QueryVal[string](ctx, t, db, `SELECT id FROM series WHERE library_id = $1 AND title = 'OverlapB'`, lib.ID)
+	serA, _ := cw.GetSeriesByID(ctx, serAID)
+	serB, _ := cw.GetSeriesByID(ctx, serBID)
+	if serA.Publisher == nil || *serA.Publisher != "CrossPubA" {
+		t.Fatalf("OverlapA lost CrossPubA: %+v", serA)
+	}
+	if serB.Publisher == nil || *serB.Publisher != "CrossPubB" {
+		t.Fatalf("OverlapB lost CrossPubB: %+v", serB)
+	}
+}
+
+func TestSidecarIntegration_FirstMylarAndOrdinaryPeerConcurrentTwoRoots(t *testing.T) {
+	db := testdb.NewMigrated(t)
+	ctx := context.Background()
+	r1Dir := t.TempDir()
+	r2Dir := t.TempDir()
+	tx := postgres.NewTransactor(db.Pool)
+	var lib domain.Library
+	var r1, r2 domain.LibraryRoot
+	if err := tx.WithTx(ctx, func(stx storage.Tx) error {
+		lib = domain.Library{Name: "FirstMylar Concurrent", Mode: domain.LibraryModeVirtual, ResolverChain: domain.DefaultResolverChain()}
+		if err := stx.Libraries().CreateLibrary(ctx, &lib); err != nil {
+			return err
+		}
+		r1 = domain.LibraryRoot{LibraryID: lib.ID, Path: domain.NewPathIdentity([]byte(r1Dir)), State: domain.LibraryRootStateOnline}
+		r2 = domain.LibraryRoot{LibraryID: lib.ID, Path: domain.NewPathIdentity([]byte(r2Dir)), State: domain.LibraryRootStateOnline}
+		if err := stx.Libraries().CreateLibraryRoot(ctx, &r1); err != nil {
+			return err
+		}
+		return stx.Libraries().CreateLibraryRoot(ctx, &r2)
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	idx, err := scanner.NewIndexer(tx, scanner.IndexerOptions{Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Race a FIRST-Mylar writer (on R1) concurrently against an ordinary no-sidecar peer (on R2)
+	// targeting the same library; shared->exclusive rollback/retry must keep both deadlock-free.
+	for round := range 5 {
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		errs := make([]error, 2)
+		mylarBundle := scanner.AssetSidecarBundle{
+			DirComplete: true,
+			DirRelPath:  []byte("MylarDir"),
+			Metadata: []scanner.SidecarObservation{{
+				Slot:          string(scanner.SidecarKindMylar),
+				Kind:          scanner.SidecarKindMylar,
+				Status:        scanner.SidecarStatusPresent,
+				RelPath:       domain.NewPathIdentity([]byte("MylarDir/series.json")),
+				ContentSHA256: fmt.Sprintf("mylar-sha-%d", round),
+				Metadata: &sidecar.Metadata{
+					Source: sidecar.SourceMylar,
+					Series: sidecar.SeriesMetadata{Title: fmt.Sprintf("MylarSeries%d", round), Publisher: "FirstMylarPub"},
+				},
+			}},
+		}
+		inputs := []scanner.IndexFileInput{
+			{
+				LibraryID:     lib.ID,
+				LibraryRootID: r1.ID,
+				Inspected: scanner.InspectedFile{
+					RelPath:    domain.NewPathIdentity([]byte(fmt.Sprintf("MylarDir/M_%d.cbz", round))),
+					Format:     domain.MediaFormatCBZ,
+					Size:       100,
+					DigestKind: domain.DigestKindXXH364Partial,
+					Digest:     fmt.Sprintf("fm-mylar-%d", round),
+					PageCount:  1,
+					ComicInfo:  &comicinfo.Metadata{Series: fmt.Sprintf("MylarSeries%d", round), Number: "1"},
+					Sidecars:   &mylarBundle,
+				},
+			},
+			{
+				LibraryID:     lib.ID,
+				LibraryRootID: r2.ID,
+				Inspected: scanner.InspectedFile{
+					RelPath:    domain.NewPathIdentity([]byte(fmt.Sprintf("OrdDir/O_%d.cbz", round))),
+					Format:     domain.MediaFormatCBZ,
+					Size:       100,
+					DigestKind: domain.DigestKindXXH364Partial,
+					Digest:     fmt.Sprintf("fm-ord-%d", round),
+					PageCount:  1,
+					ComicInfo:  &comicinfo.Metadata{Series: fmt.Sprintf("OrdSeries%d", round), Number: "1"},
+				},
+			},
+		}
+		for i, in := range inputs {
+			wg.Add(1)
+			go func(slot int, inp scanner.IndexFileInput) {
+				defer wg.Done()
+				<-start
+				_, errs[slot] = idx.IndexFile(ctx, inp)
+			}(i, in)
+		}
+		close(start)
+		wg.Wait()
+		for i, e := range errs {
+			if e != nil {
+				t.Fatalf("first-mylar round=%d goroutine=%d failed: %v", round, i, e)
+			}
+		}
 	}
 }

@@ -298,3 +298,139 @@ func TestEmptyDestinationMovePrecommitRejectsChangedMediaAndDirIdentity(t *testi
 		t.Fatalf("stable empty destination control should release old owned title, got %q", *vol.Title)
 	}
 }
+
+func TestFailedDirectoryIdentityCapturePreservesOwnedFieldsAndRetries(t *testing.T) {
+	db := testdb.NewMigrated(t)
+	ctx := context.Background()
+	rootDir := t.TempDir()
+	oldDir := filepath.Join(rootDir, "Old")
+	destDir := filepath.Join(rootDir, "New")
+	healthyDir := filepath.Join(rootDir, "Healthy")
+	oldPath := filepath.Join(oldDir, "Book.cbz")
+	oldXML := filepath.Join(oldDir, "Book.xml")
+	healthyPath := filepath.Join(healthyDir, "Neighbor.cbz")
+	healthyXML := filepath.Join(healthyDir, "Neighbor.ComicInfo.xml")
+	writeTestFile(t, oldPath, makeMinimalCBZBytes(t, `<ComicInfo><Series>Saga</Series><Number>1</Number></ComicInfo>`))
+	writeTestFile(t, oldXML, []byte(`<ComicInfo><Series>Saga</Series><Title>Keep On Missing DirID</Title></ComicInfo>`))
+	writeTestFile(t, healthyPath, makeMinimalCBZBytes(t, `<ComicInfo><Series>Healthy</Series><Number>1</Number></ComicInfo>`))
+	writeTestFile(t, healthyXML, []byte(`<ComicInfo><Series>Healthy</Series><Title>Healthy V1</Title></ComicInfo>`))
+
+	tx := postgres.NewTransactor(db.Pool)
+	var lib domain.Library
+	var root domain.LibraryRoot
+	if err := tx.WithTx(ctx, func(stx storage.Tx) error {
+		lib = domain.Library{
+			Name:          "Missing DirID Move",
+			Mode:          domain.LibraryModeVirtual,
+			ResolverChain: domain.DefaultResolverChain(),
+		}
+		if err := stx.Libraries().CreateLibrary(ctx, &lib); err != nil {
+			return err
+		}
+		root = domain.LibraryRoot{
+			LibraryID: lib.ID,
+			Path:      domain.NewPathIdentity([]byte(rootDir)),
+			State:     domain.LibraryRootStateOnline,
+		}
+		return stx.Libraries().CreateLibraryRoot(ctx, &root)
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	sc, err := NewScanner(tx, Options{Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := container.NewFormatRegistry()
+	if err := reg.Register(cbz.Format()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sc.ScanLibrary(ctx, lib.ID, ScanOptions{Formats: reg}); err != nil {
+		t.Fatal(err)
+	}
+	pre, err := sc.PreCheckLibrary(ctx, lib.ID, PreCheckOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cw := postgres.NewCatalogueWriteRepository(db.Pool)
+	assets, err := cw.ListAssetsByRoot(ctx, root.ID)
+	if err != nil || len(assets) != 2 {
+		t.Fatalf("expected 2 assets, got %d (err=%v)", len(assets), err)
+	}
+	var bookAsset domain.MediaAsset
+	var healthyVolID string
+	for _, a := range assets {
+		if a.RelPathDisplay == "Old/Book.cbz" {
+			bookAsset = a
+		} else {
+			healthyVolID = a.VolumeID
+		}
+	}
+	bookDigest := testdb.QueryVal[string](ctx, t, db, `SELECT value FROM asset_digests WHERE asset_id = $1 AND is_current = TRUE`, bookAsset.ID)
+
+	// Move Old/Book.cbz -> New/Book.cbz, read entries, REMOVE New before buildDirSidecarIndex
+	// so identity capture fails, then recreate New with same media inode before applyMoveComponent.
+	if err := os.MkdirAll(destDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	destPath := filepath.Join(destDir, "Book.cbz")
+	if err := os.Rename(oldPath, destPath); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(destDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	displaced := filepath.Join(rootDir, "Displaced")
+	if err := os.Rename(destDir, displaced); err != nil {
+		t.Fatal(err)
+	}
+	rel := domain.NewPathIdentity([]byte("New/Book.cbz"))
+	idx := buildDirSidecarIndex([]byte("New"), []byte(destDir), entries, eligibleSuffixesForRegistry(reg), nil)
+	if err := os.Mkdir(destDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(filepath.Join(displaced, "Book.cbz"), destPath); err != nil {
+		t.Fatal(err)
+	}
+	bundle := idx.collectForAsset(rel, KnownSidecarState{})
+	if bundle.DirComplete || bundle.DirFileInfo != nil {
+		t.Fatalf("expected incomplete bundle with nil DirFileInfo on failed identity capture, got %+v", bundle)
+	}
+	fi, err := os.Stat(destPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sc.applyMoveComponent(ctx, lib.ID, pre.Roots, []plannedMove{{
+		Asset: bookAsset, TargetRootID: root.ID,
+		Inspected: InspectedFile{
+			RelPath:    rel,
+			Format:     domain.MediaFormatCBZ,
+			Size:       fi.Size(),
+			Mtime:      normalizeMtime(fi.ModTime()),
+			DigestKind: domain.DigestKindXXH364Partial,
+			Digest:     bookDigest,
+			PageCount:  1,
+			Sidecars:   &bundle,
+		},
+	}}); err != nil {
+		t.Fatalf("applyMoveComponent failed: %v", err)
+	}
+	// Owned title from Old/Book.xml MUST NOT have been pruned when directory identity capture failed!
+	if vol, _ := cw.GetVolumeByID(ctx, bookAsset.VolumeID); vol.Title == nil || *vol.Title != "Keep On Missing DirID" {
+		t.Fatalf("failed directory identity capture wrongly pruned owned title: %+v", vol)
+	}
+
+	// Healthy neighbor updates cleanly while clean retry scan releases Old/Book.xml owned title.
+	writeTestFile(t, healthyXML, []byte(`<ComicInfo><Series>Healthy</Series><Title>Healthy V2</Title></ComicInfo>`))
+	if _, err := sc.ScanLibrary(ctx, lib.ID, ScanOptions{Formats: reg}); err != nil {
+		t.Fatal(err)
+	}
+	if hv, _ := cw.GetVolumeByID(ctx, healthyVolID); hv.Title == nil || *hv.Title != "Healthy V2" {
+		t.Fatalf("healthy neighbor failed to refresh: %+v", hv)
+	}
+	if vol, _ := cw.GetVolumeByID(ctx, bookAsset.VolumeID); vol.Title != nil {
+		t.Fatalf("clean retry scan should release old owned title, got %q", *vol.Title)
+	}
+}

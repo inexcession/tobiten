@@ -85,6 +85,7 @@ type SidecarObservation struct {
 // file in its immediate containing directory.
 type AssetSidecarBundle struct {
 	DirComplete      bool
+	SyntheticFS      bool
 	DirRelPath       []byte
 	AssetRelPath     []byte
 	DirMediaCount    int
@@ -130,6 +131,7 @@ type dirSidecarIndex struct {
 	dirFileInfo      os.FileInfo
 	eligibleSuffixes [][]byte
 	complete         bool
+	syntheticFS      bool
 	mediaCount       int
 	mediaByStem      map[string][]domain.PathIdentity
 	mylar            []sidecarCandidateEntry
@@ -238,9 +240,14 @@ func buildDirSidecarIndex(
 	statFn func([]byte) (os.FileInfo, error),
 ) *dirSidecarIndex {
 	var dirFI os.FileInfo
+	complete := true
 	if len(absDir) > 0 {
 		if fi, err := os.Stat(string(absDir)); err == nil && fi.IsDir() {
 			dirFI = fi
+		} else {
+			// Failed or missing real-directory identity must never authorize
+			// completeness, confirmed absence, or move slot pruning.
+			complete = false
 		}
 	}
 	idx := &dirSidecarIndex{
@@ -248,7 +255,7 @@ func buildDirSidecarIndex(
 		relDir:           slices.Clone(relDir),
 		dirFileInfo:      dirFI,
 		eligibleSuffixes: cloneByteSlices(eligibleSuffixes),
-		complete:         true,
+		complete:         complete,
 		mediaByStem:      make(map[string][]domain.PathIdentity),
 		folderArtwork:    make(map[string][]sidecarCandidateEntry),
 		baseCI:           make(map[string][]sidecarCandidateEntry),
@@ -405,6 +412,7 @@ func (idx *dirSidecarIndex) hasAnyCandidates() bool {
 func (idx *dirSidecarIndex) collectForAsset(relID domain.PathIdentity, known KnownSidecarState) AssetSidecarBundle {
 	bundle := AssetSidecarBundle{
 		DirComplete:      idx != nil && idx.complete,
+		SyntheticFS:      idx != nil && idx.syntheticFS,
 		DirRelPath:       slices.Clone(idx.relDir),
 		AssetRelPath:     slices.Clone(relID.Bytes),
 		DirMediaCount:    idx.mediaCount,
@@ -990,13 +998,12 @@ func (b AssetSidecarBundle) hasActionableChange() bool {
 	return len(b.Metadata) > 0 || len(b.Artwork) > 0
 }
 
-// needsPrecommitVerification reports whether b carries observations OR a verified
-// real-directory identity (including complete observation-free destinations used
-// to confirm non-applicability on moves) that must be re-verified before commit.
-// Synthetic fake-filesystem bundles with neither observations nor a real DirFileInfo
-// return false.
+// needsPrecommitVerification reports whether b carries observations, a captured
+// real-directory identity, or a non-synthetic completeness claim that must be
+// re-verified before commit. Only bundles explicitly tagged SyntheticFS with no
+// observations skip OS re-verification.
 func (b AssetSidecarBundle) needsPrecommitVerification() bool {
-	return b.hasActionableChange() || b.DirFileInfo != nil
+	return b.hasActionableChange() || b.DirFileInfo != nil || (b.DirComplete && !b.SyntheticFS)
 }
 
 func defaultEligibleArchiveSuffixes() [][]byte {
@@ -1059,6 +1066,9 @@ func verifyBundleBeforeCommitWithSuffixes(
 	dirInfo, err := os.Stat(string(absDir))
 	if err != nil || !dirInfo.IsDir() {
 		return downgradeBundleIndeterminate(bundle, "dir_unreadable", err), false
+	}
+	if bundle.DirFileInfo == nil && !bundle.SyntheticFS {
+		return downgradeBundleIndeterminate(bundle, "dir_identity_missing", nil), false
 	}
 	if bundle.DirFileInfo != nil && !os.SameFile(bundle.DirFileInfo, dirInfo) {
 		return downgradeBundleIndeterminate(bundle, "dir_identity_changed", nil), false

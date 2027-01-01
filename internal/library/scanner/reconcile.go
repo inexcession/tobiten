@@ -1713,16 +1713,7 @@ func (s *Scanner) reconcileComponentSidecars(
 	eventsToEmit []pendingMoveEvent,
 	now time.Time,
 ) error {
-	var lockTargets []dirLockTarget
-	for i, mv := range comp {
-		oldDir := parentDirBytes(mv.Asset.RelPathBytes)
-		newDir := parentDirBytes(eventsToEmit[i].asset.RelPathBytes)
-		lockTargets = append(lockTargets, dirLockTarget{rootID: mv.Asset.LibraryRootID, parentDir: oldDir})
-		if mv.Asset.LibraryRootID != eventsToEmit[i].asset.LibraryRootID || !bytes.Equal(oldDir, newDir) {
-			lockTargets = append(lockTargets, dirLockTarget{rootID: eventsToEmit[i].asset.LibraryRootID, parentDir: newDir})
-		}
-	}
-	if err := acquireSortedDirSidecarLocks(ctx, cw, lockTargets); err != nil {
+	if err := cw.AcquireLibrarySidecarLock(ctx, libraryID); err != nil {
 		return err
 	}
 	for i, mv := range comp {
@@ -1807,7 +1798,7 @@ func (s *Scanner) reconcileMovedAssetSidecars(
 	if curDigest != "" {
 		nextState.MediaDigest = curDigest
 	}
-	if err := cw.AcquireDirSidecarLock(ctx, movedAsset.LibraryRootID, parentDirBytes(movedAsset.RelPathBytes)); err != nil {
+	if err := cw.AcquireLibrarySidecarLock(ctx, libraryID); err != nil {
 		return err
 	}
 	_, primarySeries, err := findPrimarySeriesForUpdate(ctx, tx, cw, vol.ID)
@@ -2133,12 +2124,12 @@ func (s *Scanner) applyExternalModifyCatalogue(
 	verifiedInspected InspectedFile,
 	now time.Time,
 ) error {
+	if err := cw.AcquireLibrarySidecarLock(ctx, lib.ID); err != nil {
+		return err
+	}
 	parentDir := parentDirBytes(relPath.Bytes)
 	dirHasMylar, err := dirHasMylarState(ctx, cw, updatedAsset.LibraryRootID, parentDir)
 	if err != nil {
-		return err
-	}
-	if err := cw.AcquireDirSidecarLock(ctx, updatedAsset.LibraryRootID, parentDir); err != nil {
 		return err
 	}
 	useSidecarAtomic, prevState, prevTargets, err := shouldUseAtomicSidecarModify(ctx, tx, cw, updatedAsset.ID, vol.ID, verifiedInspected)
@@ -2917,7 +2908,7 @@ func (s *Scanner) applySidecarRefresh(
 			nextState := applyBundleToState(prevState, &verifiedBundle)
 			now := s.now().UTC().Truncate(time.Microsecond)
 
-			if err := cw.AcquireDirSidecarLock(ctx, asset.LibraryRootID, parentDirBytes(asset.RelPathBytes)); err != nil {
+			if err := cw.AcquireLibrarySidecarLock(ctx, libraryID); err != nil {
 				return err
 			}
 			_, primarySeries, err := findPrimarySeriesForUpdate(ctx, tx, cw, vol.ID)
@@ -3063,7 +3054,7 @@ func (s *Scanner) applyMarkMissing(
 			if err := cw.UpdateAsset(ctx, asset); err != nil {
 				return err
 			}
-			if err := cw.AcquireDirSidecarLock(ctx, asset.LibraryRootID, parentDirBytes(asset.RelPathBytes)); err != nil {
+			if err := cw.AcquireLibrarySidecarLock(ctx, libraryID); err != nil {
 				return err
 			}
 			if err := reconcileDirMylarPeers(ctx, tx, cw, s.outbox, libraryID, asset.LibraryRootID, parentDirBytes(asset.RelPathBytes), nil, true, ts); err != nil {

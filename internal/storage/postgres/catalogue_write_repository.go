@@ -3,7 +3,6 @@ package postgres
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -118,23 +117,36 @@ func validateSeriesResolverKeyArgs(libraryID, resolverKey string) error {
 	return nil
 }
 
-// AcquireDirSidecarLock acquires a transaction-scoped advisory lock on
-// (libraryRootID, parentDir) so concurrent indexers, moves, and modifies in
-// the same Mylar-participating directory serialize peer series locking and
-// conflict evaluation in a deadlock-free canonical order.
-func (r *CatalogueWriteRepository) AcquireDirSidecarLock(
+// AcquireLibrarySidecarLock acquires an exclusive transaction-scoped advisory
+// lock on libraryID so multi-series sidecar/Mylar reconciliation across
+// overlapping directories and roots serializes strictly before series row locks.
+func (r *CatalogueWriteRepository) AcquireLibrarySidecarLock(
 	ctx context.Context,
-	libraryRootID string,
-	parentDir []byte,
+	libraryID string,
 ) error {
 	if r.scope == nil {
 		return storage.ErrTransactionRequired
 	}
-	if strings.TrimSpace(libraryRootID) == "" {
-		return domain.ErrEmptyLibraryRootID
+	if strings.TrimSpace(libraryID) == "" {
+		return domain.ErrEmptyLibraryID
 	}
-	dirKey := libraryRootID + ":" + hex.EncodeToString(parentDir)
-	return mapPgError(r.q.AcquireDirSidecarLock(ctx, dirKey))
+	return mapPgError(r.q.AcquireLibrarySidecarLock(ctx, libraryID))
+}
+
+// AcquireLibrarySidecarLockShared acquires a shared transaction-scoped advisory
+// lock on libraryID so ordinary non-sidecar, non-Mylar indexes run concurrently
+// without deadlocking against first-Mylar exclusive writers.
+func (r *CatalogueWriteRepository) AcquireLibrarySidecarLockShared(
+	ctx context.Context,
+	libraryID string,
+) error {
+	if r.scope == nil {
+		return storage.ErrTransactionRequired
+	}
+	if strings.TrimSpace(libraryID) == "" {
+		return domain.ErrEmptyLibraryID
+	}
+	return mapPgError(r.q.AcquireLibrarySidecarLockShared(ctx, libraryID))
 }
 
 // AcquireSeriesVariantLock acquires a transaction-scoped advisory lock on

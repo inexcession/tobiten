@@ -12,15 +12,27 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-const acquireDirSidecarLock = `-- name: AcquireDirSidecarLock :exec
+const acquireLibrarySidecarLock = `-- name: AcquireLibrarySidecarLock :exec
 SELECT pg_advisory_xact_lock(
-    1414747725,
+    1414747726,
     hashtext($1::text)
 )
 `
 
-func (q *Queries) AcquireDirSidecarLock(ctx context.Context, dirKey string) error {
-	_, err := q.db.Exec(ctx, acquireDirSidecarLock, dirKey)
+func (q *Queries) AcquireLibrarySidecarLock(ctx context.Context, libraryID string) error {
+	_, err := q.db.Exec(ctx, acquireLibrarySidecarLock, libraryID)
+	return err
+}
+
+const acquireLibrarySidecarLockShared = `-- name: AcquireLibrarySidecarLockShared :exec
+SELECT pg_advisory_xact_lock_shared(
+    1414747726,
+    hashtext($1::text)
+)
+`
+
+func (q *Queries) AcquireLibrarySidecarLockShared(ctx context.Context, libraryID string) error {
+	_, err := q.db.Exec(ctx, acquireLibrarySidecarLockShared, libraryID)
 	return err
 }
 

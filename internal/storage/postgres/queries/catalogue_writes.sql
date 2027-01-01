@@ -85,10 +85,16 @@ SELECT pg_advisory_xact_lock(
     hashtext(sqlc.arg(variant_key)::text)
 );
 
--- name: AcquireDirSidecarLock :exec
+-- name: AcquireLibrarySidecarLock :exec
 SELECT pg_advisory_xact_lock(
-    1414747725,
-    hashtext(sqlc.arg(dir_key)::text)
+    1414747726,
+    hashtext(sqlc.arg(library_id)::text)
+);
+
+-- name: AcquireLibrarySidecarLockShared :exec
+SELECT pg_advisory_xact_lock_shared(
+    1414747726,
+    hashtext(sqlc.arg(library_id)::text)
 );
 
 -- name: GetSeriesByIDForWrite :one

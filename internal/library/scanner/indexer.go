@@ -91,6 +91,8 @@ func (idx *Indexer) indexFileWithRootSnapshot(
 	return idx.indexFile(ctx, in, checkedRoots, true)
 }
 
+var errRetryWithExclusiveSidecarLock = errors.New("scanner: retry index with exclusive library sidecar lock")
+
 func (idx *Indexer) indexFile(
 	ctx context.Context,
 	in IndexFileInput,
@@ -109,27 +111,35 @@ func (idx *Indexer) indexFile(
 	}
 
 	var result *IndexFileResult
-	err = idx.tx.WithReadCommittedTx(ctx, func(tx storage.Tx) error {
-		// Align both indexer entry points with the reconciliation lock order:
-		// libraries (FOR UPDATE in reconciliation, FOR KEY SHARE here) before
-		// library_roots, volumes, media_assets, and series.
-		if verifySnapshot {
-			if err := lockAndVerifyRootSnapshot(ctx, tx, in.LibraryID, checkedRoots); err != nil {
-				return err
+	forceExclusive := false
+	for attempt := range 2 {
+		err = idx.tx.WithReadCommittedTx(ctx, func(tx storage.Tx) error {
+			// Align both indexer entry points with the reconciliation lock order:
+			// libraries (FOR UPDATE in reconciliation, FOR KEY SHARE here) before
+			// library_roots, volumes, media_assets, library_sidecar_lock, and series.
+			if verifySnapshot {
+				if err := lockAndVerifyRootSnapshot(ctx, tx, in.LibraryID, checkedRoots); err != nil {
+					return err
+				}
+			} else {
+				libRepo := tx.Libraries()
+				if libRepo == nil {
+					return errors.New("scanner: library repository is required")
+				}
+				if err := libRepo.LockLibraryForKeyShare(ctx, in.LibraryID); err != nil {
+					return err
+				}
 			}
-		} else {
-			libRepo := tx.Libraries()
-			if libRepo == nil {
-				return errors.New("scanner: library repository is required")
-			}
-			if err := libRepo.LockLibraryForKeyShare(ctx, in.LibraryID); err != nil {
-				return err
-			}
+			var txErr error
+			result, txErr = idx.indexFileWithValidatedPath(ctx, tx, in, relPath, forceExclusive)
+			return txErr
+		})
+		if errors.Is(err, errRetryWithExclusiveSidecarLock) && attempt == 0 {
+			forceExclusive = true
+			continue
 		}
-		var txErr error
-		result, txErr = idx.indexFileWithValidatedPath(ctx, tx, in, relPath)
-		return txErr
-	})
+		break
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -187,6 +197,7 @@ func (idx *Indexer) indexFileWithValidatedPath(
 	tx storage.Tx,
 	in IndexFileInput,
 	relPath domain.PathIdentity,
+	forceExclusiveSidecarLock bool,
 ) (*IndexFileResult, error) {
 	now := idx.now().UTC()
 	lib, root, err := loadLibraryAndRoot(ctx, tx, in.LibraryID, in.LibraryRootID)
@@ -221,24 +232,15 @@ func (idx *Indexer) indexFileWithValidatedPath(
 		return nil, err
 	}
 
-	parentDir := parentDirBytes(relPath.Bytes)
-	dirHasMylar, err := dirHasMylarState(ctx, cw, root.ID, parentDir)
+	dirHasMylar, needExclusive, err := acquireIndexLibrarySidecarLock(ctx, cw, lib.ID, root.ID, parentDirBytes(relPath.Bytes), vol.ID, volCreated, hasSidecars, useSidecarVol, forceExclusiveSidecarLock)
 	if err != nil {
 		return nil, err
 	}
-	// Acquire the directory sidecar lock BEFORE locking any series row so concurrent
-	// indexes into distinct series within the same Mylar-participating directory
-	// serialize peer checks and cannot form a cross-series lock cycle.
-	if hasSidecars || useSidecarVol || dirHasMylar {
-		if err := cw.AcquireDirSidecarLock(ctx, root.ID, parentDir); err != nil {
-			return nil, err
-		}
-	}
 
 	// Lock and decide ownership for an already-existing series only AFTER resolving/locking
-	// the volume (and directory sidecar lock when needed) so lock order stays
-	// volumes -> dir_sidecar_lock -> series -> ownership.
-	series, useSidecarSer, err := lockOrSyncExistingSeriesOwnershipAware(ctx, cw, series, seriesCreated, hasSidecars || useSidecarVol, proposedSeries, now)
+	// the volume and library_sidecar_lock so lock order stays
+	// volumes -> library_sidecar_lock -> series -> ownership.
+	series, useSidecarSer, err := lockOrSyncExistingSeriesOwnershipAware(ctx, cw, series, seriesCreated, hasSidecars || useSidecarVol, !needExclusive, proposedSeries, now)
 	if err != nil {
 		return nil, err
 	}
@@ -274,6 +276,55 @@ func (idx *Indexer) indexFileWithValidatedPath(
 		Asset:                asset,
 		InvalidUTF8PathEvent: invalidEv,
 	}, nil
+}
+
+// acquireIndexLibrarySidecarLock acquires the library-scoped sidecar lock BEFORE
+// any series row lock:
+//   - multi-series sidecar/Mylar operations across overlapping directories and roots
+//     serialize strictly above series row locks (no cross-directory A<->B cycles),
+//   - ordinary no-sidecar/no-Mylar indexes run concurrently under the shared lock,
+//   - if a first-Mylar writer commits right as a shared lock is acquired, we roll
+//     back cleanly and retry once with the exclusive lock (never upgrading in-place).
+func acquireIndexLibrarySidecarLock(
+	ctx context.Context,
+	cw storage.CatalogueWriteRepository,
+	libraryID, rootID string,
+	parentDir []byte,
+	volumeID string,
+	volCreated, hasSidecars, useSidecarVol, forceExclusive bool,
+) (bool, bool, error) {
+	dirHasMylar, err := dirHasMylarState(ctx, cw, rootID, parentDir)
+	if err != nil {
+		return false, false, err
+	}
+	needExclusive := forceExclusive || hasSidecars || useSidecarVol || dirHasMylar
+	if needExclusive {
+		if err := cw.AcquireLibrarySidecarLock(ctx, libraryID); err != nil {
+			return false, false, err
+		}
+		dirHasMylar, err = dirHasMylarState(ctx, cw, rootID, parentDir)
+		return dirHasMylar, true, err
+	}
+	if err := cw.AcquireLibrarySidecarLockShared(ctx, libraryID); err != nil {
+		return false, false, err
+	}
+	dirHasMylar, err = dirHasMylarState(ctx, cw, rootID, parentDir)
+	if err != nil {
+		return false, false, err
+	}
+	if dirHasMylar {
+		return false, false, errRetryWithExclusiveSidecarLock
+	}
+	if !volCreated {
+		volOwns, oErr := volumeParticipatesInSidecarOwnership(ctx, cw, volumeID)
+		if oErr != nil {
+			return false, false, oErr
+		}
+		if volOwns {
+			return false, false, errRetryWithExclusiveSidecarLock
+		}
+	}
+	return false, false, nil
 }
 
 func resolveIndexedEvidence(
@@ -368,6 +419,7 @@ func lockOrSyncExistingSeriesOwnershipAware(
 	series *domain.Series,
 	seriesCreated bool,
 	forceOwnership bool,
+	retryIfOwned bool,
 	proposedSeries domain.Series,
 	now time.Time,
 ) (*domain.Series, bool, error) {
@@ -386,6 +438,9 @@ func lockOrSyncExistingSeriesOwnershipAware(
 		return nil, false, err
 	}
 	if owns {
+		if retryIfOwned {
+			return nil, false, errRetryWithExclusiveSidecarLock
+		}
 		return locked, true, nil
 	}
 	synced, err := syncExistingSeries(ctx, cw, locked.ID, proposedSeries, now)
