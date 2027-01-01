@@ -54,6 +54,8 @@ var (
 	ErrMalformedJSON = errors.New("sidecar: malformed JSON")
 	// ErrInvalidMylar indicates a structurally invalid Mylar series.json document.
 	ErrInvalidMylar = errors.New("sidecar: invalid Mylar series.json")
+	// ErrInvalidString indicates a recognized metadata field or map key/value contains NUL or invalid UTF-8.
+	ErrInvalidString = errors.New("sidecar: metadata contains NUL or invalid UTF-8")
 	// ErrNilReader indicates a nil io.Reader was passed to a parser.
 	ErrNilReader = errors.New("sidecar: nil reader")
 )
@@ -164,7 +166,11 @@ func ParseComicInfo(r io.Reader, mode comicinfo.Mode) (Metadata, error) {
 	if err != nil {
 		return Metadata{}, err
 	}
-	return fromComicInfo(ci, diags), nil
+	out := fromComicInfo(ci, diags)
+	if err := ValidateMetadata(out); err != nil {
+		return Metadata{}, err
+	}
+	return out, nil
 }
 
 func fromComicInfo(ci comicinfo.Metadata, diags []comicinfo.Diagnostic) Metadata {
@@ -492,6 +498,9 @@ func stepJSONDelim(stack []jsonFrame, top *jsonFrame, delim json.Delim, seenRoot
 }
 
 func mapMylar(m *mylarMetadata) (Metadata, error) {
+	if err := validateMylarFields(m); err != nil {
+		return Metadata{}, err
+	}
 	if m.Type != "" && !strings.EqualFold(strings.TrimSpace(m.Type), "comicSeries") {
 		return Metadata{}, fmt.Errorf("%w: unsupported metadata type %q", ErrInvalidMylar, m.Type)
 	}
@@ -516,10 +525,174 @@ func mapMylar(m *mylarMetadata) (Metadata, error) {
 	if total, ok := parseOptionalInt(string(m.TotalIssues), 0, math.MaxInt32); ok {
 		series.TotalVolumes = &total
 	}
-	return Metadata{
+	out := Metadata{
 		Source: SourceMylar,
 		Series: series,
-	}, nil
+	}
+	if err := ValidateMetadata(out); err != nil {
+		return Metadata{}, err
+	}
+	return out, nil
+}
+
+func validateMylarFields(m *mylarMetadata) error {
+	fields := []struct {
+		name string
+		val  string
+	}{
+		{"type", m.Type},
+		{"publisher", m.Publisher},
+		{"imprint", m.Imprint},
+		{"name", m.Name},
+		{"comicid", string(m.ComicID)},
+		{"year", string(m.Year)},
+		{"description_text", m.DescriptionText},
+		{"description_formatted", m.DescriptionFormatted},
+		{"age_rating", m.AgeRating},
+		{"total_issues", string(m.TotalIssues)},
+		{"status", m.Status},
+	}
+	for _, f := range fields {
+		if err := validateCleanString(f.name, f.val); err != nil {
+			return fmt.Errorf("%w: %w", ErrMalformedJSON, err)
+		}
+	}
+	return nil
+}
+
+func validateCleanString(field, s string) error {
+	if !utf8.ValidString(s) {
+		return fmt.Errorf("%w: invalid UTF-8 in %s", ErrInvalidString, field)
+	}
+	if strings.IndexByte(s, 0) >= 0 {
+		return fmt.Errorf("%w: NUL byte in %s", ErrInvalidString, field)
+	}
+	return nil
+}
+
+func validateCleanSlice(field string, items []string) error {
+	for _, s := range items {
+		if err := validateCleanString(field, s); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateCleanMap(field string, m map[string]string) error {
+	for k, v := range m {
+		if err := validateCleanString(field+" key", k); err != nil {
+			return err
+		}
+		if err := validateCleanString(field+" value", v); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ValidateMetadata verifies that all typed string fields, slices, and map
+// keys/values in meta contain valid UTF-8 and no U+0000 (NUL) bytes before
+// crossing any database boundary.
+func ValidateMetadata(meta Metadata) error {
+	if err := validateSeriesMetadata(meta.Series); err != nil {
+		return err
+	}
+	if err := validateVolumeMetadata(meta.Volume); err != nil {
+		return err
+	}
+	for _, m := range meta.Memberships {
+		if err := validateCleanString("memberships.series_title", m.SeriesTitle); err != nil {
+			return err
+		}
+		if err := validateCleanString("memberships.raw_position", m.RawPosition); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateStringFields(fields []struct{ name, val string }) error {
+	for _, f := range fields {
+		if err := validateCleanString(f.name, f.val); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateCredits(prefix string, credits []Credit) error {
+	for _, c := range credits {
+		if err := validateStringFields([]struct{ name, val string }{
+			{prefix + ".name", c.Name},
+			{prefix + ".raw_role", c.RawRole},
+			{prefix + ".file_as", c.FileAs},
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateSeriesMetadata(s SeriesMetadata) error {
+	if err := validateStringFields([]struct{ name, val string }{
+		{"series.title", s.Title},
+		{"series.title_sort", s.TitleSort},
+		{"series.summary", s.Summary},
+		{"series.publisher", s.Publisher},
+		{"series.imprint", s.Imprint},
+		{"series.language", s.Language},
+		{"series.status", string(s.Status)},
+		{"series.age_rating", s.AgeRating},
+	}); err != nil {
+		return err
+	}
+	if err := validateCleanSlice("series.genres", s.Genres); err != nil {
+		return err
+	}
+	if err := validateCleanSlice("series.tags", s.Tags); err != nil {
+		return err
+	}
+	if err := validateCleanMap("series.external_ids", s.ExternalIDs); err != nil {
+		return err
+	}
+	return validateCredits("series.credits", s.Credits)
+}
+
+func validateVolumeMetadata(v VolumeMetadata) error {
+	if err := validateStringFields([]struct{ name, val string }{
+		{"volume.title", v.Title},
+		{"volume.title_sort", v.TitleSort},
+		{"volume.number", v.Number},
+		{"volume.summary", v.Summary},
+		{"volume.publisher", v.Publisher},
+		{"volume.imprint", v.Imprint},
+		{"volume.language", v.Language},
+		{"volume.age_rating", v.AgeRating},
+		{"volume.manga", v.Manga},
+		{"volume.web", v.Web},
+		{"volume.cover_image", v.CoverImage},
+	}); err != nil {
+		return err
+	}
+	if err := validateCleanSlice("volume.genres", v.Genres); err != nil {
+		return err
+	}
+	if err := validateCleanSlice("volume.tags", v.Tags); err != nil {
+		return err
+	}
+	if err := validateCleanMap("volume.external_ids", v.ExternalIDs); err != nil {
+		return err
+	}
+	if err := validateCredits("volume.credits", v.Credits); err != nil {
+		return err
+	}
+	for _, e := range v.Entities {
+		if err := validateCleanString("volume.entities.name", e.Name); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func mapMylarStatus(raw string) domain.SeriesStatus {
@@ -543,7 +716,11 @@ func ParseOPF(r io.Reader) (Metadata, error) {
 	if err != nil {
 		return Metadata{}, err
 	}
-	return FromOPF(pkg), nil
+	out := FromOPF(pkg)
+	if err := ValidateMetadata(out); err != nil {
+		return Metadata{}, err
+	}
+	return out, nil
 }
 
 // FromOPF maps a parsed opf.Package onto the common Metadata projection.

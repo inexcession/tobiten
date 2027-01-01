@@ -194,14 +194,12 @@ func (idx *Indexer) indexFileWithValidatedPath(
 		return nil, err
 	}
 
-	res, err := resolveInspectedFile(in.Inspected, relPath, lib.ResolverChain)
+	hasSidecars, res, effectiveInspected, initialState, err := resolveIndexedEvidence(in.Inspected, relPath, lib.ResolverChain)
 	if err != nil {
 		return nil, err
 	}
-	res.Number = normalizeZeroFloatPtr(res.Number)
-
 	cw := tx.CatalogueWrites()
-	series, proposedSeries, seriesCreated, err := resolveOrCreateSeriesFromInspected(ctx, cw, lib.ID, res, in.Inspected, now)
+	series, proposedSeries, seriesCreated, err := resolveOrCreateSeriesFromInspected(ctx, cw, lib.ID, res, effectiveInspected, now)
 	if err != nil {
 		return nil, err
 	}
@@ -211,10 +209,18 @@ func (idx *Indexer) indexFileWithValidatedPath(
 		seriesID = series.ID
 	}
 	var secondaryMemberships []domain.SeriesMembership
-	if !res.Standalone && seriesID != "" && in.Inspected.OPFMetadata != nil {
-		secondaryMemberships, err = resolveSecondaryMemberships(ctx, cw, lib.ID, res.Series.Key, in.Inspected.OPFMetadata, now)
-		if err != nil {
-			return nil, err
+	if !res.Standalone && seriesID != "" {
+		var secMeta *sidecar.Metadata
+		if hasSidecars {
+			secMeta = selectHighestRankedOPFMeta(in.Inspected.Format, initialState)
+		} else {
+			secMeta = effectiveInspected.OPFMetadata
+		}
+		if secMeta != nil {
+			secondaryMemberships, err = resolveSecondaryMemberships(ctx, cw, lib.ID, res.Series.Key, secMeta, now)
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 	// Serialize concurrent indexers on the same (series, kind, number) variant from
@@ -225,18 +231,16 @@ func (idx *Indexer) indexFileWithValidatedPath(
 			return nil, err
 		}
 	}
-	vol, volCreated, err := resolveOrCreateVolume(ctx, cw, lib.ID, seriesID, res, in.Inspected, in.TargetVolumeID, now)
+	vol, volCreated, err := resolveOrCreateVolume(ctx, cw, lib.ID, seriesID, res, effectiveInspected, in.TargetVolumeID, now)
 	if err != nil {
 		return nil, err
 	}
 
 	// Lock and sync an already-existing series only AFTER resolving/locking the
 	// volume so the lock order matches volumes -> series_memberships -> series.
-	if !seriesCreated && series != nil {
-		series, err = syncExistingSeries(ctx, cw, series.ID, proposedSeries, now)
-		if err != nil {
-			return nil, err
-		}
+	series, err = lockOrSyncExistingSeries(ctx, cw, series, seriesCreated, hasSidecars, proposedSeries, now)
+	if err != nil {
+		return nil, err
 	}
 
 	if err := syncIndexedVolumeMembershipsWithSecondary(ctx, tx, vol.ID, seriesID, res, secondaryMemberships, volCreated); err != nil {
@@ -248,7 +252,15 @@ func (idx *Indexer) indexFileWithValidatedPath(
 		return nil, err
 	}
 
-	if err := importInspectedCreditsAndEntities(ctx, tx, vol.ID, in.Inspected); err != nil {
+	if hasSidecars {
+		if err := reconcileAssetSidecarStateAndTargets(
+			ctx, tx, cw, idx.outbox, lib.ID, asset, vol,
+			series, seriesCreated, volCreated, initialState, nil,
+			false, now,
+		); err != nil {
+			return nil, err
+		}
+	} else if err := importInspectedCreditsAndEntities(ctx, tx, vol.ID, in.Inspected); err != nil {
 		return nil, err
 	}
 
@@ -265,6 +277,56 @@ func (idx *Indexer) indexFileWithValidatedPath(
 		Asset:                asset,
 		InvalidUTF8PathEvent: invalidEv,
 	}, nil
+}
+
+func resolveIndexedEvidence(
+	inspected InspectedFile,
+	relPath domain.PathIdentity,
+	chain []domain.ResolverName,
+) (bool, resolver.Result, InspectedFile, AssetSidecarState, error) {
+	hasSidecars := inspected.Sidecars != nil && inspected.Sidecars.hasActionableChange()
+	if !hasSidecars {
+		res, err := resolveInspectedFile(inspected, relPath, chain)
+		if err != nil {
+			return false, resolver.Result{}, inspected, AssetSidecarState{}, err
+		}
+		res.Number = normalizeZeroFloatPtr(res.Number)
+		return false, res, inspected, AssetSidecarState{}, nil
+	}
+	initialState := buildAssetSidecarStateFromInspected(inspected, newAssetSidecarState())
+	res, mergedMeta, err := resolveWithMergedEvidence(inspected.Format, initialState, relPath, chain)
+	if err != nil {
+		return false, resolver.Result{}, inspected, AssetSidecarState{}, err
+	}
+	res.Number = normalizeZeroFloatPtr(res.Number)
+	effective := inspected
+	if mergedMeta != nil && inspected.ComicInfo == nil && inspected.OPFMetadata == nil {
+		switch mergedMeta.Source {
+		case sidecar.SourceOPF:
+			effective.OPFMetadata = mergedMeta
+		case sidecar.SourceComicInfo:
+			effective.ComicInfo = comicInfoFromSidecarMeta(mergedMeta)
+		}
+	}
+	return true, res, effective, initialState, nil
+}
+
+func lockOrSyncExistingSeries(
+	ctx context.Context,
+	cw storage.CatalogueWriteRepository,
+	series *domain.Series,
+	seriesCreated bool,
+	hasSidecars bool,
+	proposedSeries domain.Series,
+	now time.Time,
+) (*domain.Series, error) {
+	if seriesCreated || series == nil {
+		return series, nil
+	}
+	if hasSidecars {
+		return cw.GetSeriesByIDForUpdate(ctx, series.ID)
+	}
+	return syncExistingSeries(ctx, cw, series.ID, proposedSeries, now)
 }
 
 func loadLibraryAndRoot(
@@ -1076,4 +1138,37 @@ func encodeJSONObject(m map[string]any) ([]byte, error) {
 		return []byte("{}"), nil
 	}
 	return json.Marshal(m)
+}
+
+func comicInfoFromSidecarMeta(meta *sidecar.Metadata) *comicinfo.Metadata {
+	if meta == nil {
+		return nil
+	}
+	ci := &comicinfo.Metadata{
+		Series:      meta.Series.Title,
+		Title:       meta.Volume.Title,
+		Number:      meta.Volume.Number,
+		Volume:      copyInt32Ptr(meta.Volume.Volume),
+		Summary:     meta.Volume.Summary,
+		Publisher:   firstNonEmptyStr(meta.Series.Publisher, meta.Volume.Publisher),
+		Imprint:     firstNonEmptyStr(meta.Series.Imprint, meta.Volume.Imprint),
+		LanguageISO: firstNonEmptyStr(meta.Series.Language, meta.Volume.Language),
+		AgeRating:   firstNonEmptyStr(meta.Series.AgeRating, meta.Volume.AgeRating),
+		Manga:       meta.Volume.Manga,
+		Year:        copyInt32Ptr(meta.Volume.Year),
+		Month:       copyInt32Ptr(meta.Volume.Month),
+		Day:         copyInt32Ptr(meta.Volume.Day),
+		Web:         meta.Volume.Web,
+		CoverImage:  meta.Volume.CoverImage,
+		Genre:       slices.Clone(meta.Volume.Genres),
+		Tags:        slices.Clone(meta.Volume.Tags),
+	}
+	if meta.Series.TotalVolumes != nil && *meta.Series.TotalVolumes >= 0 {
+		tv := int32(*meta.Series.TotalVolumes)
+		ci.Count = &tv
+	}
+	if gtin, ok := meta.Volume.ExternalIDs["gtin"]; ok {
+		ci.GTIN = gtin
+	}
+	return ci
 }

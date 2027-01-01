@@ -154,6 +154,7 @@ type pollEntry struct {
 	depthLimited bool
 	size         int64
 	mtime        time.Time
+	contentHash  string
 }
 
 type rootSnapshot struct {
@@ -1336,12 +1337,24 @@ func (w *Watcher) visitSnapshotEntry(
 		if isTemporaryFileName(nameBytes) {
 			return nil
 		}
-		out[relKey] = pollEntry{
-			size:  info.Size(),
-			mtime: info.ModTime().UTC(),
-		}
+		out[relKey] = snapshotRegularEntry(absDir, absBytes, nameBytes, info)
 	}
 	return nil
+}
+
+func snapshotRegularEntry(absDir, absBytes, nameBytes []byte, info os.FileInfo) pollEntry {
+	pe := pollEntry{
+		size:  info.Size(),
+		mtime: info.ModTime().UTC(),
+	}
+	if isMetadataSidecarFileName(nameBytes) {
+		if h, ok := hashMetadataSidecarForPoll(absDir, absBytes); ok {
+			pe.contentHash = h
+		} else {
+			pe.unreadable = true
+		}
+	}
+	return pe
 }
 
 func snapshotsEqual(a, b rootSnapshot) bool {
@@ -1353,7 +1366,7 @@ func snapshotsEqual(a, b rootSnapshot) bool {
 		if !ok {
 			return false
 		}
-		if va.isDir != vb.isDir || va.isMarker != vb.isMarker || va.unreadable != vb.unreadable || va.depthLimited != vb.depthLimited || va.size != vb.size || !va.mtime.Equal(vb.mtime) {
+		if va.isDir != vb.isDir || va.isMarker != vb.isMarker || va.unreadable != vb.unreadable || va.depthLimited != vb.depthLimited || va.size != vb.size || !va.mtime.Equal(vb.mtime) || va.contentHash != vb.contentHash {
 			return false
 		}
 	}

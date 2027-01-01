@@ -1423,3 +1423,334 @@ func mapCatalogueWriteError(err error) error {
 	}
 	return mapPgError(err)
 }
+
+// GetAssetSidecarState retrieves the persisted scanner sidecar observation record for assetID.
+func (r *CatalogueWriteRepository) GetAssetSidecarState(ctx context.Context, assetID string) (*storage.AssetSidecarStateRecord, error) {
+	if strings.TrimSpace(assetID) == "" {
+		return nil, domain.ErrEmptyAssetID
+	}
+	row, err := r.q.GetAssetSidecarState(ctx, assetID)
+	if err != nil {
+		return nil, mapPgError(err)
+	}
+	out := assetSidecarStateModelToStorage(row)
+	return &out, nil
+}
+
+// UpsertAssetSidecarState persists or replaces the scanner sidecar observation record for record.AssetID.
+func (r *CatalogueWriteRepository) UpsertAssetSidecarState(ctx context.Context, record *storage.AssetSidecarStateRecord) error {
+	if record == nil {
+		return errors.New("asset sidecar state record cannot be nil")
+	}
+	if strings.TrimSpace(record.AssetID) == "" {
+		return domain.ErrEmptyAssetID
+	}
+	version := record.Version
+	if version <= 0 {
+		version = 1
+	}
+	stateBytes, err := normalizeJSONObjectRaw(record.State)
+	if err != nil {
+		return fmt.Errorf("validating asset sidecar state json: %w", err)
+	}
+	targets := slices.Clone(record.TargetSeriesIDs)
+	if targets == nil {
+		targets = []string{}
+	}
+	updatedAt := normalizeTimestampOrNow(record.UpdatedAt)
+	row, err := r.q.UpsertAssetSidecarState(ctx, UpsertAssetSidecarStateParams{
+		AssetID:         record.AssetID,
+		Version:         int32(version),
+		TargetSeriesIds: targets,
+		State:           stateBytes,
+		UpdatedAt:       updatedAt,
+	})
+	if err != nil {
+		return mapCatalogueWriteError(err)
+	}
+	*record = assetSidecarStateModelToStorage(row)
+	return nil
+}
+
+// DeleteAssetSidecarState removes any persisted scanner sidecar observation record for assetID.
+func (r *CatalogueWriteRepository) DeleteAssetSidecarState(ctx context.Context, assetID string) error {
+	if strings.TrimSpace(assetID) == "" {
+		return domain.ErrEmptyAssetID
+	}
+	return mapPgError(r.q.DeleteAssetSidecarState(ctx, assetID))
+}
+
+// ListAssetSidecarStatesByLibrary returns all scanner sidecar observation records in libraryID.
+func (r *CatalogueWriteRepository) ListAssetSidecarStatesByLibrary(ctx context.Context, libraryID string) ([]storage.AssetSidecarStateRecord, error) {
+	if strings.TrimSpace(libraryID) == "" {
+		return nil, domain.ErrEmptyLibraryID
+	}
+	rows, err := r.q.ListAssetSidecarStatesByLibrary(ctx, libraryID)
+	if err != nil {
+		return nil, mapPgError(err)
+	}
+	out := make([]storage.AssetSidecarStateRecord, len(rows))
+	for i, row := range rows {
+		out[i] = assetSidecarStateModelToStorage(row)
+	}
+	return out, nil
+}
+
+// ListAssetSidecarStatesByVolume returns all assets in volumeID that have persisted sidecar state,
+// ordered deterministically by (library_root_id, rel_path_bytes, asset_id).
+func (r *CatalogueWriteRepository) ListAssetSidecarStatesByVolume(ctx context.Context, volumeID string) ([]storage.AssetSidecarStateEntry, error) {
+	return listAssetSidecarStateEntries(volumeID, domain.ErrEmptyVolumeID,
+		func(id string) ([]ListAssetSidecarStatesByVolumeRow, error) {
+			return r.q.ListAssetSidecarStatesByVolume(ctx, id)
+		},
+		func(row ListAssetSidecarStatesByVolumeRow) (MediaAsset, ScannerAssetSidecarState) {
+			return row.MediaAsset, ScannerAssetSidecarState{
+				AssetID: row.StateAssetID, Version: row.StateVersion,
+				TargetSeriesIds: row.StateTargetSeriesIds, State: row.StateJson, UpdatedAt: row.StateUpdatedAt,
+			}
+		},
+	)
+}
+
+// ListAssetSidecarStatesByTargetSeries returns all assets whose persisted sidecar state targets seriesID,
+// ordered deterministically by (library_root_id, rel_path_bytes, asset_id).
+func (r *CatalogueWriteRepository) ListAssetSidecarStatesByTargetSeries(ctx context.Context, seriesID string) ([]storage.AssetSidecarStateEntry, error) {
+	return listAssetSidecarStateEntries(seriesID, domain.ErrEmptySeriesID,
+		func(id string) ([]ListAssetSidecarStatesByTargetSeriesRow, error) {
+			return r.q.ListAssetSidecarStatesByTargetSeries(ctx, id)
+		},
+		func(row ListAssetSidecarStatesByTargetSeriesRow) (MediaAsset, ScannerAssetSidecarState) {
+			return row.MediaAsset, ScannerAssetSidecarState{
+				AssetID: row.StateAssetID, Version: row.StateVersion,
+				TargetSeriesIds: row.StateTargetSeriesIds, State: row.StateJson, UpdatedAt: row.StateUpdatedAt,
+			}
+		},
+	)
+}
+
+func listAssetSidecarStateEntries[R any](
+	id string,
+	emptyErr error,
+	fetch func(string) ([]R, error),
+	extract func(R) (MediaAsset, ScannerAssetSidecarState),
+) ([]storage.AssetSidecarStateEntry, error) {
+	if strings.TrimSpace(id) == "" {
+		return nil, emptyErr
+	}
+	rows, err := fetch(id)
+	if err != nil {
+		return nil, mapPgError(err)
+	}
+	out := make([]storage.AssetSidecarStateEntry, len(rows))
+	for i, row := range rows {
+		rawAsset, rawState := extract(row)
+		asset, convErr := mediaAssetModelToDomain(rawAsset)
+		if convErr != nil {
+			return nil, convErr
+		}
+		out[i] = storage.AssetSidecarStateEntry{
+			Asset:  asset,
+			Record: assetSidecarStateModelToStorage(rawState),
+		}
+	}
+	return out, nil
+}
+
+type ownershipOps struct {
+	kind     string
+	emptyErr error
+	get      func(string) (ownershipRow, error)
+	upsert   func(ownershipRow) (ownershipRow, error)
+}
+
+//nolint:dupl // distinct sqlc generated types for series vs volume ownership tables
+func (r *CatalogueWriteRepository) seriesOwnershipOps(ctx context.Context) ownershipOps {
+	return ownershipOps{
+		kind:     "series",
+		emptyErr: domain.ErrEmptySeriesID,
+		get: func(id string) (ownershipRow, error) {
+			res, err := r.q.GetSeriesMetadataOwnershipForUpdate(ctx, id)
+			return ownershipRow{id: res.SeriesID, version: res.Version, state: res.State, updatedAt: res.UpdatedAt}, err
+		},
+		upsert: func(p ownershipRow) (ownershipRow, error) {
+			res, err := r.q.UpsertSeriesMetadataOwnership(ctx, UpsertSeriesMetadataOwnershipParams{
+				SeriesID: p.id, Version: p.version, State: p.state, UpdatedAt: p.updatedAt,
+			})
+			return ownershipRow{id: res.SeriesID, version: res.Version, state: res.State, updatedAt: res.UpdatedAt}, err
+		},
+	}
+}
+
+//nolint:dupl // distinct sqlc generated types for series vs volume ownership tables
+func (r *CatalogueWriteRepository) volumeOwnershipOps(ctx context.Context) ownershipOps {
+	return ownershipOps{
+		kind:     "volume",
+		emptyErr: domain.ErrEmptyVolumeID,
+		get: func(id string) (ownershipRow, error) {
+			res, err := r.q.GetVolumeMetadataOwnershipForUpdate(ctx, id)
+			return ownershipRow{id: res.VolumeID, version: res.Version, state: res.State, updatedAt: res.UpdatedAt}, err
+		},
+		upsert: func(p ownershipRow) (ownershipRow, error) {
+			res, err := r.q.UpsertVolumeMetadataOwnership(ctx, UpsertVolumeMetadataOwnershipParams{
+				VolumeID: p.id, Version: p.version, State: p.state, UpdatedAt: p.updatedAt,
+			})
+			return ownershipRow{id: res.VolumeID, version: res.Version, state: res.State, updatedAt: res.UpdatedAt}, err
+		},
+	}
+}
+
+// GetSeriesMetadataOwnershipForUpdate locks and returns the scanner field ownership record for seriesID.
+func (r *CatalogueWriteRepository) GetSeriesMetadataOwnershipForUpdate(ctx context.Context, seriesID string) (*storage.SeriesMetadataOwnershipRecord, error) {
+	ops := r.seriesOwnershipOps(ctx)
+	row, err := getOwnershipRowForUpdate(r.scope, seriesID, ops.emptyErr, ops.get)
+	if err != nil {
+		return nil, err
+	}
+	rec := row.seriesRecord()
+	return &rec, nil
+}
+
+// UpsertSeriesMetadataOwnership persists or replaces the scanner field ownership record for record.SeriesID.
+func (r *CatalogueWriteRepository) UpsertSeriesMetadataOwnership(ctx context.Context, record *storage.SeriesMetadataOwnershipRecord) error {
+	ops := r.seriesOwnershipOps(ctx)
+	row, err := upsertOwnershipRecord(record == nil, ops.kind, func() ownershipRow {
+		return ownershipRow{id: record.SeriesID, version: int32(record.Version), state: record.State, updatedAt: record.UpdatedAt}
+	}, ops.emptyErr, ops.upsert)
+	if err != nil {
+		return err
+	}
+	*record = row.seriesRecord()
+	return nil
+}
+
+// DeleteSeriesMetadataOwnership removes any persisted scanner field ownership record for seriesID.
+func (r *CatalogueWriteRepository) DeleteSeriesMetadataOwnership(ctx context.Context, seriesID string) error {
+	if strings.TrimSpace(seriesID) == "" {
+		return domain.ErrEmptySeriesID
+	}
+	return mapPgError(r.q.DeleteSeriesMetadataOwnership(ctx, seriesID))
+}
+
+// GetVolumeMetadataOwnershipForUpdate locks and returns the scanner field ownership record for volumeID.
+func (r *CatalogueWriteRepository) GetVolumeMetadataOwnershipForUpdate(ctx context.Context, volumeID string) (*storage.VolumeMetadataOwnershipRecord, error) {
+	ops := r.volumeOwnershipOps(ctx)
+	row, err := getOwnershipRowForUpdate(r.scope, volumeID, ops.emptyErr, ops.get)
+	if err != nil {
+		return nil, err
+	}
+	rec := row.volumeRecord()
+	return &rec, nil
+}
+
+// UpsertVolumeMetadataOwnership persists or replaces the scanner field ownership record for record.VolumeID.
+func (r *CatalogueWriteRepository) UpsertVolumeMetadataOwnership(ctx context.Context, record *storage.VolumeMetadataOwnershipRecord) error {
+	ops := r.volumeOwnershipOps(ctx)
+	row, err := upsertOwnershipRecord(record == nil, ops.kind, func() ownershipRow {
+		return ownershipRow{id: record.VolumeID, version: int32(record.Version), state: record.State, updatedAt: record.UpdatedAt}
+	}, ops.emptyErr, ops.upsert)
+	if err != nil {
+		return err
+	}
+	*record = row.volumeRecord()
+	return nil
+}
+
+func upsertOwnershipRecord(isNil bool, kind string, read func() ownershipRow, emptyErr error, exec func(ownershipRow) (ownershipRow, error)) (ownershipRow, error) {
+	if isNil {
+		return ownershipRow{}, fmt.Errorf("%s metadata ownership record cannot be nil", kind)
+	}
+	in := read()
+	return upsertOwnershipRow(kind, in.id, emptyErr, int(in.version), in.state, in.updatedAt, exec)
+}
+
+type ownershipRow struct {
+	id        string
+	version   int32
+	state     []byte
+	updatedAt time.Time
+}
+
+func (row ownershipRow) seriesRecord() storage.SeriesMetadataOwnershipRecord {
+	return storage.SeriesMetadataOwnershipRecord{
+		SeriesID: row.id, Version: int(row.version), State: slices.Clone(row.state), UpdatedAt: row.updatedAt.UTC(),
+	}
+}
+
+func (row ownershipRow) volumeRecord() storage.VolumeMetadataOwnershipRecord {
+	return storage.VolumeMetadataOwnershipRecord{
+		VolumeID: row.id, Version: int(row.version), State: slices.Clone(row.state), UpdatedAt: row.updatedAt.UTC(),
+	}
+}
+
+func getOwnershipRowForUpdate(scope *txScope, id string, emptyErr error, query func(string) (ownershipRow, error)) (ownershipRow, error) {
+	if scope == nil {
+		return ownershipRow{}, storage.ErrTransactionRequired
+	}
+	if strings.TrimSpace(id) == "" {
+		return ownershipRow{}, emptyErr
+	}
+	row, err := query(id)
+	if err != nil {
+		return ownershipRow{}, mapPgError(err)
+	}
+	return row, nil
+}
+
+func upsertOwnershipRow(kind, id string, emptyErr error, version int, state json.RawMessage, updatedAt time.Time, exec func(ownershipRow) (ownershipRow, error)) (ownershipRow, error) {
+	if strings.TrimSpace(id) == "" {
+		return ownershipRow{}, emptyErr
+	}
+	if version <= 0 {
+		version = 1
+	}
+	stateBytes, err := normalizeJSONObjectRaw(state)
+	if err != nil {
+		return ownershipRow{}, fmt.Errorf("validating %s metadata ownership json: %w", kind, err)
+	}
+	row, err := exec(ownershipRow{
+		id:        id,
+		version:   int32(version),
+		state:     stateBytes,
+		updatedAt: normalizeTimestampOrNow(updatedAt),
+	})
+	if err != nil {
+		return ownershipRow{}, mapCatalogueWriteError(err)
+	}
+	return row, nil
+}
+
+// DeleteVolumeMetadataOwnership removes any persisted scanner field ownership record for volumeID.
+func (r *CatalogueWriteRepository) DeleteVolumeMetadataOwnership(ctx context.Context, volumeID string) error {
+	if strings.TrimSpace(volumeID) == "" {
+		return domain.ErrEmptyVolumeID
+	}
+	return mapPgError(r.q.DeleteVolumeMetadataOwnership(ctx, volumeID))
+}
+
+func assetSidecarStateModelToStorage(row ScannerAssetSidecarState) storage.AssetSidecarStateRecord {
+	targets := slices.Clone(row.TargetSeriesIds)
+	if targets == nil {
+		targets = []string{}
+	}
+	return storage.AssetSidecarStateRecord{
+		AssetID:         row.AssetID,
+		Version:         int(row.Version),
+		TargetSeriesIDs: targets,
+		State:           slices.Clone(row.State),
+		UpdatedAt:       row.UpdatedAt.UTC(),
+	}
+}
+
+func normalizeJSONObjectRaw(raw json.RawMessage) ([]byte, error) {
+	if len(raw) == 0 {
+		return []byte("{}"), nil
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return nil, err
+	}
+	if obj == nil {
+		return nil, errors.New("expected JSON object")
+	}
+	return slices.Clone(raw), nil
+}

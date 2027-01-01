@@ -446,3 +446,108 @@ WHERE r.library_id = $1
         AND match_d.value = $3
   )
 ORDER BY a.created_at ASC, a.id ASC, d.kind ASC, d.is_current DESC, d.recorded_at DESC, d.value ASC;
+
+-- name: GetAssetSidecarState :one
+SELECT asset_id, version, target_series_ids, state, updated_at
+FROM scanner_asset_sidecar_state
+WHERE asset_id = $1;
+
+-- name: UpsertAssetSidecarState :one
+INSERT INTO scanner_asset_sidecar_state (
+    asset_id,
+    version,
+    target_series_ids,
+    state,
+    updated_at
+)
+VALUES ($1, $2, $3, $4, $5)
+ON CONFLICT (asset_id) DO UPDATE
+SET version = EXCLUDED.version,
+    target_series_ids = EXCLUDED.target_series_ids,
+    state = EXCLUDED.state,
+    updated_at = EXCLUDED.updated_at
+RETURNING asset_id, version, target_series_ids, state, updated_at;
+
+-- name: DeleteAssetSidecarState :exec
+DELETE FROM scanner_asset_sidecar_state
+WHERE asset_id = $1;
+
+-- name: ListAssetSidecarStatesByLibrary :many
+SELECT s.asset_id, s.version, s.target_series_ids, s.state, s.updated_at
+FROM scanner_asset_sidecar_state s
+JOIN media_assets a ON a.id = s.asset_id
+JOIN library_roots r ON r.id = a.library_root_id
+WHERE r.library_id = $1
+ORDER BY s.asset_id ASC;
+
+-- name: ListAssetSidecarStatesByVolume :many
+SELECT sqlc.embed(a),
+       s.asset_id AS state_asset_id,
+       s.version AS state_version,
+       s.target_series_ids AS state_target_series_ids,
+       s.state AS state_json,
+       s.updated_at AS state_updated_at
+FROM media_assets a
+JOIN scanner_asset_sidecar_state s ON s.asset_id = a.id
+WHERE a.volume_id = $1
+ORDER BY a.library_root_id ASC, a.rel_path_bytes ASC, a.id ASC;
+
+-- name: ListAssetSidecarStatesByTargetSeries :many
+SELECT sqlc.embed(a),
+       s.asset_id AS state_asset_id,
+       s.version AS state_version,
+       s.target_series_ids AS state_target_series_ids,
+       s.state AS state_json,
+       s.updated_at AS state_updated_at
+FROM scanner_asset_sidecar_state s
+JOIN media_assets a ON a.id = s.asset_id
+WHERE s.target_series_ids @> ARRAY[sqlc.arg(series_id)::text]
+ORDER BY a.library_root_id ASC, a.rel_path_bytes ASC, a.id ASC;
+
+-- name: GetSeriesMetadataOwnershipForUpdate :one
+SELECT series_id, version, state, updated_at
+FROM scanner_series_metadata_ownership
+WHERE series_id = $1
+FOR UPDATE;
+
+-- name: UpsertSeriesMetadataOwnership :one
+INSERT INTO scanner_series_metadata_ownership (
+    series_id,
+    version,
+    state,
+    updated_at
+)
+VALUES ($1, $2, $3, $4)
+ON CONFLICT (series_id) DO UPDATE
+SET version = EXCLUDED.version,
+    state = EXCLUDED.state,
+    updated_at = EXCLUDED.updated_at
+RETURNING series_id, version, state, updated_at;
+
+-- name: DeleteSeriesMetadataOwnership :exec
+DELETE FROM scanner_series_metadata_ownership
+WHERE series_id = $1;
+
+-- name: GetVolumeMetadataOwnershipForUpdate :one
+SELECT volume_id, version, state, updated_at
+FROM scanner_volume_metadata_ownership
+WHERE volume_id = $1
+FOR UPDATE;
+
+-- name: UpsertVolumeMetadataOwnership :one
+INSERT INTO scanner_volume_metadata_ownership (
+    volume_id,
+    version,
+    state,
+    updated_at
+)
+VALUES ($1, $2, $3, $4)
+ON CONFLICT (volume_id) DO UPDATE
+SET version = EXCLUDED.version,
+    state = EXCLUDED.state,
+    updated_at = EXCLUDED.updated_at
+RETURNING volume_id, version, state, updated_at;
+
+-- name: DeleteVolumeMetadataOwnership :exec
+DELETE FROM scanner_volume_metadata_ownership
+WHERE volume_id = $1;

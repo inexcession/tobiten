@@ -1,0 +1,1063 @@
+package scanner
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/xml"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/inexcession/tobiten/internal/domain"
+	"github.com/inexcession/tobiten/internal/library/paths"
+	"github.com/inexcession/tobiten/internal/metadata/comicinfo"
+	"github.com/inexcession/tobiten/internal/metadata/opf"
+	"github.com/inexcession/tobiten/internal/metadata/sidecar"
+)
+
+// SidecarKind classifies a discovered read-only local sidecar file.
+type SidecarKind string
+
+const (
+	SidecarKindComicInfoBase    SidecarKind = "comicinfo_base"    // <stem>.ComicInfo.xml
+	SidecarKindComicInfoXML     SidecarKind = "comicinfo_xml"     // <stem>.xml (ComicInfo shape)
+	SidecarKindComicInfoGeneric SidecarKind = "comicinfo_generic" // sole-book ComicInfo.xml
+	SidecarKindOPFBase          SidecarKind = "opf_base"          // <stem>.opf
+	SidecarKindOPFGeneric       SidecarKind = "opf_generic"       // sole-book metadata.opf
+	SidecarKindMylar            SidecarKind = "mylar"             // series.json
+	SidecarKindArtworkBook      SidecarKind = "artwork_book"      // <stem>.{jpg,jpeg,png,webp}
+	SidecarKindArtworkFolder    SidecarKind = "artwork_folder"    // {cover,poster,folder}.{jpg,jpeg,png,webp}
+)
+
+// SidecarStatus distinguishes verified present metadata, confirmed absence, and
+// indeterminate observations (which must preserve prior provenance).
+type SidecarStatus string
+
+const (
+	SidecarStatusPresent       SidecarStatus = "present"
+	SidecarStatusAbsent        SidecarStatus = "absent"
+	SidecarStatusIndeterminate SidecarStatus = "indeterminate"
+)
+
+// ArtworkScope classifies artwork ownership without reading image bytes or rendering.
+type ArtworkScope string
+
+const (
+	ArtworkScopeBook   ArtworkScope = "book"
+	ArtworkScopeFolder ArtworkScope = "folder"
+)
+
+// IsArtwork reports whether k classifies image artwork rather than structured metadata.
+func (k SidecarKind) IsArtwork() bool {
+	return k == SidecarKindArtworkBook || k == SidecarKindArtworkFolder
+}
+
+// IsMetadata reports whether k classifies structured metadata.
+func (k SidecarKind) IsMetadata() bool {
+	return !k.IsArtwork() && k != ""
+}
+
+// SidecarObservation captures one verified, confirmed-absent, or indeterminate
+// sidecar source for a single asset.
+type SidecarObservation struct {
+	Slot          string
+	Kind          SidecarKind
+	Status        SidecarStatus
+	RelPath       domain.PathIdentity
+	ContentSHA256 string
+	Size          int64
+	Mtime         *time.Time
+	Metadata      *sidecar.Metadata
+	ArtworkScope  ArtworkScope
+	Reason        string
+	Err           error
+}
+
+// AssetSidecarBundle carries all sidecar observations associated with one media
+// file in its immediate containing directory.
+type AssetSidecarBundle struct {
+	DirComplete   bool
+	DirRelPath    []byte
+	DirMediaCount int
+	Metadata      []SidecarObservation
+	Artwork       []SidecarObservation
+}
+
+// KnownSidecarSlot records the last persisted signature/status for one slot so
+// unchanged media can skip unnecessary inspection and refresh work.
+type KnownSidecarSlot struct {
+	Kind          SidecarKind
+	RelPathBytes  []byte
+	ContentSHA256 string
+	Status        SidecarStatus
+	Size          int64
+	Mtime         *time.Time
+}
+
+// KnownSidecarState summarizes an asset's persisted sidecar observation record
+// for fast-path change detection during WalkRoot.
+type KnownSidecarState struct {
+	HasState    bool
+	HasEmbedded bool
+	MediaSize   int64
+	MediaMtime  *time.Time
+	Slots       map[string]KnownSidecarSlot
+	Artwork     map[string]KnownSidecarSlot
+}
+
+// sidecarCandidateEntry represents a raw directory entry matching a sidecar pattern.
+type sidecarCandidateEntry struct {
+	nameBytes []byte
+	relID     domain.PathIdentity
+	absBytes  []byte
+	entryType fs.FileMode
+}
+
+type dirSidecarIndex struct {
+	absDir        []byte
+	relDir        []byte
+	complete      bool
+	mediaCount    int
+	mediaByStem   map[string][]domain.PathIdentity
+	mylar         []sidecarCandidateEntry
+	genericCI     []sidecarCandidateEntry
+	genericOPF    []sidecarCandidateEntry
+	folderArtwork map[string][]sidecarCandidateEntry // keyed by lowercase stem ("cover"/"poster"/"folder")
+	baseCI        map[string][]sidecarCandidateEntry // keyed by exact raw stem bytes
+	baseXML       map[string][]sidecarCandidateEntry // keyed by exact raw stem bytes
+	baseOPF       map[string][]sidecarCandidateEntry // keyed by exact raw stem bytes
+	baseArtwork   map[string][]sidecarCandidateEntry // keyed by exact raw stem bytes
+	// One bounded read per observed directory/source.
+	cachedObs map[string]cachedSidecarResult
+	// Tracks XML files inspected and confirmed NOT to have ComicInfo root shape.
+	nonComicInfoXML map[string]bool
+	statFn          func([]byte) (os.FileInfo, error)
+}
+
+type cachedSidecarResult struct {
+	obs     SidecarObservation
+	ignored bool // true for <stem>.xml that is not ComicInfo XML
+}
+
+var artworkExts = [][]byte{
+	[]byte(".jpg"),
+	[]byte(".jpeg"),
+	[]byte(".png"),
+	[]byte(".webp"),
+}
+
+var folderArtworkNames = [][]byte{
+	[]byte("cover"),
+	[]byte("poster"),
+	[]byte("folder"),
+}
+
+// isMetadataSidecarFileName reports whether nameBytes matches any supported
+// structured metadata sidecar filename (ASCII case-insensitive fixed names/extensions).
+func isMetadataSidecarFileName(nameBytes []byte) bool {
+	if isHiddenOrReservedName(nameBytes) || isTemporaryFileName(nameBytes) {
+		return false
+	}
+	if bytes.EqualFold(nameBytes, []byte("series.json")) ||
+		bytes.EqualFold(nameBytes, []byte("ComicInfo.xml")) ||
+		bytes.EqualFold(nameBytes, []byte("metadata.opf")) {
+		return true
+	}
+	if hasASCIISuffixFold(nameBytes, []byte(".ComicInfo.xml")) ||
+		hasASCIISuffixFold(nameBytes, []byte(".xml")) ||
+		hasASCIISuffixFold(nameBytes, []byte(".opf")) {
+		return true
+	}
+	return false
+}
+
+// isArtworkSidecarFileName reports whether nameBytes has a supported artwork extension.
+func isArtworkSidecarFileName(nameBytes []byte) bool {
+	if isHiddenOrReservedName(nameBytes) || isTemporaryFileName(nameBytes) {
+		return false
+	}
+	for _, ext := range artworkExts {
+		if hasASCIISuffixFold(nameBytes, ext) && len(nameBytes) > len(ext) {
+			return true
+		}
+	}
+	return false
+}
+
+// isSidecarFileName reports whether nameBytes matches any metadata or artwork sidecar.
+func isSidecarFileName(nameBytes []byte) bool {
+	return isMetadataSidecarFileName(nameBytes) || isArtworkSidecarFileName(nameBytes)
+}
+
+// rawMediaStemBytes returns the exact raw bytes before the final '.' of a filename.
+func rawMediaStemBytes(nameBytes []byte) []byte {
+	dot := bytes.LastIndexByte(nameBytes, '.')
+	if dot <= 0 || dot == len(nameBytes)-1 {
+		return slices.Clone(nameBytes)
+	}
+	return slices.Clone(nameBytes[:dot])
+}
+
+func hasASCIISuffixFold(name, suffix []byte) bool {
+	if len(name) < len(suffix) {
+		return false
+	}
+	return bytes.EqualFold(name[len(name)-len(suffix):], suffix)
+}
+
+func buildDirSidecarIndex(
+	relDir []byte,
+	absDir []byte,
+	entries []os.DirEntry,
+	eligibleSuffixes [][]byte,
+	statFn func([]byte) (os.FileInfo, error),
+) *dirSidecarIndex {
+	idx := &dirSidecarIndex{
+		absDir:          slices.Clone(absDir),
+		relDir:          slices.Clone(relDir),
+		complete:        true,
+		mediaByStem:     make(map[string][]domain.PathIdentity),
+		folderArtwork:   make(map[string][]sidecarCandidateEntry),
+		baseCI:          make(map[string][]sidecarCandidateEntry),
+		baseXML:         make(map[string][]sidecarCandidateEntry),
+		baseOPF:         make(map[string][]sidecarCandidateEntry),
+		baseArtwork:     make(map[string][]sidecarCandidateEntry),
+		cachedObs:       make(map[string]cachedSidecarResult),
+		nonComicInfoXML: make(map[string]bool),
+		statFn:          statFn,
+	}
+
+	for _, de := range entries {
+		nameBytes := []byte(de.Name())
+		if isHiddenOrReservedName(nameBytes) || isTemporaryFileName(nameBytes) {
+			continue
+		}
+		entryType := de.Type()
+		if entryType.IsDir() {
+			continue
+		}
+		relBytes := joinRelativeBytes(relDir, nameBytes)
+		relID, err := domain.NewRelativePathIdentity(relBytes)
+		if err != nil {
+			continue
+		}
+		absBytes := paths.JoinDirEntry(absDir, nameBytes)
+		cand := sidecarCandidateEntry{
+			nameBytes: slices.Clone(nameBytes),
+			relID:     relID,
+			absBytes:  absBytes,
+			entryType: entryType,
+		}
+
+		if classifyGenericSidecar(idx, nameBytes, cand) {
+			continue
+		}
+		if classifyBasenameSidecar(idx, nameBytes, cand) {
+			continue
+		}
+		if isEligibleMediaCandidate(nameBytes, absBytes, entryType, eligibleSuffixes, statFn) {
+			stem := string(rawMediaStemBytes(nameBytes))
+			idx.mediaByStem[stem] = append(idx.mediaByStem[stem], relID)
+			idx.mediaCount++
+		}
+	}
+	return idx
+}
+
+func classifyGenericSidecar(idx *dirSidecarIndex, nameBytes []byte, cand sidecarCandidateEntry) bool {
+	switch {
+	case bytes.EqualFold(nameBytes, []byte("series.json")):
+		idx.mylar = append(idx.mylar, cand)
+		return true
+	case bytes.EqualFold(nameBytes, []byte("ComicInfo.xml")):
+		idx.genericCI = append(idx.genericCI, cand)
+		return true
+	case bytes.EqualFold(nameBytes, []byte("metadata.opf")):
+		idx.genericOPF = append(idx.genericOPF, cand)
+		return true
+	default:
+		for _, ext := range artworkExts {
+			if !hasASCIISuffixFold(nameBytes, ext) {
+				continue
+			}
+			stem := nameBytes[:len(nameBytes)-len(ext)]
+			for _, fn := range folderArtworkNames {
+				if bytes.EqualFold(stem, fn) {
+					key := strings.ToLower(string(fn))
+					idx.folderArtwork[key] = append(idx.folderArtwork[key], cand)
+					// Also index under exact raw stem so a media file named e.g. cover.cbz
+					// retains its basename book-artwork classification separately.
+					idx.baseArtwork[string(stem)] = append(idx.baseArtwork[string(stem)], cand)
+					return true
+				}
+			}
+		}
+		return false
+	}
+}
+
+func classifyBasenameSidecar(idx *dirSidecarIndex, nameBytes []byte, cand sidecarCandidateEntry) bool {
+	switch {
+	case hasASCIISuffixFold(nameBytes, []byte(".ComicInfo.xml")):
+		stem := string(nameBytes[:len(nameBytes)-len(".ComicInfo.xml")])
+		if stem != "" {
+			idx.baseCI[stem] = append(idx.baseCI[stem], cand)
+			return true
+		}
+	case hasASCIISuffixFold(nameBytes, []byte(".xml")):
+		stem := string(nameBytes[:len(nameBytes)-len(".xml")])
+		if stem != "" {
+			idx.baseXML[stem] = append(idx.baseXML[stem], cand)
+			return true
+		}
+	case hasASCIISuffixFold(nameBytes, []byte(".opf")):
+		stem := string(nameBytes[:len(nameBytes)-len(".opf")])
+		if stem != "" {
+			idx.baseOPF[stem] = append(idx.baseOPF[stem], cand)
+			return true
+		}
+	default:
+		for _, ext := range artworkExts {
+			if hasASCIISuffixFold(nameBytes, ext) && len(nameBytes) > len(ext) {
+				stem := string(nameBytes[:len(nameBytes)-len(ext)])
+				if stem != "" {
+					idx.baseArtwork[stem] = append(idx.baseArtwork[stem], cand)
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func isEligibleMediaCandidate(
+	nameBytes []byte,
+	absBytes []byte,
+	entryType fs.FileMode,
+	eligibleSuffixes [][]byte,
+	statFn func([]byte) (os.FileInfo, error),
+) bool {
+	if !hasEligibleArchiveSuffix(nameBytes, eligibleSuffixes) {
+		return false
+	}
+	if entryType.IsRegular() {
+		return true
+	}
+	if entryType&os.ModeSymlink != 0 || entryType == 0 {
+		if statFn == nil {
+			statFn = func(p []byte) (os.FileInfo, error) { return os.Stat(string(p)) }
+		}
+		info, err := statFn(absBytes)
+		return err == nil && info.Mode().IsRegular()
+	}
+	return false
+}
+
+func (idx *dirSidecarIndex) hasAnyCandidates() bool {
+	if idx == nil {
+		return false
+	}
+	return len(idx.mylar) > 0 ||
+		len(idx.genericCI) > 0 ||
+		len(idx.genericOPF) > 0 ||
+		len(idx.folderArtwork) > 0 ||
+		len(idx.baseCI) > 0 ||
+		len(idx.baseXML) > 0 ||
+		len(idx.baseOPF) > 0 ||
+		len(idx.baseArtwork) > 0
+}
+
+// collectForAsset discovers and safely reads all sidecar observations owning
+// relID (exact raw stem match; sole-book generic rules; immediate-dir Mylar).
+func (idx *dirSidecarIndex) collectForAsset(relID domain.PathIdentity, known KnownSidecarState) AssetSidecarBundle {
+	bundle := AssetSidecarBundle{
+		DirComplete:   idx != nil && idx.complete,
+		DirRelPath:    slices.Clone(idx.relDir),
+		DirMediaCount: idx.mediaCount,
+	}
+	if idx == nil {
+		return bundle
+	}
+	nameBytes := baseNameBytesFromRel(relID.Bytes)
+	stemBytes := rawMediaStemBytes(nameBytes)
+	stemMultiOwner := len(idx.mediaByStem[string(stemBytes)]) > 1
+	stem := string(stemBytes)
+	soleBook := idx.mediaCount == 1
+
+	seenMetaSlots := idx.collectMetadataSlots(&bundle, stem, stemMultiOwner, soleBook, known)
+	seenArtSlots := idx.collectArtworkSlots(&bundle, stem, stemMultiOwner)
+	if bundle.DirComplete {
+		appendAbsentSidecarSlots(&bundle, known, seenMetaSlots, seenArtSlots)
+	}
+
+	slices.SortFunc(bundle.Metadata, func(a, b SidecarObservation) int {
+		return strings.Compare(a.Slot, b.Slot)
+	})
+	slices.SortFunc(bundle.Artwork, func(a, b SidecarObservation) int {
+		return strings.Compare(a.Slot, b.Slot)
+	})
+	return bundle
+}
+
+func (idx *dirSidecarIndex) collectMetadataSlots(bundle *AssetSidecarBundle, stem string, stemMultiOwner, soleBook bool, known KnownSidecarState) map[string]struct{} {
+	seen := make(map[string]struct{})
+	add := func(obs SidecarObservation) {
+		seen[obs.Slot] = struct{}{}
+		bundle.Metadata = append(bundle.Metadata, obs)
+	}
+	if cands := idx.baseCI[stem]; len(cands) > 0 {
+		add(idx.resolveMetadataSlot(string(SidecarKindComicInfoBase), SidecarKindComicInfoBase, cands, stemMultiOwner, "ambiguous_owner"))
+	}
+	if cands := idx.baseXML[stem]; len(cands) > 0 {
+		if obs, ignored := idx.resolveXMLSlot(string(SidecarKindComicInfoXML), SidecarKindComicInfoXML, cands, stemMultiOwner, "ambiguous_owner"); !ignored {
+			add(obs)
+		}
+	}
+	if cands := idx.baseOPF[stem]; len(cands) > 0 {
+		add(idx.resolveMetadataSlot(string(SidecarKindOPFBase), SidecarKindOPFBase, cands, stemMultiOwner, "ambiguous_owner"))
+	}
+	idx.addGenericSlot(add, SidecarKindComicInfoGeneric, idx.genericCI, soleBook, known)
+	idx.addGenericSlot(add, SidecarKindOPFGeneric, idx.genericOPF, soleBook, known)
+	if len(idx.mylar) > 0 {
+		add(idx.resolveMetadataSlot(string(SidecarKindMylar), SidecarKindMylar, idx.mylar, false, ""))
+	}
+	return seen
+}
+
+func (idx *dirSidecarIndex) addGenericSlot(add func(SidecarObservation), kind SidecarKind, cands []sidecarCandidateEntry, soleBook bool, known KnownSidecarState) {
+	if len(cands) == 0 {
+		return
+	}
+	slot := string(kind)
+	if soleBook {
+		add(idx.resolveMetadataSlot(slot, kind, cands, false, ""))
+		return
+	}
+	if _, hadPrev := known.Slots[slot]; hadPrev {
+		add(indeterminateObservation(slot, kind, cands[0].relID, "ambiguous_generic_owner", nil))
+	}
+}
+
+func (idx *dirSidecarIndex) collectArtworkSlots(bundle *AssetSidecarBundle, stem string, stemMultiOwner bool) map[string]struct{} {
+	seen := make(map[string]struct{})
+	add := func(obs SidecarObservation) {
+		seen[obs.Slot] = struct{}{}
+		bundle.Artwork = append(bundle.Artwork, obs)
+	}
+	if cands := idx.baseArtwork[stem]; len(cands) > 0 {
+		add(idx.resolveArtworkSlot(string(SidecarKindArtworkBook), SidecarKindArtworkBook, ArtworkScopeBook, cands, stemMultiOwner, "ambiguous_owner"))
+	}
+	for _, key := range []string{"cover", "poster", "folder"} {
+		if cands := idx.folderArtwork[key]; len(cands) > 0 {
+			slot := string(SidecarKindArtworkFolder) + ":" + key
+			add(idx.resolveArtworkSlot(slot, SidecarKindArtworkFolder, ArtworkScopeFolder, cands, false, ""))
+		}
+	}
+	return seen
+}
+
+func appendAbsentSidecarSlots(bundle *AssetSidecarBundle, known KnownSidecarState, seenMeta, seenArt map[string]struct{}) {
+	for _, slot := range sortedMapKeys(known.Slots) {
+		if _, ok := seenMeta[slot]; ok {
+			continue
+		}
+		prev := known.Slots[slot]
+		bundle.Metadata = append(bundle.Metadata, SidecarObservation{
+			Slot:    slot,
+			Kind:    prev.Kind,
+			Status:  SidecarStatusAbsent,
+			RelPath: domain.NewPathIdentity(prev.RelPathBytes),
+		})
+	}
+	for _, slot := range sortedMapKeys(known.Artwork) {
+		if _, ok := seenArt[slot]; ok {
+			continue
+		}
+		prev := known.Artwork[slot]
+		scope := ArtworkScopeFolder
+		if prev.Kind == SidecarKindArtworkBook {
+			scope = ArtworkScopeBook
+		}
+		bundle.Artwork = append(bundle.Artwork, SidecarObservation{
+			Slot:         slot,
+			Kind:         prev.Kind,
+			Status:       SidecarStatusAbsent,
+			RelPath:      domain.NewPathIdentity(prev.RelPathBytes),
+			ArtworkScope: scope,
+		})
+	}
+}
+
+func (idx *dirSidecarIndex) resolveMetadataSlot(
+	slot string,
+	kind SidecarKind,
+	cands []sidecarCandidateEntry,
+	ambiguousOwner bool,
+	ambigReason string,
+) SidecarObservation {
+	if ambiguousOwner {
+		return indeterminateObservation(slot, kind, cands[0].relID, ambigReason, nil)
+	}
+	if len(cands) > 1 {
+		return indeterminateObservation(slot, kind, cands[0].relID, "ambiguous_duplicate", nil)
+	}
+	c := cands[0]
+	cacheKey := slot + "\x00" + string(c.relID.Bytes)
+	if cached, ok := idx.cachedObs[cacheKey]; ok {
+		return cached.obs
+	}
+	obs, _ := readAndParseMetadataSidecar(idx.absDir, slot, kind, c.relID, c.absBytes, false)
+	idx.cachedObs[cacheKey] = cachedSidecarResult{obs: obs}
+	return obs
+}
+
+func (idx *dirSidecarIndex) resolveXMLSlot(
+	slot string,
+	kind SidecarKind,
+	cands []sidecarCandidateEntry,
+	ambiguousOwner bool,
+	ambigReason string,
+) (SidecarObservation, bool) {
+	if ambiguousOwner {
+		return indeterminateObservation(slot, kind, cands[0].relID, ambigReason, nil), false
+	}
+	if len(cands) > 1 {
+		return indeterminateObservation(slot, kind, cands[0].relID, "ambiguous_duplicate", nil), false
+	}
+	c := cands[0]
+	cacheKey := slot + "\x00" + string(c.relID.Bytes)
+	if cached, ok := idx.cachedObs[cacheKey]; ok {
+		return cached.obs, cached.ignored
+	}
+	obs, ignored := readAndParseMetadataSidecar(idx.absDir, slot, kind, c.relID, c.absBytes, true)
+	idx.cachedObs[cacheKey] = cachedSidecarResult{obs: obs, ignored: ignored}
+	if ignored {
+		idx.nonComicInfoXML[string(c.relID.Bytes)] = true
+	}
+	return obs, ignored
+}
+
+func (idx *dirSidecarIndex) resolveArtworkSlot(
+	slot string,
+	kind SidecarKind,
+	scope ArtworkScope,
+	cands []sidecarCandidateEntry,
+	ambiguousOwner bool,
+	ambigReason string,
+) SidecarObservation {
+	if ambiguousOwner {
+		obs := indeterminateObservation(slot, kind, cands[0].relID, ambigReason, nil)
+		obs.ArtworkScope = scope
+		return obs
+	}
+	if len(cands) > 1 {
+		obs := indeterminateObservation(slot, kind, cands[0].relID, "ambiguous_duplicate", nil)
+		obs.ArtworkScope = scope
+		return obs
+	}
+	c := cands[0]
+	obs := classifyArtworkSidecar(idx.absDir, slot, kind, scope, c.relID, c.absBytes)
+	return obs
+}
+
+func indeterminateObservation(slot string, kind SidecarKind, relID domain.PathIdentity, reason string, err error) SidecarObservation {
+	return SidecarObservation{
+		Slot:    slot,
+		Kind:    kind,
+		Status:  SidecarStatusIndeterminate,
+		RelPath: relID,
+		Reason:  reason,
+		Err:     err,
+	}
+}
+
+func sidecarByteLimit(kind SidecarKind) int {
+	switch kind {
+	case SidecarKindMylar:
+		return sidecar.MaxMylarBytes
+	case SidecarKindOPFBase, SidecarKindOPFGeneric:
+		return opf.MaxBytes
+	default:
+		return sidecar.MaxComicInfoBytes
+	}
+}
+
+// readSafeRegularFileBytes verifies absPath stays within absDir (rejecting
+// escaping symlinks, broken links, non-regular files, and oversized inputs)
+// and reads the complete bounded bytes while checking for concurrent mutation.
+func readSafeRegularFileBytes(absDir, absPath []byte, limit int) ([]byte, os.FileInfo, string, error) {
+	openTarget, realTarget, isLink, reason, err := resolveSidecarOpenTarget(absDir, absPath)
+	if err != nil {
+		return nil, nil, reason, err
+	}
+
+	fd, err := syscall.Open(openTarget, syscall.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		if errors.Is(err, syscall.ELOOP) {
+			return nil, nil, "escaping_symlink", err
+		}
+		return nil, nil, "read_error", err
+	}
+	f := os.NewFile(uintptr(fd), openTarget)
+	defer func() { _ = f.Close() }()
+
+	before, err := f.Stat()
+	if err != nil {
+		return nil, nil, "read_error", err
+	}
+	if !before.Mode().IsRegular() {
+		return nil, nil, "non_regular", fmt.Errorf("scanner: sidecar is not a regular file")
+	}
+	if before.Size() > int64(limit) {
+		return nil, nil, "too_large", sidecar.ErrTooLarge
+	}
+
+	raw, err := io.ReadAll(io.LimitReader(f, int64(limit)+1))
+	if err != nil {
+		return nil, nil, "read_error", err
+	}
+	if len(raw) > limit {
+		return nil, nil, "too_large", sidecar.ErrTooLarge
+	}
+
+	after, err := f.Stat()
+	if err != nil {
+		return nil, nil, "read_error", err
+	}
+	if !os.SameFile(before, after) || before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) {
+		return nil, nil, "source_changed", fmt.Errorf("scanner: sidecar changed during read")
+	}
+	if isLink {
+		if recheckTarget, err := filepath.EvalSymlinks(string(absPath)); err != nil || recheckTarget != realTarget {
+			return nil, nil, "source_changed", fmt.Errorf("scanner: sidecar symlink target changed during read")
+		}
+	}
+	return raw, after, "", nil
+}
+
+func resolveSidecarOpenTarget(absDir, absPath []byte) (openTarget, realTarget string, isLink bool, reason string, err error) {
+	linfo, err := os.Lstat(string(absPath))
+	if err != nil {
+		return "", "", false, classifySidecarStatReason(err), err
+	}
+	if linfo.Mode()&os.ModeSymlink == 0 {
+		if !linfo.Mode().IsRegular() {
+			return "", "", false, "non_regular", fmt.Errorf("scanner: sidecar is not a regular file")
+		}
+		return string(absPath), "", false, "", nil
+	}
+	realDir, err := filepath.EvalSymlinks(string(absDir))
+	if err != nil {
+		return "", "", true, "read_error", err
+	}
+	realTarget, err = filepath.EvalSymlinks(string(absPath))
+	if err != nil {
+		return "", "", true, classifySidecarStatReason(err), err
+	}
+	if !isSubpathOf(realTarget, realDir) {
+		return "", "", true, "escaping_symlink", fmt.Errorf("scanner: sidecar symlink escapes directory")
+	}
+	return realTarget, realTarget, true, "", nil
+}
+
+func classifySidecarStatReason(err error) string {
+	if errors.Is(err, syscall.ELOOP) {
+		return "symlink_cycle"
+	}
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ENOTDIR) {
+		return "broken_symlink"
+	}
+	return "read_error"
+}
+
+func readAndParseMetadataSidecar(
+	absDir []byte,
+	slot string,
+	kind SidecarKind,
+	relID domain.PathIdentity,
+	absBytes []byte,
+	checkComicInfoShape bool,
+) (SidecarObservation, bool) {
+	limit := sidecarByteLimit(kind)
+	raw, info, reason, err := readSafeRegularFileBytes(absDir, absBytes, limit)
+	if err != nil {
+		return indeterminateObservation(slot, kind, relID, reason, err), false
+	}
+
+	if checkComicInfoShape {
+		isCI := hasComicInfoRootElement(raw)
+		if !isCI {
+			return SidecarObservation{}, true
+		}
+	}
+
+	meta, parseErr := parseSidecarBytes(kind, raw)
+	if parseErr != nil {
+		pReason := "parse_error"
+		if errors.Is(parseErr, sidecar.ErrInvalidString) {
+			pReason = "invalid_string"
+		} else if errors.Is(parseErr, sidecar.ErrTooLarge) {
+			pReason = "too_large"
+		}
+		return indeterminateObservation(slot, kind, relID, pReason, parseErr), false
+	}
+	if err := sidecar.ValidateMetadata(meta); err != nil {
+		return indeterminateObservation(slot, kind, relID, "invalid_string", err), false
+	}
+
+	sum := sha256.Sum256(raw)
+	mt := normalizeMtime(info.ModTime())
+	return SidecarObservation{
+		Slot:          slot,
+		Kind:          kind,
+		Status:        SidecarStatusPresent,
+		RelPath:       relID,
+		ContentSHA256: hex.EncodeToString(sum[:]),
+		Size:          info.Size(),
+		Mtime:         &mt,
+		Metadata:      &meta,
+	}, false
+}
+
+func parseSidecarBytes(kind SidecarKind, raw []byte) (sidecar.Metadata, error) {
+	switch kind {
+	case SidecarKindMylar:
+		return sidecar.ParseMylar(bytes.NewReader(raw))
+	case SidecarKindOPFBase, SidecarKindOPFGeneric:
+		return sidecar.ParseOPF(bytes.NewReader(raw))
+	case SidecarKindComicInfoBase, SidecarKindComicInfoXML, SidecarKindComicInfoGeneric:
+		return sidecar.ParseComicInfo(bytes.NewReader(raw), comicinfo.Lenient)
+	default:
+		return sidecar.Metadata{}, fmt.Errorf("scanner: unsupported sidecar kind %q", kind)
+	}
+}
+
+func hasComicInfoRootElement(raw []byte) bool {
+	dec := xml.NewDecoder(bytes.NewReader(raw))
+	dec.Strict = false
+	dec.Entity = map[string]string{}
+	const maxTokens = 64
+	for range maxTokens {
+		tok, err := dec.RawToken()
+		if err != nil {
+			return false
+		}
+		if se, ok := tok.(xml.StartElement); ok {
+			return strings.EqualFold(se.Name.Local, "ComicInfo")
+		}
+	}
+	return false
+}
+
+func classifyArtworkSidecar(
+	absDir []byte,
+	slot string,
+	kind SidecarKind,
+	scope ArtworkScope,
+	relID domain.PathIdentity,
+	absBytes []byte,
+) SidecarObservation {
+	linfo, err := os.Lstat(string(absBytes))
+	if err != nil {
+		reason := "read_error"
+		if errors.Is(err, syscall.ELOOP) {
+			reason = "symlink_cycle"
+		} else if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ENOTDIR) {
+			reason = "broken_symlink"
+		}
+		obs := indeterminateObservation(slot, kind, relID, reason, err)
+		obs.ArtworkScope = scope
+		return obs
+	}
+
+	var info os.FileInfo
+	if linfo.Mode()&os.ModeSymlink != 0 {
+		realDir, err := filepath.EvalSymlinks(string(absDir))
+		if err != nil {
+			obs := indeterminateObservation(slot, kind, relID, "read_error", err)
+			obs.ArtworkScope = scope
+			return obs
+		}
+		realTarget, err := filepath.EvalSymlinks(string(absBytes))
+		if err != nil {
+			reason := "read_error"
+			if errors.Is(err, syscall.ELOOP) {
+				reason = "symlink_cycle"
+			} else if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ENOTDIR) {
+				reason = "broken_symlink"
+			}
+			obs := indeterminateObservation(slot, kind, relID, reason, err)
+			obs.ArtworkScope = scope
+			return obs
+		}
+		if !isSubpathOf(realTarget, realDir) {
+			obs := indeterminateObservation(slot, kind, relID, "escaping_symlink", fmt.Errorf("scanner: artwork symlink escapes directory"))
+			obs.ArtworkScope = scope
+			return obs
+		}
+		info, err = os.Stat(realTarget)
+		if err != nil {
+			obs := indeterminateObservation(slot, kind, relID, "read_error", err)
+			obs.ArtworkScope = scope
+			return obs
+		}
+	} else {
+		info = linfo
+	}
+	if !info.Mode().IsRegular() {
+		obs := indeterminateObservation(slot, kind, relID, "non_regular", fmt.Errorf("scanner: artwork is not a regular file"))
+		obs.ArtworkScope = scope
+		return obs
+	}
+
+	mt := normalizeMtime(info.ModTime())
+	return SidecarObservation{
+		Slot:         slot,
+		Kind:         kind,
+		Status:       SidecarStatusPresent,
+		RelPath:      relID,
+		Size:         info.Size(),
+		Mtime:        &mt,
+		ArtworkScope: scope,
+	}
+}
+
+// matchesKnown reports whether bundle represents no change compared to known
+// (so an unchanged media file can keep the fast path without opening the archive
+// or running a refresh transaction).
+func (b AssetSidecarBundle) matchesKnown(known KnownSidecarState) bool {
+	if !known.HasState {
+		return len(b.Metadata) == 0 && len(b.Artwork) == 0
+	}
+	return metadataMatchesKnown(b.Metadata, known.Slots) && artworkMatchesKnown(b.Artwork, known.Artwork)
+}
+
+func metadataMatchesKnown(items []SidecarObservation, slots map[string]KnownSidecarSlot) bool {
+	if len(items) != len(slots) {
+		return false
+	}
+	for _, obs := range items {
+		prev, ok := slots[obs.Slot]
+		if !ok || obs.Status != prev.Status {
+			return false
+		}
+		switch obs.Status {
+		case SidecarStatusPresent:
+			if obs.ContentSHA256 != prev.ContentSHA256 || !bytes.Equal(obs.RelPath.Bytes, prev.RelPathBytes) {
+				return false
+			}
+		case SidecarStatusIndeterminate:
+			if !bytes.Equal(obs.RelPath.Bytes, prev.RelPathBytes) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func artworkMatchesKnown(items []SidecarObservation, slots map[string]KnownSidecarSlot) bool {
+	if len(items) != len(slots) {
+		return false
+	}
+	for _, obs := range items {
+		prev, ok := slots[obs.Slot]
+		if !ok || obs.Status != prev.Status || !bytes.Equal(obs.RelPath.Bytes, prev.RelPathBytes) {
+			return false
+		}
+		if obs.Status == SidecarStatusPresent && (obs.Size != prev.Size || !equalOptionalNormalizedMtimePtr(prev.Mtime, obs.Mtime)) {
+			return false
+		}
+	}
+	return true
+}
+
+// needsEmbeddedInspection reports whether inspecting the unchanged media file
+// read-only is required to capture its embedded fallback metadata (e.g. first
+// sidecar observation or a changed/removed sidecar without cached embedded state).
+func (b AssetSidecarBundle) needsEmbeddedInspection(known KnownSidecarState) bool {
+	if !known.HasEmbedded {
+		// Only inspect when there is actual sidecar metadata to reconcile.
+		for _, obs := range b.Metadata {
+			if obs.Status == SidecarStatusPresent || obs.Status == SidecarStatusAbsent {
+				return true
+			}
+		}
+		return false
+	}
+	return false
+}
+
+// hasActionableChange reports whether any metadata or artwork observation in b
+// is present, absent, or indeterminate.
+func (b AssetSidecarBundle) hasActionableChange() bool {
+	return len(b.Metadata) > 0 || len(b.Artwork) > 0
+}
+
+// verifyBundleBeforeCommit re-checks the media file stat and every sidecar
+// observation outside DB locks before committing a sidecar refresh transaction.
+// It returns mediaChanged=true when the media file's size or normalized mtime
+// diverged from expectedSize/expectedMtime.
+func verifyBundleBeforeCommit(
+	rootBytes []byte,
+	relMediaBytes []byte,
+	expectedSize int64,
+	expectedMtime time.Time,
+	bundle AssetSidecarBundle,
+) (AssetSidecarBundle, bool) {
+	absMedia, err := paths.JoinRootRelative(rootBytes, relMediaBytes)
+	if err != nil {
+		return bundle, true
+	}
+	info, err := os.Stat(string(absMedia))
+	if err != nil {
+		return bundle, true
+	}
+	if !info.Mode().IsRegular() || info.Size() != expectedSize || !normalizeMtime(info.ModTime()).Equal(normalizeMtime(expectedMtime)) {
+		return bundle, true
+	}
+
+	absDir := slices.Clone(rootBytes)
+	if len(bundle.DirRelPath) > 0 {
+		absDir, err = paths.JoinRootRelative(rootBytes, bundle.DirRelPath)
+		if err != nil {
+			return bundle, true
+		}
+	}
+	out := bundle
+	out.Metadata = slices.Clone(bundle.Metadata)
+	out.Artwork = slices.Clone(bundle.Artwork)
+
+	for i, obs := range out.Metadata {
+		out.Metadata[i] = reverifyMetadataObservation(absDir, rootBytes, obs)
+	}
+	for i, obs := range out.Artwork {
+		out.Artwork[i] = reverifyArtworkObservation(absDir, rootBytes, obs)
+	}
+	return out, false
+}
+
+func reverifyMetadataObservation(absDir, rootBytes []byte, obs SidecarObservation) SidecarObservation {
+	if obs.Status == SidecarStatusIndeterminate {
+		return obs
+	}
+	absSidecar, err := paths.JoinRootRelative(rootBytes, obs.RelPath.Bytes)
+	if err != nil {
+		return indeterminateObservation(obs.Slot, obs.Kind, obs.RelPath, "source_changed", err)
+	}
+	if obs.Status == SidecarStatusAbsent {
+		_, err := os.Lstat(string(absSidecar))
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ENOTDIR) {
+			return obs
+		}
+		if obs.Kind == SidecarKindComicInfoXML && err == nil {
+			if raw, _, _, readErr := readSafeRegularFileBytes(absDir, absSidecar, sidecarByteLimit(obs.Kind)); readErr == nil && !hasComicInfoRootElement(raw) {
+				return obs
+			}
+		}
+		return indeterminateObservation(obs.Slot, obs.Kind, obs.RelPath, "source_changed", err)
+	}
+	raw, _, reason, err := readSafeRegularFileBytes(absDir, absSidecar, sidecarByteLimit(obs.Kind))
+	if err != nil {
+		return indeterminateObservation(obs.Slot, obs.Kind, obs.RelPath, reason, err)
+	}
+	sum := sha256.Sum256(raw)
+	if hex.EncodeToString(sum[:]) != obs.ContentSHA256 {
+		return indeterminateObservation(obs.Slot, obs.Kind, obs.RelPath, "source_changed", fmt.Errorf("scanner: sidecar content changed before commit"))
+	}
+	return obs
+}
+
+func reverifyArtworkObservation(absDir, rootBytes []byte, obs SidecarObservation) SidecarObservation {
+	if obs.Status == SidecarStatusIndeterminate {
+		return obs
+	}
+	absArt, err := paths.JoinRootRelative(rootBytes, obs.RelPath.Bytes)
+	if err != nil {
+		res := indeterminateObservation(obs.Slot, obs.Kind, obs.RelPath, "source_changed", err)
+		res.ArtworkScope = obs.ArtworkScope
+		return res
+	}
+	if obs.Status == SidecarStatusAbsent {
+		_, err := os.Lstat(string(absArt))
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ENOTDIR) {
+			return obs
+		}
+		res := indeterminateObservation(obs.Slot, obs.Kind, obs.RelPath, "source_changed", err)
+		res.ArtworkScope = obs.ArtworkScope
+		return res
+	}
+	rechecked := classifyArtworkSidecar(absDir, obs.Slot, obs.Kind, obs.ArtworkScope, obs.RelPath, absArt)
+	if rechecked.Status != SidecarStatusPresent || rechecked.Size != obs.Size || !equalOptionalNormalizedMtimePtr(rechecked.Mtime, obs.Mtime) {
+		res := indeterminateObservation(obs.Slot, obs.Kind, obs.RelPath, "source_changed", fmt.Errorf("scanner: artwork changed before commit"))
+		res.ArtworkScope = obs.ArtworkScope
+		return res
+	}
+	return obs
+}
+
+// hashMetadataSidecarForPoll computes a bounded SHA-256 content signature for
+// recognized metadata sidecars during watcher polling so same-size/same-mtime
+// replacements trigger a debounced durable SCAN job.
+func hashMetadataSidecarForPoll(absDir, absPath []byte) (string, bool) {
+	nameBytes := baseNameBytesFromRel(absPath)
+	limit := sidecar.MaxComicInfoBytes
+	switch {
+	case bytes.EqualFold(nameBytes, []byte("series.json")):
+		limit = sidecar.MaxMylarBytes
+	case hasASCIISuffixFold(nameBytes, []byte(".opf")):
+		limit = opf.MaxBytes
+	}
+	raw, _, _, err := readSafeRegularFileBytes(absDir, absPath, limit)
+	if err != nil {
+		return "", false
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:]), true
+}
+
+// isSidecarSymlinkEscaping reports whether a symlinked sidecar resolves outside its directory.
+func isSidecarSymlinkEscaping(absDir, absPath string) bool {
+	realDir, err := filepath.EvalSymlinks(absDir)
+	if err != nil {
+		return true
+	}
+	realTarget, err := filepath.EvalSymlinks(absPath)
+	if err != nil {
+		return true
+	}
+	return !isSubpathOf(realTarget, realDir)
+}
+
+func baseNameBytesFromRel(rel []byte) []byte {
+	if idx := bytes.LastIndexByte(rel, '/'); idx >= 0 {
+		return rel[idx+1:]
+	}
+	return rel
+}
+
+func equalOptionalNormalizedMtimePtr(a, b *time.Time) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return normalizeMtime(*a).Equal(normalizeMtime(*b))
+}
+
+func sortedMapKeys[V any](m map[string]V) []string {
+	if len(m) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	return keys
+}

@@ -336,6 +336,36 @@ func (q *Queries) CreateVolume(ctx context.Context, arg CreateVolumeParams) (Vol
 	return i, err
 }
 
+const deleteAssetSidecarState = `-- name: DeleteAssetSidecarState :exec
+DELETE FROM scanner_asset_sidecar_state
+WHERE asset_id = $1
+`
+
+func (q *Queries) DeleteAssetSidecarState(ctx context.Context, assetID string) error {
+	_, err := q.db.Exec(ctx, deleteAssetSidecarState, assetID)
+	return err
+}
+
+const deleteSeriesMetadataOwnership = `-- name: DeleteSeriesMetadataOwnership :exec
+DELETE FROM scanner_series_metadata_ownership
+WHERE series_id = $1
+`
+
+func (q *Queries) DeleteSeriesMetadataOwnership(ctx context.Context, seriesID string) error {
+	_, err := q.db.Exec(ctx, deleteSeriesMetadataOwnership, seriesID)
+	return err
+}
+
+const deleteVolumeMetadataOwnership = `-- name: DeleteVolumeMetadataOwnership :exec
+DELETE FROM scanner_volume_metadata_ownership
+WHERE volume_id = $1
+`
+
+func (q *Queries) DeleteVolumeMetadataOwnership(ctx context.Context, volumeID string) error {
+	_, err := q.db.Exec(ctx, deleteVolumeMetadataOwnership, volumeID)
+	return err
+}
+
 const demoteCurrentAssetDigests = `-- name: DemoteCurrentAssetDigests :exec
 UPDATE asset_digests
 SET is_current = FALSE
@@ -613,6 +643,25 @@ func (q *Queries) FindVolumesByPrimarySeriesKindNumberForUpdate(ctx context.Cont
 	return items, nil
 }
 
+const getAssetSidecarState = `-- name: GetAssetSidecarState :one
+SELECT asset_id, version, target_series_ids, state, updated_at
+FROM scanner_asset_sidecar_state
+WHERE asset_id = $1
+`
+
+func (q *Queries) GetAssetSidecarState(ctx context.Context, assetID string) (ScannerAssetSidecarState, error) {
+	row := q.db.QueryRow(ctx, getAssetSidecarState, assetID)
+	var i ScannerAssetSidecarState
+	err := row.Scan(
+		&i.AssetID,
+		&i.Version,
+		&i.TargetSeriesIds,
+		&i.State,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
 const getMediaAssetWithDigestsByIDForWrite = `-- name: GetMediaAssetWithDigestsByIDForWrite :many
 SELECT a.id, a.volume_id, a.library_root_id, a.rel_path_bytes, a.rel_path_display, a.rel_path_match, a.file_size, a.file_mtime, a.format, a.page_count, a.cover_page_index, a.suppressed_pages, a.diagnostics, a.missing_since, a.retired_at, a.created_at, a.updated_at,
        d.kind AS digest_kind,
@@ -820,6 +869,25 @@ func (q *Queries) GetSeriesByResolverKey(ctx context.Context, arg GetSeriesByRes
 	return i, err
 }
 
+const getSeriesMetadataOwnershipForUpdate = `-- name: GetSeriesMetadataOwnershipForUpdate :one
+SELECT series_id, version, state, updated_at
+FROM scanner_series_metadata_ownership
+WHERE series_id = $1
+FOR UPDATE
+`
+
+func (q *Queries) GetSeriesMetadataOwnershipForUpdate(ctx context.Context, seriesID string) (ScannerSeriesMetadataOwnership, error) {
+	row := q.db.QueryRow(ctx, getSeriesMetadataOwnershipForUpdate, seriesID)
+	var i ScannerSeriesMetadataOwnership
+	err := row.Scan(
+		&i.SeriesID,
+		&i.Version,
+		&i.State,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
 const getVerifiedVolumesByPrimarySeriesKindNumberForUpdate = `-- name: GetVerifiedVolumesByPrimarySeriesKindNumberForUpdate :many
 SELECT v.id, v.library_id, v.kind, v.number, v.chapter_start, v.chapter_end,
        v.chapter_range_source, v.title, v.summary, v.release_date, v.page_count,
@@ -952,6 +1020,25 @@ func (q *Queries) GetVolumeByIDForWriteForUpdate(ctx context.Context, id string)
 	return i, err
 }
 
+const getVolumeMetadataOwnershipForUpdate = `-- name: GetVolumeMetadataOwnershipForUpdate :one
+SELECT volume_id, version, state, updated_at
+FROM scanner_volume_metadata_ownership
+WHERE volume_id = $1
+FOR UPDATE
+`
+
+func (q *Queries) GetVolumeMetadataOwnershipForUpdate(ctx context.Context, volumeID string) (ScannerVolumeMetadataOwnership, error) {
+	row := q.db.QueryRow(ctx, getVolumeMetadataOwnershipForUpdate, volumeID)
+	var i ScannerVolumeMetadataOwnership
+	err := row.Scan(
+		&i.VolumeID,
+		&i.Version,
+		&i.State,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
 const insertAssetDigest = `-- name: InsertAssetDigest :one
 INSERT INTO asset_digests (
     asset_id,
@@ -993,6 +1080,171 @@ func (q *Queries) InsertAssetDigest(ctx context.Context, arg InsertAssetDigestPa
 		&i.RecordedAt,
 	)
 	return i, err
+}
+
+const listAssetSidecarStatesByLibrary = `-- name: ListAssetSidecarStatesByLibrary :many
+SELECT s.asset_id, s.version, s.target_series_ids, s.state, s.updated_at
+FROM scanner_asset_sidecar_state s
+JOIN media_assets a ON a.id = s.asset_id
+JOIN library_roots r ON r.id = a.library_root_id
+WHERE r.library_id = $1
+ORDER BY s.asset_id ASC
+`
+
+func (q *Queries) ListAssetSidecarStatesByLibrary(ctx context.Context, libraryID string) ([]ScannerAssetSidecarState, error) {
+	rows, err := q.db.Query(ctx, listAssetSidecarStatesByLibrary, libraryID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ScannerAssetSidecarState
+	for rows.Next() {
+		var i ScannerAssetSidecarState
+		if err := rows.Scan(
+			&i.AssetID,
+			&i.Version,
+			&i.TargetSeriesIds,
+			&i.State,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listAssetSidecarStatesByTargetSeries = `-- name: ListAssetSidecarStatesByTargetSeries :many
+SELECT a.id, a.volume_id, a.library_root_id, a.rel_path_bytes, a.rel_path_display, a.rel_path_match, a.file_size, a.file_mtime, a.format, a.page_count, a.cover_page_index, a.suppressed_pages, a.diagnostics, a.missing_since, a.retired_at, a.created_at, a.updated_at,
+       s.asset_id AS state_asset_id,
+       s.version AS state_version,
+       s.target_series_ids AS state_target_series_ids,
+       s.state AS state_json,
+       s.updated_at AS state_updated_at
+FROM scanner_asset_sidecar_state s
+JOIN media_assets a ON a.id = s.asset_id
+WHERE s.target_series_ids @> ARRAY[$1::text]
+ORDER BY a.library_root_id ASC, a.rel_path_bytes ASC, a.id ASC
+`
+
+type ListAssetSidecarStatesByTargetSeriesRow struct {
+	MediaAsset           MediaAsset
+	StateAssetID         string
+	StateVersion         int32
+	StateTargetSeriesIds []string
+	StateJson            []byte
+	StateUpdatedAt       time.Time
+}
+
+func (q *Queries) ListAssetSidecarStatesByTargetSeries(ctx context.Context, seriesID string) ([]ListAssetSidecarStatesByTargetSeriesRow, error) {
+	rows, err := q.db.Query(ctx, listAssetSidecarStatesByTargetSeries, seriesID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListAssetSidecarStatesByTargetSeriesRow
+	for rows.Next() {
+		var i ListAssetSidecarStatesByTargetSeriesRow
+		if err := rows.Scan(
+			&i.MediaAsset.ID,
+			&i.MediaAsset.VolumeID,
+			&i.MediaAsset.LibraryRootID,
+			&i.MediaAsset.RelPathBytes,
+			&i.MediaAsset.RelPathDisplay,
+			&i.MediaAsset.RelPathMatch,
+			&i.MediaAsset.FileSize,
+			&i.MediaAsset.FileMtime,
+			&i.MediaAsset.Format,
+			&i.MediaAsset.PageCount,
+			&i.MediaAsset.CoverPageIndex,
+			&i.MediaAsset.SuppressedPages,
+			&i.MediaAsset.Diagnostics,
+			&i.MediaAsset.MissingSince,
+			&i.MediaAsset.RetiredAt,
+			&i.MediaAsset.CreatedAt,
+			&i.MediaAsset.UpdatedAt,
+			&i.StateAssetID,
+			&i.StateVersion,
+			&i.StateTargetSeriesIds,
+			&i.StateJson,
+			&i.StateUpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listAssetSidecarStatesByVolume = `-- name: ListAssetSidecarStatesByVolume :many
+SELECT a.id, a.volume_id, a.library_root_id, a.rel_path_bytes, a.rel_path_display, a.rel_path_match, a.file_size, a.file_mtime, a.format, a.page_count, a.cover_page_index, a.suppressed_pages, a.diagnostics, a.missing_since, a.retired_at, a.created_at, a.updated_at,
+       s.asset_id AS state_asset_id,
+       s.version AS state_version,
+       s.target_series_ids AS state_target_series_ids,
+       s.state AS state_json,
+       s.updated_at AS state_updated_at
+FROM media_assets a
+JOIN scanner_asset_sidecar_state s ON s.asset_id = a.id
+WHERE a.volume_id = $1
+ORDER BY a.library_root_id ASC, a.rel_path_bytes ASC, a.id ASC
+`
+
+type ListAssetSidecarStatesByVolumeRow struct {
+	MediaAsset           MediaAsset
+	StateAssetID         string
+	StateVersion         int32
+	StateTargetSeriesIds []string
+	StateJson            []byte
+	StateUpdatedAt       time.Time
+}
+
+func (q *Queries) ListAssetSidecarStatesByVolume(ctx context.Context, volumeID string) ([]ListAssetSidecarStatesByVolumeRow, error) {
+	rows, err := q.db.Query(ctx, listAssetSidecarStatesByVolume, volumeID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListAssetSidecarStatesByVolumeRow
+	for rows.Next() {
+		var i ListAssetSidecarStatesByVolumeRow
+		if err := rows.Scan(
+			&i.MediaAsset.ID,
+			&i.MediaAsset.VolumeID,
+			&i.MediaAsset.LibraryRootID,
+			&i.MediaAsset.RelPathBytes,
+			&i.MediaAsset.RelPathDisplay,
+			&i.MediaAsset.RelPathMatch,
+			&i.MediaAsset.FileSize,
+			&i.MediaAsset.FileMtime,
+			&i.MediaAsset.Format,
+			&i.MediaAsset.PageCount,
+			&i.MediaAsset.CoverPageIndex,
+			&i.MediaAsset.SuppressedPages,
+			&i.MediaAsset.Diagnostics,
+			&i.MediaAsset.MissingSince,
+			&i.MediaAsset.RetiredAt,
+			&i.MediaAsset.CreatedAt,
+			&i.MediaAsset.UpdatedAt,
+			&i.StateAssetID,
+			&i.StateVersion,
+			&i.StateTargetSeriesIds,
+			&i.StateJson,
+			&i.StateUpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const listMediaAssetsWithAllDigestsByLibrary = `-- name: ListMediaAssetsWithAllDigestsByLibrary :many
@@ -1673,6 +1925,50 @@ func (q *Queries) UpdateVolume(ctx context.Context, arg UpdateVolumeParams) (Vol
 	return i, err
 }
 
+const upsertAssetSidecarState = `-- name: UpsertAssetSidecarState :one
+INSERT INTO scanner_asset_sidecar_state (
+    asset_id,
+    version,
+    target_series_ids,
+    state,
+    updated_at
+)
+VALUES ($1, $2, $3, $4, $5)
+ON CONFLICT (asset_id) DO UPDATE
+SET version = EXCLUDED.version,
+    target_series_ids = EXCLUDED.target_series_ids,
+    state = EXCLUDED.state,
+    updated_at = EXCLUDED.updated_at
+RETURNING asset_id, version, target_series_ids, state, updated_at
+`
+
+type UpsertAssetSidecarStateParams struct {
+	AssetID         string
+	Version         int32
+	TargetSeriesIds []string
+	State           []byte
+	UpdatedAt       time.Time
+}
+
+func (q *Queries) UpsertAssetSidecarState(ctx context.Context, arg UpsertAssetSidecarStateParams) (ScannerAssetSidecarState, error) {
+	row := q.db.QueryRow(ctx, upsertAssetSidecarState,
+		arg.AssetID,
+		arg.Version,
+		arg.TargetSeriesIds,
+		arg.State,
+		arg.UpdatedAt,
+	)
+	var i ScannerAssetSidecarState
+	err := row.Scan(
+		&i.AssetID,
+		&i.Version,
+		&i.TargetSeriesIds,
+		&i.State,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
 const upsertCurrentAssetDigest = `-- name: UpsertCurrentAssetDigest :one
 INSERT INTO asset_digests (
     asset_id,
@@ -1714,6 +2010,84 @@ func (q *Queries) UpsertCurrentAssetDigest(ctx context.Context, arg UpsertCurren
 		&i.IsCurrent,
 		&i.Reason,
 		&i.RecordedAt,
+	)
+	return i, err
+}
+
+const upsertSeriesMetadataOwnership = `-- name: UpsertSeriesMetadataOwnership :one
+INSERT INTO scanner_series_metadata_ownership (
+    series_id,
+    version,
+    state,
+    updated_at
+)
+VALUES ($1, $2, $3, $4)
+ON CONFLICT (series_id) DO UPDATE
+SET version = EXCLUDED.version,
+    state = EXCLUDED.state,
+    updated_at = EXCLUDED.updated_at
+RETURNING series_id, version, state, updated_at
+`
+
+type UpsertSeriesMetadataOwnershipParams struct {
+	SeriesID  string
+	Version   int32
+	State     []byte
+	UpdatedAt time.Time
+}
+
+func (q *Queries) UpsertSeriesMetadataOwnership(ctx context.Context, arg UpsertSeriesMetadataOwnershipParams) (ScannerSeriesMetadataOwnership, error) {
+	row := q.db.QueryRow(ctx, upsertSeriesMetadataOwnership,
+		arg.SeriesID,
+		arg.Version,
+		arg.State,
+		arg.UpdatedAt,
+	)
+	var i ScannerSeriesMetadataOwnership
+	err := row.Scan(
+		&i.SeriesID,
+		&i.Version,
+		&i.State,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const upsertVolumeMetadataOwnership = `-- name: UpsertVolumeMetadataOwnership :one
+INSERT INTO scanner_volume_metadata_ownership (
+    volume_id,
+    version,
+    state,
+    updated_at
+)
+VALUES ($1, $2, $3, $4)
+ON CONFLICT (volume_id) DO UPDATE
+SET version = EXCLUDED.version,
+    state = EXCLUDED.state,
+    updated_at = EXCLUDED.updated_at
+RETURNING volume_id, version, state, updated_at
+`
+
+type UpsertVolumeMetadataOwnershipParams struct {
+	VolumeID  string
+	Version   int32
+	State     []byte
+	UpdatedAt time.Time
+}
+
+func (q *Queries) UpsertVolumeMetadataOwnership(ctx context.Context, arg UpsertVolumeMetadataOwnershipParams) (ScannerVolumeMetadataOwnership, error) {
+	row := q.db.QueryRow(ctx, upsertVolumeMetadataOwnership,
+		arg.VolumeID,
+		arg.Version,
+		arg.State,
+		arg.UpdatedAt,
+	)
+	var i ScannerVolumeMetadataOwnership
+	err := row.Scan(
+		&i.VolumeID,
+		&i.Version,
+		&i.State,
+		&i.UpdatedAt,
 	)
 	return i, err
 }

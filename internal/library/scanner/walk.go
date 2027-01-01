@@ -88,6 +88,9 @@ const (
 	EntryUnchanged EntryKind = "unchanged"
 	// EntrySkipped identifies a skipped file, directory, symlink, or corrupt/unreadable archive.
 	EntrySkipped EntryKind = "skipped"
+	// EntrySidecarRefresh identifies an unchanged media file whose associated
+	// local sidecar metadata or artwork observations changed since last scan.
+	EntrySidecarRefresh EntryKind = "sidecar_refresh"
 )
 
 // SkippedEntry describes an entry skipped during traversal without aborting the walk.
@@ -125,14 +128,28 @@ type InspectedFile struct {
 	ComicInfoDiagnostics []comicinfo.Diagnostic
 	ComicInfoErr         error
 	OPFMetadata          *sidecar.Metadata
+	Sidecars             *AssetSidecarBundle
 }
 
-// WalkEntry carries a single inspected, unchanged, or skipped outcome from WalkRoot.
-type WalkEntry struct {
-	Kind      EntryKind
+// SidecarRefreshFile describes an unchanged media file whose sidecar state
+// requires reconciliation without treating the change as a media revision.
+// Inspected is non-nil only when the media file was opened read-only to capture
+// its embedded fallback metadata.
+type SidecarRefreshFile struct {
+	RelPath   domain.PathIdentity
+	Size      int64
+	Mtime     time.Time
+	Sidecars  AssetSidecarBundle
 	Inspected *InspectedFile
-	Unchanged *UnchangedFile
-	Skipped   *SkippedEntry
+}
+
+// WalkEntry carries a single inspected, unchanged, skipped, or sidecar-refresh outcome from WalkRoot.
+type WalkEntry struct {
+	Kind           EntryKind
+	Inspected      *InspectedFile
+	Unchanged      *UnchangedFile
+	Skipped        *SkippedEntry
+	SidecarRefresh *SidecarRefreshFile
 }
 
 // IncompletePrefix describes a relative directory or unresolved directory link
@@ -147,15 +164,16 @@ type IncompletePrefix struct {
 // reachable directory in the root was read and all scheduled inspections
 // completed without lost subtree coverage, cancellation, or callback errors.
 type WalkResult struct {
-	Complete           bool
-	Files              []InspectedFile
-	Unchanged          []UnchangedFile
-	Skipped            []SkippedEntry
-	SkippedByReason    map[SkipReason]int
-	IncompletePrefixes []IncompletePrefix
-	InspectedCount     int
-	UnchangedCount     int
-	SkippedCount       int
+	Complete            bool
+	Files               []InspectedFile
+	Unchanged           []UnchangedFile
+	Skipped             []SkippedEntry
+	SkippedByReason     map[SkipReason]int
+	IncompletePrefixes  []IncompletePrefix
+	InspectedCount      int
+	UnchangedCount      int
+	SkippedCount        int
+	SidecarRefreshCount int
 }
 
 // ReadAtCloser is the read-only random-access file handle used to inspect an archive.
@@ -178,6 +196,15 @@ type WalkOptions struct {
 	// including missing or retired assets, for detecting incomplete directory prefixes
 	// (such as dangling or looping directory symlinks). Keys from Known are always included.
 	KnownPaths []string
+
+	// DiscoverSidecars enables read-only discovery and verification of sibling
+	// metadata and artwork sidecars within visited directories. Always enabled
+	// when KnownSidecars is non-nil.
+	DiscoverSidecars bool
+
+	// KnownSidecars maps raw root-relative path bytes to previously persisted
+	// sidecar observation summaries for unchanged-media refresh detection.
+	KnownSidecars map[string]KnownSidecarState
 
 	// Formats selects the ContainerReader registry used to inspect archives.
 	// When nil, a default registry with cbz.Format() is created.
@@ -213,10 +240,12 @@ type WalkOptions struct {
 }
 
 type inspectTask struct {
-	relPath domain.PathIdentity
-	absPath []byte
-	size    int64
-	mtime   time.Time
+	relPath        domain.PathIdentity
+	absPath        []byte
+	size           int64
+	mtime          time.Time
+	sidecars       *AssetSidecarBundle
+	sidecarRefresh bool
 }
 
 type statReadAtCloser interface {
@@ -470,30 +499,7 @@ func (rt *walkRuntime) collectResults(
 			}
 		}
 
-		switch entry.Kind {
-		case EntryInspected:
-			res.InspectedCount++
-			if collectSlices && entry.Inspected != nil {
-				res.Files = append(res.Files, *entry.Inspected)
-			}
-		case EntryUnchanged:
-			res.UnchangedCount++
-			if collectSlices && entry.Unchanged != nil {
-				res.Unchanged = append(res.Unchanged, *entry.Unchanged)
-			}
-		case EntrySkipped:
-			if entry.Skipped != nil {
-				res.Skipped, res.SkippedByReason = appendSkippedSample(
-					res.Skipped,
-					res.SkippedByReason,
-					&res.SkippedCount,
-					*entry.Skipped,
-					collectSlices,
-				)
-			} else {
-				res.SkippedCount++
-			}
-		}
+		rt.recordWalkResultEntry(&res, entry, collectSlices)
 
 		if rt.opts.OnEntry != nil && !aborted {
 			if err := rt.opts.OnEntry(entry); err != nil {
@@ -503,6 +509,35 @@ func (rt *walkRuntime) collectResults(
 		}
 	}
 	return res
+}
+
+func (rt *walkRuntime) recordWalkResultEntry(res *WalkResult, entry WalkEntry, collectSlices bool) {
+	switch entry.Kind {
+	case EntryInspected:
+		res.InspectedCount++
+		if collectSlices && entry.Inspected != nil {
+			res.Files = append(res.Files, *entry.Inspected)
+		}
+	case EntryUnchanged:
+		res.UnchangedCount++
+		if collectSlices && entry.Unchanged != nil {
+			res.Unchanged = append(res.Unchanged, *entry.Unchanged)
+		}
+	case EntrySidecarRefresh:
+		res.SidecarRefreshCount++
+	case EntrySkipped:
+		if entry.Skipped != nil {
+			res.Skipped, res.SkippedByReason = appendSkippedSample(
+				res.Skipped,
+				res.SkippedByReason,
+				&res.SkippedCount,
+				*entry.Skipped,
+				collectSlices,
+			)
+		} else {
+			res.SkippedCount++
+		}
+	}
 }
 
 func (rt *walkRuntime) walkDir(
@@ -544,11 +579,16 @@ func (rt *walkRuntime) walkDir(
 		return bytes.Compare([]byte(a.Name()), []byte(b.Name()))
 	})
 
+	var dirSidecars *dirSidecarIndex
+	if rt.opts.DiscoverSidecars || rt.opts.KnownSidecars != nil {
+		dirSidecars = buildDirSidecarIndex(relDir, absDir, entries, rt.eligibleSuffixes, rt.stat)
+	}
+
 	for _, de := range entries {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := rt.visitEntry(ctx, relDir, absDir, ancestry, de, tasksCh, resultsCh); err != nil {
+		if err := rt.visitEntry(ctx, relDir, absDir, ancestry, de, dirSidecars, tasksCh, resultsCh); err != nil {
 			return err
 		}
 	}
@@ -561,6 +601,7 @@ func (rt *walkRuntime) visitEntry(
 	absDir []byte,
 	ancestry []os.FileInfo,
 	de os.DirEntry,
+	dirSidecars *dirSidecarIndex,
 	tasksCh chan<- inspectTask,
 	resultsCh chan<- WalkEntry,
 ) error {
@@ -631,7 +672,7 @@ func (rt *walkRuntime) visitEntry(
 		})
 	}
 
-	return rt.dispatchResolved(ctx, relID, absBytes, ancestry, nameBytes, info, tasksCh, resultsCh)
+	return rt.dispatchResolved(ctx, relID, absBytes, ancestry, nameBytes, info, dirSidecars, tasksCh, resultsCh)
 }
 
 func (rt *walkRuntime) resolveEntryInfo(absBytes []byte, de os.DirEntry, follow bool) (os.FileInfo, error) {
@@ -648,6 +689,7 @@ func (rt *walkRuntime) dispatchResolved(
 	ancestry []os.FileInfo,
 	nameBytes []byte,
 	info os.FileInfo,
+	dirSidecars *dirSidecarIndex,
 	tasksCh chan<- inspectTask,
 	resultsCh chan<- WalkEntry,
 ) error {
@@ -689,7 +731,7 @@ func (rt *walkRuntime) dispatchResolved(
 			Reason:  SkipReasonNonCBZ,
 		})
 	}
-	return rt.handleCBZFile(ctx, relID, absBytes, info, tasksCh, resultsCh)
+	return rt.handleCBZFile(ctx, relID, absBytes, info, dirSidecars, tasksCh, resultsCh)
 }
 
 func (rt *walkRuntime) handleCBZFile(
@@ -697,27 +739,67 @@ func (rt *walkRuntime) handleCBZFile(
 	relID domain.PathIdentity,
 	absBytes []byte,
 	info os.FileInfo,
+	dirSidecars *dirSidecarIndex,
 	tasksCh chan<- inspectTask,
 	resultsCh chan<- WalkEntry,
 ) error {
 	size := info.Size()
 	mtime := normalizeMtime(info.ModTime())
+
+	var sidecarBundle *AssetSidecarBundle
+	if dirSidecars != nil {
+		knownState := rt.opts.KnownSidecars[string(relID.Bytes)]
+		if dirSidecars.hasAnyCandidates() || knownState.HasState {
+			b := dirSidecars.collectForAsset(relID, knownState)
+			sidecarBundle = &b
+		}
+	}
+
 	if known, ok := rt.opts.Known[string(relID.Bytes)]; ok && isUnchanged(size, mtime, known) {
+		knownState := rt.opts.KnownSidecars[string(relID.Bytes)]
+		if sidecarBundle == nil || sidecarBundle.matchesKnown(knownState) {
+			return emitEntry(ctx, resultsCh, WalkEntry{
+				Kind: EntryUnchanged,
+				Unchanged: &UnchangedFile{
+					RelPath: relID,
+					Size:    size,
+					Mtime:   mtime,
+				},
+			})
+		}
+		if sidecarBundle.needsEmbeddedInspection(knownState) {
+			task := inspectTask{
+				relPath:        relID,
+				absPath:        absBytes,
+				size:           size,
+				mtime:          mtime,
+				sidecars:       sidecarBundle,
+				sidecarRefresh: true,
+			}
+			select {
+			case tasksCh <- task:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
 		return emitEntry(ctx, resultsCh, WalkEntry{
-			Kind: EntryUnchanged,
-			Unchanged: &UnchangedFile{
-				RelPath: relID,
-				Size:    size,
-				Mtime:   mtime,
+			Kind: EntrySidecarRefresh,
+			SidecarRefresh: &SidecarRefreshFile{
+				RelPath:  relID,
+				Size:     size,
+				Mtime:    mtime,
+				Sidecars: *sidecarBundle,
 			},
 		})
 	}
 
 	task := inspectTask{
-		relPath: relID,
-		absPath: absBytes,
-		size:    size,
-		mtime:   mtime,
+		relPath:  relID,
+		absPath:  absBytes,
+		size:     size,
+		mtime:    mtime,
+		sidecars: sidecarBundle,
 	}
 	select {
 	case tasksCh <- task:
@@ -773,6 +855,22 @@ func (rt *walkRuntime) processWorkerTask(
 	if entry.Skipped != nil && (errors.Is(entry.Skipped.Err, container.ErrDecoderBusy) || isRetryablePDFError(walkCtx, entry.Skipped.Err)) {
 		cancel(fmt.Errorf("scanner: admission for %q: %w", task.relPath.Display, entry.Skipped.Err))
 		return false
+	}
+	if task.sidecars != nil && entry.Kind == EntryInspected && entry.Inspected != nil {
+		b := *task.sidecars
+		entry.Inspected.Sidecars = &b
+		if task.sidecarRefresh {
+			entry = WalkEntry{
+				Kind: EntrySidecarRefresh,
+				SidecarRefresh: &SidecarRefreshFile{
+					RelPath:   task.relPath,
+					Size:      entry.Inspected.Size,
+					Mtime:     entry.Inspected.Mtime,
+					Sidecars:  b,
+					Inspected: entry.Inspected,
+				},
+			}
+		}
 	}
 	return emitEntry(walkCtx, resultsCh, entry) == nil
 }

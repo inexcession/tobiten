@@ -7,6 +7,7 @@ import (
 
 	"github.com/inexcession/tobiten/internal/domain"
 	"github.com/inexcession/tobiten/internal/metadata/comicinfo"
+	"github.com/inexcession/tobiten/internal/metadata/sidecar"
 )
 
 func int32Ptr(v int32) *int32 {
@@ -1058,4 +1059,45 @@ func TestResolve_ComicArchiveSuffixes(t *testing.T) {
 		t.Fatalf("Resolve numeric suffix: %v", err)
 	}
 	assertNumberPtr(t, res.Number, false, 1.5)
+}
+
+func TestResolveSidecar_PreservesComicInfoRunKeyAndStrictNumber(t *testing.T) {
+	run := int32(2020)
+	negRun := int32(-1)
+	chain := domain.DefaultResolverChain()
+	rel := relPathID(t, []byte("Issue.cbz"))
+
+	ci := &comicinfo.Metadata{Series: "Saga", Volume: &run, Number: "2.5"}
+	want, err := Resolve(ci, rel, chain)
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	got, err := ResolveSidecar(&sidecar.Metadata{
+		Source: sidecar.SourceComicInfo,
+		Series: sidecar.SeriesMetadata{Title: "Saga"},
+		Volume: sidecar.VolumeMetadata{Volume: &run, Number: "2.5"},
+	}, rel, chain)
+	if err != nil {
+		t.Fatalf("ResolveSidecar: %v", err)
+	}
+	if got.Series == nil || got.Series.Key != want.Series.Key || got.Series.MetadataRun == nil || *got.Series.MetadataRun != 2020 {
+		t.Fatalf("ComicInfo sidecar lost run key: got %+v want %+v", got.Series, want.Series)
+	}
+	assertNumberPtr(t, got.Number, false, 2.5)
+
+	// Negative Volume stays run=none; scientific notation number is rejected.
+	negGot, err := ResolveSidecar(&sidecar.Metadata{
+		Source: sidecar.SourceComicInfo,
+		Series: sidecar.SeriesMetadata{Title: "Saga"},
+		Volume: sidecar.VolumeMetadata{Volume: &negRun, Number: "1e2"},
+	}, rel, chain)
+	if err != nil {
+		t.Fatalf("ResolveSidecar negative/sci: %v", err)
+	}
+	if negGot.Series == nil || negGot.Series.Key != "title:run=none:saga" || negGot.Series.MetadataRun != nil {
+		t.Fatalf("expected run=none for negative Volume, got %+v", negGot.Series)
+	}
+	if negGot.Number != nil {
+		t.Fatalf("expected scientific notation number rejected, got %v", *negGot.Number)
+	}
 }

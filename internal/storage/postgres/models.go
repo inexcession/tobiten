@@ -192,6 +192,28 @@ type RolePermission struct {
 	Permission string
 }
 
+type ScannerAssetSidecarState struct {
+	AssetID         string
+	Version         int32
+	TargetSeriesIds []string
+	State           []byte
+	UpdatedAt       time.Time
+}
+
+type ScannerSeriesMetadataOwnership struct {
+	SeriesID  string
+	Version   int32
+	State     []byte
+	UpdatedAt time.Time
+}
+
+type ScannerVolumeMetadataOwnership struct {
+	VolumeID  string
+	Version   int32
+	State     []byte
+	UpdatedAt time.Time
+}
+
 type Series struct {
 	ID               string
 	LibraryID        string

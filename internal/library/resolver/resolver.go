@@ -272,6 +272,15 @@ func resolveSidecarMetadata(meta *sidecar.Metadata) candidate {
 	if meta == nil {
 		return candidate{}
 	}
+	// Preserve ComicInfo nonnegative Volume run keys and strict signed decimal
+	// Number semantics rather than projecting ComicInfo onto OPF-only keys.
+	if meta.Source == sidecar.SourceComicInfo {
+		return resolveMetadata(&comicinfo.Metadata{
+			Series: meta.Series.Title,
+			Volume: meta.Volume.Volume,
+			Number: meta.Volume.Number,
+		})
+	}
 	var cand candidate
 	for _, m := range meta.Memberships {
 		sr := MetadataSeriesResolution(m.SeriesTitle)

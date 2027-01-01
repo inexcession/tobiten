@@ -253,3 +253,56 @@ func TestParseMylarCaseAliasesAndExtensions(t *testing.T) {
 		t.Fatalf("unexpected series metadata: %+v", meta.Series)
 	}
 }
+
+func TestParseMylarRejectsEscapedNULAndValidateMetadata(t *testing.T) {
+	nulCases := []struct {
+		name string
+		doc  string
+	}{
+		{"name", `{"metadata":{"name":"Title\u0000"}}`},
+		{"publisher", `{"metadata":{"name":"OK","publisher":"Pub\u0000"}}`},
+		{"imprint", `{"metadata":{"name":"OK","imprint":"Imp\u0000"}}`},
+		{"description_text", `{"metadata":{"name":"OK","description_text":"Desc\u0000"}}`},
+		{"description_formatted", `{"metadata":{"name":"OK","description_text":"Safe","description_formatted":"Bad\u0000"}}`},
+		{"age_rating", `{"metadata":{"name":"OK","age_rating":"16\u0000"}}`},
+		{"status", `{"metadata":{"name":"OK","status":"Ended\u0000"}}`},
+		{"comicid", `{"metadata":{"name":"OK","comicid":"123\u0000"}}`},
+		{"year", `{"metadata":{"name":"OK","year":"2020\u0000"}}`},
+		{"total_issues", `{"metadata":{"name":"OK","total_issues":"5\u0000"}}`},
+		{"type", `{"metadata":{"type":"comicSeries\u0000","name":"OK"}}`},
+	}
+	for _, tc := range nulCases {
+		t.Run("mylar_nul_"+tc.name, func(t *testing.T) {
+			meta, err := ParseMylar(strings.NewReader(tc.doc))
+			if !errors.Is(err, ErrMalformedJSON) || !errors.Is(err, ErrInvalidString) {
+				t.Fatalf("expected ErrMalformedJSON+ErrInvalidString, got err=%v meta=%+v", err, meta)
+			}
+			if meta.Source != "" || meta.Series.Title != "" || len(meta.Series.ExternalIDs) != 0 {
+				t.Fatalf("expected empty metadata on NUL failure, got %+v", meta)
+			}
+		})
+	}
+
+	okMeta, err := ParseMylar(strings.NewReader(`{"metadata":{"name":"夜の図書室 — Café","publisher":"北風出版"}}`))
+	if err != nil {
+		t.Fatalf("valid international Mylar text rejected: %v", err)
+	}
+	if okMeta.Series.Title != "夜の図書室 — Café" {
+		t.Fatalf("unexpected title: %q", okMeta.Series.Title)
+	}
+
+	bad := []Metadata{
+		{Series: SeriesMetadata{ExternalIDs: map[string]string{"bad\x00key": "v"}}},
+		{Series: SeriesMetadata{ExternalIDs: map[string]string{"k": "bad\x00val"}}},
+		{Volume: VolumeMetadata{ExternalIDs: map[string]string{"k\xff": "v"}}},
+		{Volume: VolumeMetadata{Tags: []string{"ok", "bad\x00tag"}}},
+		{Volume: VolumeMetadata{Credits: []Credit{{Name: "A\x00B"}}}},
+		{Volume: VolumeMetadata{Entities: []Entity{{Name: "C\xffD"}}}},
+		{Memberships: []Membership{{SeriesTitle: "M\x00S"}}},
+	}
+	for i, m := range bad {
+		if err := ValidateMetadata(m); !errors.Is(err, ErrInvalidString) {
+			t.Fatalf("case %d: expected ErrInvalidString, got %v", i, err)
+		}
+	}
+}

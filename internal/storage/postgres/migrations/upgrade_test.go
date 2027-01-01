@@ -285,6 +285,29 @@ func runUpgradeSeedCase(
 	if !conDeferrable || conDeferred {
 		t.Fatalf("media_assets_library_root_id_rel_path_bytes_key = (deferrable=%v, deferred=%v), want (true, false)", conDeferrable, conDeferred)
 	}
+
+	// Verify 0012_scanner_sidecar_state.sql created scanner-owned internal provenance tables
+	// with no fabricated ownership rows for pre-existing upgraded catalogue rows.
+	for _, table := range []string{
+		"scanner_asset_sidecar_state",
+		"scanner_series_metadata_ownership",
+		"scanner_volume_metadata_ownership",
+	} {
+		if !testdb.QueryVal[bool](ctx, t, db,
+			`SELECT EXISTS(SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = $1)`,
+			table,
+		) {
+			t.Fatalf("expected migration 0012 table %q to exist after upgrade", table)
+		}
+		if count := testdb.QueryVal[int](ctx, t, db, "SELECT count(*) FROM "+table); count != 0 {
+			t.Fatalf("expected upgraded table %q to start empty (conservative init), got %d rows", table, count)
+		}
+	}
+	if !testdb.QueryVal[bool](ctx, t, db,
+		`SELECT EXISTS(SELECT 1 FROM pg_indexes WHERE schemaname = 'public' AND tablename = 'scanner_asset_sidecar_state' AND indexname = 'idx_scanner_asset_sidecar_target_series')`,
+	) {
+		t.Fatal("expected GIN index idx_scanner_asset_sidecar_target_series after upgrade")
+	}
 }
 
 func TestUpgradeSeeds_FailsOnBrokenMigration(t *testing.T) {

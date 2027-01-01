@@ -2323,3 +2323,147 @@ func TestCatalogueWriteRepository_ListAssetsByLibraryAndUpdateContentAndDeferred
 		t.Fatalf("CheckAssetPathUniqueness duplicate err = %v, want storage.ErrAlreadyExists", dupErr)
 	}
 }
+
+func TestCatalogueWriteRepository_SidecarStateAndOwnershipCRUDAndCascade(t *testing.T) {
+	t.Parallel()
+	db := testdb.NewMigrated(t)
+	ctx := context.Background()
+	transactor := postgres.NewTransactor(db.Pool)
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+
+	var (
+		lib    domain.Library
+		root   domain.LibraryRoot
+		series domain.Series
+		vol    domain.Volume
+		asset  domain.MediaAsset
+	)
+	if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
+		lib, root = seedTestLibraryAndRoot(ctx, t, tx, "Sidecar Repo Lib", []byte("/srv/sidecars"))
+		cw := tx.CatalogueWrites()
+		series = domain.Series{
+			LibraryID: lib.ID,
+			Title:     "Sidecar Series",
+			TitleSort: "sidecar series",
+			Status:    domain.SeriesStatusOngoing,
+		}
+		if err := cw.CreateSeries(ctx, &series); err != nil {
+			return err
+		}
+		vol = domain.Volume{LibraryID: lib.ID, Kind: domain.VolumeKindVolume}
+		if err := cw.CreateVolume(ctx, &vol); err != nil {
+			return err
+		}
+		asset = seedAsset(ctx, t, cw, vol.ID, root.ID, "book.cbz",
+			withAssetSize(100),
+			withAssetMtime(now),
+			withAssetPageCount(5),
+			withAssetDigest(domain.DigestKindXXH364Partial, "dig-1", domain.DigestReasonScan, now),
+		)
+		return nil
+	}); err != nil {
+		t.Fatalf("seed failed: %v", err)
+	}
+
+	cw := postgres.NewCatalogueWriteRepository(db.Pool)
+
+	// Upsert & read asset sidecar state.
+	rec := storage.AssetSidecarStateRecord{
+		AssetID:         asset.ID,
+		Version:         1,
+		TargetSeriesIDs: []string{series.ID},
+		State:           []byte(`{"version":1,"has_embedded":true}`),
+		UpdatedAt:       now,
+	}
+	if err := cw.UpsertAssetSidecarState(ctx, &rec); err != nil {
+		t.Fatalf("UpsertAssetSidecarState: %v", err)
+	}
+	got, err := cw.GetAssetSidecarState(ctx, asset.ID)
+	if err != nil {
+		t.Fatalf("GetAssetSidecarState: %v", err)
+	}
+	if got.AssetID != asset.ID || len(got.TargetSeriesIDs) != 1 || got.TargetSeriesIDs[0] != series.ID {
+		t.Fatalf("unexpected asset sidecar state: %+v", got)
+	}
+
+	byLib, err := cw.ListAssetSidecarStatesByLibrary(ctx, lib.ID)
+	if err != nil || len(byLib) != 1 || byLib[0].AssetID != asset.ID {
+		t.Fatalf("ListAssetSidecarStatesByLibrary = (%+v, %v)", byLib, err)
+	}
+	byVol, err := cw.ListAssetSidecarStatesByVolume(ctx, vol.ID)
+	if err != nil || len(byVol) != 1 || byVol[0].Asset.ID != asset.ID {
+		t.Fatalf("ListAssetSidecarStatesByVolume = (%+v, %v)", byVol, err)
+	}
+	bySer, err := cw.ListAssetSidecarStatesByTargetSeries(ctx, series.ID)
+	if err != nil || len(bySer) != 1 || bySer[0].Asset.ID != asset.ID {
+		t.Fatalf("ListAssetSidecarStatesByTargetSeries = (%+v, %v)", bySer, err)
+	}
+
+	// Ownership FOR UPDATE requires active transaction.
+	if _, err := cw.GetSeriesMetadataOwnershipForUpdate(ctx, series.ID); !errors.Is(err, storage.ErrTransactionRequired) {
+		t.Fatalf("GetSeriesMetadataOwnershipForUpdate without tx = %v, want ErrTransactionRequired", err)
+	}
+	if _, err := cw.GetVolumeMetadataOwnershipForUpdate(ctx, vol.ID); !errors.Is(err, storage.ErrTransactionRequired) {
+		t.Fatalf("GetVolumeMetadataOwnershipForUpdate without tx = %v, want ErrTransactionRequired", err)
+	}
+
+	// Upsert & read ownership inside tx.
+	if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
+		tcw := tx.CatalogueWrites()
+		sOwn := storage.SeriesMetadataOwnershipRecord{
+			SeriesID:  series.ID,
+			Version:   1,
+			State:     []byte(`{"version":1,"fields":{"summary":{"source_id":"s1","source_kind":"mylar","applied_value":"\"hi\""}}}`),
+			UpdatedAt: now,
+		}
+		if err := tcw.UpsertSeriesMetadataOwnership(ctx, &sOwn); err != nil {
+			return err
+		}
+		gotSOwn, err := tcw.GetSeriesMetadataOwnershipForUpdate(ctx, series.ID)
+		if err != nil || gotSOwn.SeriesID != series.ID {
+			return fmt.Errorf("GetSeriesMetadataOwnershipForUpdate = (%+v, %v)", gotSOwn, err)
+		}
+		vOwn := storage.VolumeMetadataOwnershipRecord{
+			VolumeID:  vol.ID,
+			Version:   1,
+			State:     []byte(`{"version":1,"fields":{"title":{"source_id":"s1","source_kind":"opf_base","applied_value":"\"t\""}}}`),
+			UpdatedAt: now,
+		}
+		if err := tcw.UpsertVolumeMetadataOwnership(ctx, &vOwn); err != nil {
+			return err
+		}
+		gotVOwn, err := tcw.GetVolumeMetadataOwnershipForUpdate(ctx, vol.ID)
+		if err != nil || gotVOwn.VolumeID != vol.ID {
+			return fmt.Errorf("GetVolumeMetadataOwnershipForUpdate = (%+v, %v)", gotVOwn, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("ownership tx failed: %v", err)
+	}
+
+	// Invalid non-object JSON must be rejected.
+	bad := storage.AssetSidecarStateRecord{AssetID: asset.ID, Version: 1, State: []byte(`[]`), UpdatedAt: now}
+	if err := cw.UpsertAssetSidecarState(ctx, &bad); err == nil {
+		t.Fatal("expected error for non-object JSONB state")
+	}
+
+	// ON DELETE CASCADE cleans up all three tables cleanly.
+	if _, err := db.Exec(ctx, `DELETE FROM media_assets WHERE id = $1`, asset.ID); err != nil {
+		t.Fatalf("delete asset: %v", err)
+	}
+	if _, err := cw.GetAssetSidecarState(ctx, asset.ID); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("expected cascade delete of asset sidecar state, got %v", err)
+	}
+	if _, err := db.Exec(ctx, `DELETE FROM volumes WHERE id = $1`, vol.ID); err != nil {
+		t.Fatalf("delete volume: %v", err)
+	}
+	if count := testdb.QueryVal[int](ctx, t, db, `SELECT count(*) FROM scanner_volume_metadata_ownership WHERE volume_id = $1`, vol.ID); count != 0 {
+		t.Fatalf("expected cascade delete of volume ownership, got %d", count)
+	}
+	if _, err := db.Exec(ctx, `DELETE FROM series WHERE id = $1`, series.ID); err != nil {
+		t.Fatalf("delete series: %v", err)
+	}
+	if count := testdb.QueryVal[int](ctx, t, db, `SELECT count(*) FROM scanner_series_metadata_ownership WHERE series_id = $1`, series.ID); count != 0 {
+		t.Fatalf("expected cascade delete of series ownership, got %d", count)
+	}
+}

@@ -263,6 +263,7 @@ func (s *Scanner) walkOnlineRoots(
 	ctx context.Context,
 	preCheck PreCheckResult,
 	assetsByRoot map[string][]domain.MediaAsset,
+	knownSidecarsByRoot map[string]map[string]KnownSidecarState,
 	obs *libraryWalkObservations,
 	opts ScanOptions,
 	res *ScanResult,
@@ -289,7 +290,7 @@ func (s *Scanner) walkOnlineRoots(
 			Path:      checkedRoot.RootPath,
 			State:     checkedRoot.State,
 		}
-		rootRes := s.scanOneRoot(ctx, root, assetsByRoot[root.ID], obs, &scannedCount, opts)
+		rootRes := s.scanOneRoot(ctx, root, assetsByRoot[root.ID], knownSidecarsByRoot[root.ID], obs, &scannedCount, opts)
 		res.recordRoot(rootRes)
 		if rootRes.Err == nil {
 			continue
@@ -347,7 +348,7 @@ func (s *Scanner) ScanLibrary(ctx context.Context, libraryID string, opts ScanOp
 		return res, nil
 	}
 
-	currentRoots, preWalkAssets, gracePeriod, err := s.loadLibraryScanSnapshot(ctx, libraryID)
+	currentRoots, preWalkAssets, sidecarRecords, gracePeriod, err := s.loadLibraryScanSnapshot(ctx, libraryID)
 	if err != nil {
 		return ScanResult{}, err
 	}
@@ -356,8 +357,9 @@ func (s *Scanner) ScanLibrary(ctx context.Context, libraryID string, opts ScanOp
 	}
 
 	assetsByRoot := indexPreWalkAssetsByRoot(preWalkAssets, len(preCheck.Roots))
+	knownSidecarsByRoot := buildKnownSidecarsByRoot(preWalkAssets, sidecarRecords, len(preCheck.Roots))
 	obs := newLibraryWalkObservations()
-	rootErrs, abortErr := s.walkOnlineRoots(ctx, preCheck, assetsByRoot, obs, opts, &res)
+	rootErrs, abortErr := s.walkOnlineRoots(ctx, preCheck, assetsByRoot, knownSidecarsByRoot, obs, opts, &res)
 	if abortErr != nil {
 		return res, abortErr
 	}
@@ -541,11 +543,12 @@ func (s *Scanner) loadLibraryAndRoots(ctx context.Context, libraryID string) (*d
 	return lib, roots, nil
 }
 
-func (s *Scanner) loadLibraryScanSnapshot(ctx context.Context, libraryID string) ([]domain.LibraryRoot, []domain.MediaAsset, time.Duration, error) {
+func (s *Scanner) loadLibraryScanSnapshot(ctx context.Context, libraryID string) ([]domain.LibraryRoot, []domain.MediaAsset, []storage.AssetSidecarStateRecord, time.Duration, error) {
 	var (
-		roots       []domain.LibraryRoot
-		assets      []domain.MediaAsset
-		gracePeriod time.Duration
+		roots          []domain.LibraryRoot
+		assets         []domain.MediaAsset
+		sidecarRecords []storage.AssetSidecarStateRecord
+		gracePeriod    time.Duration
 	)
 	err := s.tx.WithTx(ctx, func(tx storage.Tx) error {
 		repo := tx.Libraries()
@@ -568,13 +571,47 @@ func (s *Scanner) loadLibraryScanSnapshot(ctx context.Context, libraryID string)
 		if err != nil {
 			return err
 		}
+		sidecarRecords, err = cw.ListAssetSidecarStatesByLibrary(ctx, lib.ID)
+		if err != nil {
+			return err
+		}
 		gracePeriod, err = s.resolveMissingGracePeriod(ctx, tx)
 		return err
 	})
 	if err != nil {
-		return nil, nil, 0, err
+		return nil, nil, nil, 0, err
 	}
-	return roots, assets, gracePeriod, nil
+	return roots, assets, sidecarRecords, gracePeriod, nil
+}
+
+func buildKnownSidecarsByRoot(
+	assets []domain.MediaAsset,
+	records []storage.AssetSidecarStateRecord,
+	rootCap int,
+) map[string]map[string]KnownSidecarState {
+	if len(records) == 0 {
+		return nil
+	}
+	byAsset := make(map[string]storage.AssetSidecarStateRecord, len(records))
+	for _, rec := range records {
+		byAsset[rec.AssetID] = rec
+	}
+	out := make(map[string]map[string]KnownSidecarState, rootCap)
+	for _, asset := range assets {
+		rec, ok := byAsset[asset.ID]
+		if !ok {
+			continue
+		}
+		ks, err := knownSidecarStateFromRecord(rec)
+		if err != nil {
+			continue
+		}
+		if out[asset.LibraryRootID] == nil {
+			out[asset.LibraryRootID] = make(map[string]KnownSidecarState)
+		}
+		out[asset.LibraryRootID][string(asset.RelPathBytes)] = ks
+	}
+	return out
 }
 
 func (s *Scanner) resolveMissingGracePeriod(ctx context.Context, tx storage.Tx) (time.Duration, error) {
@@ -615,6 +652,7 @@ func (s *Scanner) scanOneRoot(
 	ctx context.Context,
 	root domain.LibraryRoot,
 	assets []domain.MediaAsset,
+	knownSidecars map[string]KnownSidecarState,
 	obs *libraryWalkObservations,
 	scannedCount *int64,
 	opts ScanOptions,
@@ -660,17 +698,19 @@ func (s *Scanner) scanOneRoot(
 		pdfService = s.pdfService
 	}
 	walkOpts := WalkOptions{
-		Workers:        opts.Workers,
-		Known:          knownForWalk,
-		KnownPaths:     knownPaths,
-		Formats:        opts.Formats,
-		DecoderLimiter: limiter,
-		PDFService:     pdfService,
-		OnEntry:        state.handleEntry,
-		CheckCancel:    walkCheckCancel,
-		ReadDir:        readDirFn,
-		Stat:           opts.Stat,
-		Open:           openFn,
+		Workers:          opts.Workers,
+		Known:            knownForWalk,
+		KnownPaths:       knownPaths,
+		DiscoverSidecars: true,
+		KnownSidecars:    knownSidecars,
+		Formats:          opts.Formats,
+		DecoderLimiter:   limiter,
+		PDFService:       pdfService,
+		OnEntry:          state.handleEntry,
+		CheckCancel:      walkCheckCancel,
+		ReadDir:          readDirFn,
+		Stat:             opts.Stat,
+		Open:             openFn,
 	}
 	walkRes, walkErr := WalkRoot(ctx, root.Path.Bytes, walkOpts)
 	state.result.Err = walkErr
@@ -731,6 +771,28 @@ func (st *rootScanState) handleEntry(entry WalkEntry) error {
 			}
 			st.obs.seenUnchanged[loc] = struct{}{}
 			st.reportFileProgress(entry.Unchanged.RelPath.Display)
+		}
+		return nil
+	case EntrySidecarRefresh:
+		if entry.SidecarRefresh != nil {
+			ref := entry.SidecarRefresh
+			loc := assetLocation{
+				rootID:       st.rootID,
+				relPathBytes: string(ref.RelPath.Bytes),
+			}
+			st.obs.seenUnchanged[loc] = struct{}{}
+			if existing, ok := st.knownByPath[loc.relPathBytes]; ok {
+				st.obs.sidecarRefreshes = append(st.obs.sidecarRefreshes, plannedSidecarRefresh{
+					Existing:  existing,
+					RootID:    st.rootID,
+					Size:      ref.Size,
+					Mtime:     ref.Mtime,
+					Sidecars:  ref.Sidecars,
+					Inspected: ref.Inspected,
+				})
+			}
+			st.result.UnchangedCount++
+			st.reportFileProgress(ref.RelPath.Display)
 		}
 		return nil
 	case EntrySkipped:

@@ -44,4 +44,18 @@ type CatalogueWriteRepository interface {
 	// Asset digests
 	RecordAssetDigest(ctx context.Context, digest *domain.AssetDigest) error
 	FindAssetsByDigest(ctx context.Context, libraryID string, kind domain.DigestKind, value string) ([]domain.MediaAsset, error)
+
+	// Scanner-owned internal sidecar state and per-target field ownership (migration 0012)
+	GetAssetSidecarState(ctx context.Context, assetID string) (*AssetSidecarStateRecord, error)
+	UpsertAssetSidecarState(ctx context.Context, record *AssetSidecarStateRecord) error
+	DeleteAssetSidecarState(ctx context.Context, assetID string) error
+	ListAssetSidecarStatesByLibrary(ctx context.Context, libraryID string) ([]AssetSidecarStateRecord, error)
+	ListAssetSidecarStatesByVolume(ctx context.Context, volumeID string) ([]AssetSidecarStateEntry, error)
+	ListAssetSidecarStatesByTargetSeries(ctx context.Context, seriesID string) ([]AssetSidecarStateEntry, error)
+	GetSeriesMetadataOwnershipForUpdate(ctx context.Context, seriesID string) (*SeriesMetadataOwnershipRecord, error)
+	UpsertSeriesMetadataOwnership(ctx context.Context, record *SeriesMetadataOwnershipRecord) error
+	DeleteSeriesMetadataOwnership(ctx context.Context, seriesID string) error
+	GetVolumeMetadataOwnershipForUpdate(ctx context.Context, volumeID string) (*VolumeMetadataOwnershipRecord, error)
+	UpsertVolumeMetadataOwnership(ctx context.Context, record *VolumeMetadataOwnershipRecord) error
+	DeleteVolumeMetadataOwnership(ctx context.Context, volumeID string) error
 }

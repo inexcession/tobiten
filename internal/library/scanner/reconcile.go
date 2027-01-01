@@ -12,6 +12,7 @@ import (
 	"github.com/inexcession/tobiten/internal/domain"
 	"github.com/inexcession/tobiten/internal/library/resolver"
 	"github.com/inexcession/tobiten/internal/metadata/comicinfo"
+	"github.com/inexcession/tobiten/internal/metadata/sidecar"
 	"github.com/inexcession/tobiten/internal/storage"
 )
 
@@ -35,9 +36,10 @@ type observedFile struct {
 }
 
 type libraryWalkObservations struct {
-	seenUnchanged map[assetLocation]struct{}
-	seenSkipped   map[assetLocation]struct{}
-	newFiles      []observedFile
+	seenUnchanged    map[assetLocation]struct{}
+	seenSkipped      map[assetLocation]struct{}
+	newFiles         []observedFile
+	sidecarRefreshes []plannedSidecarRefresh
 }
 
 func newLibraryWalkObservations() *libraryWalkObservations {
@@ -65,6 +67,15 @@ type plannedModify struct {
 	Inspected InspectedFile
 }
 
+type plannedSidecarRefresh struct {
+	Existing  domain.MediaAsset
+	RootID    string
+	Size      int64
+	Mtime     time.Time
+	Sidecars  AssetSidecarBundle
+	Inspected *InspectedFile
+}
+
 type plannedRestore struct {
 	Existing  domain.MediaAsset
 	RootID    string
@@ -81,6 +92,7 @@ type reconciliationPlan struct {
 	Modifies                     []plannedModify
 	Restores                     []plannedRestore
 	MtimeRefreshes               []plannedModify
+	SidecarRefreshes             []plannedSidecarRefresh
 	ToIndex                      []observedFile
 	MarkMissing                  []plannedAssetTransition
 	RetireMissing                []plannedAssetTransition
@@ -101,6 +113,7 @@ func (p reconciliationPlan) hasWrites() bool {
 		len(p.Modifies) > 0 ||
 		len(p.Restores) > 0 ||
 		len(p.MtimeRefreshes) > 0 ||
+		len(p.SidecarRefreshes) > 0 ||
 		len(p.ToIndex) > 0 ||
 		len(p.MarkMissing) > 0 ||
 		len(p.RetireMissing) > 0
@@ -252,11 +265,12 @@ func buildReconcilePassPlans(
 
 	return reconcilePassPlans{
 		healthyPreRemoval: reconciliationPlan{
-			MoveComponents: healthyMoveComps,
-			Modifies:       filterExcludingRootsAndLocs(plan.allProposedModifies, tentativeSet, heldLocs, modifyLocation),
-			Restores:       filterExcludingRootsAndLocs(plan.allProposedRestores, tentativeSet, heldLocs, restoreLocation),
-			MtimeRefreshes: plan.MtimeRefreshes,
-			ToIndex:        filterExcludingRootsAndLocs(plan.allProposedToIndex, allPendingGuardRoots, heldLocs, observedLocation),
+			MoveComponents:   healthyMoveComps,
+			Modifies:         filterExcludingRootsAndLocs(plan.allProposedModifies, tentativeSet, heldLocs, modifyLocation),
+			Restores:         filterExcludingRootsAndLocs(plan.allProposedRestores, tentativeSet, heldLocs, restoreLocation),
+			MtimeRefreshes:   plan.MtimeRefreshes,
+			SidecarRefreshes: plan.SidecarRefreshes,
+			ToIndex:          filterExcludingRootsAndLocs(plan.allProposedToIndex, allPendingGuardRoots, heldLocs, observedLocation),
 		},
 		healthyMarkMissing:   filterTransitionsExcludingRoots(plan.MarkMissing, allPendingGuardRoots),
 		healthyRetireMissing: filterTransitionsExcludingRoots(plan.RetireMissing, allPendingGuardRoots),
@@ -571,6 +585,9 @@ func (s *Scanner) executePreRemovalWrites(
 	if err := s.executeDeferredIndexes(ctx, libraryID, checkedRoots, plan.ToIndex, checkCancel, res); err != nil {
 		return errors.Join(append(writeErrs, err)...)
 	}
+	if err := s.executeSidecarRefreshes(ctx, libraryID, checkedRoots, plan.SidecarRefreshes, checkCancel, res); err != nil {
+		return errors.Join(append(writeErrs, err)...)
+	}
 	if len(writeErrs) > 0 {
 		if err := checkScanCancel(ctx, checkCancel); err != nil {
 			return errors.Join(append(writeErrs, err)...)
@@ -632,6 +649,7 @@ func planReconciliation(
 			Modifies:            modifies,
 			Restores:            restores,
 			MtimeRefreshes:      mtimeRefreshes,
+			SidecarRefreshes:    obs.sidecarRefreshes,
 			ToIndex:             toIndex,
 			allProposedModifies: modifies,
 			allProposedRestores: restores,
@@ -681,6 +699,7 @@ func planReconciliation(
 		Modifies:                     filterExcludingRootsAndLocs(allModifies, nil, blockedLocs, modifyLocation),
 		Restores:                     filterExcludingRootsAndLocs(allRestores, nil, blockedLocs, restoreLocation),
 		MtimeRefreshes:               mtimeRefreshes,
+		SidecarRefreshes:             obs.sidecarRefreshes,
 		ToIndex:                      filterExcludingRootsAndLocs(allToIndex, unconfirmedRoots, blockedLocs, observedLocation),
 		MarkMissing:                  markMissing,
 		RetireMissing:                retireMissing,
@@ -1642,6 +1661,10 @@ func (s *Scanner) applyMoveComponent(
 			}
 		}
 
+		if err := s.reconcileComponentSidecars(ctx, tx, cw, libraryID, comp, lockedVolumes, eventsToEmit, now); err != nil {
+			return err
+		}
+
 		for _, ev := range eventsToEmit {
 			if err := s.appendMoveEvents(ctx, appender, libraryID, ev); err != nil {
 				return err
@@ -1649,6 +1672,97 @@ func (s *Scanner) applyMoveComponent(
 		}
 		return nil
 	})
+}
+
+func (s *Scanner) reconcileComponentSidecars(
+	ctx context.Context,
+	tx storage.Tx,
+	cw storage.CatalogueWriteRepository,
+	libraryID string,
+	comp []plannedMove,
+	lockedVolumes map[string]domain.Volume,
+	eventsToEmit []pendingMoveEvent,
+	now time.Time,
+) error {
+	for i, mv := range comp {
+		if err := s.reconcileMovedAssetSidecars(ctx, tx, cw, libraryID, lockedVolumes[mv.Asset.VolumeID], eventsToEmit[i].asset, mv.Inspected, now); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func findPrimarySeriesForUpdate(ctx context.Context, tx storage.Tx, cw storage.CatalogueWriteRepository, volumeID string) (*domain.SeriesMembership, *domain.Series, error) {
+	membershipRepo := tx.SeriesMemberships()
+	if membershipRepo == nil {
+		return nil, nil, nil
+	}
+	memberships, err := membershipRepo.ListMembershipsByVolume(ctx, volumeID)
+	if err != nil {
+		return nil, nil, err
+	}
+	var existingPrimary *domain.SeriesMembership
+	for i := range memberships {
+		if memberships[i].IsPrimary {
+			m := memberships[i]
+			existingPrimary = &m
+			break
+		}
+	}
+	if existingPrimary == nil {
+		return nil, nil, nil
+	}
+	primarySeries, err := cw.GetSeriesByIDForUpdate(ctx, existingPrimary.SeriesID)
+	if errors.Is(err, storage.ErrNotFound) {
+		return existingPrimary, nil, nil
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	return existingPrimary, primarySeries, nil
+}
+
+func (s *Scanner) reconcileMovedAssetSidecars(
+	ctx context.Context,
+	tx storage.Tx,
+	cw storage.CatalogueWriteRepository,
+	libraryID string,
+	vol domain.Volume,
+	movedAsset domain.MediaAsset,
+	inspected InspectedFile,
+	now time.Time,
+) error {
+	prevState, prevTargets, err := loadPrevAssetSidecarState(ctx, cw, movedAsset.ID)
+	if err != nil {
+		return err
+	}
+	hasNew := inspected.Sidecars != nil && inspected.Sidecars.hasActionableChange()
+	hasPrev := prevState.hasPersistedEvidence() || len(prevTargets) > 0
+	if !hasNew && !hasPrev {
+		return nil
+	}
+	nextState := prevState
+	if inspected.Sidecars != nil {
+		nextState = applyBundleToState(nextState, inspected.Sidecars)
+	}
+	nextState.MediaSize = movedAsset.FileSize
+	nextState.MediaMtime = movedAsset.FileMtime
+	if cur, ok := movedAsset.CurrentDigest(inspected.DigestKind); ok {
+		nextState.MediaDigest = cur.Value
+	}
+	if !nextState.HasEmbedded && (inspected.ComicInfo != nil || inspected.OPFMetadata != nil || inspected.ComicInfoErr == nil) {
+		nextState.HasEmbedded = true
+		nextState.Embedded = snapshotFromInspectedEmbedded(inspected)
+	}
+	_, primarySeries, err := findPrimarySeriesForUpdate(ctx, tx, cw, vol.ID)
+	if err != nil {
+		return err
+	}
+	return reconcileAssetSidecarStateAndTargets(
+		ctx, tx, cw, s.outbox, libraryID, movedAsset, vol,
+		primarySeries, false, false, nextState, prevTargets,
+		true, now,
+	)
 }
 
 func lockComponentVolumes(
@@ -1969,6 +2083,9 @@ func (s *Scanner) applyExternalModify(
 			if err := refreshModifiedCatalogue(ctx, tx, cw, lib, *vol, relPath, mod.Inspected, now); err != nil {
 				return err
 			}
+			if err := s.reconcileModifiedAssetSidecars(ctx, tx, cw, lib.ID, *vol, updatedAsset, mod.Inspected, now); err != nil {
+				return err
+			}
 			if err := s.appendExternalModifyEvents(ctx, appender, lib.ID, updatedAsset, wasMissing); err != nil {
 				return err
 			}
@@ -1977,6 +2094,37 @@ func (s *Scanner) applyExternalModify(
 		},
 	)
 	return applied, wasMissing, err
+}
+
+func (s *Scanner) reconcileModifiedAssetSidecars(
+	ctx context.Context,
+	tx storage.Tx,
+	cw storage.CatalogueWriteRepository,
+	libraryID string,
+	vol domain.Volume,
+	updatedAsset domain.MediaAsset,
+	inspected InspectedFile,
+	now time.Time,
+) error {
+	prevState, prevTargets, err := loadPrevAssetSidecarState(ctx, cw, updatedAsset.ID)
+	if err != nil {
+		return err
+	}
+	hasNew := inspected.Sidecars != nil && inspected.Sidecars.hasActionableChange()
+	hasPrev := prevState.hasPersistedEvidence() || len(prevTargets) > 0
+	if !hasNew && !hasPrev {
+		return nil
+	}
+	nextState := buildAssetSidecarStateFromInspected(inspected, prevState)
+	_, primarySeries, err := findPrimarySeriesForUpdate(ctx, tx, cw, vol.ID)
+	if err != nil {
+		return err
+	}
+	return reconcileAssetSidecarStateAndTargets(
+		ctx, tx, cw, s.outbox, libraryID, updatedAsset, vol,
+		primarySeries, false, false, nextState, prevTargets,
+		true, now,
+	)
 }
 
 func (s *Scanner) appendExternalModifyEvents(
@@ -2458,6 +2606,198 @@ func (s *Scanner) applySamePathRestore(
 			return s.appendAssetEvent(ctx, appender, domain.EventAssetRestored, libraryID, *asset)
 		},
 	)
+}
+
+func (s *Scanner) executeSidecarRefreshes(
+	ctx context.Context,
+	libraryID string,
+	checkedRoots []RootCheckResult,
+	refreshes []plannedSidecarRefresh,
+	checkCancel func(context.Context) error,
+	res *ScanResult,
+) error {
+	return runReconcileStep(
+		ctx,
+		checkCancel,
+		refreshes,
+		func(ref plannedSidecarRefresh) error {
+			return s.applySidecarRefresh(ctx, libraryID, checkedRoots, ref)
+		},
+		func(ref plannedSidecarRefresh, err error) {
+			res.recordReconcileSkipped(ref.RootID, SkippedEntry{
+				RelPath: domain.NewPathIdentity(ref.Existing.RelPathBytes),
+				Reason:  SkipReasonIndexFailed,
+				Err:     err,
+			})
+		},
+	)
+}
+
+func (s *Scanner) applySidecarRefresh(
+	ctx context.Context,
+	libraryID string,
+	checkedRoots []RootCheckResult,
+	ref plannedSidecarRefresh,
+) error {
+	rootBytes := findCheckedRootBytes(checkedRoots, ref.RootID)
+	if len(rootBytes) == 0 {
+		return ErrStalePreCheck
+	}
+
+	// Re-verify both media stat and every sidecar observation outside DB write locks.
+	verifiedBundle, mediaChanged := verifyBundleBeforeCommit(rootBytes, ref.Existing.RelPathBytes, ref.Size, ref.Mtime, ref.Sidecars)
+	if mediaChanged {
+		return nil
+	}
+
+	return s.withLockedAssetSnapshot(ctx, libraryID, checkedRoots, ref.Existing, "sidecar refresh",
+		func(tx storage.Tx, cw storage.CatalogueWriteRepository, vol *domain.Volume, asset *domain.MediaAsset) error {
+			if asset.LibraryRootID != ref.RootID || !bytes.Equal(asset.RelPathBytes, ref.Existing.RelPathBytes) {
+				return fmt.Errorf("%w: asset %q changed concurrently before sidecar refresh", ErrStaleAssetState, ref.Existing.ID)
+			}
+			prevState, prevTargets, err := loadPrevAssetSidecarState(ctx, cw, asset.ID)
+			if err != nil {
+				return err
+			}
+			if !applyEmbeddedFallbackIfVerified(asset, ref.Inspected, &prevState) {
+				return nil
+			}
+			nextState := applyBundleToState(prevState, &verifiedBundle)
+			now := s.now().UTC().Truncate(time.Microsecond)
+
+			existingPrimary, primarySeries, err := findPrimarySeriesForUpdate(ctx, tx, cw, vol.ID)
+			if err != nil {
+				return err
+			}
+			// Reconcile OPF secondary memberships when unlocked without changing the
+			// existing primary series or recreating the volume.
+			if err := reconcileSidecarSecondaryMemberships(ctx, tx, cw, libraryID, *vol, existingPrimary, primarySeries, asset.Format, nextState, now); err != nil {
+				return err
+			}
+			return reconcileAssetSidecarStateAndTargets(
+				ctx, tx, cw, s.outbox, libraryID, *asset, *vol,
+				primarySeries, false, false, nextState, prevTargets,
+				true, now,
+			)
+		},
+	)
+}
+
+func findCheckedRootBytes(checkedRoots []RootCheckResult, rootID string) []byte {
+	for _, cr := range checkedRoots {
+		if cr.LibraryRootID == rootID {
+			return cr.RootPath.Bytes
+		}
+	}
+	return nil
+}
+
+func applyEmbeddedFallbackIfVerified(asset *domain.MediaAsset, inspected *InspectedFile, state *AssetSidecarState) bool {
+	if inspected == nil {
+		return true
+	}
+	cur, hasCur := asset.CurrentDigest(inspected.DigestKind)
+	if !hasCur || cur.Value != inspected.Digest {
+		// Media bytes changed with identical size/mtime; do not treat as sidecar-only.
+		return false
+	}
+	state.HasEmbedded = true
+	state.MediaSize = inspected.Size
+	state.MediaMtime = optionalNormalizedMtimePtr(inspected.Mtime)
+	state.MediaDigest = inspected.Digest
+	state.Embedded = snapshotFromInspectedEmbedded(*inspected)
+	return true
+}
+
+func reconcileSidecarSecondaryMemberships(
+	ctx context.Context,
+	tx storage.Tx,
+	cw storage.CatalogueWriteRepository,
+	libraryID string,
+	vol domain.Volume,
+	existingPrimary *domain.SeriesMembership,
+	primarySeries *domain.Series,
+	format domain.MediaFormat,
+	st AssetSidecarState,
+	now time.Time,
+) error {
+	if vol.LockedFields.IsLocked("*") || vol.LockedFields.IsLocked("memberships") {
+		return nil
+	}
+	membershipRepo := tx.SeriesMemberships()
+	if membershipRepo == nil {
+		return nil
+	}
+	opfMeta := selectHighestRankedOPFMeta(format, st)
+	existingMemberships, err := membershipRepo.ListMembershipsByVolume(ctx, vol.ID)
+	if err != nil {
+		return err
+	}
+	hasAutoMetadataSecondary := hasAutoMetadataSecondaryMembership(existingMemberships)
+	if opfMeta == nil && !hasAutoMetadataSecondary {
+		return nil
+	}
+	desired, err := buildDesiredSecondaryMemberships(ctx, cw, libraryID, vol.ID, existingPrimary, primarySeries, opfMeta, now)
+	if err != nil {
+		return err
+	}
+	if existingPrimary == nil && len(desired) == 0 && !hasAutoMetadataSecondary {
+		return nil
+	}
+	return membershipRepo.SyncResolverMemberships(ctx, vol.ID, desired)
+}
+
+func hasAutoMetadataSecondaryMembership(items []domain.SeriesMembership) bool {
+	for _, m := range items {
+		if !m.IsPrimary && m.Source == domain.MembershipSourceMetadata {
+			return true
+		}
+	}
+	return false
+}
+
+func buildDesiredSecondaryMemberships(
+	ctx context.Context,
+	cw storage.CatalogueWriteRepository,
+	libraryID, volumeID string,
+	existingPrimary *domain.SeriesMembership,
+	primarySeries *domain.Series,
+	opfMeta *sidecar.Metadata,
+	now time.Time,
+) ([]domain.SeriesMembership, error) {
+	var excludeKey string
+	if primarySeries != nil && primarySeries.ResolverKey != nil {
+		excludeKey = *primarySeries.ResolverKey
+	}
+	var desired []domain.SeriesMembership
+	seen := make(map[string]struct{})
+	if existingPrimary != nil {
+		seen[existingPrimary.SeriesID] = struct{}{}
+		desired = append(desired, domain.SeriesMembership{
+			VolumeID:  volumeID,
+			SeriesID:  existingPrimary.SeriesID,
+			IsPrimary: true,
+			Kind:      existingPrimary.Kind,
+			Position:  normalizeZeroFloatPtr(existingPrimary.Position),
+			Source:    domain.MembershipSourceResolver,
+		})
+	}
+	if opfMeta == nil || existingPrimary == nil {
+		return desired, nil
+	}
+	secondaries, err := resolveSecondaryMemberships(ctx, cw, libraryID, excludeKey, opfMeta, now)
+	if err != nil {
+		return nil, err
+	}
+	for _, m := range secondaries {
+		if _, dup := seen[m.SeriesID]; dup {
+			continue
+		}
+		seen[m.SeriesID] = struct{}{}
+		m.VolumeID = volumeID
+		desired = append(desired, m)
+	}
+	return desired, nil
 }
 
 func (s *Scanner) executeMtimeRefreshes(

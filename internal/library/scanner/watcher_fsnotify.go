@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"maps"
 	"os"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
@@ -468,6 +469,9 @@ func (f *fsnotifyOSWatcher) watchInitialFileSymlink(
 	candidate *osRootEntry,
 	linkPath string,
 ) error {
+	if isSidecarFileName(baseNameBytes(linkPath)) && isSidecarSymlinkEscaping(filepath.Dir(linkPath), linkPath) {
+		return nil
+	}
 	// Darwin's kqueue backend internally opens and watches child entries (following
 	// symlinks) when the parent directory is watched, whereas Linux inotify on the
 	// parent directory does not receive events when a symlink's external target file
@@ -903,6 +907,9 @@ func (f *fsnotifyOSWatcher) handleRuntimeRegularEntry(
 }
 
 func (f *fsnotifyOSWatcher) watchRuntimeFileSymlink(h fsnotifyHandle, rootID, linkPath string) error {
+	if isSidecarFileName(baseNameBytes(linkPath)) && isSidecarSymlinkEscaping(filepath.Dir(linkPath), linkPath) {
+		return nil
+	}
 	addKernel := runtime.GOOS != "darwin"
 	entry, ok := f.stageRuntimeWatch(rootID, linkPath, false, true, addKernel)
 	if !ok || !addKernel {
