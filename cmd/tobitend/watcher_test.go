@@ -1055,3 +1055,141 @@ func TestRunDaemon_LocalFSNotifyWatcherRefreshesAndRemovesSidecarsOnUnchangedMed
 		return nil
 	})
 }
+
+func TestRunDaemon_PollingWatcherRefreshesAndRemovesSidecarsOnUnchangedMedia(t *testing.T) {
+	dt := newDaemonTest(t, 25*time.Second)
+
+	rootDir := filepath.Join(t.TempDir(), "sidecar-poll")
+	seriesDir := filepath.Join(rootDir, "Saga")
+	mediaPath := filepath.Join(seriesDir, "Saga v01.cbz")
+	mediaBytes := buildTestCBZ(t, "Saga", "One", "1")
+	writeTestFile(t, mediaPath, mediaBytes)
+	origInfo, err := os.Stat(mediaPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	lib, root := seedTestLibrary(dt.ctx, t, dt.db.Pool, "Sidecar Poll Watcher Library", rootDir)
+
+	var activeWatcher atomic.Pointer[scanner.Watcher]
+	dt.deps.newDaemonWatcher = func(pool *pgxpool.Pool, _ *config.Config, ds *daemonServices) (*scanner.Watcher, error) {
+		w, err := scanner.NewWatcher(scanner.WatcherOptions{
+			Roots:   postgres.NewLibraryRepository(pool),
+			Trigger: ds.jobs,
+			MountDetector: scanner.MountDetectorFunc(func([]byte) (mount.FilesystemInfo, error) {
+				return mount.FilesystemInfo{Type: "nfs", IsNetwork: true}, nil
+			}),
+			PollInterval:   40 * time.Millisecond,
+			DebounceWindow: 20 * time.Millisecond,
+			Logger:         slog.Default(),
+		})
+		if err == nil {
+			activeWatcher.Store(w)
+		}
+		return w, err
+	}
+
+	jobRepo := postgres.NewJobRepository(dt.db.Pool)
+	kindScan := domain.JobKindScan
+	waitForScanCount := func(ctx context.Context, want int) error {
+		deadline := time.Now().Add(6 * time.Second)
+		for time.Now().Before(deadline) {
+			jobs, err := jobRepo.ListJobs(ctx, storage.JobFilter{Kind: &kindScan})
+			if err != nil {
+				return err
+			}
+			if len(jobs) == want && jobs[0].State == domain.JobStateSucceeded {
+				return nil
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		jobs, _ := jobRepo.ListJobs(ctx, storage.JobFilter{Kind: &kindScan})
+		return fmt.Errorf("timed out waiting for %d SUCCEEDED SCAN jobs, got %+v", want, jobs)
+	}
+
+	dt.serve(func(serveCtx context.Context, _ *config.Config, _ *slog.Logger, _ *app.Services) error {
+		w := activeWatcher.Load()
+		if w == nil {
+			return errors.New("expected active daemon watcher")
+		}
+		waitDeadline := time.Now().Add(3 * time.Second)
+		for {
+			st, ok := w.RootStatus(root.ID)
+			if ok && st.Mode == scanner.WatchModePoll {
+				break
+			}
+			if time.Now().After(waitDeadline) {
+				return fmt.Errorf("timed out waiting for WatchModePoll (st=%+v ok=%v)", st, ok)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+
+		// Allow initial poll baseline to settle cleanly.
+		time.Sleep(120 * time.Millisecond)
+
+		mylarPath := filepath.Join(seriesDir, "series.json")
+		fixedTime := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+		mylar1 := []byte(`{"metadata":{"name":"Saga","publisher":"PollA","description_text":"Poll Alpha","status":"Continuing","comicid":111}}`)
+		mylar2 := []byte(`{"metadata":{"name":"Saga","publisher":"PollB","description_text":"Poll Bravo","status":"Completed ","comicid":222}}`)
+		if len(mylar1) != len(mylar2) {
+			return fmt.Errorf("fixture size mismatch: %d vs %d", len(mylar1), len(mylar2))
+		}
+
+		// 1. Add sidecar triggers durable SCAN job.
+		writeTestFile(t, mylarPath, mylar1)
+		_ = os.Chtimes(mylarPath, fixedTime, fixedTime)
+		if err := waitForScanCount(serveCtx, 1); err != nil {
+			return err
+		}
+		seriesID := testdb.QueryVal[string](serveCtx, t, dt.db,
+			`SELECT id FROM series WHERE library_id = $1 AND title = 'Saga'`, lib.ID)
+		assetID := testdb.QueryVal[string](serveCtx, t, dt.db,
+			`SELECT id FROM media_assets WHERE library_root_id = $1`, root.ID)
+		origDigest := testdb.QueryVal[string](serveCtx, t, dt.db,
+			`SELECT value FROM asset_digests WHERE asset_id = $1 AND is_current = TRUE`, assetID)
+		if got := testdb.QueryVal[string](serveCtx, t, dt.db, `SELECT COALESCE(publisher,'') FROM series WHERE id = $1`, seriesID); got != "PollA" {
+			return fmt.Errorf("after poll add: got publisher=%q, want PollA", got)
+		}
+
+		// 2. Same-size/same-mtime replace triggers durable SCAN job via content hash.
+		writeTestFile(t, mylarPath, mylar2)
+		_ = os.Chtimes(mylarPath, fixedTime, fixedTime)
+		if err := waitForScanCount(serveCtx, 2); err != nil {
+			return err
+		}
+		if got := testdb.QueryVal[string](serveCtx, t, dt.db, `SELECT COALESCE(publisher,'') FROM series WHERE id = $1`, seriesID); got != "PollB" {
+			return fmt.Errorf("after poll replace: got publisher=%q, want PollB", got)
+		}
+
+		// 3. Remove sidecar triggers durable SCAN job and releases owned field.
+		if err := os.Remove(mylarPath); err != nil {
+			return err
+		}
+		if err := waitForScanCount(serveCtx, 3); err != nil {
+			return err
+		}
+		if got := testdb.QueryVal[string](serveCtx, t, dt.db, `SELECT COALESCE(publisher,'') FROM series WHERE id = $1`, seriesID); got != "" {
+			return fmt.Errorf("after poll remove: got publisher=%q, want empty", got)
+		}
+
+		// Media stays completely untouched.
+		curBytes, err := os.ReadFile(mediaPath)
+		if err != nil || !bytes.Equal(curBytes, mediaBytes) {
+			return fmt.Errorf("media file bytes changed")
+		}
+		curInfo, err := os.Stat(mediaPath)
+		if err != nil || curInfo.Size() != origInfo.Size() || !curInfo.ModTime().Equal(origInfo.ModTime()) {
+			return fmt.Errorf("media file stat changed")
+		}
+		curDigest := testdb.QueryVal[string](serveCtx, t, dt.db,
+			`SELECT value FROM asset_digests WHERE asset_id = $1 AND is_current = TRUE`, assetID)
+		if curDigest != origDigest {
+			return fmt.Errorf("asset digest changed: got %s want %s", curDigest, origDigest)
+		}
+		if modEvents := testdb.QueryVal[int](serveCtx, t, dt.db,
+			`SELECT COUNT(*) FROM domain_events WHERE kind = 'asset.modified' AND aggregate_id = $1`, assetID); modEvents != 0 {
+			return fmt.Errorf("expected 0 asset.modified events, got %d", modEvents)
+		}
+		return nil
+	})
+}

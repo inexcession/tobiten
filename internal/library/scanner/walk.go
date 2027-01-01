@@ -76,6 +76,9 @@ const (
 	SkipReasonDocumentTimeout SkipReason = "document_timeout"
 	// SkipReasonIndexFailed indicates a file whose inspection succeeded but whose catalogue indexing failed.
 	SkipReasonIndexFailed SkipReason = "index_failed"
+	// SkipReasonSidecarIndeterminate indicates an isolated sidecar observation that
+	// could not be safely read, parsed, or uniquely assigned; prior provenance is preserved.
+	SkipReasonSidecarIndeterminate SkipReason = "sidecar_indeterminate"
 )
 
 // EntryKind classifies one result emitted by WalkRoot.
@@ -800,6 +803,13 @@ func (rt *walkRuntime) handleCBZFile(
 		size:     size,
 		mtime:    mtime,
 		sidecars: sidecarBundle,
+	}
+	// Always carry the destination directory's completeness snapshot on inspected
+	// files (even when empty) so cross-directory moves and renames know when old
+	// directory sidecars are confirmed non-applicable.
+	if task.sidecars == nil && dirSidecars != nil {
+		b := dirSidecars.collectForAsset(relID, rt.opts.KnownSidecars[string(relID.Bytes)])
+		task.sidecars = &b
 	}
 	select {
 	case tasksCh <- task:

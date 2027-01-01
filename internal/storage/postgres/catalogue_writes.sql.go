@@ -1082,6 +1082,61 @@ func (q *Queries) InsertAssetDigest(ctx context.Context, arg InsertAssetDigestPa
 	return i, err
 }
 
+const listAssetSeriesContextByLibraryRoot = `-- name: ListAssetSeriesContextByLibraryRoot :many
+SELECT a.id AS asset_id,
+       a.library_root_id,
+       a.rel_path_bytes,
+       a.format,
+       sm.series_id AS primary_series_id,
+       ser.title AS primary_series_title,
+       s.state AS sidecar_state_json
+FROM media_assets a
+LEFT JOIN series_memberships sm ON sm.volume_id = a.volume_id AND sm.is_primary = TRUE
+LEFT JOIN series ser ON ser.id = sm.series_id
+LEFT JOIN scanner_asset_sidecar_state s ON s.asset_id = a.id
+WHERE a.library_root_id = $1
+  AND a.missing_since IS NULL
+ORDER BY a.rel_path_bytes ASC, a.id ASC
+`
+
+type ListAssetSeriesContextByLibraryRootRow struct {
+	AssetID            string
+	LibraryRootID      string
+	RelPathBytes       []byte
+	Format             string
+	PrimarySeriesID    *string
+	PrimarySeriesTitle *string
+	SidecarStateJson   []byte
+}
+
+func (q *Queries) ListAssetSeriesContextByLibraryRoot(ctx context.Context, libraryRootID string) ([]ListAssetSeriesContextByLibraryRootRow, error) {
+	rows, err := q.db.Query(ctx, listAssetSeriesContextByLibraryRoot, libraryRootID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListAssetSeriesContextByLibraryRootRow
+	for rows.Next() {
+		var i ListAssetSeriesContextByLibraryRootRow
+		if err := rows.Scan(
+			&i.AssetID,
+			&i.LibraryRootID,
+			&i.RelPathBytes,
+			&i.Format,
+			&i.PrimarySeriesID,
+			&i.PrimarySeriesTitle,
+			&i.SidecarStateJson,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listAssetSidecarStatesByLibrary = `-- name: ListAssetSidecarStatesByLibrary :many
 SELECT s.asset_id, s.version, s.target_series_ids, s.state, s.updated_at
 FROM scanner_asset_sidecar_state s
@@ -1124,19 +1179,26 @@ SELECT a.id, a.volume_id, a.library_root_id, a.rel_path_bytes, a.rel_path_displa
        s.target_series_ids AS state_target_series_ids,
        s.state AS state_json,
        s.updated_at AS state_updated_at
-FROM scanner_asset_sidecar_state s
-JOIN media_assets a ON a.id = s.asset_id
+FROM media_assets a
+LEFT JOIN scanner_asset_sidecar_state s ON s.asset_id = a.id
 WHERE s.target_series_ids @> ARRAY[$1::text]
+   OR EXISTS (
+       SELECT 1
+       FROM series_memberships sm
+       WHERE sm.volume_id = a.volume_id
+         AND sm.series_id = $1::text
+         AND sm.is_primary = TRUE
+   )
 ORDER BY a.library_root_id ASC, a.rel_path_bytes ASC, a.id ASC
 `
 
 type ListAssetSidecarStatesByTargetSeriesRow struct {
 	MediaAsset           MediaAsset
-	StateAssetID         string
-	StateVersion         int32
+	StateAssetID         *string
+	StateVersion         pgtype.Int4
 	StateTargetSeriesIds []string
 	StateJson            []byte
-	StateUpdatedAt       time.Time
+	StateUpdatedAt       *time.Time
 }
 
 func (q *Queries) ListAssetSidecarStatesByTargetSeries(ctx context.Context, seriesID string) ([]ListAssetSidecarStatesByTargetSeriesRow, error) {
@@ -1190,18 +1252,18 @@ SELECT a.id, a.volume_id, a.library_root_id, a.rel_path_bytes, a.rel_path_displa
        s.state AS state_json,
        s.updated_at AS state_updated_at
 FROM media_assets a
-JOIN scanner_asset_sidecar_state s ON s.asset_id = a.id
+LEFT JOIN scanner_asset_sidecar_state s ON s.asset_id = a.id
 WHERE a.volume_id = $1
 ORDER BY a.library_root_id ASC, a.rel_path_bytes ASC, a.id ASC
 `
 
 type ListAssetSidecarStatesByVolumeRow struct {
 	MediaAsset           MediaAsset
-	StateAssetID         string
-	StateVersion         int32
+	StateAssetID         *string
+	StateVersion         pgtype.Int4
 	StateTargetSeriesIds []string
 	StateJson            []byte
-	StateUpdatedAt       time.Time
+	StateUpdatedAt       *time.Time
 }
 
 func (q *Queries) ListAssetSidecarStatesByVolume(ctx context.Context, volumeID string) ([]ListAssetSidecarStatesByVolumeRow, error) {

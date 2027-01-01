@@ -178,3 +178,97 @@ func TestSidecarState_IndeterminatePreservesLastGoodAndMylarIsolation(t *testing
 		t.Fatal("Calibre title_sort must never be applied to series")
 	}
 }
+
+func TestSidecarState_ResolveMergedRunAndNumberEvidence(t *testing.T) {
+	run2024 := int32(2024)
+	run2020 := int32(2020)
+	metaFirst := []domain.ResolverName{domain.ResolverMetadata, domain.ResolverFolder, domain.ResolverFilename}
+
+	t.Run("partial embedded fills missing run and number from compatible basename sidecar", func(t *testing.T) {
+		st := newAssetSidecarState()
+		st.Embedded = &SidecarSnapshot{
+			Source: sidecar.SourceComicInfo,
+			Series: sidecar.SeriesMetadata{Title: "Saga"},
+		}
+		st.Sources[string(SidecarKindComicInfoBase)] = PersistedSidecarSource{
+			Slot:       string(SidecarKindComicInfoBase),
+			Kind:       SidecarKindComicInfoBase,
+			RelPathHex: hex.EncodeToString([]byte("Saga/Book.ComicInfo.xml")),
+			Status:     SidecarStatusPresent,
+			LastGood: &SidecarSnapshot{
+				Source: sidecar.SourceComicInfo,
+				Series: sidecar.SeriesMetadata{Title: "Saga"},
+				Volume: sidecar.VolumeMetadata{Volume: &run2024, Number: "7"},
+			},
+		}
+		res, _, err := resolveWithMergedEvidence(domain.MediaFormatCBZ, st, domain.NewPathIdentity([]byte("Saga/Book.cbz")), metaFirst)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Series == nil || res.Series.Title != "Saga" || res.Series.Key != "title:run=2024:saga" {
+			t.Fatalf("unexpected series: %+v", res.Series)
+		}
+		if res.Number == nil || *res.Number != 7 {
+			t.Fatalf("expected number=7, got %v", res.Number)
+		}
+	})
+
+	t.Run("embedded conflict wins over sidecar run and number", func(t *testing.T) {
+		st := newAssetSidecarState()
+		st.Embedded = &SidecarSnapshot{
+			Source: sidecar.SourceComicInfo,
+			Series: sidecar.SeriesMetadata{Title: "Saga"},
+			Volume: sidecar.VolumeMetadata{Volume: &run2020, Number: "3"},
+		}
+		st.Sources[string(SidecarKindComicInfoBase)] = PersistedSidecarSource{
+			Slot:       string(SidecarKindComicInfoBase),
+			Kind:       SidecarKindComicInfoBase,
+			RelPathHex: hex.EncodeToString([]byte("Saga/Book.ComicInfo.xml")),
+			Status:     SidecarStatusPresent,
+			LastGood: &SidecarSnapshot{
+				Source: sidecar.SourceComicInfo,
+				Series: sidecar.SeriesMetadata{Title: "Saga"},
+				Volume: sidecar.VolumeMetadata{Volume: &run2024, Number: "7"},
+			},
+		}
+		res, _, err := resolveWithMergedEvidence(domain.MediaFormatCBZ, st, domain.NewPathIdentity([]byte("Saga/Book.cbz")), metaFirst)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Series == nil || res.Series.Key != "title:run=2020:saga" {
+			t.Fatalf("expected embedded run 2020 to win, got %+v", res.Series)
+		}
+		if res.Number == nil || *res.Number != 3 {
+			t.Fatalf("expected embedded number 3 to win, got %v", res.Number)
+		}
+	})
+
+	t.Run("unrelated-title sidecar never lends run or number", func(t *testing.T) {
+		st := newAssetSidecarState()
+		st.Embedded = &SidecarSnapshot{
+			Source: sidecar.SourceComicInfo,
+			Series: sidecar.SeriesMetadata{Title: "Saga"},
+		}
+		st.Sources[string(SidecarKindComicInfoBase)] = PersistedSidecarSource{
+			Slot:       string(SidecarKindComicInfoBase),
+			Kind:       SidecarKindComicInfoBase,
+			RelPathHex: hex.EncodeToString([]byte("Saga/Book.ComicInfo.xml")),
+			Status:     SidecarStatusPresent,
+			LastGood: &SidecarSnapshot{
+				Source: sidecar.SourceComicInfo,
+				Series: sidecar.SeriesMetadata{Title: "Completely Other"},
+				Volume: sidecar.VolumeMetadata{Volume: &run2024, Number: "7"},
+			},
+		}
+		res, _, err := resolveWithMergedEvidence(domain.MediaFormatCBZ, st, domain.NewPathIdentity([]byte("Saga/Book.cbz")), metaFirst)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Series == nil || res.Series.Key != "title:run=none:saga" {
+			t.Fatalf("unrelated sidecar lent run key: %+v", res.Series)
+		}
+		if res.Number != nil {
+			t.Fatalf("unrelated sidecar lent number: %v", *res.Number)
+		}
+	})
+}

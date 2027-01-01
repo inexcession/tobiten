@@ -381,3 +381,179 @@ func TestWatcher_PollSnapshotDetectsSameSizeMtimeSidecarReplacement(t *testing.T
 		t.Fatal("same-size/same-mtime series.json replacement must trigger poll change")
 	}
 }
+
+func TestDirSidecarIndex_MalformedPreviouslyOwnedXMLVsUnrelatedXML(t *testing.T) {
+	dir := t.TempDir()
+	media := filepath.Join(dir, "Book.cbz")
+	xmlPath := filepath.Join(dir, "Book.xml")
+	writeTestFile(t, media, makeMinimalCBZBytes(t, ""))
+	writeTestFile(t, xmlPath, []byte(`<ComicInfo><Series>Saga</Series><Summary>Old</Summary></ComicInfo>`))
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx := buildDirSidecarIndex(nil, []byte(dir), entries, [][]byte{[]byte(".cbz")}, nil)
+	b1 := idx.collectForAsset(domain.NewPathIdentity([]byte("Book.cbz")), KnownSidecarState{})
+	if len(b1.Metadata) != 1 || b1.Metadata[0].Status != SidecarStatusPresent {
+		t.Fatalf("expected initial Book.xml present, got %+v", b1.Metadata)
+	}
+
+	known := KnownSidecarState{
+		HasState: true,
+		Slots: map[string]KnownSidecarSlot{
+			string(SidecarKindComicInfoXML): {
+				Kind:          SidecarKindComicInfoXML,
+				RelPathBytes:  []byte("Book.xml"),
+				ContentSHA256: b1.Metadata[0].ContentSHA256,
+				Status:        SidecarStatusPresent,
+			},
+		},
+	}
+
+	// Truncate previously-owned Book.xml to "<": MUST be indeterminate, never absent.
+	writeTestFile(t, xmlPath, []byte(`<`))
+	entries, _ = os.ReadDir(dir)
+	idx = buildDirSidecarIndex(nil, []byte(dir), entries, [][]byte{[]byte(".cbz")}, nil)
+	bMalformed := idx.collectForAsset(domain.NewPathIdentity([]byte("Book.cbz")), known)
+	if len(bMalformed.Metadata) != 1 || bMalformed.Metadata[0].Status != SidecarStatusIndeterminate || bMalformed.Metadata[0].Reason != "parse_error" {
+		t.Fatalf("malformed previously-owned Book.xml must be indeterminate/parse_error, got %+v", bMalformed.Metadata)
+	}
+
+	// Repair Book.xml: returns present.
+	writeTestFile(t, xmlPath, []byte(`<ComicInfo><Series>Saga</Series><Summary>Repaired</Summary></ComicInfo>`))
+	entries, _ = os.ReadDir(dir)
+	idx = buildDirSidecarIndex(nil, []byte(dir), entries, [][]byte{[]byte(".cbz")}, nil)
+	bRepaired := idx.collectForAsset(domain.NewPathIdentity([]byte("Book.cbz")), known)
+	if len(bRepaired.Metadata) != 1 || bRepaired.Metadata[0].Status != SidecarStatusPresent {
+		t.Fatalf("repaired Book.xml must be present, got %+v", bRepaired.Metadata)
+	}
+
+	// Replace with valid unrelated <note/> XML: confirms absence.
+	writeTestFile(t, xmlPath, []byte(`<note><to>reader</to></note>`))
+	entries, _ = os.ReadDir(dir)
+	idx = buildDirSidecarIndex(nil, []byte(dir), entries, [][]byte{[]byte(".cbz")}, nil)
+	bUnrelated := idx.collectForAsset(domain.NewPathIdentity([]byte("Book.cbz")), known)
+	if len(bUnrelated.Metadata) != 1 || bUnrelated.Metadata[0].Status != SidecarStatusAbsent {
+		t.Fatalf("valid unrelated <note/> must confirm absent, got %+v", bUnrelated.Metadata)
+	}
+}
+
+func TestVerifyBundleBeforeCommit_OwnershipDuplicatesSwapAndAlias(t *testing.T) {
+	t.Run("second book invalidates generic owner", func(t *testing.T) {
+		dir := t.TempDir()
+		bookA := filepath.Join(dir, "A.cbz")
+		writeTestFile(t, bookA, makeMinimalCBZBytes(t, ""))
+		writeTestFile(t, filepath.Join(dir, "ComicInfo.xml"), []byte(`<ComicInfo><Series>Sole</Series></ComicInfo>`))
+		info, err := os.Stat(bookA)
+		if err != nil {
+			t.Fatal(err)
+		}
+		entries, _ := os.ReadDir(dir)
+		idx := buildDirSidecarIndex(nil, []byte(dir), entries, [][]byte{[]byte(".cbz")}, nil)
+		bundle := idx.collectForAsset(domain.NewPathIdentity([]byte("A.cbz")), KnownSidecarState{})
+		if len(bundle.Metadata) != 1 || bundle.Metadata[0].Status != SidecarStatusPresent {
+			t.Fatalf("expected sole-book generic ComicInfo present, got %+v", bundle.Metadata)
+		}
+
+		// Add second book before commit.
+		writeTestFile(t, filepath.Join(dir, "B.cbz"), makeMinimalCBZBytes(t, ""))
+		mt := normalizeMtime(info.ModTime())
+		verified, mediaChanged := verifyBundleBeforeCommit([]byte(dir), []byte("A.cbz"), info.Size(), mt, bundle)
+		if mediaChanged {
+			t.Fatal("expected mediaChanged=false")
+		}
+		if len(verified.Metadata) != 1 || verified.Metadata[0].Status != SidecarStatusIndeterminate {
+			t.Fatalf("expected generic owner downgraded to indeterminate after second book appeared, got %+v", verified.Metadata)
+		}
+	})
+
+	t.Run("regular file replaced by symlink rejected on reverify", func(t *testing.T) {
+		base := t.TempDir()
+		outside := filepath.Join(base, "outside.opf")
+		writeTestFile(t, outside, []byte(`<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="2.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Evil</dc:title></metadata></package>`))
+		dir := filepath.Join(base, "lib")
+		book := filepath.Join(dir, "Book.cbz")
+		opfPath := filepath.Join(dir, "Book.opf")
+		writeTestFile(t, book, makeMinimalCBZBytes(t, ""))
+		writeTestFile(t, opfPath, []byte(`<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="2.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Good</dc:title></metadata></package>`))
+		info, _ := os.Stat(book)
+		entries, _ := os.ReadDir(dir)
+		idx := buildDirSidecarIndex(nil, []byte(dir), entries, [][]byte{[]byte(".cbz")}, nil)
+		bundle := idx.collectForAsset(domain.NewPathIdentity([]byte("Book.cbz")), KnownSidecarState{})
+
+		// Replace regular Book.opf with escaping symlink before commit.
+		if err := os.Remove(opfPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, opfPath); err != nil {
+			t.Fatal(err)
+		}
+		mt := normalizeMtime(info.ModTime())
+		verified, mediaChanged := verifyBundleBeforeCommit([]byte(dir), []byte("Book.cbz"), info.Size(), mt, bundle)
+		if mediaChanged {
+			t.Fatal("expected mediaChanged=false")
+		}
+		if len(verified.Metadata) != 1 || verified.Metadata[0].Status != SidecarStatusIndeterminate {
+			t.Fatalf("expected symlink-swapped OPF downgraded to indeterminate, got %+v", verified.Metadata)
+		}
+	})
+
+	t.Run("followed directory alias stays valid and catches swap", func(t *testing.T) {
+		root := t.TempDir()
+		realDir := filepath.Join(root, "real")
+		aliasDir := filepath.Join(root, "alias")
+		book := filepath.Join(realDir, "Book.cbz")
+		opfPath := filepath.Join(realDir, "Book.opf")
+		writeTestFile(t, book, makeMinimalCBZBytes(t, ""))
+		writeTestFile(t, opfPath, []byte(`<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="2.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>AliasGood</dc:title></metadata></package>`))
+		if err := os.Symlink(realDir, aliasDir); err != nil {
+			t.Fatal(err)
+		}
+		info, _ := os.Stat(filepath.Join(aliasDir, "Book.cbz"))
+		entries, _ := os.ReadDir(aliasDir)
+		idx := buildDirSidecarIndex([]byte("alias"), []byte(aliasDir), entries, [][]byte{[]byte(".cbz")}, nil)
+		bundle := idx.collectForAsset(domain.NewPathIdentity([]byte("alias/Book.cbz")), KnownSidecarState{})
+		if len(bundle.Metadata) != 1 || bundle.Metadata[0].Status != SidecarStatusPresent {
+			t.Fatalf("expected alias/Book.opf present, got %+v", bundle.Metadata)
+		}
+		mt := normalizeMtime(info.ModTime())
+		verified, mediaChanged := verifyBundleBeforeCommit([]byte(root), []byte("alias/Book.cbz"), info.Size(), mt, bundle)
+		if mediaChanged || len(verified.Metadata) != 1 || verified.Metadata[0].Status != SidecarStatusPresent {
+			t.Fatalf("unchanged alias dir should verify present: mediaChanged=%v meta=%+v", mediaChanged, verified.Metadata)
+		}
+
+		// Replace content before commit: digest mismatch must downgrade to indeterminate.
+		writeTestFile(t, opfPath, []byte(`<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="2.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Changed!</dc:title></metadata></package>`))
+		verified2, mediaChanged2 := verifyBundleBeforeCommit([]byte(root), []byte("alias/Book.cbz"), info.Size(), mt, bundle)
+		if mediaChanged2 || len(verified2.Metadata) != 1 || verified2.Metadata[0].Status != SidecarStatusIndeterminate {
+			t.Fatalf("changed alias/Book.opf should downgrade to indeterminate: mediaChanged=%v meta=%+v", mediaChanged2, verified2.Metadata)
+		}
+	})
+
+	t.Run("same-stem variant invalidates absent assumption", func(t *testing.T) {
+		dir := t.TempDir()
+		book := filepath.Join(dir, "Book.cbz")
+		writeTestFile(t, book, makeMinimalCBZBytes(t, ""))
+		info, _ := os.Stat(book)
+		entries, _ := os.ReadDir(dir)
+		idx := buildDirSidecarIndex(nil, []byte(dir), entries, [][]byte{[]byte(".cbz")}, nil)
+		known := KnownSidecarState{
+			HasState: true,
+			Slots: map[string]KnownSidecarSlot{
+				string(SidecarKindComicInfoBase): {Kind: SidecarKindComicInfoBase, RelPathBytes: []byte("Book.ComicInfo.xml"), Status: SidecarStatusPresent},
+			},
+		}
+		bundle := idx.collectForAsset(domain.NewPathIdentity([]byte("Book.cbz")), known)
+		if len(bundle.Metadata) != 1 || bundle.Metadata[0].Status != SidecarStatusAbsent {
+			t.Fatalf("expected absent before commit, got %+v", bundle.Metadata)
+		}
+		// Sidecar reappears before commit.
+		writeTestFile(t, filepath.Join(dir, "Book.ComicInfo.xml"), []byte(`<ComicInfo><Series>Back</Series></ComicInfo>`))
+		mt := normalizeMtime(info.ModTime())
+		verified, mediaChanged := verifyBundleBeforeCommit([]byte(dir), []byte("Book.cbz"), info.Size(), mt, bundle)
+		if mediaChanged || len(verified.Metadata) != 1 || verified.Metadata[0].Status != SidecarStatusIndeterminate {
+			t.Fatalf("reappearing sidecar before commit must downgrade absence to indeterminate: mediaChanged=%v meta=%+v", mediaChanged, verified.Metadata)
+		}
+	})
+}

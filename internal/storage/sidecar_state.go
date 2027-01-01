@@ -41,3 +41,15 @@ type VolumeMetadataOwnershipRecord struct {
 	State     json.RawMessage
 	UpdatedAt time.Time
 }
+
+// AssetSeriesContext describes a live asset's resolved primary series and
+// optional sidecar state for complete immediate-directory Mylar conflict detection.
+type AssetSeriesContext struct {
+	AssetID            string
+	LibraryRootID      string
+	RelPathBytes       []byte
+	Format             domain.MediaFormat
+	PrimarySeriesID    *string
+	PrimarySeriesTitle *string
+	SidecarState       json.RawMessage
+}

@@ -107,11 +107,12 @@ type OwnedEntityRef struct {
 // TargetOwnershipState stores per-field and per-key provenance for one series
 // or volume row in migration 0012 tables.
 type TargetOwnershipState struct {
-	Version       int                       `json:"version"`
-	Fields        map[string]FieldOwnership `json:"fields,omitempty"`
-	ExternalIDs   map[string]FieldOwnership `json:"external_ids,omitempty"`
-	OwnedCredits  []OwnedCreditRef          `json:"owned_credits,omitempty"`
-	OwnedEntities []OwnedEntityRef          `json:"owned_entities,omitempty"`
+	Version                 int                       `json:"version"`
+	Fields                  map[string]FieldOwnership `json:"fields,omitempty"`
+	ExternalIDs             map[string]FieldOwnership `json:"external_ids,omitempty"`
+	OwnedCredits            []OwnedCreditRef          `json:"owned_credits,omitempty"`
+	OwnedEntities           []OwnedEntityRef          `json:"owned_entities,omitempty"`
+	OwnedSecondarySeriesIDs []string                  `json:"owned_secondary_series_ids,omitempty"`
 }
 
 type fieldCandidate struct {
@@ -436,68 +437,148 @@ func applyBundleToState(prev AssetSidecarState, bundle *AssetSidecarBundle) Asse
 		return out
 	}
 
+	seenMeta := make(map[string]struct{}, len(bundle.Metadata))
 	for _, obs := range bundle.Metadata {
-		switch obs.Status {
-		case SidecarStatusPresent:
-			relHex := hex.EncodeToString(obs.RelPath.Bytes)
-			snap := snapshotFromSidecarMetadata(obs.Metadata)
-			out.Sources[obs.Slot] = PersistedSidecarSource{
-				Slot:          obs.Slot,
-				Kind:          obs.Kind,
-				RelPathHex:    relHex,
-				ContentSHA256: obs.ContentSHA256,
-				Status:        SidecarStatusPresent,
-				LastGood:      snap,
-				LastGoodHash:  obs.ContentSHA256,
-				LastGoodPath:  relHex,
-			}
-		case SidecarStatusAbsent:
-			if bundle.DirComplete {
-				delete(out.Sources, obs.Slot)
-			}
-		case SidecarStatusIndeterminate:
-			relHex := hex.EncodeToString(obs.RelPath.Bytes)
-			existing := out.Sources[obs.Slot]
-			existing.Slot = obs.Slot
-			existing.Kind = obs.Kind
-			existing.RelPathHex = relHex
-			existing.Status = SidecarStatusIndeterminate
-			existing.Diagnostic = obs.Reason
-			// Preserve LastGood, LastGoodHash, LastGoodPath verbatim so an
-			// unreadable, corrupt, escaping, or ambiguous source never drops
-			// its prior owned contribution.
-			out.Sources[obs.Slot] = existing
-		}
+		seenMeta[obs.Slot] = struct{}{}
+		applyOneMetadataObs(out.Sources, bundle.DirComplete, obs)
 	}
-
+	seenArt := make(map[string]struct{}, len(bundle.Artwork))
 	for _, art := range bundle.Artwork {
-		switch art.Status {
-		case SidecarStatusPresent:
-			out.Artwork[art.Slot] = PersistedArtworkRef{
-				Slot:       art.Slot,
-				Kind:       art.Kind,
-				Scope:      art.ArtworkScope,
-				RelPathHex: hex.EncodeToString(art.RelPath.Bytes),
-				Status:     SidecarStatusPresent,
-				Size:       art.Size,
-				Mtime:      art.Mtime,
-			}
-		case SidecarStatusAbsent:
-			if bundle.DirComplete {
-				delete(out.Artwork, art.Slot)
-			}
-		case SidecarStatusIndeterminate:
-			existing := out.Artwork[art.Slot]
-			existing.Slot = art.Slot
-			existing.Kind = art.Kind
-			existing.Scope = art.ArtworkScope
-			existing.RelPathHex = hex.EncodeToString(art.RelPath.Bytes)
-			existing.Status = SidecarStatusIndeterminate
-			existing.Diagnostic = art.Reason
-			out.Artwork[art.Slot] = existing
-		}
+		seenArt[art.Slot] = struct{}{}
+		applyOneArtworkObs(out.Artwork, bundle.DirComplete, art)
+	}
+	if bundle.DirComplete {
+		pruneStaleMovedSlots(out.Sources, out.Artwork, bundle, seenMeta, seenArt)
 	}
 	return out
+}
+
+func applyOneMetadataObs(sources map[string]PersistedSidecarSource, dirComplete bool, obs SidecarObservation) {
+	switch obs.Status {
+	case SidecarStatusPresent:
+		relHex := hex.EncodeToString(obs.RelPath.Bytes)
+		sources[obs.Slot] = PersistedSidecarSource{
+			Slot:          obs.Slot,
+			Kind:          obs.Kind,
+			RelPathHex:    relHex,
+			ContentSHA256: obs.ContentSHA256,
+			Status:        SidecarStatusPresent,
+			LastGood:      snapshotFromSidecarMetadata(obs.Metadata),
+			LastGoodHash:  obs.ContentSHA256,
+			LastGoodPath:  relHex,
+		}
+	case SidecarStatusAbsent:
+		if dirComplete {
+			delete(sources, obs.Slot)
+		}
+	case SidecarStatusIndeterminate:
+		existing := sources[obs.Slot]
+		existing.Slot = obs.Slot
+		existing.Kind = obs.Kind
+		existing.RelPathHex = hex.EncodeToString(obs.RelPath.Bytes)
+		existing.Status = SidecarStatusIndeterminate
+		existing.Diagnostic = obs.Reason
+		// Preserve LastGood, LastGoodHash, LastGoodPath verbatim so an
+		// unreadable, corrupt, escaping, or ambiguous source never drops
+		// its prior owned contribution.
+		sources[obs.Slot] = existing
+	}
+}
+
+func applyOneArtworkObs(artwork map[string]PersistedArtworkRef, dirComplete bool, art SidecarObservation) {
+	switch art.Status {
+	case SidecarStatusPresent:
+		artwork[art.Slot] = PersistedArtworkRef{
+			Slot:       art.Slot,
+			Kind:       art.Kind,
+			Scope:      art.ArtworkScope,
+			RelPathHex: hex.EncodeToString(art.RelPath.Bytes),
+			Status:     SidecarStatusPresent,
+			Size:       art.Size,
+			Mtime:      art.Mtime,
+		}
+	case SidecarStatusAbsent:
+		if dirComplete {
+			delete(artwork, art.Slot)
+		}
+	case SidecarStatusIndeterminate:
+		existing := artwork[art.Slot]
+		existing.Slot = art.Slot
+		existing.Kind = art.Kind
+		existing.Scope = art.ArtworkScope
+		existing.RelPathHex = hex.EncodeToString(art.RelPath.Bytes)
+		existing.Status = SidecarStatusIndeterminate
+		existing.Diagnostic = art.Reason
+		artwork[art.Slot] = existing
+	}
+}
+
+func pruneStaleMovedSlots(
+	sources map[string]PersistedSidecarSource,
+	artwork map[string]PersistedArtworkRef,
+	bundle *AssetSidecarBundle,
+	seenMeta, seenArt map[string]struct{},
+) {
+	for slot, src := range sources {
+		if _, seen := seenMeta[slot]; seen {
+			continue
+		}
+		if slotNoLongerBelongsToBundle(src.RelPathHex, src.Kind, bundle) {
+			delete(sources, slot)
+		}
+	}
+	for slot, art := range artwork {
+		if _, seen := seenArt[slot]; seen {
+			continue
+		}
+		if slotNoLongerBelongsToBundle(art.RelPathHex, art.Kind, bundle) {
+			delete(artwork, slot)
+		}
+	}
+}
+
+func slotNoLongerBelongsToBundle(relPathHex string, kind SidecarKind, bundle *AssetSidecarBundle) bool {
+	prevRelBytes, err := hex.DecodeString(relPathHex)
+	if err != nil {
+		return false
+	}
+	// If the asset moved to a different complete directory, the old directory's
+	// sidecar no longer applies.
+	if !bytes.Equal(parentDirBytes(prevRelBytes), bundle.DirRelPath) {
+		return true
+	}
+	// If the asset was renamed in the same complete directory, an old basename
+	// sidecar with a different stem no longer owns it.
+	if len(bundle.AssetRelPath) > 0 && isBasenameSidecarKind(kind) {
+		oldStem := sidecarStemBytes(baseNameBytesFromRel(prevRelBytes), kind)
+		newStem := rawMediaStemBytes(baseNameBytesFromRel(bundle.AssetRelPath))
+		return len(oldStem) > 0 && !bytes.Equal(oldStem, newStem)
+	}
+	return false
+}
+
+func isBasenameSidecarKind(k SidecarKind) bool {
+	return k == SidecarKindComicInfoBase || k == SidecarKindComicInfoXML || k == SidecarKindOPFBase || k == SidecarKindArtworkBook
+}
+
+func sidecarStemBytes(name []byte, kind SidecarKind) []byte {
+	switch kind {
+	case SidecarKindComicInfoBase:
+		if hasASCIISuffixFold(name, []byte(".ComicInfo.xml")) {
+			return name[:len(name)-len(".ComicInfo.xml")]
+		}
+	case SidecarKindComicInfoXML:
+		if hasASCIISuffixFold(name, []byte(".xml")) {
+			return name[:len(name)-len(".xml")]
+		}
+	case SidecarKindOPFBase:
+		if hasASCIISuffixFold(name, []byte(".opf")) {
+			return name[:len(name)-len(".opf")]
+		}
+	case SidecarKindArtworkBook:
+		return rawMediaStemBytes(name)
+	}
+	return nil
 }
 
 func sourceRankForVolume(format domain.MediaFormat, sourceKind string) int {
@@ -612,14 +693,57 @@ func assetMetaSeriesTitleFromState(format domain.MediaFormat, st AssetSidecarSta
 	return bestTitle
 }
 
+//nolint:unparam // Retains merged metadata return for callers inspecting winning evidence.
 func resolveWithMergedEvidence(
 	format domain.MediaFormat,
 	st AssetSidecarState,
 	relPath domain.PathIdentity,
 	chain []domain.ResolverName,
 ) (resolver.Result, *sidecar.Metadata, error) {
-	// Rank candidate series-resolution sources: embedded first, then format-native
-	// book sidecars. Mylar series.json NEVER overrides the resolver chain.
+	cands := rankedResolverSnapshots(format, st)
+	winner := pickSeriesWinner(cands)
+	if winner == nil {
+		num := pickCompatibleNumber(cands, "")
+		if num == "" {
+			res, err := resolver.Resolve(nil, relPath, chain)
+			return res, nil, err
+		}
+		meta := &sidecar.Metadata{Source: sidecar.SourceComicInfo, Volume: sidecar.VolumeMetadata{Number: num}}
+		res, err := resolver.Resolve(&comicinfo.Metadata{Number: num}, relPath, chain)
+		return res, meta, err
+	}
+
+	mergedMeta := winner.toSidecarMetadata()
+	winTitle := snapshotPrimarySeriesTitle(winner)
+	winNorm := resolver.NormalizeSeriesTitle(winTitle)
+
+	if mergedMeta.Source == sidecar.SourceComicInfo {
+		if mergedMeta.Volume.Volume == nil {
+			mergedMeta.Volume.Volume = pickCompatibleComicInfoRun(cands, winNorm)
+		}
+		if !isUsableNumber(mergedMeta.Volume.Number) {
+			if num := pickCompatibleNumber(cands, winNorm); num != "" {
+				mergedMeta.Volume.Number = num
+			}
+		}
+		res, err := resolver.Resolve(&comicinfo.Metadata{
+			Series: mergedMeta.Series.Title,
+			Volume: mergedMeta.Volume.Volume,
+			Number: mergedMeta.Volume.Number,
+		}, relPath, chain)
+		return res, mergedMeta, err
+	}
+
+	if !hasOPFPrimaryPosition(mergedMeta) && !isUsableNumber(mergedMeta.Volume.Number) {
+		if num := pickCompatibleNumber(cands, winNorm); num != "" {
+			mergedMeta.Volume.Number = num
+		}
+	}
+	res, err := resolver.ResolveSidecar(mergedMeta, relPath, chain)
+	return res, mergedMeta, err
+}
+
+func rankedResolverSnapshots(format domain.MediaFormat, st AssetSidecarState) []*SidecarSnapshot {
 	type resSource struct {
 		rank int
 		snap *SidecarSnapshot
@@ -641,31 +765,76 @@ func resolveWithMergedEvidence(
 	slices.SortFunc(cands, func(a, b resSource) int {
 		return cmp.Compare(a.rank, b.rank)
 	})
+	out := make([]*SidecarSnapshot, len(cands))
+	for i, c := range cands {
+		out[i] = c.snap
+	}
+	return out
+}
 
-	var primaryMeta *sidecar.Metadata
-	for _, c := range cands {
-		hasSeries := strings.TrimSpace(c.snap.Series.Title) != "" || len(c.snap.Memberships) > 0
-		hasNum := strings.TrimSpace(c.snap.Volume.Number) != ""
-		if hasSeries || hasNum {
-			primaryMeta = c.snap.toSidecarMetadata()
-			break
+func pickSeriesWinner(cands []*SidecarSnapshot) *SidecarSnapshot {
+	for _, snap := range cands {
+		if snapshotPrimarySeriesTitle(snap) != "" {
+			return snap
 		}
 	}
+	return nil
+}
 
-	if primaryMeta == nil {
-		res, err := resolver.Resolve(nil, relPath, chain)
-		return res, nil, err
+func snapshotPrimarySeriesTitle(snap *SidecarSnapshot) string {
+	if snap == nil {
+		return ""
 	}
-	if primaryMeta.Source == sidecar.SourceComicInfo {
-		res, err := resolver.Resolve(&comicinfo.Metadata{
-			Series: primaryMeta.Series.Title,
-			Volume: primaryMeta.Volume.Volume,
-			Number: primaryMeta.Volume.Number,
-		}, relPath, chain)
-		return res, primaryMeta, err
+	if len(snap.Memberships) > 0 {
+		if t := strings.TrimSpace(snap.Memberships[0].SeriesTitle); t != "" {
+			return t
+		}
 	}
-	res, err := resolver.ResolveSidecar(primaryMeta, relPath, chain)
-	return res, primaryMeta, err
+	return strings.TrimSpace(snap.Series.Title)
+}
+
+func pickCompatibleComicInfoRun(cands []*SidecarSnapshot, winNorm string) *int32 {
+	for _, snap := range cands {
+		if snap.Source != sidecar.SourceComicInfo || snap.Volume.Volume == nil || *snap.Volume.Volume < 0 {
+			continue
+		}
+		tNorm := resolver.NormalizeSeriesTitle(snapshotPrimarySeriesTitle(snap))
+		if tNorm != "" && tNorm == winNorm {
+			v := *snap.Volume.Volume
+			return &v
+		}
+	}
+	return nil
+}
+
+func pickCompatibleNumber(cands []*SidecarSnapshot, winNorm string) string {
+	for _, snap := range cands {
+		if !isUsableNumber(snap.Volume.Number) {
+			continue
+		}
+		tNorm := resolver.NormalizeSeriesTitle(snapshotPrimarySeriesTitle(snap))
+		if winNorm != "" && tNorm != "" && tNorm != winNorm {
+			continue
+		}
+		return strings.TrimSpace(snap.Volume.Number)
+	}
+	return ""
+}
+
+func isUsableNumber(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return false
+	}
+	res, err := resolver.Resolve(&comicinfo.Metadata{Number: s}, domain.NewPathIdentity([]byte("a.cbz")), domain.DefaultResolverChain())
+	return err == nil && res.Number != nil
+}
+
+func hasOPFPrimaryPosition(meta *sidecar.Metadata) bool {
+	if meta == nil || len(meta.Memberships) == 0 {
+		return false
+	}
+	return meta.Memberships[0].Position != nil
 }
 
 type assetContributor struct {
@@ -1372,7 +1541,7 @@ func persistSeriesOwnership(ctx context.Context, cw storage.CatalogueWriteReposi
 }
 
 func persistVolumeOwnership(ctx context.Context, cw storage.CatalogueWriteRepository, volumeID string, own TargetOwnershipState, now time.Time) error {
-	if len(own.Fields) == 0 && len(own.ExternalIDs) == 0 && len(own.OwnedCredits) == 0 && len(own.OwnedEntities) == 0 {
+	if len(own.Fields) == 0 && len(own.ExternalIDs) == 0 && len(own.OwnedCredits) == 0 && len(own.OwnedEntities) == 0 && len(own.OwnedSecondarySeriesIDs) == 0 {
 		return cw.DeleteVolumeMetadataOwnership(ctx, volumeID)
 	}
 	raw, err := encodeStateJSON(own)
@@ -1409,27 +1578,66 @@ func persistAssetSidecarState(ctx context.Context, cw storage.CatalogueWriteRepo
 	return cw.UpsertAssetSidecarState(ctx, &rec)
 }
 
-func buildDirectoryConflictMap(contributors []assetContributor) map[string]bool {
-	titlesByDir := make(map[string]map[string]struct{})
+// buildDirectoryConflictMapForSeries computes complete immediate-directory
+// Mylar conflict flags across ALL live assets in every root containing
+// contributors to targetSeries (including embedded-only and filename/folder-resolved
+// siblings that do not belong to targetSeries).
+func buildDirectoryConflictMapForSeries(ctx context.Context, cw storage.CatalogueWriteRepository, contributors []assetContributor) (map[string]bool, error) {
+	roots := make(map[string]struct{})
+	dirs := make(map[string]struct{})
 	for _, c := range contributors {
 		if c.asset.MissingSince != nil {
 			continue
 		}
-		dirKey := c.asset.LibraryRootID + "\x00" + string(parentDirBytes(c.asset.RelPathBytes))
-		t := resolver.NormalizeSeriesTitle(assetMetaSeriesTitleFromState(c.asset.Format, c.state))
-		if t == "" {
-			continue
-		}
-		if titlesByDir[dirKey] == nil {
-			titlesByDir[dirKey] = make(map[string]struct{})
-		}
-		titlesByDir[dirKey][t] = struct{}{}
+		roots[c.asset.LibraryRootID] = struct{}{}
+		dirs[c.asset.LibraryRootID+"\x00"+string(parentDirBytes(c.asset.RelPathBytes))] = struct{}{}
 	}
-	out := make(map[string]bool, len(titlesByDir))
-	for k, set := range titlesByDir {
-		out[k] = len(set) > 1
+	if len(roots) == 0 {
+		return nil, nil
 	}
-	return out
+	titlesByDir := make(map[string]map[string]struct{}, len(dirs))
+	seriesIDsByDir := make(map[string]map[string]struct{}, len(dirs))
+	for _, rootID := range sortedMapKeys(roots) {
+		ctxRows, err := cw.ListAssetSeriesContextByLibraryRoot(ctx, rootID)
+		if err != nil {
+			return nil, err
+		}
+		for _, row := range ctxRows {
+			dirKey := row.LibraryRootID + "\x00" + string(parentDirBytes(row.RelPathBytes))
+			if _, needed := dirs[dirKey]; !needed {
+				continue
+			}
+			recordDirSeriesContext(row, dirKey, titlesByDir, seriesIDsByDir)
+		}
+	}
+	out := make(map[string]bool, len(dirs))
+	for dirKey := range dirs {
+		out[dirKey] = len(titlesByDir[dirKey]) > 1 || len(seriesIDsByDir[dirKey]) > 1
+	}
+	return out, nil
+}
+
+func recordDirSeriesContext(row storage.AssetSeriesContext, dirKey string, titlesByDir, seriesIDsByDir map[string]map[string]struct{}) {
+	if row.PrimarySeriesID != nil && *row.PrimarySeriesID != "" {
+		if seriesIDsByDir[dirKey] == nil {
+			seriesIDsByDir[dirKey] = make(map[string]struct{})
+		}
+		seriesIDsByDir[dirKey][*row.PrimarySeriesID] = struct{}{}
+	}
+	if len(row.SidecarState) > 0 {
+		if st, err := decodeAssetSidecarState(row.SidecarState); err == nil {
+			if t := resolver.NormalizeSeriesTitle(assetMetaSeriesTitleFromState(row.Format, st)); t != "" {
+				if titlesByDir[dirKey] == nil {
+					titlesByDir[dirKey] = make(map[string]struct{})
+				}
+				titlesByDir[dirKey][t] = struct{}{}
+				return
+			}
+		}
+	}
+	// Embedded-only/pre-0012 peer: if it has no sidecar state yet, its resolved primary
+	// series ID already participates in seriesIDsByDir (preventing a mixed-series folder
+	// from looking single-series).
 }
 
 // syncVolumeCreditsWithOwnership updates volume credits using the winning source
@@ -1437,20 +1645,21 @@ func buildDirectoryConflictMap(contributors []assetContributor) map[string]bool 
 func syncVolumeCreditsWithOwnership(
 	ctx context.Context,
 	tx storage.Tx,
-	volumeID string,
+	vol domain.Volume,
 	cand *fieldCandidate,
 	snap *SidecarSnapshot,
 	own *TargetOwnershipState,
-) (bool, error) {
+) (bool, bool, error) {
+	volumeID := vol.ID
 	peopleRepo := tx.People()
 	creditRepo := tx.Credits()
 	if peopleRepo == nil || creditRepo == nil {
-		return false, errors.New("scanner: people and credit repositories are required")
+		return false, false, errors.New("scanner: people and credit repositories are required")
 	}
 
 	existingCredits, err := creditRepo.ListCreditsByVolume(ctx, volumeID)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 
 	type creditKey struct {
@@ -1497,7 +1706,7 @@ func syncVolumeCreditsWithOwnership(
 		var err error
 		newOwned, err = appendIncomingCredits(ctx, peopleRepo, snap.Volume.Credits, cand, unownedSet, addDesired)
 		if err != nil {
-			return false, err
+			return false, false, err
 		}
 	}
 
@@ -1513,16 +1722,63 @@ func syncVolumeCreditsWithOwnership(
 	})
 
 	ownChanged := !slices.Equal(own.OwnedCredits, newOwned)
-	own.OwnedCredits = newOwned
 
 	// Skip SyncVolumeCredits if there are neither previous owned credits nor new ones.
 	if len(ownedSet) == 0 && len(newOwned) == 0 {
-		return ownChanged, nil
+		own.OwnedCredits = newOwned
+		return false, ownChanged, nil
 	}
 	if err := creditRepo.SyncVolumeCredits(ctx, volumeID, desired); err != nil {
-		return false, err
+		return false, false, err
 	}
-	return ownChanged, nil
+	afterCredits, err := creditRepo.ListCreditsByVolume(ctx, volumeID)
+	if err != nil {
+		return false, false, err
+	}
+	newOwned = filterActuallyPersistedUnlockedCredits(newOwned, afterCredits, vol.LockedFields)
+	ownChanged = !slices.Equal(own.OwnedCredits, newOwned)
+	own.OwnedCredits = newOwned
+	return !creditSetsEqual(existingCredits, afterCredits), ownChanged, nil
+}
+
+func filterActuallyPersistedUnlockedCredits(desired []OwnedCreditRef, actual []domain.Credit, parentLocks domain.FieldLocks) []OwnedCreditRef {
+	type ck struct {
+		personID string
+		role     domain.CreditRole
+	}
+	unlockedActual := make(map[ck]struct{}, len(actual))
+	for _, ec := range actual {
+		if ec.LockedFields.HasAnyLock() ||
+			parentLocks.IsLocked("*") ||
+			parentLocks.IsLocked("credits") ||
+			parentLocks.IsLocked("credits."+strings.ToLower(string(ec.Role))) {
+			continue
+		}
+		unlockedActual[ck{personID: ec.PersonID, role: ec.Role}] = struct{}{}
+	}
+	var out []OwnedCreditRef
+	for _, ref := range desired {
+		if _, ok := unlockedActual[ck{personID: ref.PersonID, role: ref.Role}]; ok {
+			out = append(out, ref)
+		}
+	}
+	return out
+}
+
+func creditSetsEqual(a, b []domain.Credit) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	key := func(c domain.Credit) string { return fmt.Sprintf("%s\x00%s\x00%d", c.Role, c.PersonID, c.Position) }
+	as := make([]string, len(a))
+	bs := make([]string, len(b))
+	for i := range a {
+		as[i] = key(a[i])
+		bs[i] = key(b[i])
+	}
+	slices.Sort(as)
+	slices.Sort(bs)
+	return slices.Equal(as, bs)
 }
 
 func appendIncomingCredits[K comparable](
@@ -1587,15 +1843,15 @@ func syncVolumeEntitiesWithOwnership(
 	cand *fieldCandidate,
 	snap *SidecarSnapshot,
 	own *TargetOwnershipState,
-) (bool, error) {
+) (bool, bool, error) {
 	entityRepo := tx.Entities()
 	if entityRepo == nil {
-		return false, errors.New("scanner: entity repository is required")
+		return false, false, errors.New("scanner: entity repository is required")
 	}
 
 	existingLinks, err := entityRepo.ListVolumeEntities(ctx, volumeID)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	ownedSet := make(map[string]struct{}, len(own.OwnedEntities))
 	for _, ref := range own.OwnedEntities {
@@ -1619,7 +1875,7 @@ func syncVolumeEntitiesWithOwnership(
 		var eErr error
 		newOwned, eErr = appendIncomingEntities(ctx, entityRepo, volumeID, snap.Volume.Entities, cand, unownedSet, seen, &desired)
 		if eErr != nil {
-			return false, eErr
+			return false, false, eErr
 		}
 	}
 
@@ -1631,15 +1887,54 @@ func syncVolumeEntitiesWithOwnership(
 	})
 
 	ownChanged := !slices.Equal(own.OwnedEntities, newOwned)
-	own.OwnedEntities = newOwned
 
 	if len(ownedSet) == 0 && len(newOwned) == 0 {
-		return ownChanged, nil
+		own.OwnedEntities = newOwned
+		return false, ownChanged, nil
 	}
 	if err := entityRepo.SyncVolumeEntities(ctx, volumeID, desired); err != nil {
-		return false, err
+		return false, false, err
 	}
-	return ownChanged, nil
+	afterLinks, err := entityRepo.ListVolumeEntities(ctx, volumeID)
+	if err != nil {
+		return false, false, err
+	}
+	newOwned = filterActuallyPersistedUnlockedEntities(newOwned, afterLinks)
+	ownChanged = !slices.Equal(own.OwnedEntities, newOwned)
+	own.OwnedEntities = newOwned
+	return !entitySetsEqual(existingLinks, afterLinks), ownChanged, nil
+}
+
+func filterActuallyPersistedUnlockedEntities(desired []OwnedEntityRef, actual []domain.VolumeEntity) []OwnedEntityRef {
+	unlocked := make(map[string]struct{}, len(actual))
+	for _, link := range actual {
+		if link.LockedFields.HasAnyLock() {
+			continue
+		}
+		unlocked[link.EntityID] = struct{}{}
+	}
+	var out []OwnedEntityRef
+	for _, ref := range desired {
+		if _, ok := unlocked[ref.EntityID]; ok {
+			out = append(out, ref)
+		}
+	}
+	return out
+}
+
+func entitySetsEqual(a, b []domain.VolumeEntity) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	as := make([]string, len(a))
+	bs := make([]string, len(b))
+	for i := range a {
+		as[i] = a[i].EntityID
+		bs[i] = b[i].EntityID
+	}
+	slices.Sort(as)
+	slices.Sort(bs)
+	return slices.Equal(as, bs)
 }
 
 func appendIncomingEntities(
@@ -1771,6 +2066,7 @@ func reconcileAssetSidecarStateAndTargets(
 	nextState AssetSidecarState,
 	prevTargetSeriesIDs []string,
 	emitMetadataEvents bool,
+	syncMemberships bool,
 	now time.Time,
 ) error {
 	var primarySeriesID, primarySeriesKey string
@@ -1791,7 +2087,7 @@ func reconcileAssetSidecarStateAndTargets(
 	if err := persistAssetSidecarState(ctx, cw, asset.ID, nextState, now); err != nil {
 		return err
 	}
-	if err := reconcileVolumeSidecarMetadata(ctx, tx, cw, outbox, libraryID, vol, primarySeriesID, volCreated, emitMetadataEvents, now); err != nil {
+	if err := reconcileVolumeSidecarMetadata(ctx, tx, cw, outbox, libraryID, vol, primarySeries, volCreated, emitMetadataEvents, syncMemberships, now); err != nil {
 		return err
 	}
 	for _, seriesID := range uniqueSortedStrings(prevTargetSeriesIDs, nextState.TargetSeriesIDs) {
@@ -1809,11 +2105,16 @@ func reconcileVolumeSidecarMetadata(
 	outbox *events.Outbox,
 	libraryID string,
 	vol domain.Volume,
-	primarySeriesID string,
+	primarySeries *domain.Series,
 	volCreated bool,
 	emitMetadataEvents bool,
+	syncMemberships bool,
 	now time.Time,
 ) error {
+	var primarySeriesID string
+	if primarySeries != nil {
+		primarySeriesID = primarySeries.ID
+	}
 	volEntries, err := cw.ListAssetSidecarStatesByVolume(ctx, vol.ID)
 	if err != nil {
 		return err
@@ -1837,22 +2138,227 @@ func reconcileVolumeSidecarMetadata(
 		if err := cw.UpdateVolume(ctx, &mergedVol); err != nil {
 			return err
 		}
+	}
+	cRowsChanged, cOwnChanged, err := syncVolumeCreditsWithOwnership(ctx, tx, mergedVol, credCand, credSnap, &volOwn)
+	if err != nil {
+		return err
+	}
+	eRowsChanged, eOwnChanged, err := syncVolumeEntitiesWithOwnership(ctx, tx, vol.ID, entCand, entSnap, &volOwn)
+	if err != nil {
+		return err
+	}
+	var mRowsChanged, mOwnChanged bool
+	if syncMemberships {
+		mRowsChanged, mOwnChanged, err = reconcileVolumeOPFSecondaryMemberships(ctx, tx, cw, libraryID, mergedVol, primarySeries, volContribs, &volOwn, now)
+		if err != nil {
+			return err
+		}
+	}
+	if volChanged || cRowsChanged || eRowsChanged || mRowsChanged {
 		if err := appendVolumeMetadataChanged(ctx, tx, outbox, libraryID, mergedVol.ID, primarySeriesID, emitMetadataEvents); err != nil {
 			return err
 		}
 	}
-	cChanged, err := syncVolumeCreditsWithOwnership(ctx, tx, vol.ID, credCand, credSnap, &volOwn)
-	if err != nil {
-		return err
-	}
-	eChanged, err := syncVolumeEntitiesWithOwnership(ctx, tx, vol.ID, entCand, entSnap, &volOwn)
-	if err != nil {
-		return err
-	}
-	if volOwnChanged || cChanged || eChanged {
+	if volOwnChanged || cOwnChanged || eOwnChanged || mOwnChanged {
 		return persistVolumeOwnership(ctx, cw, vol.ID, volOwn, now)
 	}
 	return nil
+}
+
+func selectWinningVolumeOPFMeta(contributors []assetContributor) *sidecar.Metadata {
+	var bestCand fieldCandidate
+	var bestSnap *SidecarSnapshot
+	hasBest := false
+	for _, contrib := range contributors {
+		if contrib.asset.MissingSince != nil {
+			continue
+		}
+		forEachAssetSnapshot(contrib.asset, contrib.state, func(sourceKind, relPathHex string, snap *SidecarSnapshot) {
+			if snap == nil || snap.Source != sidecar.SourceOPF {
+				return
+			}
+			cand := fieldCandidate{
+				sourceID:   makeSourceID(sourceKind, contrib.asset.LibraryRootID, relPathHex, contrib.asset.ID),
+				sourceKind: sourceKind,
+				rank:       sourceRankForVolume(contrib.asset.Format, sourceKind),
+				rootID:     contrib.asset.LibraryRootID,
+				relPath:    resolveSourceRelBytes(contrib.asset, sourceKind, relPathHex),
+				assetID:    contrib.asset.ID,
+			}
+			if !hasBest || cand.isBetterThan(bestCand) {
+				bestCand = cand
+				bestSnap = snap
+				hasBest = true
+			}
+		})
+	}
+	return bestSnap.toSidecarMetadata()
+}
+
+func reconcileVolumeOPFSecondaryMemberships(
+	ctx context.Context,
+	tx storage.Tx,
+	cw storage.CatalogueWriteRepository,
+	libraryID string,
+	vol domain.Volume,
+	primarySeries *domain.Series,
+	contributors []assetContributor,
+	own *TargetOwnershipState,
+	now time.Time,
+) (bool, bool, error) {
+	if vol.LockedFields.IsLocked("*") || vol.LockedFields.IsLocked("memberships") {
+		return false, false, nil
+	}
+	membershipRepo := tx.SeriesMemberships()
+	if membershipRepo == nil {
+		return false, false, nil
+	}
+	existingMemberships, err := membershipRepo.ListMembershipsByVolume(ctx, vol.ID)
+	if err != nil {
+		return false, false, err
+	}
+	var existingPrimary *domain.SeriesMembership
+	for i := range existingMemberships {
+		if existingMemberships[i].IsPrimary {
+			m := existingMemberships[i]
+			existingPrimary = &m
+			break
+		}
+	}
+	opfMeta := selectWinningVolumeOPFMeta(contributors)
+	if opfMeta == nil && len(own.OwnedSecondarySeriesIDs) == 0 {
+		return false, false, nil
+	}
+
+	desired, newOwnedIDs, err := buildOwnershipAwareSecondaryMemberships(
+		ctx, cw, libraryID, vol.ID, existingPrimary, primarySeries, existingMemberships, own.OwnedSecondarySeriesIDs, opfMeta, now,
+	)
+	if err != nil {
+		return false, false, err
+	}
+	if err := membershipRepo.SyncResolverMemberships(ctx, vol.ID, desired); err != nil {
+		return false, false, err
+	}
+	after, err := membershipRepo.ListMembershipsByVolume(ctx, vol.ID)
+	if err != nil {
+		return false, false, err
+	}
+	actualOwned := filterActuallyPersistedUnlockedSecondaries(newOwnedIDs, after)
+	ownChanged := !slices.Equal(own.OwnedSecondarySeriesIDs, actualOwned)
+	own.OwnedSecondarySeriesIDs = actualOwned
+	return !membershipSetsEqual(existingMemberships, after), ownChanged, nil
+}
+
+func buildOwnershipAwareSecondaryMemberships(
+	ctx context.Context,
+	cw storage.CatalogueWriteRepository,
+	libraryID, volumeID string,
+	existingPrimary *domain.SeriesMembership,
+	primarySeries *domain.Series,
+	existing []domain.SeriesMembership,
+	prevOwnedIDs []string,
+	opfMeta *sidecar.Metadata,
+	now time.Time,
+) ([]domain.SeriesMembership, []string, error) {
+	ownedSet := make(map[string]struct{}, len(prevOwnedIDs))
+	for _, id := range prevOwnedIDs {
+		ownedSet[id] = struct{}{}
+	}
+	unownedSet := make(map[string]struct{})
+	seen := make(map[string]struct{})
+	var desired []domain.SeriesMembership
+	if existingPrimary != nil {
+		seen[existingPrimary.SeriesID] = struct{}{}
+		desired = append(desired, domain.SeriesMembership{
+			VolumeID:  volumeID,
+			SeriesID:  existingPrimary.SeriesID,
+			IsPrimary: true,
+			Kind:      existingPrimary.Kind,
+			Position:  normalizeZeroFloatPtr(existingPrimary.Position),
+			Source:    domain.MembershipSourceResolver,
+		})
+	}
+	// Preserve any pre-existing unowned secondary memberships (e.g. unrelated embedded/manual rows).
+	// Manual and locked rows are already retained by SyncResolverMemberships and must not be
+	// re-submitted in desired (which rejects manual sources and locked_fields).
+	for _, m := range existing {
+		if m.IsPrimary {
+			continue
+		}
+		if _, isOwned := ownedSet[m.SeriesID]; !isOwned {
+			unownedSet[m.SeriesID] = struct{}{}
+			if _, dup := seen[m.SeriesID]; !dup {
+				seen[m.SeriesID] = struct{}{}
+				if m.Source != domain.MembershipSourceManual && !m.LockedFields.HasAnyLock() {
+					desired = append(desired, m)
+				}
+			}
+		}
+	}
+	if opfMeta == nil || existingPrimary == nil {
+		return desired, nil, nil
+	}
+	var excludeKey string
+	if primarySeries != nil && primarySeries.ResolverKey != nil {
+		excludeKey = *primarySeries.ResolverKey
+	}
+	secondaries, err := resolveSecondaryMemberships(ctx, cw, libraryID, excludeKey, opfMeta, now)
+	if err != nil {
+		return nil, nil, err
+	}
+	var newOwned []string
+	for _, m := range secondaries {
+		if _, dup := seen[m.SeriesID]; dup {
+			continue
+		}
+		seen[m.SeriesID] = struct{}{}
+		m.VolumeID = volumeID
+		desired = append(desired, m)
+		if _, hadUnowned := unownedSet[m.SeriesID]; !hadUnowned {
+			newOwned = append(newOwned, m.SeriesID)
+		}
+	}
+	slices.Sort(newOwned)
+	return desired, newOwned, nil
+}
+
+func filterActuallyPersistedUnlockedSecondaries(desiredIDs []string, actual []domain.SeriesMembership) []string {
+	unlocked := make(map[string]struct{}, len(actual))
+	for _, m := range actual {
+		if m.IsPrimary || m.Source == domain.MembershipSourceManual || m.LockedFields.HasAnyLock() {
+			continue
+		}
+		unlocked[m.SeriesID] = struct{}{}
+	}
+	var out []string
+	for _, id := range desiredIDs {
+		if _, ok := unlocked[id]; ok {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+func membershipSetsEqual(a, b []domain.SeriesMembership) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	key := func(m domain.SeriesMembership) string {
+		pos := "<nil>"
+		if m.Position != nil {
+			pos = fmt.Sprintf("%.10g", *m.Position)
+		}
+		return fmt.Sprintf("%s\x00%v\x00%s\x00%s", m.SeriesID, m.IsPrimary, m.Kind, pos)
+	}
+	as := make([]string, len(a))
+	bs := make([]string, len(b))
+	for i := range a {
+		as[i] = key(a[i])
+		bs[i] = key(b[i])
+	}
+	slices.Sort(as)
+	slices.Sort(bs)
+	return slices.Equal(as, bs)
 }
 
 func appendVolumeMetadataChanged(ctx context.Context, tx storage.Tx, outbox *events.Outbox, libraryID, volumeID, primarySeriesID string, emit bool) error {
@@ -1901,7 +2407,11 @@ func reconcileOneSeriesSidecarMetadata(
 	if err != nil {
 		return err
 	}
-	serCands, serExtCands := collectSeriesFieldCandidates(*lockedSeries, serContribs, buildDirectoryConflictMap(serContribs))
+	dirConflicts, err := buildDirectoryConflictMapForSeries(ctx, cw, serContribs)
+	if err != nil {
+		return err
+	}
+	serCands, serExtCands := collectSeriesFieldCandidates(*lockedSeries, serContribs, dirConflicts)
 	serOwn, err := loadTargetOwnershipForUpdate(ctx, cw, "series", seriesID)
 	if err != nil {
 		return err

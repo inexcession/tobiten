@@ -1496,43 +1496,93 @@ func (r *CatalogueWriteRepository) ListAssetSidecarStatesByLibrary(ctx context.C
 	return out, nil
 }
 
-// ListAssetSidecarStatesByVolume returns all assets in volumeID that have persisted sidecar state,
+// ListAssetSidecarStatesByVolume returns all assets in volumeID along with any persisted sidecar state,
 // ordered deterministically by (library_root_id, rel_path_bytes, asset_id).
 func (r *CatalogueWriteRepository) ListAssetSidecarStatesByVolume(ctx context.Context, volumeID string) ([]storage.AssetSidecarStateEntry, error) {
 	return listAssetSidecarStateEntries(volumeID, domain.ErrEmptyVolumeID,
 		func(id string) ([]ListAssetSidecarStatesByVolumeRow, error) {
 			return r.q.ListAssetSidecarStatesByVolume(ctx, id)
 		},
-		func(row ListAssetSidecarStatesByVolumeRow) (MediaAsset, ScannerAssetSidecarState) {
-			return row.MediaAsset, ScannerAssetSidecarState{
-				AssetID: row.StateAssetID, Version: row.StateVersion,
-				TargetSeriesIds: row.StateTargetSeriesIds, State: row.StateJson, UpdatedAt: row.StateUpdatedAt,
-			}
+		func(row ListAssetSidecarStatesByVolumeRow) (MediaAsset, storage.AssetSidecarStateRecord) {
+			return row.MediaAsset, optionalSidecarStateToStorage(row.StateAssetID, row.StateVersion, row.StateTargetSeriesIds, row.StateJson, row.StateUpdatedAt)
 		},
 	)
 }
 
-// ListAssetSidecarStatesByTargetSeries returns all assets whose persisted sidecar state targets seriesID,
-// ordered deterministically by (library_root_id, rel_path_bytes, asset_id).
+// ListAssetSidecarStatesByTargetSeries returns all assets whose persisted sidecar state targets seriesID
+// or whose volume belongs to seriesID as primary, ordered deterministically by (library_root_id, rel_path_bytes, asset_id).
 func (r *CatalogueWriteRepository) ListAssetSidecarStatesByTargetSeries(ctx context.Context, seriesID string) ([]storage.AssetSidecarStateEntry, error) {
 	return listAssetSidecarStateEntries(seriesID, domain.ErrEmptySeriesID,
 		func(id string) ([]ListAssetSidecarStatesByTargetSeriesRow, error) {
 			return r.q.ListAssetSidecarStatesByTargetSeries(ctx, id)
 		},
-		func(row ListAssetSidecarStatesByTargetSeriesRow) (MediaAsset, ScannerAssetSidecarState) {
-			return row.MediaAsset, ScannerAssetSidecarState{
-				AssetID: row.StateAssetID, Version: row.StateVersion,
-				TargetSeriesIds: row.StateTargetSeriesIds, State: row.StateJson, UpdatedAt: row.StateUpdatedAt,
-			}
+		func(row ListAssetSidecarStatesByTargetSeriesRow) (MediaAsset, storage.AssetSidecarStateRecord) {
+			return row.MediaAsset, optionalSidecarStateToStorage(row.StateAssetID, row.StateVersion, row.StateTargetSeriesIds, row.StateJson, row.StateUpdatedAt)
 		},
 	)
+}
+
+// ListAssetSeriesContextByLibraryRoot returns all live assets in libraryRootID with their
+// resolved primary series and optional sidecar state for mixed-directory Mylar conflict detection.
+func (r *CatalogueWriteRepository) ListAssetSeriesContextByLibraryRoot(ctx context.Context, libraryRootID string) ([]storage.AssetSeriesContext, error) {
+	if strings.TrimSpace(libraryRootID) == "" {
+		return nil, domain.ErrEmptyLibraryRootID
+	}
+	rows, err := r.q.ListAssetSeriesContextByLibraryRoot(ctx, libraryRootID)
+	if err != nil {
+		return nil, mapPgError(err)
+	}
+	out := make([]storage.AssetSeriesContext, len(rows))
+	for i, row := range rows {
+		out[i] = storage.AssetSeriesContext{
+			AssetID:            row.AssetID,
+			LibraryRootID:      row.LibraryRootID,
+			RelPathBytes:       slices.Clone(row.RelPathBytes),
+			Format:             domain.MediaFormat(row.Format),
+			PrimarySeriesID:    cloneStringPtr(row.PrimarySeriesID),
+			PrimarySeriesTitle: cloneStringPtr(row.PrimarySeriesTitle),
+			SidecarState:       slices.Clone(row.SidecarStateJson),
+		}
+	}
+	return out, nil
+}
+
+func optionalSidecarStateToStorage(
+	assetID *string,
+	version pgtype.Int4,
+	targetSeriesIDs []string,
+	stateJSON []byte,
+	updatedAt *time.Time,
+) storage.AssetSidecarStateRecord {
+	if assetID == nil {
+		return storage.AssetSidecarStateRecord{TargetSeriesIDs: []string{}}
+	}
+	ver := 1
+	if version.Valid && version.Int32 > 0 {
+		ver = int(version.Int32)
+	}
+	var upd time.Time
+	if updatedAt != nil {
+		upd = updatedAt.UTC()
+	}
+	targets := slices.Clone(targetSeriesIDs)
+	if targets == nil {
+		targets = []string{}
+	}
+	return storage.AssetSidecarStateRecord{
+		AssetID:         *assetID,
+		Version:         ver,
+		TargetSeriesIDs: targets,
+		State:           slices.Clone(stateJSON),
+		UpdatedAt:       upd,
+	}
 }
 
 func listAssetSidecarStateEntries[R any](
 	id string,
 	emptyErr error,
 	fetch func(string) ([]R, error),
-	extract func(R) (MediaAsset, ScannerAssetSidecarState),
+	extract func(R) (MediaAsset, storage.AssetSidecarStateRecord),
 ) ([]storage.AssetSidecarStateEntry, error) {
 	if strings.TrimSpace(id) == "" {
 		return nil, emptyErr
@@ -1543,14 +1593,14 @@ func listAssetSidecarStateEntries[R any](
 	}
 	out := make([]storage.AssetSidecarStateEntry, len(rows))
 	for i, row := range rows {
-		rawAsset, rawState := extract(row)
+		rawAsset, rec := extract(row)
 		asset, convErr := mediaAssetModelToDomain(rawAsset)
 		if convErr != nil {
 			return nil, convErr
 		}
 		out[i] = storage.AssetSidecarStateEntry{
 			Asset:  asset,
-			Record: assetSidecarStateModelToStorage(rawState),
+			Record: rec,
 		}
 	}
 	return out, nil

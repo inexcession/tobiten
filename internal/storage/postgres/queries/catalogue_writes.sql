@@ -488,7 +488,7 @@ SELECT sqlc.embed(a),
        s.state AS state_json,
        s.updated_at AS state_updated_at
 FROM media_assets a
-JOIN scanner_asset_sidecar_state s ON s.asset_id = a.id
+LEFT JOIN scanner_asset_sidecar_state s ON s.asset_id = a.id
 WHERE a.volume_id = $1
 ORDER BY a.library_root_id ASC, a.rel_path_bytes ASC, a.id ASC;
 
@@ -499,10 +499,33 @@ SELECT sqlc.embed(a),
        s.target_series_ids AS state_target_series_ids,
        s.state AS state_json,
        s.updated_at AS state_updated_at
-FROM scanner_asset_sidecar_state s
-JOIN media_assets a ON a.id = s.asset_id
+FROM media_assets a
+LEFT JOIN scanner_asset_sidecar_state s ON s.asset_id = a.id
 WHERE s.target_series_ids @> ARRAY[sqlc.arg(series_id)::text]
+   OR EXISTS (
+       SELECT 1
+       FROM series_memberships sm
+       WHERE sm.volume_id = a.volume_id
+         AND sm.series_id = sqlc.arg(series_id)::text
+         AND sm.is_primary = TRUE
+   )
 ORDER BY a.library_root_id ASC, a.rel_path_bytes ASC, a.id ASC;
+
+-- name: ListAssetSeriesContextByLibraryRoot :many
+SELECT a.id AS asset_id,
+       a.library_root_id,
+       a.rel_path_bytes,
+       a.format,
+       sm.series_id AS primary_series_id,
+       ser.title AS primary_series_title,
+       s.state AS sidecar_state_json
+FROM media_assets a
+LEFT JOIN series_memberships sm ON sm.volume_id = a.volume_id AND sm.is_primary = TRUE
+LEFT JOIN series ser ON ser.id = sm.series_id
+LEFT JOIN scanner_asset_sidecar_state s ON s.asset_id = a.id
+WHERE a.library_root_id = $1
+  AND a.missing_since IS NULL
+ORDER BY a.rel_path_bytes ASC, a.id ASC;
 
 -- name: GetSeriesMetadataOwnershipForUpdate :one
 SELECT series_id, version, state, updated_at

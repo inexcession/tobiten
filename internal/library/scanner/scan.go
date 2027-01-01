@@ -776,6 +776,7 @@ func (st *rootScanState) handleEntry(entry WalkEntry) error {
 	case EntrySidecarRefresh:
 		if entry.SidecarRefresh != nil {
 			ref := entry.SidecarRefresh
+			st.recordSidecarDiagnostics(&ref.Sidecars)
 			loc := assetLocation{
 				rootID:       st.rootID,
 				relPathBytes: string(ref.RelPath.Bytes),
@@ -830,7 +831,40 @@ func (st *rootScanState) handleEntry(entry WalkEntry) error {
 	}
 }
 
+func (st *rootScanState) recordSidecarDiagnostics(bundle *AssetSidecarBundle) {
+	if bundle == nil {
+		return
+	}
+	record := func(obs SidecarObservation) {
+		if obs.Status != SidecarStatusIndeterminate {
+			return
+		}
+		err := obs.Err
+		if err == nil && obs.Reason != "" {
+			err = errors.New(obs.Reason)
+		}
+		st.result.Skipped, st.result.SkippedByReason = appendSkippedSample(
+			st.result.Skipped,
+			st.result.SkippedByReason,
+			&st.result.SkippedCount,
+			SkippedEntry{
+				RelPath: obs.RelPath,
+				Reason:  SkipReasonSidecarIndeterminate,
+				Err:     err,
+			},
+			true,
+		)
+	}
+	for _, obs := range bundle.Metadata {
+		record(obs)
+	}
+	for _, art := range bundle.Artwork {
+		record(art)
+	}
+}
+
 func (st *rootScanState) handleInspected(inspected InspectedFile) error {
+	st.recordSidecarDiagnostics(inspected.Sidecars)
 	if existing, ok := st.knownByPath[string(inspected.RelPath.Bytes)]; ok {
 		st.result.Changed = append(st.result.Changed, ChangedFile{
 			Existing:  existing,
