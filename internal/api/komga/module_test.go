@@ -293,15 +293,15 @@ func (f *fakeLibraryService) evalFakeSeriesFilter(expr *domain.FilterExpr, s app
 		l := expr.Leaf
 		switch l.Field {
 		case domain.FieldID:
-			return l.Value.ID == s.ID
+			return evalFakeIDOp(l.Op, s.ID, l.Value)
 		case domain.FieldLibraryID:
-			return l.Value.ID == s.LibraryID
+			return evalFakeIDOp(l.Op, s.LibraryID, l.Value)
 		case domain.FieldStatus:
-			return string(l.Value.SeriesStatus) == s.Status
+			return evalFakeEnumOp(l.Op, s.Status, string(l.Value.SeriesStatus), seriesStatusesToStrings(l.Value.SeriesStatuses))
 		case domain.FieldGenre:
-			return slices.Contains(s.Genres, l.Value.String)
+			return evalFakeArrayOp(l.Op, s.Genres, l.Value)
 		case domain.FieldTag:
-			return slices.Contains(s.Tags, l.Value.String)
+			return evalFakeArrayOp(l.Op, s.Tags, l.Value)
 		case domain.FieldReadStatus:
 			var st domain.ReadStatus
 			if s.Oneshot {
@@ -324,10 +324,7 @@ func (f *fakeLibraryService) evalFakeSeriesFilter(expr *domain.FilterExpr, s app
 					st = domain.ReadStatusInProgress
 				}
 			}
-			if l.Op == domain.OpIn {
-				return slices.Contains(l.Value.ReadStatuses, st)
-			}
-			return l.Value.ReadStatus == st
+			return evalFakeEnumOp(l.Op, string(st), string(l.Value.ReadStatus), readStatusesToStrings(l.Value.ReadStatuses))
 		default:
 			return false
 		}
@@ -361,21 +358,35 @@ func (f *fakeLibraryService) evalFakeVolumeFilter(expr *domain.FilterExpr, v app
 		l := expr.Leaf
 		switch l.Field {
 		case domain.FieldID:
-			return l.Value.ID == v.ID
+			return evalFakeIDOp(l.Op, v.ID, l.Value)
 		case domain.FieldLibraryID:
-			return l.Value.ID == v.LibraryID
+			return evalFakeIDOp(l.Op, v.LibraryID, l.Value)
 		case domain.FieldMissing:
+			if l.Op == domain.OpNe {
+				return v.IsMissing != l.Value.Bool
+			}
 			return v.IsMissing == l.Value.Bool
 		case domain.FieldStandalone:
 			st := (v.SeriesID == nil || *v.SeriesID == "") && len(v.SeriesMemberships) == 0
+			if l.Op == domain.OpNe {
+				return st != l.Value.Bool
+			}
 			return st == l.Value.Bool
 		case domain.FieldPrimarySeriesID:
+			var primaryID string
 			for _, m := range v.SeriesMemberships {
-				if m.IsPrimary && m.SeriesID == l.Value.ID {
-					return true
+				if m.IsPrimary {
+					primaryID = m.SeriesID
+					break
 				}
 			}
-			return len(v.SeriesMemberships) == 0 && v.SeriesID != nil && *v.SeriesID == l.Value.ID
+			if primaryID == "" && len(v.SeriesMemberships) == 0 && v.SeriesID != nil {
+				primaryID = *v.SeriesID
+			}
+			if primaryID == "" {
+				return l.Op == domain.OpNe || l.Op == domain.OpNotIn
+			}
+			return evalFakeIDOp(l.Op, primaryID, l.Value)
 		case domain.FieldReadStatus:
 			st := domain.ReadStatusUnread
 			if v.ReadProgress != nil {
@@ -385,16 +396,74 @@ func (f *fakeLibraryService) evalFakeVolumeFilter(expr *domain.FilterExpr, v app
 					st = domain.ReadStatusInProgress
 				}
 			}
-			if l.Op == domain.OpIn {
-				return slices.Contains(l.Value.ReadStatuses, st)
-			}
-			return l.Value.ReadStatus == st
+			return evalFakeEnumOp(l.Op, string(st), string(l.Value.ReadStatus), readStatusesToStrings(l.Value.ReadStatuses))
 		default:
 			return false
 		}
 	default:
 		return false
 	}
+}
+
+func evalFakeIDOp(op domain.QueryOp, actual string, v domain.FilterValue) bool {
+	switch op {
+	case domain.OpEq:
+		return actual == v.ID
+	case domain.OpNe:
+		return actual != v.ID
+	case domain.OpIn:
+		return slices.Contains(v.IDs, actual)
+	case domain.OpNotIn:
+		return !slices.Contains(v.IDs, actual)
+	default:
+		return false
+	}
+}
+
+func evalFakeEnumOp(op domain.QueryOp, actual, scalar string, list []string) bool {
+	switch op {
+	case domain.OpEq:
+		return actual == scalar
+	case domain.OpNe:
+		return actual != scalar
+	case domain.OpIn:
+		return slices.Contains(list, actual)
+	case domain.OpNotIn:
+		return !slices.Contains(list, actual)
+	default:
+		return false
+	}
+}
+
+func evalFakeArrayOp(op domain.QueryOp, actual []string, v domain.FilterValue) bool {
+	switch op {
+	case domain.OpEq:
+		return slices.Contains(actual, v.String)
+	case domain.OpNe:
+		return !slices.Contains(actual, v.String)
+	case domain.OpIn:
+		return slices.ContainsFunc(v.Strings, func(s string) bool { return slices.Contains(actual, s) })
+	case domain.OpNotIn:
+		return !slices.ContainsFunc(v.Strings, func(s string) bool { return slices.Contains(actual, s) })
+	default:
+		return false
+	}
+}
+
+func seriesStatusesToStrings(in []domain.SeriesStatus) []string {
+	out := make([]string, len(in))
+	for i, s := range in {
+		out[i] = string(s)
+	}
+	return out
+}
+
+func readStatusesToStrings(in []domain.ReadStatus) []string {
+	out := make([]string, len(in))
+	for i, s := range in {
+		out[i] = string(s)
+	}
+	return out
 }
 
 func (f *fakeLibraryService) GetVolume(_ context.Context, _ *domain.Principal, id string) (*app.Volume, error) {
@@ -4214,6 +4283,12 @@ func TestKomgaUnsupportedNarrowing_ZeroServiceCalls(t *testing.T) {
 		{"books get invalid read_status", http.MethodGet, "/komga/api/v1/books?read_status=READ,BOGUS", ""},
 		{"books get unsupported media_status", http.MethodGet, "/komga/api/v1/books?media_status=READY,ERROR", ""},
 		{"books get media_status ERROR", http.MethodGet, "/komga/api/v1/books?media_status=ERROR", ""},
+		{"series get media_status ERROR", http.MethodGet, "/komga/api/v1/series?media_status=ERROR", ""},
+		{"series get media_status UNKNOWN", http.MethodGet, "/komga/api/v1/series?media_status=UNKNOWN", ""},
+		{"series get media_status READY", http.MethodGet, "/komga/api/v1/series?media_status=READY", ""},
+		{"series get media_status READY,UNKNOWN", http.MethodGet, "/komga/api/v1/series?media_status=READY,UNKNOWN", ""},
+		{"series get media_status ERROR size=0", http.MethodGet, "/komga/api/v1/series?media_status=ERROR&size=0", ""},
+		{"series get media_status mixed read_status and library", http.MethodGet, "/komga/api/v1/series?media_status=UNKNOWN&read_status=READ&library_id=lib-1", ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -4240,6 +4315,42 @@ func TestKomgaUnsupportedNarrowing_ZeroServiceCalls(t *testing.T) {
 				t.Fatalf("service was queried for unsupported narrowing: series=%d->%d vols=%d->%d", beforeSeries, lib.listSeriesCalls, beforeVols, lib.listVolumesCalls)
 			}
 		})
+	}
+
+	// Unknown query parameter on GET /series remains ignored (returns normal fixture).
+	req := httptest.NewRequest(http.MethodGet, "/komga/api/v1/series?unknown_param=foo", nil)
+	req.Header.Set("Authorization", basicHeader())
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	var pg komga.SpringPage[json.RawMessage]
+	if err := json.Unmarshal(rec.Body.Bytes(), &pg); err != nil {
+		t.Fatalf("unmarshal unknown_param: %v", err)
+	}
+	if rec.Code != http.StatusOK || pg.TotalElements == 0 {
+		t.Fatalf("unknown_param narrowed unexpectedly: code=%d total=%d", rec.Code, pg.TotalElements)
+	}
+
+	// Mixed malformed groups preserve known narrowing (empty for nonexistent ID, never full catalogue).
+	for _, tc := range []struct {
+		path string
+		body string
+	}{
+		{"/komga/api/v1/series/list", `{"condition":{"allOf":[{"libraryId":{"operator":"is","value":"nonexistent"}},1]}}`},
+		{"/komga/api/v1/series/list", `{"condition":{"type":"anyOf","conditions":[{"seriesId":{"operator":"is","value":"nonexistent"}},1]}}`},
+		{"/komga/api/v1/books/list", `{"condition":{"allOf":[{"libraryId":{"operator":"is","value":"nonexistent"}},1]}}`},
+		{"/komga/api/v1/books/list", `{"condition":{"type":"anyOf","conditions":[{"seriesId":{"operator":"is","value":"nonexistent"}},1]}}`},
+	} {
+		r := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
+		r.Header.Set("Authorization", basicHeader())
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		var out komga.SpringPage[json.RawMessage]
+		if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+			t.Fatalf("POST %s unmarshal: %v", tc.path, err)
+		}
+		if w.Code != http.StatusOK || out.TotalElements != 0 || len(out.Content) != 0 {
+			t.Fatalf("POST %s malformed group broadened: code=%d total=%d items=%d", tc.path, w.Code, out.TotalElements, len(out.Content))
+		}
 	}
 }
 

@@ -305,4 +305,48 @@ func TestKomgaQueryIntegration_AUD011EndToEnd(t *testing.T) {
 	if recUnauth.Code != http.StatusUnauthorized {
 		t.Fatalf("unauth status=%d, want 401", recUnauth.Code)
 	}
+
+	// 12. Attempt-1 regressions: malformed groups preserve narrowing, duplicate-heavy wire trees
+	// succeed end-to-end against PostgreSQL, and GET /series?media_status=... yields empty page.
+	for _, tc := range []struct {
+		path string
+		body string
+	}{
+		{"/komga/api/v1/series/list", `{"condition":{"allOf":[{"libraryId":{"operator":"is","value":"nonexistent"}},1]}}`},
+		{"/komga/api/v1/series/list", `{"condition":{"type":"anyOf","conditions":[{"seriesId":{"operator":"is","value":"nonexistent"}},1]}}`},
+		{"/komga/api/v1/books/list", `{"condition":{"allOf":[{"libraryId":{"operator":"is","value":"nonexistent"}},1]}}`},
+		{"/komga/api/v1/books/list", `{"condition":{"type":"anyOf","conditions":[{"seriesId":{"operator":"is","value":"nonexistent"}},1]}}`},
+	} {
+		req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
+		req = req.WithContext(domain.ContextWithPrincipal(req.Context(), alice))
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		var pg komga.SpringPage[json.RawMessage]
+		if err := json.Unmarshal(rec.Body.Bytes(), &pg); err != nil {
+			t.Fatalf("POST %s unmarshal: %v", tc.path, err)
+		}
+		if rec.Code != http.StatusOK || pg.TotalElements != 0 || len(pg.Content) != 0 {
+			t.Fatalf("POST %s malformed group broadened: code=%d total=%d", tc.path, rec.Code, pg.TotalElements)
+		}
+	}
+
+	dupLib := `{"condition":{"allOf":[` + strings.TrimSuffix(strings.Repeat(`{"libraryId":{"operator":"isNot","value":"k-lib-1"}},`, 2048), ",") + `]}}`
+	if pg := postSeries(alice, "/komga/api/v1/series/list", dupLib); !slices.Equal(seriesIDs(pg), []string{"k-s-2"}) || pg.TotalElements != 1 {
+		t.Fatalf("dup 2048 libraryId.isNot got %v total=%d", seriesIDs(pg), pg.TotalElements)
+	}
+	dupSer := `{"condition":{"allOf":[` + strings.TrimSuffix(strings.Repeat(`{"seriesId":{"operator":"is","value":"k-s-1"}},`, 1024), ",") + `]}}`
+	if pg := postBooks(alice, "/komga/api/v1/books/list", dupSer); !slices.Equal(bookIDs(pg), []string{"k-v-1"}) || pg.TotalElements != 1 {
+		t.Fatalf("dup 1024 books seriesId.is got %v total=%d", bookIDs(pg), pg.TotalElements)
+	}
+	for _, path := range []string{
+		"/komga/api/v1/series?media_status=ERROR",
+		"/komga/api/v1/series?media_status=UNKNOWN",
+		"/komga/api/v1/series?media_status=READY",
+		"/komga/api/v1/series?media_status=ERROR&size=0&read_status=READ",
+	} {
+		pg := getSeries(alice, path)
+		if pg.TotalElements != 0 || len(pg.Content) != 0 {
+			t.Fatalf("GET %s expected empty, got total=%d len=%d", path, pg.TotalElements, len(pg.Content))
+		}
+	}
 }

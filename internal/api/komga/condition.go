@@ -138,14 +138,367 @@ func combineBool(parts []condResult, isOr bool) condResult {
 			return condResult{state: neutralState, hasAvailability: hasAvail}
 		}
 		return condResult{state: condIgnored, hasAvailability: hasAvail}
-	case 1:
-		return condResult{state: condExpr, expr: exprs[0], hasAvailability: hasAvail}
 	default:
-		if isOr {
-			return condResult{state: condExpr, expr: domain.OrExpr(exprs...), hasAvailability: hasAvail}
+		compacted := compactBoolExprs(exprs, isOr)
+		if len(compacted) == 1 {
+			return condResult{state: condExpr, expr: compacted[0], hasAvailability: hasAvail}
 		}
-		return condResult{state: condExpr, expr: domain.AndExpr(exprs...), hasAvailability: hasAvail}
+		if isOr {
+			return condResult{state: condExpr, expr: domain.OrExpr(compacted...), hasAvailability: hasAvail}
+		}
+		return condResult{state: condExpr, expr: domain.AndExpr(compacted...), hasAvailability: hasAvail}
 	}
+}
+
+func compactBoolExprs(exprs []*domain.FilterExpr, isOr bool) []*domain.FilterExpr {
+	flat := flattenBoolExprs(exprs, isOr)
+	dedup := make([]*domain.FilterExpr, 0, len(flat))
+	seen := make(map[string]struct{}, len(flat))
+	for _, e := range flat {
+		k := filterExprKey(e)
+		if _, dup := seen[k]; dup {
+			continue
+		}
+		seen[k] = struct{}{}
+		dedup = append(dedup, e)
+	}
+	return mergeSiblingPredicates(dedup, isOr)
+}
+
+func flattenBoolExprs(exprs []*domain.FilterExpr, isOr bool) []*domain.FilterExpr {
+	wantKind := domain.FilterExprAnd
+	if isOr {
+		wantKind = domain.FilterExprOr
+	}
+	out := make([]*domain.FilterExpr, 0, len(exprs))
+	for _, e := range exprs {
+		if e.Kind == wantKind && (!isOr || !isBooksSeriesIDExpr(e)) {
+			out = append(out, flattenBoolExprs(e.Children, isOr)...)
+			continue
+		}
+		out = append(out, e)
+	}
+	return out
+}
+
+func isBooksSeriesIDExpr(expr *domain.FilterExpr) bool {
+	_, ok := extractBooksSeriesIDs(expr)
+	return ok
+}
+
+func extractBooksSeriesIDs(expr *domain.FilterExpr) ([]string, bool) {
+	if expr == nil || expr.Kind != domain.FilterExprOr || len(expr.Children) != 2 {
+		return nil, false
+	}
+	left := expr.Children[0]
+	right := expr.Children[1]
+	if left == nil || left.Kind != domain.FilterExprLeaf || left.Leaf == nil || left.Leaf.Field != domain.FieldPrimarySeriesID {
+		return nil, false
+	}
+	if right == nil || right.Kind != domain.FilterExprAnd || len(right.Children) != 2 {
+		return nil, false
+	}
+	st := right.Children[0]
+	id := right.Children[1]
+	if st == nil || st.Kind != domain.FilterExprLeaf || st.Leaf == nil || st.Leaf.Field != domain.FieldStandalone || st.Leaf.Op != domain.OpEq || !st.Leaf.Value.Bool {
+		return nil, false
+	}
+	if id == nil || id.Kind != domain.FilterExprLeaf || id.Leaf == nil || id.Leaf.Field != domain.FieldID || id.Leaf.Op != left.Leaf.Op {
+		return nil, false
+	}
+	leftIDs, okL := leafIDList(left.Leaf)
+	rightIDs, okR := leafIDList(id.Leaf)
+	if !okL || !okR || !slices.Equal(leftIDs, rightIDs) {
+		return nil, false
+	}
+	return leftIDs, true
+}
+
+func leafIDList(leaf *domain.FilterLeaf) ([]string, bool) {
+	switch leaf.Op {
+	case domain.OpEq:
+		if leaf.Value.Kind != domain.ValueID {
+			return nil, false
+		}
+		return []string{leaf.Value.ID}, true
+	case domain.OpIn:
+		if leaf.Value.Kind != domain.ValueIDList {
+			return nil, false
+		}
+		return leaf.Value.IDs, true
+	default:
+		return nil, false
+	}
+}
+
+func booksSeriesIDExpr(ids []string) *domain.FilterExpr {
+	if len(ids) == 1 {
+		id := ids[0]
+		return domain.OrExpr(
+			domain.LeafExpr(domain.FieldPrimarySeriesID, domain.OpEq, domain.IDValue(id)),
+			domain.AndExpr(
+				domain.LeafExpr(domain.FieldStandalone, domain.OpEq, domain.BoolValue(true)),
+				domain.LeafExpr(domain.FieldID, domain.OpEq, domain.IDValue(id)),
+			),
+		)
+	}
+	cloned := slices.Clone(ids)
+	return domain.OrExpr(
+		domain.LeafExpr(domain.FieldPrimarySeriesID, domain.OpIn, domain.IDListValue(cloned)),
+		domain.AndExpr(
+			domain.LeafExpr(domain.FieldStandalone, domain.OpEq, domain.BoolValue(true)),
+			domain.LeafExpr(domain.FieldID, domain.OpIn, domain.IDListValue(slices.Clone(cloned))),
+		),
+	)
+}
+
+type mergeBucket struct {
+	firstIdx int
+	values   []string
+	seen     map[string]struct{}
+	sample   *domain.FilterLeaf
+}
+
+func newMergeBucket(firstIdx int, sample *domain.FilterLeaf) *mergeBucket {
+	return &mergeBucket{
+		firstIdx: firstIdx,
+		seen:     make(map[string]struct{}),
+		sample:   sample,
+	}
+}
+
+func (b *mergeBucket) addAll(vals []string) {
+	for _, v := range vals {
+		if _, dup := b.seen[v]; dup {
+			continue
+		}
+		b.seen[v] = struct{}{}
+		b.values = append(b.values, v)
+	}
+}
+
+func extractBooksSeriesIDsForBool(e *domain.FilterExpr, isOr bool) ([]string, bool) {
+	if isOr {
+		return extractBooksSeriesIDs(e)
+	}
+	if e.Kind != domain.FilterExprNot {
+		return nil, false
+	}
+	return extractBooksSeriesIDs(e.Not)
+}
+
+func mergeSiblingPredicates(exprs []*domain.FilterExpr, isOr bool) []*domain.FilterExpr {
+	if len(exprs) <= 1 {
+		return exprs
+	}
+	targetOp, targetListOp := domain.OpNe, domain.OpNotIn
+	if isOr {
+		targetOp, targetListOp = domain.OpEq, domain.OpIn
+	}
+
+	buckets := make(map[domain.QueryField]*mergeBucket)
+	var booksSeriesBucket *mergeBucket
+	keep := make([]*domain.FilterExpr, len(exprs))
+
+	for i, e := range exprs {
+		if ids, ok := extractBooksSeriesIDsForBool(e, isOr); ok {
+			if booksSeriesBucket == nil {
+				booksSeriesBucket = newMergeBucket(i, nil)
+			}
+			booksSeriesBucket.addAll(ids)
+			continue
+		}
+		if e.Kind == domain.FilterExprLeaf && e.Leaf != nil && isMergeableField(e.Leaf.Field) && (e.Leaf.Op == targetOp || e.Leaf.Op == targetListOp) {
+			if vals, ok := extractMergeableStrings(e.Leaf); ok {
+				b := buckets[e.Leaf.Field]
+				if b == nil {
+					b = newMergeBucket(i, e.Leaf)
+					buckets[e.Leaf.Field] = b
+				}
+				b.addAll(vals)
+				continue
+			}
+		}
+		keep[i] = e
+	}
+
+	for _, b := range buckets {
+		keep[b.firstIdx] = buildMergedLeaf(b.sample, b.values, targetOp, targetListOp)
+	}
+	if booksSeriesBucket != nil {
+		merged := booksSeriesIDExpr(booksSeriesBucket.values)
+		if !isOr {
+			merged = domain.NotExpr(merged)
+		}
+		keep[booksSeriesBucket.firstIdx] = merged
+	}
+
+	out := make([]*domain.FilterExpr, 0, len(exprs))
+	for _, e := range keep {
+		if e != nil {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+func isMergeableField(f domain.QueryField) bool {
+	switch f {
+	case domain.FieldID, domain.FieldLibraryID, domain.FieldReadStatus, domain.FieldStatus, domain.FieldGenre, domain.FieldTag:
+		return true
+	default:
+		return false
+	}
+}
+
+func extractMergeableStrings(leaf *domain.FilterLeaf) ([]string, bool) {
+	v := leaf.Value
+	switch v.Kind {
+	case domain.ValueID:
+		return []string{v.ID}, true
+	case domain.ValueIDList:
+		return v.IDs, true
+	case domain.ValueString:
+		return []string{v.String}, true
+	case domain.ValueStringList:
+		return v.Strings, true
+	case domain.ValueReadStatus:
+		return []string{string(v.ReadStatus)}, true
+	case domain.ValueReadStatusList:
+		out := make([]string, len(v.ReadStatuses))
+		for i, st := range v.ReadStatuses {
+			out[i] = string(st)
+		}
+		return out, true
+	case domain.ValueSeriesStatus:
+		return []string{string(v.SeriesStatus)}, true
+	case domain.ValueSeriesStatusList:
+		out := make([]string, len(v.SeriesStatuses))
+		for i, st := range v.SeriesStatuses {
+			out[i] = string(st)
+		}
+		return out, true
+	default:
+		return nil, false
+	}
+}
+
+func buildMergedLeaf(sample *domain.FilterLeaf, vals []string, scalarOp, listOp domain.QueryOp) *domain.FilterExpr {
+	if len(vals) == 1 {
+		v := vals[0]
+		switch sample.Field {
+		case domain.FieldID, domain.FieldLibraryID:
+			return domain.LeafExpr(sample.Field, scalarOp, domain.IDValue(v))
+		case domain.FieldGenre, domain.FieldTag:
+			return domain.LeafExpr(sample.Field, scalarOp, domain.StringValue(v))
+		case domain.FieldReadStatus:
+			return domain.LeafExpr(sample.Field, scalarOp, domain.ReadStatusValue(domain.ReadStatus(v)))
+		case domain.FieldStatus:
+			return domain.LeafExpr(sample.Field, scalarOp, domain.SeriesStatusValue(domain.SeriesStatus(v)))
+		}
+	}
+	switch sample.Field {
+	case domain.FieldID, domain.FieldLibraryID:
+		return domain.LeafExpr(sample.Field, listOp, domain.IDListValue(vals))
+	case domain.FieldGenre, domain.FieldTag:
+		return domain.LeafExpr(sample.Field, listOp, domain.StringListValue(vals))
+	case domain.FieldReadStatus:
+		out := make([]domain.ReadStatus, len(vals))
+		for i, v := range vals {
+			out[i] = domain.ReadStatus(v)
+		}
+		return domain.LeafExpr(sample.Field, listOp, domain.ReadStatusListValue(out))
+	case domain.FieldStatus:
+		out := make([]domain.SeriesStatus, len(vals))
+		for i, v := range vals {
+			out[i] = domain.SeriesStatus(v)
+		}
+		return domain.LeafExpr(sample.Field, listOp, domain.SeriesStatusListValue(out))
+	default:
+		return domain.LeafExpr(sample.Field, sample.Op, sample.Value)
+	}
+}
+
+func filterExprKey(root *domain.FilterExpr) string {
+	type frame struct {
+		node     *domain.FilterExpr
+		expanded bool
+		count    int
+	}
+	stack := []frame{{node: root}}
+	var parts []string
+	for len(stack) > 0 {
+		idx := len(stack) - 1
+		f := stack[idx]
+		if f.expanded {
+			stack = stack[:idx]
+			start := len(parts) - f.count
+			joined := string(f.node.Kind) + "(" + strings.Join(parts[start:], ",") + ")"
+			parts = append(parts[:start], joined)
+			continue
+		}
+		switch f.node.Kind {
+		case domain.FilterExprAnd, domain.FilterExprOr:
+			stack[idx].expanded = true
+			stack[idx].count = len(f.node.Children)
+			for i := len(f.node.Children) - 1; i >= 0; i-- {
+				stack = append(stack, frame{node: f.node.Children[i]})
+			}
+		case domain.FilterExprNot:
+			stack[idx].expanded = true
+			stack[idx].count = 1
+			stack = append(stack, frame{node: f.node.Not})
+		case domain.FilterExprLeaf:
+			stack = stack[:idx]
+			parts = append(parts, filterLeafKey(f.node.Leaf))
+		default:
+			stack = stack[:idx]
+			parts = append(parts, "?")
+		}
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return parts[0]
+}
+
+func filterLeafKey(l *domain.FilterLeaf) string {
+	if l == nil {
+		return "nil"
+	}
+	v := l.Value
+	var payload string
+	switch v.Kind {
+	case domain.ValueID:
+		payload = v.ID
+	case domain.ValueIDList:
+		payload = strings.Join(v.IDs, "\x1f")
+	case domain.ValueString:
+		payload = v.String
+	case domain.ValueStringList:
+		payload = strings.Join(v.Strings, "\x1f")
+	case domain.ValueBool:
+		payload = strconv.FormatBool(v.Bool)
+	case domain.ValueReadStatus:
+		payload = string(v.ReadStatus)
+	case domain.ValueReadStatusList:
+		strs := make([]string, len(v.ReadStatuses))
+		for i, s := range v.ReadStatuses {
+			strs[i] = string(s)
+		}
+		payload = strings.Join(strs, "\x1f")
+	case domain.ValueSeriesStatus:
+		payload = string(v.SeriesStatus)
+	case domain.ValueSeriesStatusList:
+		strs := make([]string, len(v.SeriesStatuses))
+		for i, s := range v.SeriesStatuses {
+			strs[i] = string(s)
+		}
+		payload = strings.Join(strs, "\x1f")
+	default:
+		payload = strconv.Itoa(int(v.Kind))
+	}
+	return fmt.Sprintf("L:%s:%s:%d:%d:%s", l.Field, l.Op, v.Kind, len(payload), payload)
 }
 
 // Each recursive call consumes a node and checks depth before visiting children.
@@ -221,23 +574,42 @@ func walkTaggedCondition(node map[string]json.RawMessage, target komgaConditionT
 }
 
 func walkConditionSlice(raw json.RawMessage, target komgaConditionTarget, isOr bool, depth int, budget *int) (condResult, bool) {
-	if len(raw) == 0 {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
 		return condResult{state: condIgnored}, true
 	}
-	var children []map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &children); err != nil {
+	var rawChildren []json.RawMessage
+	if err := json.Unmarshal(raw, &rawChildren); err != nil {
+		return condResult{state: condUnsupported}, true
+	}
+	if len(rawChildren) == 0 {
 		return condResult{state: condIgnored}, true
 	}
-	if len(children) == 0 {
-		return condResult{state: condIgnored}, true
-	}
-	parts := make([]condResult, 0, len(children))
-	for _, child := range children {
-		r, ok := walkCondition(child, target, depth+1, budget)
-		if !ok {
+	parts := make([]condResult, 0, len(rawChildren))
+	for _, elem := range rawChildren {
+		elemTrimmed := strings.TrimSpace(string(elem))
+		if elemTrimmed == "null" {
+			r, ok := walkCondition(nil, target, depth+1, budget)
+			if !ok {
+				return condResult{}, false
+			}
+			parts = append(parts, r)
+			continue
+		}
+		var child map[string]json.RawMessage
+		if err := json.Unmarshal(elem, &child); err == nil {
+			r, ok := walkCondition(child, target, depth+1, budget)
+			if !ok {
+				return condResult{}, false
+			}
+			parts = append(parts, r)
+			continue
+		}
+		if depth+1 > maxConditionDepth || *budget == 0 {
 			return condResult{}, false
 		}
-		parts = append(parts, r)
+		*budget--
+		parts = append(parts, condResult{state: condIgnored})
 	}
 	if isOr {
 		return combineOr(parts), true
@@ -326,11 +698,11 @@ func evalLibraryIDLeaf(raw json.RawMessage) condResult {
 	if !ok {
 		return condResult{state: condUnsupported}
 	}
-	expr := domain.LeafExpr(domain.FieldLibraryID, domain.OpEq, domain.IDValue(val))
+	op := domain.OpEq
 	if neg {
-		expr = domain.NotExpr(expr)
+		op = domain.OpNe
 	}
-	return condResult{state: condExpr, expr: expr}
+	return condResult{state: condExpr, expr: domain.LeafExpr(domain.FieldLibraryID, op, domain.IDValue(val))}
 }
 
 func evalSeriesIDLeaf(raw json.RawMessage, target komgaConditionTarget) condResult {
@@ -338,19 +710,15 @@ func evalSeriesIDLeaf(raw json.RawMessage, target komgaConditionTarget) condResu
 	if !ok {
 		return condResult{state: condUnsupported}
 	}
-	var expr *domain.FilterExpr
 	if target == komgaTargetSeries {
-		expr = domain.LeafExpr(domain.FieldID, domain.OpEq, domain.IDValue(val))
-	} else {
-		// Komga books seriesId matches authorized primary membership OR a visible standalone's own volume ID.
-		expr = domain.OrExpr(
-			domain.LeafExpr(domain.FieldPrimarySeriesID, domain.OpEq, domain.IDValue(val)),
-			domain.AndExpr(
-				domain.LeafExpr(domain.FieldStandalone, domain.OpEq, domain.BoolValue(true)),
-				domain.LeafExpr(domain.FieldID, domain.OpEq, domain.IDValue(val)),
-			),
-		)
+		op := domain.OpEq
+		if neg {
+			op = domain.OpNe
+		}
+		return condResult{state: condExpr, expr: domain.LeafExpr(domain.FieldID, op, domain.IDValue(val))}
 	}
+	// Komga books seriesId matches authorized primary membership OR a visible standalone's own volume ID.
+	expr := booksSeriesIDExpr([]string{val})
 	if neg {
 		expr = domain.NotExpr(expr)
 	}
@@ -379,11 +747,11 @@ func evalReadStatusLeaf(raw json.RawMessage) condResult {
 	if !ok {
 		return condResult{state: condUnsupported}
 	}
-	expr := domain.LeafExpr(domain.FieldReadStatus, domain.OpEq, domain.ReadStatusValue(st))
+	op := domain.OpEq
 	if neg {
-		expr = domain.NotExpr(expr)
+		op = domain.OpNe
 	}
-	return condResult{state: condExpr, expr: expr}
+	return condResult{state: condExpr, expr: domain.LeafExpr(domain.FieldReadStatus, op, domain.ReadStatusValue(st))}
 }
 
 func evalSeriesStatusLeaf(raw json.RawMessage) condResult {
@@ -404,11 +772,11 @@ func evalSeriesStatusLeaf(raw json.RawMessage) condResult {
 	default:
 		return condResult{state: condUnsupported}
 	}
-	expr := domain.LeafExpr(domain.FieldStatus, domain.OpEq, domain.SeriesStatusValue(st))
+	op := domain.OpEq
 	if neg {
-		expr = domain.NotExpr(expr)
+		op = domain.OpNe
 	}
-	return condResult{state: condExpr, expr: expr}
+	return condResult{state: condExpr, expr: domain.LeafExpr(domain.FieldStatus, op, domain.SeriesStatusValue(st))}
 }
 
 func evalArrayTextLeaf(field domain.QueryField, raw json.RawMessage) condResult {
@@ -416,11 +784,11 @@ func evalArrayTextLeaf(field domain.QueryField, raw json.RawMessage) condResult 
 	if !ok {
 		return condResult{state: condUnsupported}
 	}
-	expr := domain.LeafExpr(field, domain.OpEq, domain.StringValue(val))
+	op := domain.OpEq
 	if neg {
-		expr = domain.NotExpr(expr)
+		op = domain.OpNe
 	}
-	return condResult{state: condExpr, expr: expr}
+	return condResult{state: condExpr, expr: domain.LeafExpr(field, op, domain.StringValue(val))}
 }
 
 func evalDeletedLeaf(raw json.RawMessage, target komgaConditionTarget) condResult {
@@ -447,21 +815,25 @@ func evalMediaStatusLeaf(raw json.RawMessage) condResult {
 	if !ok {
 		return condResult{state: condUnsupported, hasAvailability: true}
 	}
-	var expr *domain.FilterExpr
+	var missing bool
 	switch strings.ToUpper(val) {
 	case "READY":
-		expr = domain.LeafExpr(domain.FieldMissing, domain.OpEq, domain.BoolValue(false))
+		missing = false
 	case "UNKNOWN":
-		expr = domain.LeafExpr(domain.FieldMissing, domain.OpEq, domain.BoolValue(true))
+		missing = true
 	default:
 		// Any other recognized/unsupported media status (ERROR, OUTDATED, UNSUPPORTED, etc.)
 		// cannot match in M2 and yields an empty compatibility page.
 		return condResult{state: condUnsupported, hasAvailability: true}
 	}
 	if neg {
-		expr = domain.NotExpr(expr)
+		missing = !missing
 	}
-	return condResult{state: condExpr, expr: expr, hasAvailability: true}
+	return condResult{
+		state:           condExpr,
+		expr:            domain.LeafExpr(domain.FieldMissing, domain.OpEq, domain.BoolValue(missing)),
+		hasAvailability: true,
+	}
 }
 
 func parseDeletedOperator(raw json.RawMessage) (bool, bool) {

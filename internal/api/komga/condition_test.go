@@ -86,11 +86,11 @@ func TestConditionIgnoredAndEmpty(t *testing.T) {
 func TestConditionAUD011_IsNotGroupingAndUnsupported(t *testing.T) {
 	// Tagged libraryId isNot must negate (never invert to is!).
 	taggedNot, err := extractConditionForTarget(json.RawMessage(`{"type":"libraryId","operator":{"operator":"isNot","value":"lib-1"}}`), komgaTargetSeries)
-	if err != nil || taggedNot.empty || taggedNot.filter == nil || taggedNot.filter.Kind != domain.FilterExprNot {
+	if err != nil || taggedNot.empty || taggedNot.filter == nil || taggedNot.filter.Kind != domain.FilterExprLeaf || taggedNot.filter.Leaf.Field != domain.FieldLibraryID || taggedNot.filter.Leaf.Op != domain.OpNe || taggedNot.filter.Leaf.Value.ID != "lib-1" {
 		t.Fatalf("tagged isNot got %+v, %v", taggedNot, err)
 	}
 	untaggedNot, err := extractConditionForTarget(json.RawMessage(`{"libraryId":{"operator":"isNot","value":"lib-1"}}`), komgaTargetSeries)
-	if err != nil || untaggedNot.empty || untaggedNot.filter == nil || untaggedNot.filter.Kind != domain.FilterExprNot {
+	if err != nil || untaggedNot.empty || untaggedNot.filter == nil || untaggedNot.filter.Kind != domain.FilterExprLeaf || untaggedNot.filter.Leaf.Field != domain.FieldLibraryID || untaggedNot.filter.Leaf.Op != domain.OpNe || untaggedNot.filter.Leaf.Value.ID != "lib-1" {
 		t.Fatalf("untagged isNot got %+v, %v", untaggedNot, err)
 	}
 
@@ -144,5 +144,137 @@ func TestConditionAUD011_IsNotGroupingAndUnsupported(t *testing.T) {
 	masked, err := extractConditionForTarget(json.RawMessage(`{"anyOf":[{"allOf":[{"deleted":{"operator":"isTrue"}},{"author":{"operator":"is","value":"Oda"}}]},{"libraryId":{"operator":"is","value":"lib-1"}}]}`), komgaTargetSeries)
 	if err != nil || !masked.empty {
 		t.Fatalf("condFalse masked condUnsupported: got %+v, %v, want empty=true", masked, err)
+	}
+}
+
+func TestConditionMalformedGroupsPreserveNarrowing(t *testing.T) {
+	// Malformed scalar sibling inside allOf/anyOf must NOT discard known narrowing.
+	for _, tc := range []struct {
+		name   string
+		raw    string
+		target komgaConditionTarget
+	}{
+		{"untagged allOf series", `{"allOf":[{"libraryId":{"operator":"is","value":"nonexistent"}},1]}`, komgaTargetSeries},
+		{"tagged anyOf series", `{"type":"anyOf","conditions":[{"seriesId":{"operator":"is","value":"nonexistent"}},1]}`, komgaTargetSeries},
+		{"untagged anyOf books", `{"anyOf":[{"seriesId":{"operator":"is","value":"nonexistent"}},"junk"]}`, komgaTargetBooks},
+		{"tagged allOf books", `{"type":"allOf","conditions":[{"libraryId":{"operator":"is","value":"nonexistent"}},false,null]}`, komgaTargetBooks},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := extractConditionForTarget(json.RawMessage(tc.raw), tc.target)
+			if err != nil || out.empty || out.filter == nil {
+				t.Fatalf("got %+v, %v; want preserved filter", out, err)
+			}
+		})
+	}
+
+	// Non-array malformed group value must yield empty (never broaden).
+	for _, raw := range []string{
+		`{"allOf":"bad"}`,
+		`{"type":"anyOf","conditions":123}`,
+	} {
+		out, err := extractConditionForTarget(json.RawMessage(raw), komgaTargetSeries)
+		if err != nil || !out.empty || out.filter != nil {
+			t.Fatalf("%s: got %+v, %v; want empty=true", raw, out, err)
+		}
+	}
+
+	// Scalar elements still count toward T20.2 node budget.
+	over := `{"allOf":[` + strings.Repeat(`1,`, 4095) + `1]}`
+	if _, err := extractConditionForTarget(json.RawMessage(over), komgaTargetSeries); !errors.Is(err, app.ErrInvalidInput) {
+		t.Fatalf("4097 raw nodes with scalars got err=%v, want ErrInvalidInput", err)
+	}
+	exact := `{"allOf":[` + strings.Repeat(`1,`, 4094) + `{"libraryId":{"operator":"is","value":"lib"}}]}`
+	if out, err := extractConditionForTarget(json.RawMessage(exact), komgaTargetSeries); err != nil || out.filter == nil {
+		t.Fatalf("4096 raw nodes with scalars got %+v, %v", out, err)
+	}
+}
+
+func TestConditionDuplicateAndDistinctCompactionWithinWireBudget(t *testing.T) {
+	repeatLeaf := func(leaf string, n int) string {
+		return `{"allOf":[` + strings.TrimSuffix(strings.Repeat(leaf+",", n), ",") + `]}`
+	}
+	repeatOr := func(leaf string, n int) string {
+		return `{"anyOf":[` + strings.TrimSuffix(strings.Repeat(leaf+",", n), ",") + `]}`
+	}
+
+	for _, tc := range []struct {
+		name        string
+		raw         string
+		target      komgaConditionTarget
+		typedTarget domain.QueryTarget
+	}{
+		{"dup libraryId isNot 2048", repeatLeaf(`{"libraryId":{"operator":"isNot","value":"lib"}}`, 2048), komgaTargetSeries, domain.QueryTargetSeries},
+		{"dup libraryId isNot 4095", repeatLeaf(`{"libraryId":{"operator":"isNot","value":"lib"}}`, 4095), komgaTargetSeries, domain.QueryTargetSeries},
+		{"dup books seriesId is 1024", repeatLeaf(`{"seriesId":{"operator":"is","value":"series"}}`, 1024), komgaTargetBooks, domain.QueryTargetVolume},
+		{"dup books seriesId isNot 1024", repeatLeaf(`{"seriesId":{"operator":"isNot","value":"series"}}`, 1024), komgaTargetBooks, domain.QueryTargetVolume},
+		{"dup anyOf books seriesId is 1024", repeatOr(`{"seriesId":{"operator":"is","value":"series"}}`, 1024), komgaTargetBooks, domain.QueryTargetVolume},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := extractConditionForTarget(json.RawMessage(tc.raw), tc.target)
+			if err != nil || out.empty || out.filter == nil {
+				t.Fatalf("got %+v, %v", out, err)
+			}
+			if err := domain.ValidateFilterExpr(tc.typedTarget, out.filter); err != nil {
+				t.Fatalf("ValidateFilterExpr failed: %v", err)
+			}
+		})
+	}
+
+	// Distinct heavy merging: anyOf libraryId.is -> single OpIn; allOf libraryId.isNot -> single OpNotIn.
+	buildDistinct := func(op, join string, n int) string {
+		parts := make([]string, n)
+		for i := range parts {
+			parts[i] = fmt.Sprintf(`{"libraryId":{"operator":"%s","value":"lib-%d"}}`, op, i)
+		}
+		return `{"` + join + `":[` + strings.Join(parts, ",") + `]}`
+	}
+	orLibs, err := extractConditionForTarget(json.RawMessage(buildDistinct("is", "anyOf", 2048)), komgaTargetSeries)
+	if err != nil || orLibs.filter == nil || orLibs.filter.Kind != domain.FilterExprLeaf || orLibs.filter.Leaf.Op != domain.OpIn || len(orLibs.filter.Leaf.Value.IDs) != 2048 {
+		t.Fatalf("distinct anyOf libraryId.is did not compact to OpIn(2048): %+v, %v", orLibs, err)
+	}
+	if err := domain.ValidateFilterExpr(domain.QueryTargetSeries, orLibs.filter); err != nil {
+		t.Fatalf("distinct anyOf ValidateFilterExpr: %v", err)
+	}
+	andNotLibs, err := extractConditionForTarget(json.RawMessage(buildDistinct("isNot", "allOf", 2048)), komgaTargetSeries)
+	if err != nil || andNotLibs.filter == nil || andNotLibs.filter.Kind != domain.FilterExprLeaf || andNotLibs.filter.Leaf.Op != domain.OpNotIn || len(andNotLibs.filter.Leaf.Value.IDs) != 2048 {
+		t.Fatalf("distinct allOf libraryId.isNot did not compact to OpNotIn(2048): %+v, %v", andNotLibs, err)
+	}
+	if err := domain.ValidateFilterExpr(domain.QueryTargetSeries, andNotLibs.filter); err != nil {
+		t.Fatalf("distinct allOf ValidateFilterExpr: %v", err)
+	}
+
+	// Distinct books seriesId anyOf.is and allOf.isNot merge into single booksSeriesIDExpr with OpIn.
+	buildDistinctSeries := func(op, join string, n int) string {
+		parts := make([]string, n)
+		for i := range parts {
+			parts[i] = fmt.Sprintf(`{"seriesId":{"operator":"%s","value":"ser-%d"}}`, op, i)
+		}
+		return `{"` + join + `":[` + strings.Join(parts, ",") + `]}`
+	}
+	orSer, err := extractConditionForTarget(json.RawMessage(buildDistinctSeries("is", "anyOf", 1024)), komgaTargetBooks)
+	if err != nil || orSer.filter == nil {
+		t.Fatalf("distinct anyOf books seriesId.is: %+v, %v", orSer, err)
+	}
+	if ids, ok := extractBooksSeriesIDs(orSer.filter); !ok || len(ids) != 1024 {
+		t.Fatalf("distinct anyOf books seriesId.is did not merge to 1024 IDs (ok=%v len=%d)", ok, len(ids))
+	}
+	if err := domain.ValidateFilterExpr(domain.QueryTargetVolume, orSer.filter); err != nil {
+		t.Fatalf("distinct anyOf books seriesId.is ValidateFilterExpr: %v", err)
+	}
+	andNotSer, err := extractConditionForTarget(json.RawMessage(buildDistinctSeries("isNot", "allOf", 1024)), komgaTargetBooks)
+	if err != nil || andNotSer.filter == nil || andNotSer.filter.Kind != domain.FilterExprNot {
+		t.Fatalf("distinct allOf books seriesId.isNot: %+v, %v", andNotSer, err)
+	}
+	if ids, ok := extractBooksSeriesIDs(andNotSer.filter.Not); !ok || len(ids) != 1024 {
+		t.Fatalf("distinct allOf books seriesId.isNot did not merge to 1024 IDs (ok=%v len=%d)", ok, len(ids))
+	}
+	if err := domain.ValidateFilterExpr(domain.QueryTargetVolume, andNotSer.filter); err != nil {
+		t.Fatalf("distinct allOf books seriesId.isNot ValidateFilterExpr: %v", err)
+	}
+
+	// Wire budget still rejects 4097 raw nodes even when all identical.
+	overWire := repeatLeaf(`{"libraryId":{"operator":"isNot","value":"lib"}}`, 4096)
+	if _, err := extractConditionForTarget(json.RawMessage(overWire), komgaTargetSeries); !errors.Is(err, app.ErrInvalidInput) {
+		t.Fatalf("4097 duplicate wire nodes got err=%v, want ErrInvalidInput", err)
 	}
 }

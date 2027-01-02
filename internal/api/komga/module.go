@@ -355,6 +355,11 @@ func (m *Module) serveSeriesPage(
 
 	filterExpr := cond.filter
 	if !isPost {
+		// media_status is recognized narrowing that is unsupported on series targets.
+		if hasMS, _, _, _ := parseMediaStatusFilter(vals); hasMS {
+			writeJSON(w, r, http.StatusOK, emptySpringPage[SeriesDto](pg.page, pg.size, pg.unpaged))
+			return
+		}
 		rsExpr, empty := readStatusFilterFromValues(vals)
 		if empty {
 			writeJSON(w, r, http.StatusOK, emptySpringPage[SeriesDto](pg.page, pg.size, pg.unpaged))
