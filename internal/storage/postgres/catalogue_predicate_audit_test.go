@@ -287,6 +287,41 @@ func (r *CatalogueRepository) ListSeriesNilFragmentFn(ctx context.Context, scope
 		assertRejected(t, mutated, "guardedCatalogueDB.queryRow", "guardedCatalogueDB.queryRow skipping prepare")
 	})
 
+	t.Run("rejects raw DB query in query.go", func(t *testing.T) {
+		querySrc, err := os.ReadFile("query.go")
+		if err != nil {
+			t.Fatalf("reading query.go: %v", err)
+		}
+		mutated := string(querySrc) + `
+func (r *postgresRelationResolver) leakQuery(db DBTX) {
+	_, _ = db.Query(nil, "SELECT id FROM series")
+}
+`
+		report, err := auditCatalogueRepositoryFiles(nil, map[string]string{
+			"catalogue_repository.go": string(baseSrc),
+			"query.go":                mutated,
+		})
+		if err != nil {
+			t.Fatalf("audit error: %v", err)
+		}
+		for _, v := range report.violations {
+			if strings.Contains(v, "leakQuery") && strings.Contains(v, "raw DB method Query") {
+				return
+			}
+		}
+		t.Fatalf("expected audit violation for raw DB query in query.go, got: %v", report.violations)
+	})
+
+	t.Run("rejects appendGuardedBranchSQL skipping predicates", func(t *testing.T) {
+		mutated := strings.Replace(
+			string(baseSrc),
+			"if len(spec.predicates) == 0 {\n\t\treturn \"\", nil, errors.New(\"catalogue query branch requires at least one label predicate clause\")\n\t}",
+			"// weakened branch check",
+			1,
+		)
+		assertRejected(t, mutated, "appendGuardedBranchSQL", "appendGuardedBranchSQL skipping empty predicates check")
+	})
+
 	t.Run("rejects new read method missing from enforcement test map", func(t *testing.T) {
 		withExtra := append(slices.Clone([]string{"GetSeriesByID", "ListSeriesPaged"}), "CountUnwiredBooks")
 		if err := checkEnforcementCoverageParity(withExtra, catalogueReadEnforcementSpecs); err == nil {
@@ -395,10 +430,11 @@ func auditCatalogueRepositoryFiles(paths []string, inline map[string]string) (*c
 	}
 	structuralViolations = append(structuralViolations, checkGuardedBoundaryImplementation(funcs)...)
 
-	// Audit every function in catalogue_repository.go and every method on CatalogueRepository / guardedCatalogueDB
+	// Audit every function in catalogue_repository.go and query.go and every method on CatalogueRepository / guardedCatalogueDB
 	// across the package so no parallel unguarded query helper can hide in another file.
 	for _, info := range funcs {
 		if info.filename != "catalogue_repository.go" &&
+			info.filename != "query.go" &&
 			info.receiverType != "CatalogueRepository" &&
 			info.receiverType != "guardedCatalogueDB" {
 			continue
@@ -466,6 +502,11 @@ func checkGuardedBoundaryImplementation(funcs map[string]*auditedFuncInfo) []str
 		violations = append(violations, verifyPrepareEnforcesPredicates(prep)...)
 	}
 
+	branchPrep := funcs["appendGuardedBranchSQL"]
+	if branchPrep != nil {
+		violations = append(violations, verifyPrepareEnforcesPredicates(branchPrep)...)
+	}
+
 	for _, fnName := range []string{"guardedCatalogueDB.query", "guardedCatalogueDB.queryRow"} {
 		fn := funcs[fnName]
 		if fn == nil {
@@ -516,13 +557,13 @@ func verifyPrepareEnforcesPredicates(info *auditedFuncInfo) []string {
 
 	var violations []string
 	if !hasEmptyPredCheck {
-		violations = append(violations, "guardedCatalogueDB.prepare must reject empty spec.predicates")
+		violations = append(violations, fmt.Sprintf("%s must reject empty spec.predicates", info.key))
 	}
 	if !hasFragCall || !hasFragErrCheck {
-		violations = append(violations, "guardedCatalogueDB.prepare must call predicate fragmentFn and check its error")
+		violations = append(violations, fmt.Sprintf("%s must call predicate fragmentFn and check its error", info.key))
 	}
 	if !usesFragSQL || !usesFragArgs {
-		violations = append(violations, "guardedCatalogueDB.prepare must wire frag.SQL and frag.Args")
+		violations = append(violations, fmt.Sprintf("%s must wire frag.SQL and frag.Args", info.key))
 	}
 	return violations
 }

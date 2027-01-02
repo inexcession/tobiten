@@ -488,4 +488,43 @@ func TestLibraryService_SeriesVolumesAndFolderBrowse(t *testing.T) {
 	}
 }
 
+func TestLibraryService_TypedFilterValidationAndAuthorization(t *testing.T) {
+	f := setupLibraryFixture(t)
+	ctx := context.Background()
+
+	// Cross-target and malformed filters fail as ErrInvalidInput before hitting SQL.
+	if _, err := f.svc.ListSeries(ctx, f.reader, app.SeriesFilter{
+		Filter: domain.LeafExpr(domain.FieldSeriesID, domain.OpEq, domain.IDValue(f.sCleanID)),
+	}); !errors.Is(err, app.ErrInvalidInput) {
+		t.Fatalf("ListSeries invalid filter = %v, want ErrInvalidInput", err)
+	}
+	if _, err := f.svc.ListVolumes(ctx, f.reader, app.VolumeFilter{
+		Filter: domain.LeafExpr(domain.FieldGenre, domain.OpEq, domain.StringValue("Action")),
+	}); !errors.Is(err, app.ErrInvalidInput) {
+		t.Fatalf("ListVolumes invalid filter = %v, want ErrInvalidInput", err)
+	}
+
+	// Authorized typed series filter narrows results without exposing restricted/trashed rows.
+	serPage, err := f.svc.ListSeries(ctx, f.reader, app.SeriesFilter{
+		Filter: domain.NotExpr(domain.LeafExpr(domain.FieldID, domain.OpEq, domain.IDValue(f.sKidsID))),
+	})
+	if err != nil {
+		t.Fatalf("ListSeries typed filter: %v", err)
+	}
+	if serPage.TotalCount != 1 || len(serPage.Items) != 1 || serPage.Items[0].ID != f.sCleanID {
+		t.Fatalf("ListSeries typed filter = %+v, want [%s]", serPage, f.sCleanID)
+	}
+
+	// Authorized typed volume filter respects ALLOW policies for timmy.
+	timmyPage, err := f.svc.ListVolumes(ctx, f.timmy, app.VolumeFilter{
+		Filter: domain.LeafExpr(domain.FieldStandalone, domain.OpEq, domain.BoolValue(true)),
+	})
+	if err != nil {
+		t.Fatalf("ListVolumes typed filter (timmy): %v", err)
+	}
+	if timmyPage.TotalCount != 1 || len(timmyPage.Items) != 1 || timmyPage.Items[0].ID != f.vStandID {
+		t.Fatalf("timmy standalone filter = %+v, want [%s]", timmyPage, f.vStandID)
+	}
+}
+
 func ptrStr(s string) *string { return &s }

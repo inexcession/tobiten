@@ -14,6 +14,7 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -280,9 +281,11 @@ type listPageFunc func(
 	libraryIDs []string,
 	search string,
 	deleted *bool,
+	cond parsedCondition,
+	isPost bool,
 )
 
-func (m *Module) handlePostList(w http.ResponseWriter, r *http.Request, serve listPageFunc) {
+func (m *Module) handlePostList(w http.ResponseWriter, r *http.Request, target komgaConditionTarget, serve listPageFunc) {
 	p, svc, ok := m.prepareRead(w, r)
 	if !ok {
 		return
@@ -293,7 +296,7 @@ func (m *Module) handlePostList(w http.ResponseWriter, r *http.Request, serve li
 		return
 	}
 	vals := parseRawQuery(r)
-	cond, err := extractCondition(body.Condition)
+	cond, err := extractConditionForTarget(body.Condition, target)
 	if err != nil {
 		middleware.WriteAppError(w, r, err)
 		return
@@ -302,7 +305,7 @@ func (m *Module) handlePostList(w http.ResponseWriter, r *http.Request, serve li
 	if body.FullTextSearch != nil {
 		search = unescapeLuceneSearch(*body.FullTextSearch)
 	}
-	serve(w, r, p, svc, vals, cond.libraryIDs, search, cond.deleted)
+	serve(w, r, p, svc, vals, nil, search, nil, cond, true)
 }
 
 func (m *Module) handleGetList(w http.ResponseWriter, r *http.Request, serve listPageFunc) {
@@ -314,11 +317,11 @@ func (m *Module) handleGetList(w http.ResponseWriter, r *http.Request, serve lis
 	libIDs := parseLibraryIDsParam(vals)
 	search := unescapeLuceneSearch(vals.Get("search"))
 	deleted := parseDeletedParam(vals)
-	serve(w, r, p, svc, vals, libIDs, search, deleted)
+	serve(w, r, p, svc, vals, libIDs, search, deleted, parsedCondition{}, false)
 }
 
 func (m *Module) handlePostSeriesList(w http.ResponseWriter, r *http.Request) {
-	m.handlePostList(w, r, m.serveSeriesPage)
+	m.handlePostList(w, r, komgaTargetSeries, m.serveSeriesPage)
 }
 
 func (m *Module) handleGetSeriesList(w http.ResponseWriter, r *http.Request) {
@@ -334,6 +337,8 @@ func (m *Module) serveSeriesPage(
 	libraryIDs []string,
 	search string,
 	deleted *bool,
+	cond parsedCondition,
+	isPost bool,
 ) {
 	pg, err := parseKomgaPaging(vals)
 	if err != nil {
@@ -343,9 +348,19 @@ func (m *Module) serveSeriesPage(
 	sortFields, sorted := parseSeriesSort(vals)
 
 	// Series are never soft-deleted in M1B/M1; deleted=true returns a valid empty page.
-	if deleted != nil && *deleted {
+	if cond.empty || (deleted != nil && *deleted) {
 		writeJSON(w, r, http.StatusOK, emptySpringPage[SeriesDto](pg.page, pg.size, pg.unpaged))
 		return
+	}
+
+	filterExpr := cond.filter
+	if !isPost {
+		rsExpr, empty := readStatusFilterFromValues(vals)
+		if empty {
+			writeJSON(w, r, http.StatusOK, emptySpringPage[SeriesDto](pg.page, pg.size, pg.unpaged))
+			return
+		}
+		filterExpr = combineFilters(filterExpr, rsExpr)
 	}
 
 	reqLimit := pg.size
@@ -358,6 +373,7 @@ func (m *Module) serveSeriesPage(
 	page, err := svc.ListSeries(r.Context(), p, app.SeriesFilter{
 		LibraryIDs:         libraryIDs,
 		Search:             search,
+		Filter:             filterExpr,
 		IncludeStandalones: true,
 		Sort:               sortFields,
 		Limit:              reqLimit,
@@ -516,6 +532,12 @@ func (m *Module) handleGetSeriesBooks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	rsExpr, rsEmpty := readStatusFilterFromValues(vals)
+	if rsEmpty {
+		writeJSON(w, r, http.StatusOK, emptySpringPage[BookDto](pg.page, pg.size, pg.unpaged))
+		return
+	}
+
 	reqLimit := pg.size
 	reqOffset := pg.offset
 	if pg.zero {
@@ -526,6 +548,7 @@ func (m *Module) handleGetSeriesBooks(w http.ResponseWriter, r *http.Request) {
 	page, err := svc.ListVolumes(r.Context(), p, app.VolumeFilter{
 		SeriesID:              ser.ID,
 		PrimaryMembershipOnly: true,
+		Filter:                rsExpr,
 		ExcludeMissing:        avail.excludeMissing,
 		OnlyMissing:           avail.onlyMissing,
 		ExcludeRestrictedOnly: avail.excludeRestrictedOnly,
@@ -571,6 +594,11 @@ func (m *Module) serveStandaloneSeriesBooks(w http.ResponseWriter, r *http.Reque
 		writeJSON(w, r, http.StatusOK, emptySpringPage[BookDto](pg.page, pg.size, pg.unpaged))
 		return
 	}
+	rsExpr, rsEmpty := readStatusFilterFromValues(vals)
+	if rsEmpty || (rsExpr != nil && !matchesVolumeReadStatus(vol, rsExpr)) {
+		writeJSON(w, r, http.StatusOK, emptySpringPage[BookDto](pg.page, pg.size, pg.unpaged))
+		return
+	}
 	if pg.zero {
 		writeJSON(w, r, http.StatusOK, newSpringPage([]BookDto{}, 1, 0, 0, false, sorted))
 		return
@@ -591,6 +619,28 @@ func (m *Module) serveStandaloneSeriesBooks(w http.ResponseWriter, r *http.Reque
 		content = append(content, bookToDTO(v, title))
 	}
 	writeJSON(w, r, http.StatusOK, newSpringPage(content, 1, pg.page, pg.size, pg.unpaged, sorted))
+}
+
+func matchesVolumeReadStatus(vol app.Volume, expr *domain.FilterExpr) bool {
+	if expr == nil || expr.Kind != domain.FilterExprLeaf || expr.Leaf == nil {
+		return true
+	}
+	st := domain.ReadStatusUnread
+	if vol.ReadProgress != nil {
+		if vol.ReadProgress.Completed {
+			st = domain.ReadStatusRead
+		} else {
+			st = domain.ReadStatusInProgress
+		}
+	}
+	switch expr.Leaf.Op {
+	case domain.OpEq:
+		return expr.Leaf.Value.ReadStatus == st
+	case domain.OpIn:
+		return slices.Contains(expr.Leaf.Value.ReadStatuses, st)
+	default:
+		return false
+	}
 }
 
 func (m *Module) prepareReading(w http.ResponseWriter, r *http.Request, write bool) (*domain.Principal, app.ReadingService, string, bool) {
@@ -734,7 +784,7 @@ func (m *Module) handleDeleteBookReadProgress(w http.ResponseWriter, r *http.Req
 }
 
 func (m *Module) handlePostBooksList(w http.ResponseWriter, r *http.Request) {
-	m.handlePostList(w, r, m.serveBooksPage)
+	m.handlePostList(w, r, komgaTargetBooks, m.serveBooksPage)
 }
 
 func (m *Module) handleGetBooksList(w http.ResponseWriter, r *http.Request) {
@@ -750,6 +800,8 @@ func (m *Module) serveBooksPage(
 	libraryIDs []string,
 	search string,
 	deleted *bool,
+	cond parsedCondition,
+	isPost bool,
 ) {
 	pg, err := parseKomgaPaging(vals)
 	if err != nil {
@@ -758,8 +810,37 @@ func (m *Module) serveBooksPage(
 	}
 	sortFields, sorted := parseBookSort(vals)
 
-	onlyMissing := deleted != nil && *deleted
-	excludeMissing := !onlyMissing
+	if cond.empty {
+		writeJSON(w, r, http.StatusOK, emptySpringPage[BookDto](pg.page, pg.size, pg.unpaged))
+		return
+	}
+
+	var avail bookAvailabilityFilter
+	filterExpr := cond.filter
+	if isPost {
+		if cond.hasAvailability {
+			avail = bookAvailabilityFilter{excludeRestrictedOnly: true}
+		} else {
+			avail = bookAvailabilityFilter{excludeMissing: true}
+		}
+	} else {
+		var empty bool
+		avail, empty = resolveBookAvailability(vals, deleted)
+		if empty {
+			writeJSON(w, r, http.StatusOK, emptySpringPage[BookDto](pg.page, pg.size, pg.unpaged))
+			return
+		}
+		if hasMS, _, _, hasUnsupported := parseMediaStatusFilter(vals); hasMS && hasUnsupported {
+			writeJSON(w, r, http.StatusOK, emptySpringPage[BookDto](pg.page, pg.size, pg.unpaged))
+			return
+		}
+		rsExpr, rsEmpty := readStatusFilterFromValues(vals)
+		if rsEmpty {
+			writeJSON(w, r, http.StatusOK, emptySpringPage[BookDto](pg.page, pg.size, pg.unpaged))
+			return
+		}
+		filterExpr = combineFilters(filterExpr, rsExpr)
+	}
 
 	reqLimit := pg.size
 	reqOffset := pg.offset
@@ -771,9 +852,11 @@ func (m *Module) serveBooksPage(
 	page, err := svc.ListVolumes(r.Context(), p, app.VolumeFilter{
 		LibraryIDs:               libraryIDs,
 		Search:                   search,
+		Filter:                   filterExpr,
 		IncludeSeriesTitleSearch: true,
-		ExcludeMissing:           excludeMissing,
-		OnlyMissing:              onlyMissing,
+		ExcludeMissing:           avail.excludeMissing,
+		OnlyMissing:              avail.onlyMissing,
+		ExcludeRestrictedOnly:    avail.excludeRestrictedOnly,
 		Sort:                     sortFields,
 		Limit:                    reqLimit,
 		Offset:                   reqOffset,

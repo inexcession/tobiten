@@ -98,6 +98,9 @@ func (f *fakeLibraryService) ListSeries(_ context.Context, principal *domain.Pri
 		if filter.Search != "" && !strings.Contains(strings.ToLower(s.Title), strings.ToLower(filter.Search)) {
 			continue
 		}
+		if filter.Filter != nil && !f.evalFakeSeriesFilter(filter.Filter, s) {
+			continue
+		}
 		filtered = append(filtered, s)
 	}
 	if filter.IncludeStandalones {
@@ -134,7 +137,7 @@ func (f *fakeLibraryService) ListSeries(_ context.Context, principal *domain.Pri
 				read = v.ReadProgress.Completed
 				inProg = !v.ReadProgress.Completed
 			}
-			filtered = append(filtered, app.Series{
+			st := app.Series{
 				ID:                v.ID,
 				LibraryID:         v.LibraryID,
 				Title:             title,
@@ -147,7 +150,11 @@ func (f *fakeLibraryService) ListSeries(_ context.Context, principal *domain.Pri
 				Oneshot:           true,
 				OneshotRead:       read,
 				OneshotInProgress: inProg,
-			})
+			}
+			if filter.Filter != nil && !f.evalFakeSeriesFilter(filter.Filter, st) {
+				continue
+			}
+			filtered = append(filtered, st)
 		}
 		sort.SliceStable(filtered, func(i, j int) bool {
 			a, b := filtered[i], filtered[j]
@@ -245,6 +252,9 @@ func (f *fakeLibraryService) ListVolumes(_ context.Context, principal *domain.Pr
 		if filter.Search != "" && !strings.Contains(strings.ToLower(v.Title), strings.ToLower(filter.Search)) {
 			continue
 		}
+		if filter.Filter != nil && !f.evalFakeVolumeFilter(filter.Filter, v) {
+			continue
+		}
 		filtered = append(filtered, v)
 	}
 	total := int64(len(filtered))
@@ -256,6 +266,135 @@ func (f *fakeLibraryService) ListVolumes(_ context.Context, principal *domain.Pr
 		Limit:      filter.Limit,
 		Offset:     filter.Offset,
 	}, nil
+}
+
+func (f *fakeLibraryService) evalFakeSeriesFilter(expr *domain.FilterExpr, s app.Series) bool {
+	if expr == nil {
+		return true
+	}
+	switch expr.Kind {
+	case domain.FilterExprAnd:
+		for _, c := range expr.Children {
+			if !f.evalFakeSeriesFilter(c, s) {
+				return false
+			}
+		}
+		return true
+	case domain.FilterExprOr:
+		for _, c := range expr.Children {
+			if f.evalFakeSeriesFilter(c, s) {
+				return true
+			}
+		}
+		return false
+	case domain.FilterExprNot:
+		return !f.evalFakeSeriesFilter(expr.Not, s)
+	case domain.FilterExprLeaf:
+		l := expr.Leaf
+		switch l.Field {
+		case domain.FieldID:
+			return l.Value.ID == s.ID
+		case domain.FieldLibraryID:
+			return l.Value.ID == s.LibraryID
+		case domain.FieldStatus:
+			return string(l.Value.SeriesStatus) == s.Status
+		case domain.FieldGenre:
+			return slices.Contains(s.Genres, l.Value.String)
+		case domain.FieldTag:
+			return slices.Contains(s.Tags, l.Value.String)
+		case domain.FieldReadStatus:
+			var st domain.ReadStatus
+			if s.Oneshot {
+				switch {
+				case s.OneshotRead:
+					st = domain.ReadStatusRead
+				case s.OneshotInProgress:
+					st = domain.ReadStatusInProgress
+				default:
+					st = domain.ReadStatusUnread
+				}
+			} else {
+				c := f.counts[s.ID]
+				switch {
+				case c.Total > 0 && c.Read == c.Total:
+					st = domain.ReadStatusRead
+				case c.Read == 0 && c.InProgress == 0:
+					st = domain.ReadStatusUnread
+				default:
+					st = domain.ReadStatusInProgress
+				}
+			}
+			if l.Op == domain.OpIn {
+				return slices.Contains(l.Value.ReadStatuses, st)
+			}
+			return l.Value.ReadStatus == st
+		default:
+			return false
+		}
+	default:
+		return false
+	}
+}
+
+func (f *fakeLibraryService) evalFakeVolumeFilter(expr *domain.FilterExpr, v app.Volume) bool {
+	if expr == nil {
+		return true
+	}
+	switch expr.Kind {
+	case domain.FilterExprAnd:
+		for _, c := range expr.Children {
+			if !f.evalFakeVolumeFilter(c, v) {
+				return false
+			}
+		}
+		return true
+	case domain.FilterExprOr:
+		for _, c := range expr.Children {
+			if f.evalFakeVolumeFilter(c, v) {
+				return true
+			}
+		}
+		return false
+	case domain.FilterExprNot:
+		return !f.evalFakeVolumeFilter(expr.Not, v)
+	case domain.FilterExprLeaf:
+		l := expr.Leaf
+		switch l.Field {
+		case domain.FieldID:
+			return l.Value.ID == v.ID
+		case domain.FieldLibraryID:
+			return l.Value.ID == v.LibraryID
+		case domain.FieldMissing:
+			return v.IsMissing == l.Value.Bool
+		case domain.FieldStandalone:
+			st := (v.SeriesID == nil || *v.SeriesID == "") && len(v.SeriesMemberships) == 0
+			return st == l.Value.Bool
+		case domain.FieldPrimarySeriesID:
+			for _, m := range v.SeriesMemberships {
+				if m.IsPrimary && m.SeriesID == l.Value.ID {
+					return true
+				}
+			}
+			return len(v.SeriesMemberships) == 0 && v.SeriesID != nil && *v.SeriesID == l.Value.ID
+		case domain.FieldReadStatus:
+			st := domain.ReadStatusUnread
+			if v.ReadProgress != nil {
+				if v.ReadProgress.Completed {
+					st = domain.ReadStatusRead
+				} else {
+					st = domain.ReadStatusInProgress
+				}
+			}
+			if l.Op == domain.OpIn {
+				return slices.Contains(l.Value.ReadStatuses, st)
+			}
+			return l.Value.ReadStatus == st
+		default:
+			return false
+		}
+	default:
+		return false
+	}
 }
 
 func (f *fakeLibraryService) GetVolume(_ context.Context, _ *domain.Principal, id string) (*app.Volume, error) {
@@ -3992,12 +4131,12 @@ func TestKomgaPostListConditionBudgets(t *testing.T) {
 			}
 			if route == "series" {
 				f := lib.lastSeriesFilter
-				if !slices.Equal(f.LibraryIDs, []string{"lib-1"}) || f.Search != "One-Punch" || f.Limit != 1 || f.Offset != 1 {
+				if f.Filter == nil || f.Filter.Kind != domain.FilterExprLeaf || f.Filter.Leaf.Field != domain.FieldLibraryID || f.Filter.Leaf.Value.ID != "lib-1" || f.Search != "One-Punch" || f.Limit != 1 || f.Offset != 1 {
 					t.Fatalf("filter %+v", f)
 				}
 			} else {
 				f := lib.lastVolumeFilter
-				if !slices.Equal(f.LibraryIDs, []string{"lib-1"}) || f.Search != "One-Punch" || f.Limit != 1 || f.Offset != 1 || !f.ExcludeMissing {
+				if f.Filter == nil || f.Filter.Kind != domain.FilterExprAnd || !f.ExcludeRestrictedOnly || f.Search != "One-Punch" || f.Limit != 1 || f.Offset != 1 {
 					t.Fatalf("filter %+v", f)
 				}
 			}
@@ -4051,6 +4190,54 @@ func TestKomgaStandaloneDisplayTitle_StripsArchiveSuffixes(t *testing.T) {
 			}
 			if dto.Name != tc.want {
 				t.Fatalf("Name = %q, want %q", dto.Name, tc.want)
+			}
+		})
+	}
+}
+
+func TestKomgaUnsupportedNarrowing_ZeroServiceCalls(t *testing.T) {
+	lib, cur, ks := seedFixture()
+	srv := newTestServer(t, "http://localhost:8080", lib, cur, ks)
+	h := srv.Handler()
+
+	cases := []struct {
+		name   string
+		method string
+		path   string
+		body   string
+	}{
+		{"series post author", http.MethodPost, "/komga/api/v1/series/list", `{"condition":{"author":{"operator":"is","value":"Oda"}}}`},
+		{"series post title", http.MethodPost, "/komga/api/v1/series/list", `{"condition":{"title":{"operator":"is","value":"One"}}}`},
+		{"books post author", http.MethodPost, "/komga/api/v1/books/list", `{"condition":{"author":{"operator":"is","value":"Oda"}}}`},
+		{"books post mediaStatus ERROR", http.MethodPost, "/komga/api/v1/books/list", `{"condition":{"mediaStatus":{"operator":"is","value":"ERROR"}}}`},
+		{"series get invalid read_status", http.MethodGet, "/komga/api/v1/series?read_status=BOGUS", ""},
+		{"books get invalid read_status", http.MethodGet, "/komga/api/v1/books?read_status=READ,BOGUS", ""},
+		{"books get unsupported media_status", http.MethodGet, "/komga/api/v1/books?media_status=READY,ERROR", ""},
+		{"books get media_status ERROR", http.MethodGet, "/komga/api/v1/books?media_status=ERROR", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			beforeSeries, beforeVols := lib.listSeriesCalls, lib.listVolumesCalls
+			var body io.Reader
+			if tc.body != "" {
+				body = strings.NewReader(tc.body)
+			}
+			req := httptest.NewRequest(tc.method, tc.path, body)
+			req.Header.Set("Authorization", basicHeader())
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+			}
+			var pg komga.SpringPage[json.RawMessage]
+			if err := json.Unmarshal(rec.Body.Bytes(), &pg); err != nil {
+				t.Fatalf("unmarshal: %v", err)
+			}
+			if !pg.Empty || pg.TotalElements != 0 || len(pg.Content) != 0 {
+				t.Fatalf("expected empty page, got %+v", pg)
+			}
+			if lib.listSeriesCalls != beforeSeries || lib.listVolumesCalls != beforeVols {
+				t.Fatalf("service was queried for unsupported narrowing: series=%d->%d vols=%d->%d", beforeSeries, lib.listSeriesCalls, beforeVols, lib.listVolumesCalls)
 			}
 		})
 	}

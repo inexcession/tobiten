@@ -16,6 +16,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/inexcession/tobiten/internal/domain"
+	"github.com/inexcession/tobiten/internal/query"
 	"github.com/inexcession/tobiten/internal/storage"
 )
 
@@ -554,6 +555,9 @@ func (r *CatalogueRepository) getSeriesWithPredicate(ctx context.Context, pred *
 // ListSeriesPaged returns one server-paginated slice of visible series together with
 // total_count computed in one guarded snapshot statement, capping page size at MaxCataloguePageLimit.
 func (r *CatalogueRepository) ListSeriesPaged(ctx context.Context, scope storage.CatalogueReadScope, filter storage.SeriesReadFilter) (*storage.SeriesPageResult, error) {
+	if err := domain.ValidateFilterExpr(domain.QueryTargetSeries, filter.Filter); err != nil {
+		return nil, err
+	}
 	pred, err := r.loadPredicate(ctx, scope)
 	if err != nil {
 		return nil, err
@@ -562,8 +566,17 @@ func (r *CatalogueRepository) ListSeriesPaged(ctx context.Context, scope storage
 	if err != nil {
 		return nil, err
 	}
+	readablePred := pred
+	if filter.Filter != nil && pred.IncludesTrashed() {
+		readableScope := scope
+		readableScope.IncludeTrashed = false
+		readablePred, err = r.loadPredicate(ctx, readableScope)
+		if err != nil {
+			return nil, err
+		}
+	}
 	if filter.IncludeStandalones {
-		spec, err := buildSeriesWithStandalonesQuerySpec(pred, principalUserID(scope), filter)
+		spec, err := buildSeriesWithStandalonesQuerySpec(pred, readablePred, principalUserID(scope), filter)
 		if err != nil {
 			return nil, err
 		}
@@ -587,14 +600,17 @@ func (r *CatalogueRepository) ListSeriesPaged(ctx context.Context, scope storage
 			Offset:     filter.Offset,
 		}, nil
 	}
-	spec := buildSeriesQuerySpec(filter)
+	spec, err := buildSeriesQuerySpecWithPredicate(pred, readablePred, principalUserID(scope), filter)
+	if err != nil {
+		return nil, err
+	}
 	spec.limit = limit
 	spec.offset = filter.Offset
 	spec.pagedTotal = &guardedPagedTotalSpec{
 		columns: seriesPagedColumns,
 		orderBy: buildSeriesOrderBy(filter.Sort, "e"),
 	}
-	items, total, err := queryPagedTotal(ctx, &r.guard, pred, spec, scanSeriesPagedRow)
+	items, total, err := queryPagedTotal(ctx, &r.guard, pred, *spec, scanSeriesPagedRow)
 	if err != nil {
 		return nil, err
 	}
@@ -649,13 +665,16 @@ func hasVolumeNumberSort(sort []storage.SortField) bool {
 }
 
 func (r *CatalogueRepository) ListVolumes(ctx context.Context, scope storage.CatalogueReadScope, filter storage.VolumeReadFilter) ([]domain.Volume, error) {
+	if err := domain.ValidateFilterExpr(domain.QueryTargetVolume, filter.Filter); err != nil {
+		return nil, err
+	}
 	pred, err := r.loadPredicate(ctx, scope)
 	if err != nil {
 		return nil, err
 	}
 	withNumbering := filter.SeriesID != "" || hasVolumeNumberSort(filter.Sort)
 	numPred := pred
-	if withNumbering && pred.IncludesTrashed() {
+	if (withNumbering || filter.Filter != nil) && pred.IncludesTrashed() {
 		readableScope := scope
 		readableScope.IncludeTrashed = false
 		numPred, err = r.loadPredicate(ctx, readableScope)
@@ -664,7 +683,7 @@ func (r *CatalogueRepository) ListVolumes(ctx context.Context, scope storage.Cat
 		}
 	}
 	orderBy := " ORDER BY " + buildVolumeOrderBy(filter.Sort, "v", withNumbering)
-	spec, err := buildVolumeQuerySpecWithPredicate(pred, numPred, selectVolumeColumns, filter, orderBy, true, withNumbering)
+	spec, err := buildVolumeQuerySpecWithPredicate(pred, numPred, principalUserID(scope), selectVolumeColumns, filter, orderBy, true, withNumbering)
 	if err != nil {
 		return nil, err
 	}
@@ -684,6 +703,9 @@ func (r *CatalogueRepository) ListVolumes(ctx context.Context, scope storage.Cat
 // total_count computed in one guarded snapshot statement, populating authorized Memberships,
 // available Assets, authorized LocatorAssetID, and resolved PageCount while capping page size at MaxCataloguePageLimit.
 func (r *CatalogueRepository) ListVolumesPaged(ctx context.Context, scope storage.CatalogueReadScope, filter storage.VolumeReadFilter) (*storage.VolumePageResult, error) {
+	if err := domain.ValidateFilterExpr(domain.QueryTargetVolume, filter.Filter); err != nil {
+		return nil, err
+	}
 	pred, err := r.loadPredicate(ctx, scope)
 	if err != nil {
 		return nil, err
@@ -694,7 +716,7 @@ func (r *CatalogueRepository) ListVolumesPaged(ctx context.Context, scope storag
 	}
 	withNumbering := filter.SeriesID != "" || hasVolumeNumberSort(filter.Sort)
 	numPred := pred
-	if withNumbering && pred.IncludesTrashed() {
+	if (withNumbering || filter.Filter != nil) && pred.IncludesTrashed() {
 		readableScope := scope
 		readableScope.IncludeTrashed = false
 		numPred, err = r.loadPredicate(ctx, readableScope)
@@ -707,7 +729,7 @@ func (r *CatalogueRepository) ListVolumesPaged(ctx context.Context, scope storag
 		baseSelect = selectVolumePagedColumnsWithSeries
 	}
 	orderBy := buildVolumeOrderBy(filter.Sort, "e", withNumbering)
-	spec, err := buildVolumeQuerySpecWithPredicate(pred, numPred, baseSelect, filter, "", false, withNumbering)
+	spec, err := buildVolumeQuerySpecWithPredicate(pred, numPred, principalUserID(scope), baseSelect, filter, "", false, withNumbering)
 	if err != nil {
 		return nil, err
 	}
@@ -2151,7 +2173,7 @@ func buildSeriesUnionOrderBy(sort []storage.SortField, alias string) string {
 	return strings.Join(parts, ", ")
 }
 
-func buildSeriesWithStandalonesQuerySpec(pred *LabelPredicate, userID string, filter storage.SeriesReadFilter) (*guardedQuerySpec, error) {
+func buildSeriesWithStandalonesQuerySpec(pred *LabelPredicate, readablePred *LabelPredicate, userID string, filter storage.SeriesReadFilter) (*guardedQuerySpec, error) {
 	args := []any{userID}
 	var seriesWhere []string
 	var volWhere = []string{
@@ -2191,6 +2213,14 @@ func buildSeriesWithStandalonesQuerySpec(pred *LabelPredicate, userID string, fi
 		return nil, fmt.Errorf("building asset label predicate for standalone series projection: %w", err)
 	}
 	args = append(args, assetFrag.Args...)
+
+	if filter.Filter != nil {
+		var err error
+		seriesWhere, volWhere, args, err = appendSeriesUnionTypedFilters(pred, readablePred, userID, filter.Filter, seriesWhere, volWhere, args)
+		if err != nil {
+			return nil, err
+		}
+	}
 
 	standaloneSelect := fmt.Sprintf(`
 		SELECT v.id, v.library_id,
@@ -2261,7 +2291,32 @@ func buildSeriesWithStandalonesQuerySpec(pred *LabelPredicate, userID string, fi
 	}, nil
 }
 
-func buildSeriesQuerySpec(filter storage.SeriesReadFilter) guardedQuerySpec {
+func appendSeriesUnionTypedFilters(
+	pred *LabelPredicate,
+	readablePred *LabelPredicate,
+	userID string,
+	expr *domain.FilterExpr,
+	seriesWhere []string,
+	volWhere []string,
+	args []any,
+) ([]string, []string, []any, error) {
+	serCompiled, err := compileTypedFilter(query.ProjectionSeries, pred, readablePred, userID, expr, len(args)+1)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	seriesWhere = append(seriesWhere, serCompiled.SQL)
+	args = append(args, serCompiled.Args...)
+
+	stCompiled, err := compileTypedFilter(query.ProjectionSeriesStandalone, pred, readablePred, userID, expr, len(args)+1)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	volWhere = append(volWhere, stCompiled.SQL)
+	args = append(args, stCompiled.Args...)
+	return seriesWhere, volWhere, args, nil
+}
+
+func buildSeriesQuerySpecWithPredicate(pred *LabelPredicate, readablePred *LabelPredicate, userID string, filter storage.SeriesReadFilter) (*guardedQuerySpec, error) {
 	var whereParts []string
 	var args []any
 
@@ -2285,13 +2340,21 @@ func buildSeriesQuerySpec(filter storage.SeriesReadFilter) guardedQuerySpec {
 			p, p, p,
 		))
 	}
+	if filter.Filter != nil {
+		compiled, err := compileTypedFilter(query.ProjectionSeries, pred, readablePred, userID, filter.Filter, len(args)+1)
+		if err != nil {
+			return nil, err
+		}
+		whereParts = append(whereParts, compiled.SQL)
+		args = append(args, compiled.Args...)
+	}
 
-	return guardedQuerySpec{
+	return &guardedQuerySpec{
 		selectFrom: selectSeriesPagedColumns,
 		whereParts: whereParts,
 		args:       args,
 		predicates: []predicateClause{{alias: "s", fragmentFn: (*LabelPredicate).SeriesFragment}},
-	}
+	}, nil
 }
 
 func buildNonRestrictedAssetSQL(pred *LabelPredicate, alias, anyAlias, volAlias string, startIdx int) (string, []any, error) {
@@ -2411,7 +2474,7 @@ func appendVolumeSeriesFilterJoin(
 	return baseSelect, args, whereParts, predicates, nil
 }
 
-func buildVolumeQuerySpecWithPredicate(pred *LabelPredicate, numPred *LabelPredicate, baseSelect string, filter storage.VolumeReadFilter, orderBy string, withPagination bool, withSeriesNumbering bool) (*guardedQuerySpec, error) {
+func buildVolumeQuerySpecWithPredicate(pred *LabelPredicate, numPred *LabelPredicate, userID string, baseSelect string, filter storage.VolumeReadFilter, orderBy string, withPagination bool, withSeriesNumbering bool) (*guardedQuerySpec, error) {
 	var whereParts []string
 	var args []any
 	predicates := []predicateClause{{alias: "v", fragmentFn: (*LabelPredicate).VolumeFragment}}
@@ -2481,6 +2544,14 @@ func buildVolumeQuerySpecWithPredicate(pred *LabelPredicate, numPred *LabelPredi
 			"(EXISTS (SELECT 1 FROM media_assets a_vis WHERE a_vis.volume_id = v.id AND a_vis.missing_since IS NULL AND a_vis.retired_at IS NULL AND (%s)) OR NOT EXISTS (SELECT 1 FROM media_assets a_any WHERE a_any.volume_id = v.id AND a_any.missing_since IS NULL AND a_any.retired_at IS NULL))",
 			assetFrag.SQL,
 		))
+	}
+	if filter.Filter != nil {
+		compiled, err := compileTypedFilter(query.ProjectionVolume, pred, numPred, userID, filter.Filter, len(args)+1)
+		if err != nil {
+			return nil, err
+		}
+		whereParts = append(whereParts, compiled.SQL)
+		args = append(args, compiled.Args...)
 	}
 
 	spec := &guardedQuerySpec{

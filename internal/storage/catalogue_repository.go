@@ -27,6 +27,7 @@ type SeriesReadFilter struct {
 	LibraryID          string
 	LibraryIDs         []string
 	Search             string
+	Filter             *domain.FilterExpr
 	IncludeStandalones bool
 	Sort               []SortField
 	Limit              int
@@ -41,6 +42,7 @@ type VolumeReadFilter struct {
 	SeriesID                 string
 	PrimaryMembershipOnly    bool
 	Search                   string
+	Filter                   *domain.FilterExpr
 	IncludeSeriesTitleSearch bool
 	ExcludeMissing           bool
 	OnlyMissing              bool

@@ -185,6 +185,9 @@ func (s *Service) ListSeries(ctx context.Context, principal *domain.Principal, f
 	if err != nil {
 		return nil, err
 	}
+	if err := domain.ValidateFilterExpr(domain.QueryTargetSeries, filter.Filter); err != nil {
+		return nil, mapServiceError(err)
+	}
 
 	var out *app.SeriesPage
 	err = s.withReadTx(ctx, func(tx storage.ReadTx) error {
@@ -197,6 +200,7 @@ func (s *Service) ListSeries(ctx context.Context, principal *domain.Principal, f
 			LibraryID:          strings.TrimSpace(filter.LibraryID),
 			LibraryIDs:         cleanNonEmptyStrings(filter.LibraryIDs),
 			Search:             filter.Search,
+			Filter:             filter.Filter,
 			IncludeStandalones: filter.IncludeStandalones,
 			Sort:               mapSortFields(filter.Sort),
 			Limit:              limit,
@@ -244,6 +248,9 @@ func (s *Service) ListVolumes(ctx context.Context, principal *domain.Principal, 
 	if err != nil {
 		return nil, err
 	}
+	if err := domain.ValidateFilterExpr(domain.QueryTargetVolume, filter.Filter); err != nil {
+		return nil, mapServiceError(err)
+	}
 
 	var out *app.VolumePage
 	err = s.withReadTx(ctx, func(tx storage.ReadTx) error {
@@ -258,6 +265,7 @@ func (s *Service) ListVolumes(ctx context.Context, principal *domain.Principal, 
 			SeriesID:                 strings.TrimSpace(filter.SeriesID),
 			PrimaryMembershipOnly:    filter.PrimaryMembershipOnly,
 			Search:                   filter.Search,
+			Filter:                   filter.Filter,
 			IncludeSeriesTitleSearch: filter.IncludeSeriesTitleSearch,
 			ExcludeMissing:           filter.ExcludeMissing,
 			OnlyMissing:              filter.OnlyMissing,
@@ -531,7 +539,8 @@ func mapServiceError(err error) error {
 	case errors.Is(err, domain.ErrEmptyLibraryID),
 		errors.Is(err, domain.ErrEmptySeriesID),
 		errors.Is(err, domain.ErrEmptyVolumeID),
-		errors.Is(err, domain.ErrInvalidAssetPath):
+		errors.Is(err, domain.ErrInvalidAssetPath),
+		errors.Is(err, domain.ErrInvalidQuery):
 		return fmt.Errorf("%w: %v", app.ErrInvalidInput, err)
 	case errors.Is(err, domain.ErrEmptyUserID):
 		return app.ErrUnauthorized

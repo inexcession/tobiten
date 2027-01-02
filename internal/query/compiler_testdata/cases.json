@@ -1,0 +1,23 @@
+[
+  {
+    "name": "nested_boolean_and_null",
+    "projection": "series",
+    "start_param": 1,
+    "want_sql": "(((((s.summary) IS NULL)) OR (COALESCE((s.title) ILIKE $1::text ESCAPE '\\', FALSE))) AND (NOT (COALESCE($2::text = ANY(s.genres), FALSE))))",
+    "want_args": 2
+  },
+  {
+    "name": "standalone_projection_fields",
+    "projection": "series_standalone",
+    "start_param": 2,
+    "want_sql": "((COALESCE((st_meta.proj_title) ILIKE $2::text ESCAPE '\\', FALSE)) AND ((NOT COALESCE((NULL::text) = $3::text, FALSE))) AND (COALESCE(('ENDED'::text) = $4::text, FALSE)) AND (COALESCE((ARRAY[]::text[]) && $5::text[], FALSE)))",
+    "want_args": 4
+  },
+  {
+    "name": "volume_title_sort_and_date",
+    "projection": "volume",
+    "start_param": 1,
+    "want_sql": "((COALESCE((CASE WHEN v.title_sort IS NOT NULL AND tobiten_normalize_sort_text(v.title_sort) <> '' THEN v.title_sort ELSE v.title END) = $1::text, FALSE)) AND (COALESCE((v.release_date) >= $2::date, FALSE)) AND (COALESCE((v.number) < $3::double precision, FALSE)))",
+    "want_args": 3
+  }
+]

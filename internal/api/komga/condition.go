@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"math"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/inexcession/tobiten/internal/app"
+	"github.com/inexcession/tobiten/internal/domain"
 )
 
 const (
@@ -23,29 +25,68 @@ type searchRequest struct {
 	FullTextSearch *string         `json:"fullTextSearch"`
 }
 
+type komgaConditionTarget uint8
+
+const (
+	komgaTargetSeries komgaConditionTarget = iota + 1
+	komgaTargetBooks
+)
+
 type parsedCondition struct {
-	libraryIDs []string
-	deleted    *bool
+	filter          *domain.FilterExpr
+	hasAvailability bool
+	empty           bool
 }
 
-// extractCondition parses both untagged (Keiyoushi Komga extension) and tagged
-// condition trees (KOMGA-ADAPTER §2). Unknown operators and fields are ignored
-// per ADR-0020 §4 so future client additions never break browsing.
+type condState uint8
+
+const (
+	condIgnored condState = iota
+	condTrue
+	condFalse
+	condExpr
+	condUnsupported
+)
+
+type condResult struct {
+	state           condState
+	expr            *domain.FilterExpr
+	hasAvailability bool
+}
+
+// extractCondition parses a Komga condition tree using series target semantics.
 func extractCondition(raw json.RawMessage) (parsedCondition, error) {
-	var out parsedCondition
+	return extractConditionForTarget(raw, komgaTargetSeries)
+}
+
+// extractConditionForTarget parses both untagged (Keiyoushi Komga extension, Aidoku, Komelia)
+// and tagged condition trees (KOMGA-ADAPTER §2) into the shared typed domain filter AST.
+// Truly unknown extensions are ignored per ADR-0020 §4. Any recognized narrowing condition
+// that cannot be evaluated on target marks the entire request empty (never broadening).
+func extractConditionForTarget(raw json.RawMessage, target komgaConditionTarget) (parsedCondition, error) {
 	trimmed := strings.TrimSpace(string(raw))
 	if trimmed == "" || trimmed == "null" {
-		return out, nil
+		return parsedCondition{}, nil
 	}
 	node := decodeCondition(raw)
 	if node == nil {
-		return out, nil
+		return parsedCondition{}, nil
 	}
 	budget := maxConditionNodes
-	if !walkCondition(node, &out, 1, &budget) {
+	res, ok := walkCondition(node, target, 1, &budget)
+	if !ok {
 		return parsedCondition{}, fmt.Errorf("%w: condition traversal limit exceeded", app.ErrInvalidInput)
 	}
-	return out, nil
+	switch res.state {
+	case condUnsupported, condFalse:
+		return parsedCondition{hasAvailability: res.hasAvailability, empty: true}, nil
+	case condIgnored, condTrue:
+		return parsedCondition{hasAvailability: res.hasAvailability}, nil
+	case condExpr:
+		return parsedCondition{filter: res.expr, hasAvailability: res.hasAvailability}, nil
+	default:
+		return parsedCondition{empty: true}, nil
+	}
 }
 
 func decodeCondition(raw json.RawMessage) map[string]json.RawMessage {
@@ -56,110 +97,371 @@ func decodeCondition(raw json.RawMessage) map[string]json.RawMessage {
 	return node
 }
 
+func combineAnd(parts []condResult) condResult {
+	return combineBool(parts, false)
+}
+
+func combineOr(parts []condResult) condResult {
+	return combineBool(parts, true)
+}
+
+func combineBool(parts []condResult, isOr bool) condResult {
+	shortState, neutralState := condFalse, condTrue
+	if isOr {
+		shortState, neutralState = condTrue, condFalse
+	}
+	var hasAvail, hasShort, hasNeutral bool
+	var exprs []*domain.FilterExpr
+	for _, p := range parts {
+		if p.hasAvailability {
+			hasAvail = true
+		}
+		switch p.state {
+		case condUnsupported:
+			return condResult{state: condUnsupported, hasAvailability: hasAvail}
+		case shortState:
+			hasShort = true
+		case neutralState:
+			hasNeutral = true
+		case condIgnored:
+			continue
+		case condExpr:
+			exprs = append(exprs, p.expr)
+		}
+	}
+	if hasShort {
+		return condResult{state: shortState, hasAvailability: hasAvail}
+	}
+	switch len(exprs) {
+	case 0:
+		if hasNeutral {
+			return condResult{state: neutralState, hasAvailability: hasAvail}
+		}
+		return condResult{state: condIgnored, hasAvailability: hasAvail}
+	case 1:
+		return condResult{state: condExpr, expr: exprs[0], hasAvailability: hasAvail}
+	default:
+		if isOr {
+			return condResult{state: condExpr, expr: domain.OrExpr(exprs...), hasAvailability: hasAvail}
+		}
+		return condResult{state: condExpr, expr: domain.AndExpr(exprs...), hasAvailability: hasAvail}
+	}
+}
+
 // Each recursive call consumes a node and checks depth before visiting children.
-func walkCondition(node map[string]json.RawMessage, out *parsedCondition, depth int, budget *int) bool {
+func walkCondition(node map[string]json.RawMessage, target komgaConditionTarget, depth int, budget *int) (condResult, bool) {
 	if depth > maxConditionDepth || *budget == 0 {
-		return false
+		return condResult{}, false
 	}
 	*budget--
 	if len(node) == 0 {
-		return true
+		return condResult{state: condIgnored}, true
 	}
 
-	if !walkTaggedCondition(node, out, depth, budget) {
-		return false
+	var parts []condResult
+	taggedRes, ok := walkTaggedCondition(node, target, depth, budget)
+	if !ok {
+		return condResult{}, false
 	}
+	parts = append(parts, taggedRes)
 
 	// Untagged form (sent by Keiyoushi Komga extension, Aidoku, Komelia).
-	if raw, ok := node["allOf"]; ok {
-		if !walkConditionSlice(raw, out, depth, budget) {
-			return false
+	if raw, has := node["allOf"]; has {
+		r, ok := walkConditionSlice(raw, target, false, depth, budget)
+		if !ok {
+			return condResult{}, false
 		}
+		parts = append(parts, r)
 	}
-	if raw, ok := node["anyOf"]; ok {
-		if !walkConditionSlice(raw, out, depth, budget) {
-			return false
+	if raw, has := node["anyOf"]; has {
+		r, ok := walkConditionSlice(raw, target, true, depth, budget)
+		if !ok {
+			return condResult{}, false
 		}
+		parts = append(parts, r)
 	}
-	if raw, ok := node["libraryId"]; ok {
-		if id := parseLibraryOperator(raw); id != "" {
-			appendUnique(&out.libraryIDs, id)
-		}
+	keys := make([]string, 0, len(node))
+	for key := range node {
+		keys = append(keys, key)
 	}
-	if raw, ok := node["deleted"]; ok {
-		if b, ok := parseDeletedOperator(raw); ok {
-			out.deleted = &b
-		}
-	}
-	return true
-}
-
-func walkTaggedCondition(node map[string]json.RawMessage, out *parsedCondition, depth int, budget *int) bool {
-	// Tagged form: {"type": "allOf"|"anyOf", "conditions": [...]} or {"type": "libraryId"|"deleted", "operator": ...}
-	if typeRaw, hasType := node["type"]; hasType {
-		var kind string
-		if err := json.Unmarshal(typeRaw, &kind); err == nil {
-			switch kind {
-			case "allOf", "anyOf":
-				if !walkConditionSlice(node["conditions"], out, depth, budget) {
-					return false
-				}
-			case "libraryId":
-				if id := parseOperatorStringValue(node["operator"]); id != "" {
-					appendUnique(&out.libraryIDs, id)
-				}
-			case "deleted":
-				if b, ok := parseDeletedOperator(node["operator"]); ok {
-					out.deleted = &b
-				}
+	slices.Sort(keys)
+	for _, key := range keys {
+		switch key {
+		case "type", "conditions", "condition", "operator", "allOf", "anyOf":
+			continue
+		default:
+			if r, recognized := evalKnownLeaf(key, node[key], target); recognized {
+				parts = append(parts, r)
 			}
 		}
 	}
-	return true
+	return combineAnd(parts), true
 }
 
-func walkConditionSlice(raw json.RawMessage, out *parsedCondition, depth int, budget *int) bool {
+func walkTaggedCondition(node map[string]json.RawMessage, target komgaConditionTarget, depth int, budget *int) (condResult, bool) {
+	typeRaw, hasType := node["type"]
+	if !hasType {
+		return condResult{state: condIgnored}, true
+	}
+	var kind string
+	if err := json.Unmarshal(typeRaw, &kind); err != nil {
+		return condResult{state: condIgnored}, true
+	}
+	switch kind {
+	case "allOf":
+		return walkConditionSlice(node["conditions"], target, false, depth, budget)
+	case "anyOf":
+		return walkConditionSlice(node["conditions"], target, true, depth, budget)
+	default:
+		if r, recognized := evalKnownLeaf(kind, node["operator"], target); recognized {
+			return r, true
+		}
+		return condResult{state: condIgnored}, true
+	}
+}
+
+func walkConditionSlice(raw json.RawMessage, target komgaConditionTarget, isOr bool, depth int, budget *int) (condResult, bool) {
 	if len(raw) == 0 {
-		return true
+		return condResult{state: condIgnored}, true
 	}
 	var children []map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &children); err != nil {
-		return true
+		return condResult{state: condIgnored}, true
 	}
+	if len(children) == 0 {
+		return condResult{state: condIgnored}, true
+	}
+	parts := make([]condResult, 0, len(children))
 	for _, child := range children {
-		if !walkCondition(child, out, depth+1, budget) {
-			return false
+		r, ok := walkCondition(child, target, depth+1, budget)
+		if !ok {
+			return condResult{}, false
 		}
+		parts = append(parts, r)
 	}
-	return true
+	if isOr {
+		return combineOr(parts), true
+	}
+	return combineAnd(parts), true
 }
 
-func parseLibraryOperator(raw json.RawMessage) string {
-	var op struct {
-		Operator string `json:"operator"`
-		Value    string `json:"value"`
+func evalKnownLeaf(field string, raw json.RawMessage, target komgaConditionTarget) (condResult, bool) {
+	switch field {
+	case "libraryId":
+		return evalLibraryIDLeaf(raw), true
+	case "seriesId":
+		return evalSeriesIDLeaf(raw, target), true
+	case "readStatus":
+		return evalReadStatusLeaf(raw), true
+	case "deleted":
+		return evalDeletedLeaf(raw, target), true
+	case "mediaStatus":
+		if target != komgaTargetBooks {
+			return condResult{state: condUnsupported}, true
+		}
+		return evalMediaStatusLeaf(raw), true
+	case "seriesStatus":
+		if target != komgaTargetSeries {
+			return condResult{state: condUnsupported}, true
+		}
+		return evalSeriesStatusLeaf(raw), true
+	case "genre":
+		if target != komgaTargetSeries {
+			return condResult{state: condUnsupported}, true
+		}
+		return evalArrayTextLeaf(domain.FieldGenre, raw), true
+	case "tag":
+		if target != komgaTargetSeries {
+			return condResult{state: condUnsupported}, true
+		}
+		return evalArrayTextLeaf(domain.FieldTag, raw), true
+	case "ageRating", "author", "collectionId", "complete", "language",
+		"mediaProfile", "numberSort", "oneshot", "poster", "publisher",
+		"readListId", "releaseDate", "sharingLabel", "title", "titleSort":
+		return condResult{state: condUnsupported}, true
+	default:
+		// Truly unknown extension field: ignore per ADR-0020 §4 / T20.2.
+		return condResult{state: condIgnored}, false
 	}
-	if err := json.Unmarshal(raw, &op); err != nil {
-		return ""
-	}
-	if strings.EqualFold(op.Operator, "is") {
-		return strings.TrimSpace(op.Value)
-	}
-	return ""
 }
 
-func parseOperatorStringValue(raw json.RawMessage) string {
-	var op struct {
-		Value string `json:"value"`
+func parseStringOperator(raw json.RawMessage) (negate bool, val string, ok bool) {
+	if len(raw) == 0 {
+		return false, "", false
 	}
-	if err := json.Unmarshal(raw, &op); err == nil && strings.TrimSpace(op.Value) != "" {
-		return strings.TrimSpace(op.Value)
+	var op struct {
+		Operator string  `json:"operator"`
+		Value    *string `json:"value"`
+	}
+	if err := json.Unmarshal(raw, &op); err == nil && (op.Operator != "" || op.Value != nil) {
+		if op.Value == nil {
+			return false, "", false
+		}
+		v := strings.TrimSpace(*op.Value)
+		if v == "" {
+			return false, "", false
+		}
+		switch strings.ToLower(strings.TrimSpace(op.Operator)) {
+		case "is":
+			return false, v, true
+		case "isnot":
+			return true, v, true
+		default:
+			return false, "", false
+		}
 	}
 	var s string
 	if err := json.Unmarshal(raw, &s); err == nil {
-		return strings.TrimSpace(s)
+		v := strings.TrimSpace(s)
+		if v == "" {
+			return false, "", false
+		}
+		return false, v, true
 	}
-	return ""
+	return false, "", false
+}
+
+func evalLibraryIDLeaf(raw json.RawMessage) condResult {
+	neg, val, ok := parseStringOperator(raw)
+	if !ok {
+		return condResult{state: condUnsupported}
+	}
+	expr := domain.LeafExpr(domain.FieldLibraryID, domain.OpEq, domain.IDValue(val))
+	if neg {
+		expr = domain.NotExpr(expr)
+	}
+	return condResult{state: condExpr, expr: expr}
+}
+
+func evalSeriesIDLeaf(raw json.RawMessage, target komgaConditionTarget) condResult {
+	neg, val, ok := parseStringOperator(raw)
+	if !ok {
+		return condResult{state: condUnsupported}
+	}
+	var expr *domain.FilterExpr
+	if target == komgaTargetSeries {
+		expr = domain.LeafExpr(domain.FieldID, domain.OpEq, domain.IDValue(val))
+	} else {
+		// Komga books seriesId matches authorized primary membership OR a visible standalone's own volume ID.
+		expr = domain.OrExpr(
+			domain.LeafExpr(domain.FieldPrimarySeriesID, domain.OpEq, domain.IDValue(val)),
+			domain.AndExpr(
+				domain.LeafExpr(domain.FieldStandalone, domain.OpEq, domain.BoolValue(true)),
+				domain.LeafExpr(domain.FieldID, domain.OpEq, domain.IDValue(val)),
+			),
+		)
+	}
+	if neg {
+		expr = domain.NotExpr(expr)
+	}
+	return condResult{state: condExpr, expr: expr}
+}
+
+func parseKomgaReadStatus(s string) (domain.ReadStatus, bool) {
+	switch strings.ToUpper(strings.TrimSpace(s)) {
+	case "READ":
+		return domain.ReadStatusRead, true
+	case "UNREAD":
+		return domain.ReadStatusUnread, true
+	case "IN_PROGRESS":
+		return domain.ReadStatusInProgress, true
+	default:
+		return "", false
+	}
+}
+
+func evalReadStatusLeaf(raw json.RawMessage) condResult {
+	neg, val, ok := parseStringOperator(raw)
+	if !ok {
+		return condResult{state: condUnsupported}
+	}
+	st, ok := parseKomgaReadStatus(val)
+	if !ok {
+		return condResult{state: condUnsupported}
+	}
+	expr := domain.LeafExpr(domain.FieldReadStatus, domain.OpEq, domain.ReadStatusValue(st))
+	if neg {
+		expr = domain.NotExpr(expr)
+	}
+	return condResult{state: condExpr, expr: expr}
+}
+
+func evalSeriesStatusLeaf(raw json.RawMessage) condResult {
+	neg, val, ok := parseStringOperator(raw)
+	if !ok {
+		return condResult{state: condUnsupported}
+	}
+	var st domain.SeriesStatus
+	switch strings.ToUpper(val) {
+	case "ONGOING":
+		st = domain.SeriesStatusOngoing
+	case "ENDED":
+		st = domain.SeriesStatusEnded
+	case "HIATUS":
+		st = domain.SeriesStatusHiatus
+	case "ABANDONED":
+		st = domain.SeriesStatusAbandoned
+	default:
+		return condResult{state: condUnsupported}
+	}
+	expr := domain.LeafExpr(domain.FieldStatus, domain.OpEq, domain.SeriesStatusValue(st))
+	if neg {
+		expr = domain.NotExpr(expr)
+	}
+	return condResult{state: condExpr, expr: expr}
+}
+
+func evalArrayTextLeaf(field domain.QueryField, raw json.RawMessage) condResult {
+	neg, val, ok := parseStringOperator(raw)
+	if !ok {
+		return condResult{state: condUnsupported}
+	}
+	expr := domain.LeafExpr(field, domain.OpEq, domain.StringValue(val))
+	if neg {
+		expr = domain.NotExpr(expr)
+	}
+	return condResult{state: condExpr, expr: expr}
+}
+
+func evalDeletedLeaf(raw json.RawMessage, target komgaConditionTarget) condResult {
+	deletedVal, ok := parseDeletedOperator(raw)
+	if !ok {
+		return condResult{state: condUnsupported}
+	}
+	if target == komgaTargetSeries {
+		// Series and projected one-shots are never soft-deleted.
+		if deletedVal {
+			return condResult{state: condFalse}
+		}
+		return condResult{state: condTrue}
+	}
+	return condResult{
+		state:           condExpr,
+		expr:            domain.LeafExpr(domain.FieldMissing, domain.OpEq, domain.BoolValue(deletedVal)),
+		hasAvailability: true,
+	}
+}
+
+func evalMediaStatusLeaf(raw json.RawMessage) condResult {
+	neg, val, ok := parseStringOperator(raw)
+	if !ok {
+		return condResult{state: condUnsupported, hasAvailability: true}
+	}
+	var expr *domain.FilterExpr
+	switch strings.ToUpper(val) {
+	case "READY":
+		expr = domain.LeafExpr(domain.FieldMissing, domain.OpEq, domain.BoolValue(false))
+	case "UNKNOWN":
+		expr = domain.LeafExpr(domain.FieldMissing, domain.OpEq, domain.BoolValue(true))
+	default:
+		// Any other recognized/unsupported media status (ERROR, OUTDATED, UNSUPPORTED, etc.)
+		// cannot match in M2 and yields an empty compatibility page.
+		return condResult{state: condUnsupported, hasAvailability: true}
+	}
+	if neg {
+		expr = domain.NotExpr(expr)
+	}
+	return condResult{state: condExpr, expr: expr, hasAvailability: true}
 }
 
 func parseDeletedOperator(raw json.RawMessage) (bool, bool) {
@@ -168,7 +470,7 @@ func parseDeletedOperator(raw json.RawMessage) (bool, bool) {
 		Value    *bool  `json:"value"`
 	}
 	if err := json.Unmarshal(raw, &op); err == nil && op.Operator != "" {
-		switch strings.ToLower(op.Operator) {
+		switch strings.ToLower(strings.TrimSpace(op.Operator)) {
 		case "isfalse":
 			return false, true
 		case "istrue":
@@ -177,11 +479,15 @@ func parseDeletedOperator(raw json.RawMessage) (bool, bool) {
 			if op.Value != nil {
 				return *op.Value, true
 			}
+		case "isnot":
+			if op.Value != nil {
+				return !*op.Value, true
+			}
 		}
 	}
 	var s string
 	if err := json.Unmarshal(raw, &s); err == nil {
-		switch strings.ToLower(s) {
+		switch strings.ToLower(strings.TrimSpace(s)) {
 		case "isfalse", "false":
 			return false, true
 		case "istrue", "true":
@@ -201,6 +507,45 @@ func appendUnique(dst *[]string, val string) {
 		}
 	}
 	*dst = append(*dst, val)
+}
+
+func readStatusFilterFromValues(vals url.Values) (expr *domain.FilterExpr, empty bool) {
+	var statuses []domain.ReadStatus
+	seen := make(map[domain.ReadStatus]bool)
+	for _, raw := range vals["read_status"] {
+		for _, part := range strings.Split(raw, ",") {
+			trimmed := strings.TrimSpace(part)
+			if trimmed == "" {
+				continue
+			}
+			st, ok := parseKomgaReadStatus(trimmed)
+			if !ok {
+				return nil, true
+			}
+			if !seen[st] {
+				seen[st] = true
+				statuses = append(statuses, st)
+			}
+		}
+	}
+	if len(statuses) == 0 {
+		return nil, false
+	}
+	if len(statuses) == 1 {
+		return domain.LeafExpr(domain.FieldReadStatus, domain.OpEq, domain.ReadStatusValue(statuses[0])), false
+	}
+	return domain.LeafExpr(domain.FieldReadStatus, domain.OpIn, domain.ReadStatusListValue(statuses)), false
+}
+
+func combineFilters(a, b *domain.FilterExpr) *domain.FilterExpr {
+	switch {
+	case a == nil:
+		return b
+	case b == nil:
+		return a
+	default:
+		return domain.AndExpr(a, b)
+	}
 }
 
 // unescapeLuceneSearch strips backslash escapes added by Keiyoushi's Komga extension
@@ -367,7 +712,7 @@ type bookAvailabilityFilter struct {
 	excludeRestrictedOnly bool
 }
 
-func parseMediaStatusFilter(vals url.Values) (present, wantsReady, wantsUnknown bool) {
+func parseMediaStatusFilter(vals url.Values) (present, wantsReady, wantsUnknown, hasUnsupported bool) {
 	for _, raw := range vals["media_status"] {
 		for _, part := range strings.Split(raw, ",") {
 			st := strings.ToUpper(strings.TrimSpace(part))
@@ -380,18 +725,20 @@ func parseMediaStatusFilter(vals url.Values) (present, wantsReady, wantsUnknown 
 				wantsReady = true
 			case "UNKNOWN":
 				wantsUnknown = true
+			default:
+				hasUnsupported = true
 			}
 		}
 	}
-	return present, wantsReady, wantsUnknown
+	return present, wantsReady, wantsUnknown, hasUnsupported
 }
 
 // resolveBookAvailability translates Komga media_status and deleted query parameters
 // into repository availability flags consistent with KOMGA-ADAPTER §4.
 // It returns empty=true when the requested filter combination cannot match any M1 book.
 func resolveBookAvailability(vals url.Values, deleted *bool) (bookAvailabilityFilter, bool) {
-	hasMediaStatus, wantsReady, wantsUnknown := parseMediaStatusFilter(vals)
-	if hasMediaStatus && !wantsReady && !wantsUnknown {
+	hasMediaStatus, wantsReady, wantsUnknown, hasUnsupported := parseMediaStatusFilter(vals)
+	if hasMediaStatus && hasUnsupported && !wantsReady && !wantsUnknown {
 		return bookAvailabilityFilter{}, true
 	}
 	if deleted != nil && *deleted {
