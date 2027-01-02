@@ -294,6 +294,8 @@ func buildCreateSeriesParams(series *domain.Series) (CreateSeriesParams, error) 
 	if err != nil {
 		return CreateSeriesParams{}, err
 	}
+	keys := seriesSortKeys(candidate)
+	candidate.TitleSort = keys.TitleSort
 	return CreateSeriesParams{
 		ID:               candidate.ID,
 		LibraryID:        candidate.LibraryID,
@@ -301,6 +303,7 @@ func buildCreateSeriesParams(series *domain.Series) (CreateSeriesParams, error) 
 		ResolverKeyHash:  seriesResolverKeyHash(candidate.ResolverKey),
 		Title:            candidate.Title,
 		TitleSort:        candidate.TitleSort,
+		ReadingKana:      cloneStringPtr(candidate.ReadingKana),
 		Language:         cloneStringPtr(candidate.Language),
 		OriginalTitle:    cloneStringPtr(candidate.OriginalTitle),
 		RomajiTitle:      cloneStringPtr(candidate.RomajiTitle),
@@ -322,19 +325,23 @@ func buildCreateSeriesParams(series *domain.Series) (CreateSeriesParams, error) 
 		ReleaseYear:      releaseYear,
 		CreatedAt:        candidate.CreatedAt,
 		UpdatedAt:        candidate.UpdatedAt,
+		TitleKey:         keys.TitleKey,
+		TitleSortKey:     keys.TitleSortKey,
 	}, nil
 }
 
 // UpdateSeries persists changes to an existing series record.
 func (r *CatalogueWriteRepository) UpdateSeries(ctx context.Context, series *domain.Series) error {
 	return r.mutateSeries(series, func(candidate domain.Series, lockedBytes, externalBytes []byte, totalVols, releaseYear pgtype.Int4) (Series, error) {
+		keys := seriesSortKeys(candidate)
 		return r.q.UpdateSeries(ctx, UpdateSeriesParams{
 			ID:               candidate.ID,
 			LibraryID:        candidate.LibraryID,
 			ResolverKey:      cloneStringPtr(candidate.ResolverKey),
 			ResolverKeyHash:  seriesResolverKeyHash(candidate.ResolverKey),
 			Title:            candidate.Title,
-			TitleSort:        candidate.TitleSort,
+			TitleSort:        keys.TitleSort,
+			ReadingKana:      cloneStringPtr(candidate.ReadingKana),
 			Language:         cloneStringPtr(candidate.Language),
 			OriginalTitle:    cloneStringPtr(candidate.OriginalTitle),
 			RomajiTitle:      cloneStringPtr(candidate.RomajiTitle),
@@ -355,6 +362,8 @@ func (r *CatalogueWriteRepository) UpdateSeries(ctx context.Context, series *dom
 			TotalVolumes:     totalVols,
 			ReleaseYear:      releaseYear,
 			UpdatedAt:        candidate.UpdatedAt,
+			TitleKey:         keys.TitleKey,
+			TitleSortKey:     keys.TitleSortKey,
 		})
 	})
 }
@@ -364,12 +373,14 @@ func (r *CatalogueWriteRepository) UpdateSeries(ctx context.Context, series *dom
 // structural trigger that takes shared locks across all member volumes.
 func (r *CatalogueWriteRepository) UpdateSeriesMetadata(ctx context.Context, series *domain.Series) error {
 	return r.mutateSeries(series, func(candidate domain.Series, lockedBytes, externalBytes []byte, totalVols, releaseYear pgtype.Int4) (Series, error) {
+		keys := seriesSortKeys(candidate)
 		return r.q.UpdateSeriesMetadata(ctx, UpdateSeriesMetadataParams{
 			ID:               candidate.ID,
 			ResolverKey:      cloneStringPtr(candidate.ResolverKey),
 			ResolverKeyHash:  seriesResolverKeyHash(candidate.ResolverKey),
 			Title:            candidate.Title,
-			TitleSort:        candidate.TitleSort,
+			TitleSort:        keys.TitleSort,
+			ReadingKana:      cloneStringPtr(candidate.ReadingKana),
 			Language:         cloneStringPtr(candidate.Language),
 			OriginalTitle:    cloneStringPtr(candidate.OriginalTitle),
 			RomajiTitle:      cloneStringPtr(candidate.RomajiTitle),
@@ -389,6 +400,8 @@ func (r *CatalogueWriteRepository) UpdateSeriesMetadata(ctx context.Context, ser
 			TotalVolumes:     totalVols,
 			ReleaseYear:      releaseYear,
 			UpdatedAt:        candidate.UpdatedAt,
+			TitleKey:         keys.TitleKey,
+			TitleSortKey:     keys.TitleSortKey,
 		})
 	})
 }
@@ -420,6 +433,7 @@ func (r *CatalogueWriteRepository) CreateVolume(ctx context.Context, volume *dom
 	if err != nil {
 		return err
 	}
+	keys := volumeSortKeys(candidate)
 
 	row, err := r.q.CreateVolume(ctx, CreateVolumeParams{
 		ID:                 candidate.ID,
@@ -430,6 +444,7 @@ func (r *CatalogueWriteRepository) CreateVolume(ctx context.Context, volume *dom
 		ChapterEnd:         optFloat64ToFloat8(candidate.ChapterEnd),
 		ChapterRangeSource: chapterRangeSourcePtrToStringPtr(candidate.ChapterRangeSource),
 		Title:              cloneStringPtr(candidate.Title),
+		TitleSort:          cloneStringPtr(candidate.TitleSort),
 		Summary:            cloneStringPtr(candidate.Summary),
 		ReleaseDate:        optTimeToPgDate(candidate.ReleaseDate),
 		PageCount:          pageCount,
@@ -438,6 +453,8 @@ func (r *CatalogueWriteRepository) CreateVolume(ctx context.Context, volume *dom
 		LockedFields:       lockedBytes,
 		CreatedAt:          candidate.CreatedAt,
 		UpdatedAt:          candidate.UpdatedAt,
+		TitleKey:           keys.TitleKey,
+		TitleSortKey:       keys.TitleSortKey,
 	})
 	if err != nil {
 		return mapCatalogueWriteError(err)
@@ -547,6 +564,7 @@ func (r *CatalogueWriteRepository) UpdateVolume(ctx context.Context, volume *dom
 	if err != nil {
 		return err
 	}
+	keys := volumeSortKeys(candidate)
 
 	row, err := r.q.UpdateVolume(ctx, UpdateVolumeParams{
 		ID:                 candidate.ID,
@@ -557,6 +575,7 @@ func (r *CatalogueWriteRepository) UpdateVolume(ctx context.Context, volume *dom
 		ChapterEnd:         optFloat64ToFloat8(candidate.ChapterEnd),
 		ChapterRangeSource: chapterRangeSourcePtrToStringPtr(candidate.ChapterRangeSource),
 		Title:              cloneStringPtr(candidate.Title),
+		TitleSort:          cloneStringPtr(candidate.TitleSort),
 		Summary:            cloneStringPtr(candidate.Summary),
 		ReleaseDate:        optTimeToPgDate(candidate.ReleaseDate),
 		PageCount:          pageCount,
@@ -564,6 +583,8 @@ func (r *CatalogueWriteRepository) UpdateVolume(ctx context.Context, volume *dom
 		ExternalIds:        externalBytes,
 		LockedFields:       lockedBytes,
 		UpdatedAt:          candidate.UpdatedAt,
+		TitleKey:           keys.TitleKey,
+		TitleSortKey:       keys.TitleSortKey,
 	})
 	if err != nil {
 		return mapCatalogueWriteError(err)
@@ -1330,6 +1351,7 @@ func seriesModelToDomain(row Series) (domain.Series, error) {
 		ResolverKey:      cloneStringPtr(row.ResolverKey),
 		Title:            row.Title,
 		TitleSort:        row.TitleSort,
+		ReadingKana:      cloneStringPtr(row.ReadingKana),
 		Language:         cloneStringPtr(row.Language),
 		OriginalTitle:    cloneStringPtr(row.OriginalTitle),
 		RomajiTitle:      cloneStringPtr(row.RomajiTitle),
@@ -1397,6 +1419,7 @@ func volumeModelToDomain(row Volume) (domain.Volume, error) {
 		ChapterEnd:         chapterEnd,
 		ChapterRangeSource: chapterRangeSource,
 		Title:              cloneStringPtr(row.Title),
+		TitleSort:          cloneStringPtr(row.TitleSort),
 		Summary:            cloneStringPtr(row.Summary),
 		ReleaseDate:        releaseDate,
 		PageCount:          int(row.PageCount),

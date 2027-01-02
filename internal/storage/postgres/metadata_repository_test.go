@@ -413,3 +413,69 @@ func TestMetadataRepository_VisibilityVariantsAndHiddenMemberships(t *testing.T)
 		t.Fatalf("waiter GetSeriesMetadataForUpdate after concurrent restriction = %v, want ErrNotFound", err)
 	}
 }
+
+func TestMetadataRepository_PreservesInternalSortFields(t *testing.T) {
+	t.Parallel()
+	db, transactor := setupCatalogueWriteTestDB(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	var (
+		ser   domain.Series
+		vol   domain.Volume
+		admin *domain.Principal
+	)
+	kana := "どろへどろ"
+	lang := "ja"
+	volTitle := "The First"
+	volSort := "First, The"
+	if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
+		lib, _ := seedTestLibraryAndRoot(ctx, t, tx, "MetaSort", []byte("/srv/metasort"))
+		cw := tx.CatalogueWrites()
+		ser = domain.Series{
+			LibraryID:   lib.ID,
+			Title:       "Dorohedoro",
+			ReadingKana: &kana,
+			Language:    &lang,
+			Status:      domain.SeriesStatusOngoing,
+		}
+		if err := cw.CreateSeries(ctx, &ser); err != nil {
+			return err
+		}
+		vol = domain.Volume{
+			LibraryID: lib.ID,
+			Kind:      domain.VolumeKindVolume,
+			Title:     &volTitle,
+			TitleSort: &volSort,
+		}
+		if err := cw.CreateVolume(ctx, &vol); err != nil {
+			return err
+		}
+		adminRole := domain.BuiltInRoles()[0]
+		u := domain.User{ID: "u-meta-sort-admin", Username: "meta-sort-admin"}
+		if err := tx.Users().CreateUser(ctx, &u); err != nil {
+			return err
+		}
+		admin = domain.NewPrincipal(u, []domain.Role{adminRole}, domain.CredentialKindPassword, "c-ms", nil)
+		return nil
+	}); err != nil {
+		t.Fatalf("seed failed: %v", err)
+	}
+
+	metaRepo := postgres.NewMetadataRepository(db.Pool)
+	scope := storage.CatalogueReadScope{Principal: admin}
+	serRec, err := metaRepo.GetSeriesMetadata(ctx, scope, ser.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if serRec.Series.ReadingKana == nil || *serRec.Series.ReadingKana != kana {
+		t.Fatalf("GetSeriesMetadata ReadingKana = %v, want %q", serRec.Series.ReadingKana, kana)
+	}
+	volRec, err := metaRepo.GetVolumeMetadata(ctx, scope, vol.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if volRec.Volume.TitleSort == nil || *volRec.Volume.TitleSort != volSort {
+		t.Fatalf("GetVolumeMetadata TitleSort = %v, want %q", volRec.Volume.TitleSort, volSort)
+	}
+}

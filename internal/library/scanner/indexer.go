@@ -16,6 +16,7 @@ import (
 	"github.com/inexcession/tobiten/internal/library/resolver"
 	"github.com/inexcession/tobiten/internal/metadata/comicinfo"
 	"github.com/inexcession/tobiten/internal/metadata/sidecar"
+	"github.com/inexcession/tobiten/internal/metadata/sortkey"
 	"github.com/inexcession/tobiten/internal/storage"
 )
 
@@ -845,6 +846,9 @@ func buildProposedSeriesFromSidecar(
 	} else if len(meta.Volume.Tags) > 0 {
 		s.Tags = cleanStringSlice(meta.Volume.Tags)
 	}
+	if derived := sortkey.SeriesTitleSort(seriesSortInput(s)); derived != "" {
+		s.TitleSort = derived
+	}
 	return s
 }
 
@@ -872,6 +876,7 @@ func buildProposedVolumeFromSidecar(
 		return v
 	}
 	v.Title = optTrimmedStringPtr(meta.Volume.Title)
+	v.TitleSort = optTrimmedStringPtr(meta.Volume.TitleSort)
 	v.Summary = optTrimmedStringPtr(meta.Volume.Summary)
 	if meta.Volume.Year != nil && *meta.Volume.Year > 0 {
 		m := int32(1)
@@ -1033,7 +1038,26 @@ func buildProposedSeries(
 		ry := int(*meta.Year)
 		s.ReleaseYear = &ry
 	}
+	if derived := sortkey.SeriesTitleSort(seriesSortInput(s)); derived != "" {
+		s.TitleSort = derived
+	}
 	return s
+}
+
+func seriesSortInput(s domain.Series) sortkey.SeriesInput {
+	deref := func(p *string) string {
+		if p == nil {
+			return ""
+		}
+		return *p
+	}
+	return sortkey.SeriesInput{
+		Title:         s.Title,
+		Language:      deref(s.Language),
+		ReadingKana:   deref(s.ReadingKana),
+		RomajiTitle:   deref(s.RomajiTitle),
+		OriginalTitle: deref(s.OriginalTitle),
+	}
 }
 
 func mergeSeriesForIndex(existing, proposed domain.Series, now time.Time) (domain.Series, bool) {
@@ -1050,13 +1074,6 @@ func mergeSeriesForIndex(existing, proposed domain.Series, now time.Time) (domai
 
 	if unlocked("title") && proposed.Title != "" {
 		out.Title = proposed.Title
-	}
-	if unlocked("title_sort") {
-		if unlocked("title") && proposed.TitleSort != "" {
-			out.TitleSort = proposed.TitleSort
-		} else if !unlocked("title") && out.Title != "" {
-			out.TitleSort = resolver.BaselineTitleSort(out.Title)
-		}
 	}
 	if unlocked("language") && proposed.Language != nil {
 		l := *proposed.Language
@@ -1087,6 +1104,11 @@ func mergeSeriesForIndex(existing, proposed domain.Series, now time.Time) (domai
 	if unlocked("release_year") && existing.ReleaseYear == nil && proposed.ReleaseYear != nil {
 		ry := *proposed.ReleaseYear
 		out.ReleaseYear = &ry
+	}
+	if unlocked("title_sort") {
+		if derived := sortkey.SeriesTitleSort(seriesSortInput(out)); derived != "" {
+			out.TitleSort = derived
+		}
 	}
 
 	if indexedSeriesEqual(existing, out) {
@@ -1152,6 +1174,10 @@ func mergeVolumeForIndex(existing, proposed domain.Volume, now time.Time) (domai
 		t := *proposed.Title
 		out.Title = &t
 	}
+	if unlocked("title_sort") && proposed.TitleSort != nil {
+		ts := *proposed.TitleSort
+		out.TitleSort = &ts
+	}
 	if unlocked("summary") && proposed.Summary != nil {
 		s := *proposed.Summary
 		out.Summary = &s
@@ -1184,6 +1210,9 @@ func mergeVolumeForIndex(existing, proposed domain.Volume, now time.Time) (domai
 func indexedSeriesEqual(a, b domain.Series) bool {
 	return a.Title == b.Title &&
 		a.TitleSort == b.TitleSort &&
+		ptrEqual(a.ReadingKana, b.ReadingKana) &&
+		ptrEqual(a.OriginalTitle, b.OriginalTitle) &&
+		ptrEqual(a.RomajiTitle, b.RomajiTitle) &&
 		ptrEqual(a.Language, b.Language) &&
 		ptrEqual(a.Publisher, b.Publisher) &&
 		ptrEqual(a.Imprint, b.Imprint) &&
@@ -1198,6 +1227,7 @@ func indexedVolumesEqual(a, b domain.Volume) (bool, error) {
 	if a.Kind != b.Kind ||
 		!ptrEqual(a.Number, b.Number) ||
 		!ptrEqual(a.Title, b.Title) ||
+		!ptrEqual(a.TitleSort, b.TitleSort) ||
 		!ptrEqual(a.Summary, b.Summary) ||
 		!ptrEqualFunc(a.ReleaseDate, b.ReleaseDate, sameUTCDate) ||
 		a.PageCount != b.PageCount {

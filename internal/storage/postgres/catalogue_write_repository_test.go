@@ -289,7 +289,7 @@ func TestCatalogueWriteRepository_CreateSeriesVolumeAssetAndOutboxViaTx(t *testi
 	if err != nil {
 		t.Fatalf("GetSeriesByID: %v", err)
 	}
-	if gotSeries.Title != "ドロヘドロ" || gotSeries.TitleSort != "Dorohedoro" || gotSeries.Status != domain.SeriesStatusEnded {
+	if gotSeries.Title != "ドロヘドロ" || gotSeries.TitleSort != "dorohedoro" || gotSeries.Status != domain.SeriesStatusEnded {
 		t.Errorf("unexpected series core fields: %+v", gotSeries)
 	}
 	if !gotSeries.LockedFields.IsLocked("title") || gotSeries.TotalVolumes == nil || *gotSeries.TotalVolumes != 12 {
@@ -2465,5 +2465,112 @@ func TestCatalogueWriteRepository_SidecarStateAndOwnershipCRUDAndCascade(t *test
 	}
 	if count := testdb.QueryVal[int](ctx, t, db, `SELECT count(*) FROM scanner_series_metadata_ownership WHERE series_id = $1`, series.ID); count != 0 {
 		t.Fatalf("expected cascade delete of series ownership, got %d", count)
+	}
+}
+
+func TestCatalogueWriteRepository_SortFieldsRoundTripAndLocks(t *testing.T) {
+	t.Parallel()
+	db, transactor := setupCatalogueWriteTestDB(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+
+	var (
+		ser domain.Series
+		vol domain.Volume
+	)
+	kana := "しんげきのきょじん"
+	romaji := "Shingeki no Kyojin"
+	orig := "進撃の巨人"
+	lang := "ja"
+	volTitle := "The Attack 2"
+	volSort := "Attack 2, The"
+
+	if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
+		lib, _ := seedTestLibraryAndRoot(ctx, t, tx, "SortLib", []byte("/srv/sort"))
+		cw := tx.CatalogueWrites()
+		ser = domain.Series{
+			LibraryID:     lib.ID,
+			Title:         "Attack on Titan",
+			TitleSort:     "stale",
+			ReadingKana:   &kana,
+			Language:      &lang,
+			RomajiTitle:   &romaji,
+			OriginalTitle: &orig,
+			Status:        domain.SeriesStatusOngoing,
+		}
+		if err := cw.CreateSeries(ctx, &ser); err != nil {
+			return err
+		}
+		vol = domain.Volume{
+			LibraryID: lib.ID,
+			Kind:      domain.VolumeKindVolume,
+			Title:     &volTitle,
+			TitleSort: &volSort,
+		}
+		return cw.CreateVolume(ctx, &vol)
+	}); err != nil {
+		t.Fatalf("seed failed: %v", err)
+	}
+
+	cw := postgres.NewCatalogueWriteRepository(db.Pool)
+	gotSer, err := cw.GetSeriesByID(ctx, ser.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotSer.ReadingKana == nil || *gotSer.ReadingKana != kana || gotSer.TitleSort != kana {
+		t.Fatalf("series sort round-trip = (kana=%v, sort=%q), want %q", gotSer.ReadingKana, gotSer.TitleSort, kana)
+	}
+	gotVol, err := cw.GetVolumeByID(ctx, vol.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotVol.TitleSort == nil || *gotVol.TitleSort != volSort {
+		t.Fatalf("volume title_sort round-trip = %v, want %q", gotVol.TitleSort, volSort)
+	}
+
+	// Clearing reading_kana regenerates from romaji_title; explicit lock preserves manual text.
+	gotSer.ReadingKana = nil
+	if err := cw.UpdateSeriesMetadata(ctx, gotSer); err != nil {
+		t.Fatal(err)
+	}
+	if gotSer.TitleSort != "shingeki no kyojin" {
+		t.Fatalf("cleared kana title_sort = %q, want romaji", gotSer.TitleSort)
+	}
+	gotSer.TitleSort = "  Keep Exact  "
+	gotSer.LockedFields = domain.FieldLocks{"title_sort": true}
+	enLang := "en"
+	gotSer.Language = &enLang
+	gotSer.Title = "The Changed"
+	if err := cw.UpdateSeriesMetadata(ctx, gotSer); err != nil {
+		t.Fatal(err)
+	}
+	if gotSer.TitleSort != "  Keep Exact  " {
+		t.Fatalf("locked manual title_sort = %q, want byte-exact", gotSer.TitleSort)
+	}
+	// Whole-row "*" lock also preserves manual value.
+	gotSer.LockedFields = domain.FieldLocks{"*": true}
+	gotSer.Title = "The Whole Locked"
+	if err := cw.UpdateSeries(ctx, gotSer); err != nil {
+		t.Fatal(err)
+	}
+	if gotSer.TitleSort != "  Keep Exact  " {
+		t.Fatalf("whole-row locked title_sort = %q, want byte-exact", gotSer.TitleSort)
+	}
+	// Unlocking regenerates from final fields.
+	gotSer.LockedFields = domain.FieldLocks{}
+	if err := cw.UpdateSeriesMetadata(ctx, gotSer); err != nil {
+		t.Fatal(err)
+	}
+	if gotSer.TitleSort != "whole locked" {
+		t.Fatalf("unlocked title_sort = %q, want %q", gotSer.TitleSort, "whole locked")
+	}
+
+	// Updating volume clears override and falls back cleanly.
+	gotVol.TitleSort = nil
+	if err := cw.UpdateVolume(ctx, gotVol); err != nil {
+		t.Fatal(err)
+	}
+	if gotVol.TitleSort != nil {
+		t.Fatalf("expected nil volume title_sort, got %v", *gotVol.TitleSort)
 	}
 }

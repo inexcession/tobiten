@@ -2901,3 +2901,199 @@ func TestCatalogueRepository_FormatAwareServedAssetAgreement(t *testing.T) {
 		t.Fatalf("restricted preferred fallback = (%+v, %v), want ast-fe-pref-cbz", fb, err)
 	}
 }
+
+func TestCatalogueRepository_NaturalSortOrderingAndPaging(t *testing.T) {
+	t.Parallel()
+	db, transactor := setupCatalogueWriteTestDB(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	var (
+		lib   domain.Library
+		root  domain.LibraryRoot
+		admin *domain.Principal
+	)
+	strPtr := func(s string) *string { return &s }
+	now := time.Date(2027, 1, 2, 0, 0, 0, 0, time.UTC)
+
+	if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
+		lib, root = seedTestLibraryAndRoot(ctx, t, tx, "NatSort", []byte("/srv/natsort"))
+		cw := tx.CatalogueWrites()
+		seeds := []domain.Series{
+			{ID: "ser-v10", LibraryID: lib.ID, Title: "Saga v10", Status: domain.SeriesStatusOngoing, CreatedAt: now, UpdatedAt: now},
+			{ID: "ser-v2", LibraryID: lib.ID, Title: "Saga v2", Status: domain.SeriesStatusOngoing, CreatedAt: now, UpdatedAt: now},
+			{ID: "ser-v10-05", LibraryID: lib.ID, Title: "Saga v10.05", Status: domain.SeriesStatusOngoing, CreatedAt: now, UpdatedAt: now},
+			{ID: "ser-v10-5", LibraryID: lib.ID, Title: "Saga v10.5", Status: domain.SeriesStatusOngoing, CreatedAt: now, UpdatedAt: now},
+			{ID: "ser-v10-50", LibraryID: lib.ID, Title: "Saga v10.50", Status: domain.SeriesStatusOngoing, CreatedAt: now, UpdatedAt: now},
+			{ID: "ser-v11", LibraryID: lib.ID, Title: "Saga v11", Status: domain.SeriesStatusOngoing, CreatedAt: now, UpdatedAt: now},
+			{ID: "ser-en-art", LibraryID: lib.ID, Title: "The Alpha", Language: strPtr("en"), Status: domain.SeriesStatusOngoing, CreatedAt: now, UpdatedAt: now},
+			{ID: "ser-de-art", LibraryID: lib.ID, Title: "Die Beta", Language: strPtr("de"), Status: domain.SeriesStatusOngoing, CreatedAt: now, UpdatedAt: now},
+			{ID: "ser-fr-art", LibraryID: lib.ID, Title: "L'Charlie", Language: strPtr("fr"), Status: domain.SeriesStatusOngoing, CreatedAt: now, UpdatedAt: now},
+			{ID: "ser-ja-kana", LibraryID: lib.ID, Title: "Delta Display", Language: strPtr("ja"), ReadingKana: strPtr("あかさ"), RomajiTitle: strPtr("Zeta Romaji"), Status: domain.SeriesStatusOngoing, CreatedAt: now, UpdatedAt: now},
+			{ID: "ser-tie-b", LibraryID: lib.ID, Title: "Cafe\u0301", Status: domain.SeriesStatusOngoing, CreatedAt: now, UpdatedAt: now},
+			{ID: "ser-tie-a", LibraryID: lib.ID, Title: "Café", Status: domain.SeriesStatusOngoing, CreatedAt: now, UpdatedAt: now},
+		}
+		for i := range seeds {
+			if err := cw.CreateSeries(ctx, &seeds[i]); err != nil {
+				return err
+			}
+		}
+
+		// Standalone projection whose filename fallback contains v2 / v10.
+		for _, st := range []struct {
+			id, file string
+			title    *string
+		}{
+			{"st-v10", "Zsolo v10.cbz", nil},
+			{"st-v2", "Zsolo v2.cbz", nil},
+		} {
+			vol := domain.Volume{ID: st.id, LibraryID: lib.ID, Kind: domain.VolumeKindVolume, Title: st.title, CreatedAt: now, UpdatedAt: now}
+			if err := cw.CreateVolume(ctx, &vol); err != nil {
+				return err
+			}
+			asset := domain.MediaAsset{
+				ID: "ast-" + st.id, VolumeID: vol.ID, LibraryRootID: root.ID,
+				RelPathBytes: []byte(st.file), FileSize: 10, Format: domain.MediaFormatCBZ, PageCount: 5,
+				CreatedAt: now, UpdatedAt: now,
+			}
+			if err := cw.CreateAsset(ctx, &asset); err != nil {
+				return err
+			}
+		}
+
+		// Volumes with raw title vs override and NULL title.
+		for _, vs := range []struct {
+			id        string
+			title     *string
+			titleSort *string
+		}{
+			{"vol-null", nil, nil},
+			{"vol-10", strPtr("Ch 10"), nil},
+			{"vol-2", strPtr("Ch 2"), strPtr("Zzz Override")},
+			{"vol-10-05", strPtr("Ch 10.05"), nil},
+			{"vol-10-5", strPtr("Ch 10.5"), nil},
+			{"vol-10-50", strPtr("Ch 10.50"), nil},
+			{"vol-11", strPtr("Ch 11"), nil},
+		} {
+			vol := domain.Volume{ID: vs.id, LibraryID: lib.ID, Kind: domain.VolumeKindVolume, Title: vs.title, TitleSort: vs.titleSort, CreatedAt: now, UpdatedAt: now}
+			if err := cw.CreateVolume(ctx, &vol); err != nil {
+				return err
+			}
+		}
+
+		adminRole := domain.BuiltInRoles()[0]
+		u := domain.User{ID: "u-natsort-admin", Username: "natsort-admin"}
+		if err := tx.Users().CreateUser(ctx, &u); err != nil {
+			return err
+		}
+		admin = domain.NewPrincipal(u, []domain.Role{adminRole}, domain.CredentialKindPassword, "c-ns", nil)
+		return nil
+	}); err != nil {
+		t.Fatalf("seed failed: %v", err)
+	}
+
+	repo := postgres.NewCatalogueRepository(db.Pool)
+	scope := storage.CatalogueReadScope{Principal: admin}
+
+	// Both title and title_sort aliases plus default order must agree identically.
+	wantSeriesAsc := []string{
+		"ser-en-art", "ser-de-art", "ser-tie-a", "ser-tie-b", "ser-fr-art",
+		"ser-v2", "ser-v10", "ser-v10-05", "ser-v10-5", "ser-v10-50", "ser-v11",
+		"ser-ja-kana",
+	}
+	for _, sortSpec := range [][]storage.SortField{
+		nil,
+		{{Field: "title_sort", Desc: false}},
+		{{Field: "title", Desc: false}},
+	} {
+		page, err := repo.ListSeriesPaged(ctx, scope, storage.SeriesReadFilter{LibraryID: lib.ID, Sort: sortSpec, Limit: 50})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, s := range page.Items {
+			got = append(got, s.ID)
+		}
+		if !slices.Equal(got, wantSeriesAsc) {
+			t.Fatalf("series sort %+v = %v, want %v", sortSpec, got, wantSeriesAsc)
+		}
+	}
+
+	// Multi-page pagination with page size 3 preserves tie stability (ser-tie-a before ser-tie-b).
+	var paged []string
+	for offset := 0; offset < len(wantSeriesAsc); offset += 3 {
+		p, err := repo.ListSeriesPaged(ctx, scope, storage.SeriesReadFilter{
+			LibraryID: lib.ID, Sort: []storage.SortField{{Field: "title_sort"}}, Limit: 3, Offset: offset,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, s := range p.Items {
+			paged = append(paged, s.ID)
+		}
+	}
+	if !slices.Equal(paged, wantSeriesAsc) {
+		t.Fatalf("paged series = %v, want %v", paged, wantSeriesAsc)
+	}
+
+	// DESC reverses keys while keeping tie-breaker id ASC.
+	descPage, err := repo.ListSeriesPaged(ctx, scope, storage.SeriesReadFilter{
+		LibraryID: lib.ID, Sort: []storage.SortField{{Field: "title_sort", Desc: true}}, Limit: 50,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotDesc []string
+	for _, s := range descPage.Items {
+		gotDesc = append(gotDesc, s.ID)
+	}
+	if idxA, idxB := slices.Index(gotDesc, "ser-tie-a"), slices.Index(gotDesc, "ser-tie-b"); idxA >= idxB {
+		t.Fatalf("DESC tie order violated: %v", gotDesc)
+	}
+	if gotDesc[0] != "ser-ja-kana" || gotDesc[len(gotDesc)-1] != "ser-en-art" {
+		t.Fatalf("DESC extremes unexpected: %v", gotDesc)
+	}
+
+	// Standalone projections sort naturally by filename fallback (st-v2 < st-v10).
+	unionPage, err := repo.ListSeriesPaged(ctx, scope, storage.SeriesReadFilter{
+		LibraryID: lib.ID, IncludeStandalones: true, Sort: []storage.SortField{{Field: "title_sort"}}, Limit: 50,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var unionIDs []string
+	for _, s := range unionPage.Items {
+		unionIDs = append(unionIDs, s.ID)
+	}
+	if i2, i10 := slices.Index(unionIDs, "st-v2"), slices.Index(unionIDs, "st-v10"); i2 < 0 || i10 < 0 || i2 >= i10 {
+		t.Fatalf("standalone natural order wrong: %v", unionIDs)
+	}
+
+	// Volume title sort uses raw title_key (ignoring vol-2's override) and puts NULL first in ASC / last in DESC.
+	volAsc, err := repo.ListVolumesPaged(ctx, scope, storage.VolumeReadFilter{
+		IDs:  []string{"vol-null", "vol-10", "vol-2", "vol-10-05", "vol-10-5", "vol-10-50", "vol-11"},
+		Sort: []storage.SortField{{Field: "title", Desc: false}}, Limit: 20,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotVolAsc []string
+	for _, v := range volAsc.Items {
+		gotVolAsc = append(gotVolAsc, v.ID)
+	}
+	wantVolAsc := []string{"vol-null", "vol-2", "vol-10", "vol-10-05", "vol-10-5", "vol-10-50", "vol-11"}
+	if !slices.Equal(gotVolAsc, wantVolAsc) {
+		t.Fatalf("volume title ASC = %v, want %v", gotVolAsc, wantVolAsc)
+	}
+
+	volDesc, err := repo.ListVolumes(ctx, scope, storage.VolumeReadFilter{
+		IDs:  []string{"vol-null", "vol-10", "vol-2", "vol-10-05", "vol-10-5", "vol-10-50", "vol-11"},
+		Sort: []storage.SortField{{Field: "title", Desc: true}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if volDesc[0].ID != "vol-11" || volDesc[len(volDesc)-1].ID != "vol-null" {
+		t.Fatalf("volume title DESC extremes unexpected: first=%s last=%s", volDesc[0].ID, volDesc[len(volDesc)-1].ID)
+	}
+}

@@ -23,27 +23,37 @@ var _ storage.CatalogueRepository = (*CatalogueRepository)(nil)
 
 const (
 	selectSeriesColumns = `
-		SELECT s.id, s.library_id, s.title, s.title_sort, s.language, s.original_title,
+		SELECT s.id, s.library_id, s.title, s.title_sort, s.reading_kana, s.language, s.original_title,
 		       s.romaji_title, s.franchise, s.edition_name, s.publisher, s.imprint,
 		       s.status, s.summary, s.age_rating, s.genres, s.tags, s.cover_policy,
 		       s.cover_volume_id, s.cover_image_digest, s.locked_fields, s.external_ids,
 		       s.total_volumes, s.release_year, s.created_at, s.updated_at
 		FROM series s`
 
+	selectSeriesPagedColumns = `
+		SELECT s.id, s.library_id, s.title, s.title_sort, s.reading_kana, s.language, s.original_title,
+		       s.romaji_title, s.franchise, s.edition_name, s.publisher, s.imprint,
+		       s.status, s.summary, s.age_rating, s.genres, s.tags, s.cover_policy,
+		       s.cover_volume_id, s.cover_image_digest, s.locked_fields, s.external_ids,
+		       s.total_volumes, s.release_year, s.created_at, s.updated_at,
+		       s.title_sort_key
+		FROM series s`
+
 	selectSeriesUnionColumns = `
-		SELECT s.id, s.library_id, s.title, s.title_sort, s.language, s.original_title,
+		SELECT s.id, s.library_id, s.title, s.title_sort, s.reading_kana, s.language, s.original_title,
 		       s.romaji_title, s.franchise, s.edition_name, s.publisher, s.imprint,
 		       s.status, s.summary, s.age_rating, s.genres, s.tags, s.cover_policy,
 		       s.cover_volume_id, s.cover_image_digest, s.locked_fields, s.external_ids,
 		       s.total_volumes, s.release_year, s.created_at, s.updated_at,
 		       FALSE AS is_oneshot,
 		       NULL::bigint AS oneshot_read_count,
-		       NULL::bigint AS oneshot_in_progress_count
+		       NULL::bigint AS oneshot_in_progress_count,
+		       s.title_sort_key
 		FROM series s`
 
 	selectVolumeColumns = `
 		SELECT v.id, v.library_id, v.kind, v.number, v.chapter_start, v.chapter_end,
-		       v.chapter_range_source, v.title, v.summary, v.release_date, v.page_count,
+		       v.chapter_range_source, v.title, v.title_sort, v.summary, v.release_date, v.page_count,
 		       v.preferred_asset_id, v.external_ids, v.locked_fields, v.created_at, v.updated_at
 		FROM volumes v`
 
@@ -75,18 +85,20 @@ const (
 
 	selectVolumePagedColumnsWithSeries = `
 		SELECT v.id, v.library_id, v.kind, v.number, v.chapter_start, v.chapter_end,
-		       v.chapter_range_source, v.title, v.summary, v.release_date, v.page_count,
+		       v.chapter_range_source, v.title, v.title_sort, v.summary, v.release_date, v.page_count,
 		       v.preferred_asset_id, v.external_ids, v.locked_fields, v.created_at, v.updated_at,
 		       ` + authorizedPrimaryPosSQL + ` AS membership_position,
-		       ` + derivedNumberSortSQL + ` AS derived_number_sort
+		       ` + derivedNumberSortSQL + ` AS derived_number_sort,
+		       v.title_key
 		FROM volumes v`
 
 	selectVolumePagedColumnsNoSeries = `
 		SELECT v.id, v.library_id, v.kind, v.number, v.chapter_start, v.chapter_end,
-		       v.chapter_range_source, v.title, v.summary, v.release_date, v.page_count,
+		       v.chapter_range_source, v.title, v.title_sort, v.summary, v.release_date, v.page_count,
 		       v.preferred_asset_id, v.external_ids, v.locked_fields, v.created_at, v.updated_at,
 		       NULL::double precision AS membership_position,
-		       NULL::double precision AS derived_number_sort
+		       NULL::double precision AS derived_number_sort,
+		       v.title_key
 		FROM volumes v`
 
 	selectAssetColumns = `
@@ -144,6 +156,7 @@ var seriesPagedColumns = []string{
 	"library_id",
 	"title",
 	"title_sort",
+	"reading_kana",
 	"language",
 	"original_title",
 	"romaji_title",
@@ -182,6 +195,7 @@ var volumePagedColumns = []string{
 	"chapter_end",
 	"chapter_range_source",
 	"title",
+	"title_sort",
 	"summary",
 	"release_date",
 	"page_count",
@@ -2057,7 +2071,7 @@ func buildSeriesOrderBy(sort []storage.SortField, alias string) string {
 		}
 		switch s.Field {
 		case "title_sort", "title":
-			parts = append(parts, fmt.Sprintf("%s.title_sort %s", alias, dir))
+			parts = append(parts, fmt.Sprintf("%s.title_sort_key %s", alias, dir))
 		case "created_at":
 			parts = append(parts, fmt.Sprintf("%s.created_at %s", alias, dir))
 		case "updated_at":
@@ -2067,7 +2081,7 @@ func buildSeriesOrderBy(sort []storage.SortField, alias string) string {
 		}
 	}
 	if len(parts) == 0 {
-		return fmt.Sprintf("%s.title_sort ASC, %s.id ASC", alias, alias)
+		return fmt.Sprintf("%s.title_sort_key ASC, %s.id ASC", alias, alias)
 	}
 	parts = append(parts, fmt.Sprintf("%s.id ASC", alias))
 	return strings.Join(parts, ", ")
@@ -2082,7 +2096,7 @@ func buildVolumeOrderBy(sort []storage.SortField, alias string, withSeries bool)
 		}
 		switch s.Field {
 		case "title":
-			parts = append(parts, fmt.Sprintf("COALESCE(%s.title, '') %s", alias, dir))
+			parts = append(parts, fmt.Sprintf("%s.title_key %s", alias, dir))
 		case "created_at":
 			parts = append(parts, fmt.Sprintf("%s.created_at %s", alias, dir))
 		case "updated_at":
@@ -2121,7 +2135,7 @@ func buildSeriesUnionOrderBy(sort []storage.SortField, alias string) string {
 		}
 		switch s.Field {
 		case "title_sort", "title":
-			parts = append(parts, fmt.Sprintf("LOWER(%s.title_sort) %s, %s.title_sort %s", alias, dir, alias, dir))
+			parts = append(parts, fmt.Sprintf("%s.title_sort_key %s", alias, dir))
 		case "created_at":
 			parts = append(parts, fmt.Sprintf("%s.created_at %s", alias, dir))
 		case "updated_at":
@@ -2131,7 +2145,7 @@ func buildSeriesUnionOrderBy(sort []storage.SortField, alias string) string {
 		}
 	}
 	if len(parts) == 0 {
-		return fmt.Sprintf("LOWER(%s.title_sort) ASC, %s.title_sort ASC, %s.id ASC, %s.is_oneshot ASC", alias, alias, alias, alias)
+		return fmt.Sprintf("%s.title_sort_key ASC, %s.id ASC, %s.is_oneshot ASC", alias, alias, alias)
 	}
 	parts = append(parts, fmt.Sprintf("%s.id ASC, %s.is_oneshot ASC", alias, alias))
 	return strings.Join(parts, ", ")
@@ -2181,7 +2195,8 @@ func buildSeriesWithStandalonesQuerySpec(pred *LabelPredicate, userID string, fi
 	standaloneSelect := fmt.Sprintf(`
 		SELECT v.id, v.library_id,
 		       st_meta.proj_title AS title,
-		       LOWER(btrim(regexp_replace(st_meta.proj_title, '\s+', ' ', 'g'))) AS title_sort,
+		       tobiten_normalize_sort_text(st_meta.proj_title) AS title_sort,
+		       NULL::text AS reading_kana,
 		       NULL::text AS language,
 		       NULL::text AS original_title,
 		       NULL::text AS romaji_title,
@@ -2204,7 +2219,8 @@ func buildSeriesWithStandalonesQuerySpec(pred *LabelPredicate, userID string, fi
 		       v.created_at, v.updated_at,
 		       TRUE AS is_oneshot,
 		       CASE WHEN rp_st.completed = TRUE THEN 1::bigint ELSE 0::bigint END AS oneshot_read_count,
-		       CASE WHEN rp_st.volume_id IS NOT NULL AND rp_st.completed = FALSE THEN 1::bigint ELSE 0::bigint END AS oneshot_in_progress_count
+		       CASE WHEN rp_st.volume_id IS NOT NULL AND rp_st.completed = FALSE THEN 1::bigint ELSE 0::bigint END AS oneshot_in_progress_count,
+		       tobiten_natural_sort_key(st_meta.proj_title) AS title_sort_key
 		FROM volumes v
 		LEFT JOIN reading_progress rp_st ON rp_st.volume_id = v.id AND rp_st.user_id = $1
 		JOIN LATERAL (
@@ -2271,7 +2287,7 @@ func buildSeriesQuerySpec(filter storage.SeriesReadFilter) guardedQuerySpec {
 	}
 
 	return guardedQuerySpec{
-		selectFrom: selectSeriesColumns,
+		selectFrom: selectSeriesPagedColumns,
 		whereParts: whereParts,
 		args:       args,
 		predicates: []predicateClause{{alias: "s", fragmentFn: (*LabelPredicate).SeriesFragment}},
@@ -2559,6 +2575,7 @@ func scanSeriesRow(row pgx.Row) (*domain.Series, error) {
 		&s.LibraryID,
 		&s.Title,
 		&s.TitleSort,
+		&s.ReadingKana,
 		&s.Language,
 		&s.OriginalTitle,
 		&s.RomajiTitle,
@@ -2615,6 +2632,7 @@ func scanSeriesPagedRow(row pgx.Row) (int64, bool, *domain.Series, error) {
 		&libraryID,
 		&title,
 		&titleSort,
+		&s.ReadingKana,
 		&s.Language,
 		&s.OriginalTitle,
 		&s.RomajiTitle,
@@ -2686,6 +2704,7 @@ func scanSeriesUnionPagedRow(row pgx.Row) (int64, bool, *domain.Series, error) {
 		&libraryID,
 		&title,
 		&titleSort,
+		&s.ReadingKana,
 		&s.Language,
 		&s.OriginalTitle,
 		&s.RomajiTitle,
@@ -2805,6 +2824,7 @@ func scanVolumeRow(row pgx.Row) (*domain.Volume, error) {
 		&chapterEnd,
 		&chapterRangeSource,
 		&v.Title,
+		&v.TitleSort,
 		&v.Summary,
 		&releaseDate,
 		&pageCount,
@@ -2855,6 +2875,7 @@ func scanVolumePagedRow(row pgx.Row) (int64, bool, *domain.Volume, error) {
 		&chapterEnd,
 		&chapterRangeSource,
 		&v.Title,
+		&v.TitleSort,
 		&v.Summary,
 		&releaseDate,
 		&pageCount,

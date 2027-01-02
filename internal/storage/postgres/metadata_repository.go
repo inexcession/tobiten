@@ -20,7 +20,7 @@ const (
 	// selectSeriesMetadataColumns includes s.resolver_key so subsequent
 	// UpdateSeriesMetadata calls never overwrite resolver_key with NULL.
 	selectSeriesMetadataColumns = `
-		SELECT s.id, s.library_id, s.resolver_key, s.title, s.title_sort, s.language, s.original_title,
+		SELECT s.id, s.library_id, s.resolver_key, s.title, s.title_sort, s.reading_kana, s.language, s.original_title,
 		       s.romaji_title, s.franchise, s.edition_name, s.publisher, s.imprint,
 		       s.status, s.summary, s.age_rating, s.genres, s.tags, s.cover_policy,
 		       s.cover_volume_id, s.cover_image_digest, s.locked_fields, s.external_ids,
@@ -416,6 +416,7 @@ func scanSeriesMetadataRow(row pgx.Row) (*domain.Series, error) {
 		&s.ResolverKey,
 		&s.Title,
 		&s.TitleSort,
+		&s.ReadingKana,
 		&s.Language,
 		&s.OriginalTitle,
 		&s.RomajiTitle,

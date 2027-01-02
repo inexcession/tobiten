@@ -19,7 +19,7 @@ import (
 	"github.com/inexcession/tobiten/internal/app"
 	"github.com/inexcession/tobiten/internal/domain"
 	"github.com/inexcession/tobiten/internal/events"
-	"github.com/inexcession/tobiten/internal/library/resolver"
+	"github.com/inexcession/tobiten/internal/metadata/sortkey"
 	"github.com/inexcession/tobiten/internal/storage"
 )
 
@@ -722,11 +722,8 @@ func applySeriesMetadataPatch(
 		locks[key] = true
 	}
 
-	titleChanged := false
 	if req.Title.Set {
-		newTitle := strings.TrimSpace(req.Title.Value)
-		titleChanged = newTitle != ser.Title
-		ser.Title = newTitle
+		ser.Title = strings.TrimSpace(req.Title.Value)
 		locks[app.LockKeyTitle] = true
 	}
 	applyRequiredString(req.TitleSort, app.LockKeyTitleSort, &ser.TitleSort)
@@ -781,9 +778,12 @@ func applySeriesMetadataPatch(
 	}
 	applyExplicitLocks(req.LockedFields, locks, targetCredits)
 
-	// Recompute baseline title_sort only when title changed, title_sort was omitted, and title_sort is unlocked.
-	if titleChanged && !req.TitleSort.Set && !locks[app.LockKeyTitleSort] {
-		ser.TitleSort = resolver.BaselineTitleSort(ser.Title)
+	// Recompute title_sort from final inputs whenever title_sort was not explicitly
+	// supplied and neither title_sort nor the whole row is locked (ADR-0007, T17.1).
+	if !req.TitleSort.Set && !sortkey.IsTitleSortLocked(locks) {
+		if derived := sortkey.SeriesTitleSort(seriesSortInput(ser)); derived != "" {
+			ser.TitleSort = derived
+		}
 	}
 
 	ser.LockedFields = locks
@@ -1387,6 +1387,7 @@ func hashRevisionDoc(doc any) (string, error) {
 func seriesMetadataEqual(a, b domain.Series) (bool, error) {
 	if a.Title != b.Title ||
 		a.TitleSort != b.TitleSort ||
+		!metaPtrEqual(a.ReadingKana, b.ReadingKana) ||
 		!metaPtrEqual(a.Language, b.Language) ||
 		!metaPtrEqual(a.OriginalTitle, b.OriginalTitle) ||
 		!metaPtrEqual(a.RomajiTitle, b.RomajiTitle) ||
@@ -1409,6 +1410,7 @@ func seriesMetadataEqual(a, b domain.Series) (bool, error) {
 
 func volumeMetadataEqual(a, b domain.Volume) (bool, error) {
 	if !metaPtrEqual(a.Title, b.Title) ||
+		!metaPtrEqual(a.TitleSort, b.TitleSort) ||
 		!metaPtrEqual(a.Number, b.Number) ||
 		!metaPtrEqual(a.Summary, b.Summary) ||
 		!metaDatePtrEqual(a.ReleaseDate, b.ReleaseDate) ||
@@ -1506,6 +1508,7 @@ func extractCredits(in []storage.CreditWithPerson) []domain.Credit {
 func cloneSeries(s domain.Series) domain.Series {
 	out := s
 	out.ResolverKey = cloneStringPtr(s.ResolverKey)
+	out.ReadingKana = cloneStringPtr(s.ReadingKana)
 	out.Language = cloneStringPtr(s.Language)
 	out.OriginalTitle = cloneStringPtr(s.OriginalTitle)
 	out.RomajiTitle = cloneStringPtr(s.RomajiTitle)
@@ -1532,6 +1535,7 @@ func cloneVolume(v domain.Volume) domain.Volume {
 	out.ChapterStart = cloneFloat64Ptr(v.ChapterStart)
 	out.ChapterEnd = cloneFloat64Ptr(v.ChapterEnd)
 	out.Title = cloneStringPtr(v.Title)
+	out.TitleSort = cloneStringPtr(v.TitleSort)
 	out.Summary = cloneStringPtr(v.Summary)
 	out.ReleaseDate = cloneTimePtr(v.ReleaseDate)
 	out.PreferredAssetID = cloneStringPtr(v.PreferredAssetID)
@@ -1603,6 +1607,16 @@ func normalizeZero(v float64) float64 {
 		return 0
 	}
 	return v
+}
+
+func seriesSortInput(s domain.Series) sortkey.SeriesInput {
+	return sortkey.SeriesInput{
+		Title:         s.Title,
+		Language:      valueOrEmpty(s.Language),
+		ReadingKana:   valueOrEmpty(s.ReadingKana),
+		RomajiTitle:   valueOrEmpty(s.RomajiTitle),
+		OriginalTitle: valueOrEmpty(s.OriginalTitle),
+	}
 }
 
 func cloneStringPtr(v *string) *string {

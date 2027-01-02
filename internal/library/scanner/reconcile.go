@@ -1793,7 +1793,7 @@ func (s *Scanner) reconcileMovedAssetSidecars(
 		return err
 	}
 	hasNew := inspected.Sidecars != nil && inspected.Sidecars.hasActionableChange()
-	hasPrev := prevState.hasPersistedEvidence() || len(prevTargets) > 0
+	hasPrev := prevState.hasPersistedEvidence() || prevState.Embedded != nil || len(prevTargets) > 0
 	if !hasNew && !hasPrev {
 		return nil
 	}

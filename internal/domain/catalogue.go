@@ -245,6 +245,7 @@ type Series struct {
 	ResolverKey      *string        `json:"-"`
 	Title            string         `json:"title"`
 	TitleSort        string         `json:"title_sort"`
+	ReadingKana      *string        `json:"-"`
 	Language         *string        `json:"language,omitempty"`
 	OriginalTitle    *string        `json:"original_title,omitempty"`
 	RomajiTitle      *string        `json:"romaji_title,omitempty"`
@@ -502,6 +503,7 @@ type Volume struct {
 	ChapterEnd         *float64            `json:"chapter_end,omitempty"`
 	ChapterRangeSource *ChapterRangeSource `json:"chapter_range_source,omitempty"`
 	Title              *string             `json:"title,omitempty"`
+	TitleSort          *string             `json:"-"`
 	Summary            *string             `json:"summary,omitempty"`
 	ReleaseDate        *time.Time          `json:"release_date,omitempty"`
 	PageCount          int                 `json:"page_count"`

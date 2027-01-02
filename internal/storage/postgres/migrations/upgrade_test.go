@@ -11,8 +11,10 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/inexcession/tobiten/internal/domain"
+	"github.com/inexcession/tobiten/internal/metadata/sortkey"
 	"github.com/inexcession/tobiten/internal/storage/postgres/migrations"
 	"github.com/inexcession/tobiten/internal/testdb"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -68,6 +70,121 @@ func TestUpgradeSeeds_MigrateToHead(t *testing.T) {
 			}
 		})
 	})
+
+	t.Run("0012_derived", func(t *testing.T) {
+		runUpgrade0012To0013Case(t)
+	})
+}
+
+func runUpgrade0012To0013Case(t *testing.T) {
+	t.Helper()
+	db := testdb.New(t)
+	ctx := context.Background()
+
+	if err := migrations.RestoreSeedFS(ctx, db, migrations.SeedsFS, "testdata/seeds/0007.sql"); err != nil {
+		t.Fatalf("restore 0007 seed: %v", err)
+	}
+	coreMigrations, err := migrations.Collect(migrations.CoreFS)
+	if err != nil {
+		t.Fatalf("collect migrations: %v", err)
+	}
+	var upTo12 []migrations.Migration
+	for _, m := range coreMigrations {
+		if m.Version <= 12 {
+			upTo12 = append(upTo12, m)
+		}
+	}
+	if len(upTo12) != 12 {
+		t.Fatalf("expected 12 migrations up to 0012, got %d", len(upTo12))
+	}
+	if err := migrations.Run(ctx, db, upTo12); err != nil {
+		t.Fatalf("apply migrations 0008..0012: %v", err)
+	}
+
+	if _, err := db.Exec(ctx, `
+		INSERT INTO series (id, library_id, title, title_sort, language, romaji_title, original_title, status, locked_fields, created_at, updated_at) VALUES
+			('s12-en', '019318a0-0000-7000-8000-000000000080', 'The Witcher Vol 10', 'The Witcher Vol 10', 'en', NULL, NULL, 'ONGOING', '{}'::jsonb, '2026-12-01 00:00:00+00', '2026-12-02 00:00:00+00'),
+			('s12-ja', '019318a0-0000-7000-8000-000000000080', 'Attack on Titan', 'Attack on Titan', 'ja', 'Shingeki no Kyojin', '進撃の巨人', 'ONGOING', '{}'::jsonb, '2026-12-01 00:00:00+00', '2026-12-03 00:00:00+00'),
+			('s12-lock', '019318a0-0000-7000-8000-000000000080', 'The Locked Series', '  Manual Exact  ', 'en', NULL, NULL, 'ONGOING', '{"title_sort": true}'::jsonb, '2026-12-01 00:00:00+00', '2026-12-04 00:00:00+00'),
+			('s12-wild', '019318a0-0000-7000-8000-000000000080', 'Der Wild Locked', '  Wild Exact  ', 'de', NULL, NULL, 'ONGOING', '{"*": true}'::jsonb, '2026-12-01 00:00:00+00', '2026-12-05 00:00:00+00');
+		INSERT INTO volumes (id, library_id, kind, number, title, page_count, created_at, updated_at) VALUES
+			('v12-num', '019318a0-0000-7000-8000-000000000080', 'VOLUME', 1, 'Issue 10.05', 24, '2026-12-01 00:00:00+00', '2026-12-06 00:00:00+00'),
+			('v12-null', '019318a0-0000-7000-8000-000000000080', 'VOLUME', 2, NULL, 20, '2026-12-01 00:00:00+00', '2026-12-07 00:00:00+00');
+		INSERT INTO media_assets (id, volume_id, library_root_id, rel_path_bytes, rel_path_display, rel_path_match, file_size, format, page_count, created_at, updated_at) VALUES
+			('a12-opf', 'v12-num', '019318a0-0000-7000-8000-000000000085', convert_to('book.opf.cbz', 'UTF8'), 'book.opf.cbz', 'book.opf.cbz', 100, 'CBZ', 24, '2026-12-01 00:00:00+00', '2026-12-06 00:00:00+00');
+		INSERT INTO scanner_asset_sidecar_state (asset_id, version, target_series_ids, state, updated_at) VALUES
+			('a12-opf', 1, ARRAY['s12-en'], '{"version":1,"sources":{"opf_base":{"slot":"opf_base","kind":"opf_base","rel_path_hex":"626f6f6b2e6f7066","status":"present","last_good":{"source":"opf","series":{},"volume":{"title":"Issue 10.05","title_sort":"10.05, Issue"}}}}}', '2026-12-06 00:00:00+00');
+		INSERT INTO reading_progress (user_id, volume_id, locator, total_progression, source, completed, updated_at) VALUES
+			('019318a0-0000-7000-8000-000000000011', 'v12-num', '{"type":"page","page":5,"page_count":24}'::jsonb, 0.25, 'KOMGA', FALSE, '2026-12-06 00:00:00+00');
+	`); err != nil {
+		t.Fatalf("seed 0012 rows: %v", err)
+	}
+
+	eventsBefore := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM domain_events`)
+
+	// Upgrade 0012 -> HEAD (0013).
+	if err := migrations.RunFS(ctx, db, migrations.CoreFS); err != nil {
+		t.Fatalf("upgrade 0012 -> head failed: %v", err)
+	}
+
+	if eventsAfter := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM domain_events`); eventsAfter != eventsBefore {
+		t.Fatalf("upgrade emitted synthetic events: before=%d after=%d", eventsBefore, eventsAfter)
+	}
+
+	// Verify unlocked rows regenerated, locked manual rows preserved byte-exact, timestamps unchanged.
+	for _, tc := range []struct {
+		id          string
+		wantSort    string
+		wantTitle   string
+		wantUpdated string
+	}{
+		{"s12-en", "witcher vol 10", "The Witcher Vol 10", "2026-12-02 00:00:00+00"},
+		{"s12-ja", "shingeki no kyojin", "Attack on Titan", "2026-12-03 00:00:00+00"},
+		{"s12-lock", "  Manual Exact  ", "The Locked Series", "2026-12-04 00:00:00+00"},
+		{"s12-wild", "  Wild Exact  ", "Der Wild Locked", "2026-12-05 00:00:00+00"},
+	} {
+		var gotSort string
+		var gotTitleKey, gotSortKey []byte
+		var gotUpdated time.Time
+		if err := db.QueryRow(ctx, `SELECT title_sort, title_key, title_sort_key, updated_at FROM series WHERE id = $1`, tc.id).Scan(&gotSort, &gotTitleKey, &gotSortKey, &gotUpdated); err != nil {
+			t.Fatalf("read %s: %v", tc.id, err)
+		}
+		if gotSort != tc.wantSort {
+			t.Errorf("%s title_sort = %q, want %q", tc.id, gotSort, tc.wantSort)
+		}
+		if wantTK := sortkey.NaturalKey(tc.wantTitle); string(gotTitleKey) != string(wantTK) {
+			t.Errorf("%s title_key mismatch", tc.id)
+		}
+		if wantSK := sortkey.NaturalKey(tc.wantSort); string(gotSortKey) != string(wantSK) {
+			t.Errorf("%s title_sort_key mismatch", tc.id)
+		}
+		wantUpd, _ := time.Parse("2006-01-02 15:04:05-07", tc.wantUpdated)
+		if !gotUpdated.Equal(wantUpd) {
+			t.Errorf("%s updated_at mutated: got %s want %s", tc.id, gotUpdated, wantUpd)
+		}
+	}
+
+	// Volumes backfilled with timestamps preserved; reading_progress and 0012 v1 sidecar state intact.
+	var vNumKey, vNumSortKey, vNullKey []byte
+	var vNumUpd time.Time
+	if err := db.QueryRow(ctx, `SELECT title_key, title_sort_key, updated_at FROM volumes WHERE id = 'v12-num'`).Scan(&vNumKey, &vNumSortKey, &vNumUpd); err != nil {
+		t.Fatal(err)
+	}
+	if want := sortkey.NaturalKey("Issue 10.05"); string(vNumKey) != string(want) || string(vNumSortKey) != string(want) {
+		t.Fatalf("v12-num keys mismatch")
+	}
+	if wantUpd, _ := time.Parse("2006-01-02 15:04:05-07", "2026-12-06 00:00:00+00"); !vNumUpd.Equal(wantUpd) {
+		t.Fatalf("v12-num updated_at mutated: %s", vNumUpd)
+	}
+	if err := db.QueryRow(ctx, `SELECT title_key FROM volumes WHERE id = 'v12-null'`).Scan(&vNullKey); err != nil || len(vNullKey) != 0 {
+		t.Fatalf("v12-null title_key = %x err=%v, want empty", vNullKey, err)
+	}
+	if ver := testdb.QueryVal[int](ctx, t, db, `SELECT version FROM scanner_asset_sidecar_state WHERE asset_id = 'a12-opf'`); ver != 1 {
+		t.Fatalf("0012 v1 sidecar state version mutated during upgrade: %d", ver)
+	}
+	if cnt := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM reading_progress WHERE volume_id = 'v12-num'`); cnt != 1 {
+		t.Fatalf("reading_progress lost during upgrade: %d", cnt)
+	}
 }
 
 const sampleCatalogue0009DataSQL = `
@@ -809,6 +926,15 @@ func verifySeededCatalogue0009Data(ctx context.Context, t testing.TB, db migrati
 		keyedSeriesID, wantKey,
 	) {
 		t.Fatalf("expected backfilled 32-byte SHA-256 resolver_key_hash on seeded keyed series %s", keyedSeriesID)
+	}
+
+	// Verify 0013 backfilled private keys on the upgraded seeded series without altering updated_at.
+	var seededSortKey []byte
+	if err := db.QueryRow(ctx, `SELECT title_sort_key FROM series WHERE id = $1`, keyedSeriesID).Scan(&seededSortKey); err != nil {
+		t.Fatalf("reading backfilled title_sort_key: %v", err)
+	}
+	if want := sortkey.NaturalKey("Dorohedoro"); string(seededSortKey) != string(want) {
+		t.Fatalf("seeded series title_sort_key = %x, want %x", seededSortKey, want)
 	}
 
 	if unkeyedNullCount := testdb.QueryVal[int](ctx, t, db,

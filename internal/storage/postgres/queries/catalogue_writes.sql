@@ -4,6 +4,7 @@ INSERT INTO series (
     library_id,
     title,
     title_sort,
+    reading_kana,
     language,
     original_title,
     romaji_title,
@@ -26,17 +27,19 @@ INSERT INTO series (
     created_at,
     updated_at,
     resolver_key,
-    resolver_key_hash
+    resolver_key_hash,
+    title_key,
+    title_sort_key
 )
 VALUES (
     $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16,
-    $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27
+    $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30
 )
 RETURNING id, library_id, title, title_sort, language, original_title, romaji_title,
           franchise, edition_name, publisher, imprint, status, summary, age_rating,
           genres, tags, cover_policy, cover_volume_id, cover_image_digest,
           locked_fields, external_ids, total_volumes, release_year, created_at, updated_at,
-          resolver_key, resolver_key_hash;
+          resolver_key, resolver_key_hash, reading_kana, title_key, title_sort_key;
 
 -- name: FindOrInsertSeriesByResolverKey :one
 INSERT INTO series (
@@ -44,6 +47,7 @@ INSERT INTO series (
     library_id,
     title,
     title_sort,
+    reading_kana,
     language,
     original_title,
     romaji_title,
@@ -66,18 +70,20 @@ INSERT INTO series (
     created_at,
     updated_at,
     resolver_key,
-    resolver_key_hash
+    resolver_key_hash,
+    title_key,
+    title_sort_key
 )
 VALUES (
     $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16,
-    $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27
+    $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30
 )
 ON CONFLICT (library_id, resolver_key_hash) WHERE resolver_key_hash IS NOT NULL DO NOTHING
 RETURNING id, library_id, title, title_sort, language, original_title, romaji_title,
           franchise, edition_name, publisher, imprint, status, summary, age_rating,
           genres, tags, cover_policy, cover_volume_id, cover_image_digest,
           locked_fields, external_ids, total_volumes, release_year, created_at, updated_at,
-          resolver_key, resolver_key_hash;
+          resolver_key, resolver_key_hash, reading_kana, title_key, title_sort_key;
 
 -- name: AcquireSeriesVariantLock :exec
 SELECT pg_advisory_xact_lock(
@@ -102,7 +108,7 @@ SELECT id, library_id, title, title_sort, language, original_title, romaji_title
        franchise, edition_name, publisher, imprint, status, summary, age_rating,
        genres, tags, cover_policy, cover_volume_id, cover_image_digest,
        locked_fields, external_ids, total_volumes, release_year, created_at, updated_at,
-       resolver_key, resolver_key_hash
+       resolver_key, resolver_key_hash, reading_kana, title_key, title_sort_key
 FROM series
 WHERE id = $1;
 
@@ -111,7 +117,7 @@ SELECT id, library_id, title, title_sort, language, original_title, romaji_title
        franchise, edition_name, publisher, imprint, status, summary, age_rating,
        genres, tags, cover_policy, cover_volume_id, cover_image_digest,
        locked_fields, external_ids, total_volumes, release_year, created_at, updated_at,
-       resolver_key, resolver_key_hash
+       resolver_key, resolver_key_hash, reading_kana, title_key, title_sort_key
 FROM series
 WHERE id = $1
 FOR UPDATE;
@@ -121,7 +127,7 @@ SELECT id, library_id, title, title_sort, language, original_title, romaji_title
        franchise, edition_name, publisher, imprint, status, summary, age_rating,
        genres, tags, cover_policy, cover_volume_id, cover_image_digest,
        locked_fields, external_ids, total_volumes, release_year, created_at, updated_at,
-       resolver_key, resolver_key_hash
+       resolver_key, resolver_key_hash, reading_kana, title_key, title_sort_key
 FROM series
 WHERE library_id = $1
   AND resolver_key_hash = $2;
@@ -131,6 +137,43 @@ UPDATE series
 SET library_id = $2,
     title = $3,
     title_sort = $4,
+    reading_kana = $5,
+    language = $6,
+    original_title = $7,
+    romaji_title = $8,
+    franchise = $9,
+    edition_name = $10,
+    publisher = $11,
+    imprint = $12,
+    status = $13,
+    summary = $14,
+    age_rating = $15,
+    genres = $16,
+    tags = $17,
+    cover_policy = $18,
+    cover_volume_id = $19,
+    cover_image_digest = $20,
+    locked_fields = $21,
+    external_ids = $22,
+    total_volumes = $23,
+    release_year = $24,
+    updated_at = $25,
+    resolver_key = $26,
+    resolver_key_hash = $27,
+    title_key = $28,
+    title_sort_key = $29
+WHERE id = $1
+RETURNING id, library_id, title, title_sort, language, original_title, romaji_title,
+          franchise, edition_name, publisher, imprint, status, summary, age_rating,
+          genres, tags, cover_policy, cover_volume_id, cover_image_digest,
+          locked_fields, external_ids, total_volumes, release_year, created_at, updated_at,
+          resolver_key, resolver_key_hash, reading_kana, title_key, title_sort_key;
+
+-- name: UpdateSeriesMetadata :one
+UPDATE series
+SET title = $2,
+    title_sort = $3,
+    reading_kana = $4,
     language = $5,
     original_title = $6,
     romaji_title = $7,
@@ -144,53 +187,22 @@ SET library_id = $2,
     genres = $15,
     tags = $16,
     cover_policy = $17,
-    cover_volume_id = $18,
-    cover_image_digest = $19,
-    locked_fields = $20,
-    external_ids = $21,
-    total_volumes = $22,
-    release_year = $23,
-    updated_at = $24,
-    resolver_key = $25,
-    resolver_key_hash = $26
+    cover_image_digest = $18,
+    locked_fields = $19,
+    external_ids = $20,
+    total_volumes = $21,
+    release_year = $22,
+    updated_at = $23,
+    resolver_key = $24,
+    resolver_key_hash = $25,
+    title_key = $26,
+    title_sort_key = $27
 WHERE id = $1
 RETURNING id, library_id, title, title_sort, language, original_title, romaji_title,
           franchise, edition_name, publisher, imprint, status, summary, age_rating,
           genres, tags, cover_policy, cover_volume_id, cover_image_digest,
           locked_fields, external_ids, total_volumes, release_year, created_at, updated_at,
-          resolver_key, resolver_key_hash;
-
--- name: UpdateSeriesMetadata :one
-UPDATE series
-SET title = $2,
-    title_sort = $3,
-    language = $4,
-    original_title = $5,
-    romaji_title = $6,
-    franchise = $7,
-    edition_name = $8,
-    publisher = $9,
-    imprint = $10,
-    status = $11,
-    summary = $12,
-    age_rating = $13,
-    genres = $14,
-    tags = $15,
-    cover_policy = $16,
-    cover_image_digest = $17,
-    locked_fields = $18,
-    external_ids = $19,
-    total_volumes = $20,
-    release_year = $21,
-    updated_at = $22,
-    resolver_key = $23,
-    resolver_key_hash = $24
-WHERE id = $1
-RETURNING id, library_id, title, title_sort, language, original_title, romaji_title,
-          franchise, edition_name, publisher, imprint, status, summary, age_rating,
-          genres, tags, cover_policy, cover_volume_id, cover_image_digest,
-          locked_fields, external_ids, total_volumes, release_year, created_at, updated_at,
-          resolver_key, resolver_key_hash;
+          resolver_key, resolver_key_hash, reading_kana, title_key, title_sort_key;
 
 -- name: CreateVolume :one
 INSERT INTO volumes (
@@ -202,6 +214,7 @@ INSERT INTO volumes (
     chapter_end,
     chapter_range_source,
     title,
+    title_sort,
     summary,
     release_date,
     page_count,
@@ -209,26 +222,28 @@ INSERT INTO volumes (
     external_ids,
     locked_fields,
     created_at,
-    updated_at
+    updated_at,
+    title_key,
+    title_sort_key
 )
 VALUES (
-    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16
+    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19
 )
 RETURNING id, library_id, kind, number, chapter_start, chapter_end, chapter_range_source,
           title, summary, release_date, page_count, preferred_asset_id, external_ids,
-          locked_fields, created_at, updated_at;
+          locked_fields, created_at, updated_at, title_sort, title_key, title_sort_key;
 
 -- name: GetVolumeByIDForWrite :one
 SELECT id, library_id, kind, number, chapter_start, chapter_end, chapter_range_source,
        title, summary, release_date, page_count, preferred_asset_id, external_ids,
-       locked_fields, created_at, updated_at
+       locked_fields, created_at, updated_at, title_sort, title_key, title_sort_key
 FROM volumes
 WHERE id = $1;
 
 -- name: GetVolumeByIDForWriteForUpdate :one
 SELECT id, library_id, kind, number, chapter_start, chapter_end, chapter_range_source,
        title, summary, release_date, page_count, preferred_asset_id, external_ids,
-       locked_fields, created_at, updated_at
+       locked_fields, created_at, updated_at, title_sort, title_key, title_sort_key
 FROM volumes
 WHERE id = $1
 FOR UPDATE;
@@ -248,7 +263,8 @@ FOR UPDATE OF v;
 -- name: GetVerifiedVolumesByPrimarySeriesKindNumberForUpdate :many
 SELECT v.id, v.library_id, v.kind, v.number, v.chapter_start, v.chapter_end,
        v.chapter_range_source, v.title, v.summary, v.release_date, v.page_count,
-       v.preferred_asset_id, v.external_ids, v.locked_fields, v.created_at, v.updated_at
+       v.preferred_asset_id, v.external_ids, v.locked_fields, v.created_at, v.updated_at,
+       v.title_sort, v.title_key, v.title_sort_key
 FROM volumes v
 JOIN series_memberships sm ON sm.volume_id = v.id
 WHERE v.id = ANY(sqlc.arg(volume_ids)::text[])
@@ -269,17 +285,20 @@ SET library_id = $2,
     chapter_end = $6,
     chapter_range_source = $7,
     title = $8,
-    summary = $9,
-    release_date = $10,
-    page_count = $11,
-    preferred_asset_id = $12,
-    external_ids = $13,
-    locked_fields = $14,
-    updated_at = $15
+    title_sort = $9,
+    summary = $10,
+    release_date = $11,
+    page_count = $12,
+    preferred_asset_id = $13,
+    external_ids = $14,
+    locked_fields = $15,
+    updated_at = $16,
+    title_key = $17,
+    title_sort_key = $18
 WHERE id = $1
 RETURNING id, library_id, kind, number, chapter_start, chapter_end, chapter_range_source,
           title, summary, release_date, page_count, preferred_asset_id, external_ids,
-          locked_fields, created_at, updated_at;
+          locked_fields, created_at, updated_at, title_sort, title_key, title_sort_key;
 
 -- name: CreateMediaAsset :one
 INSERT INTO media_assets (

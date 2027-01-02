@@ -849,3 +849,163 @@ func TestMetadataService_HiddenMembershipLockDeniedAndVisibleLockControl(t *test
 		t.Fatalf("expected MANUAL primary preserved and unlocked METADATA secondary reconciled, got %+v", synced)
 	}
 }
+
+func TestMetadataService_SortKeyRefreshLocksAndNoOp(t *testing.T) {
+	t.Parallel()
+	db := testdb.NewMigrated(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	transactor := postgres.NewTransactor(db.Pool)
+	baseNow := time.Date(2027, 1, 2, 1, 0, 0, 0, time.UTC)
+	curNow := baseNow
+	svc, err := library.NewMetadataService(transactor, transactor, library.MetadataServiceOptions{
+		Now: func() time.Time { return curNow },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		admin *domain.Principal
+		serID string
+		volID string
+	)
+	kana := "しんげきのきょじん"
+	volSort := "Book 2, The"
+	if err := transactor.WithTx(ctx, func(tx storage.Tx) error {
+		lib := domain.Library{Name: "MetaSortSvc", Mode: domain.LibraryModeVirtual, ResolverChain: domain.DefaultResolverChain(), MetadataPrecedence: domain.MetadataPrecedenceEmbeddedOverOnline, DefaultCoverPolicy: domain.CoverPolicyFirst}
+		if err := tx.Libraries().CreateLibrary(ctx, &lib); err != nil {
+			return err
+		}
+		adminRole := domain.BuiltInRoles()[0]
+		u := domain.User{ID: "u-meta-sort-svc", Username: "meta-sort-svc"}
+		if err := tx.Users().CreateUser(ctx, &u); err != nil {
+			return err
+		}
+		admin = domain.NewPrincipal(u, []domain.Role{adminRole}, domain.CredentialKindPassword, "c-mss", nil)
+		ser := domain.Series{
+			LibraryID: lib.ID, Title: "The Attack", ReadingKana: &kana, Status: domain.SeriesStatusOngoing,
+			CreatedAt: baseNow, UpdatedAt: baseNow,
+		}
+		if err := tx.CatalogueWrites().CreateSeries(ctx, &ser); err != nil {
+			return err
+		}
+		serID = ser.ID
+		vt := "The Book 2"
+		vol := domain.Volume{LibraryID: lib.ID, Kind: domain.VolumeKindVolume, Title: &vt, TitleSort: &volSort, CreatedAt: baseNow, UpdatedAt: baseNow}
+		if err := tx.CatalogueWrites().CreateVolume(ctx, &vol); err != nil {
+			return err
+		}
+		volID = vol.ID
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Missing language with explicit reading_kana keeps kana.
+	snap, err := svc.GetSeriesMetadata(ctx, admin, serID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.TitleSort != kana {
+		t.Fatalf("initial title_sort = %q, want kana %q", snap.TitleSort, kana)
+	}
+
+	// Switching language to "en" regenerates from Title with article stripping while preserving internal ReadingKana.
+	curNow = baseNow.Add(time.Minute)
+	snap, err = svc.UpdateSeriesMetadata(ctx, admin, serID, app.UpdateSeriesMetadataRequest{
+		Revision: snap.Revision,
+		Language: app.OptionalValue("en"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.TitleSort != "attack" {
+		t.Fatalf("en language switch title_sort = %q, want %q", snap.TitleSort, "attack")
+	}
+	if got := testdb.QueryVal[string](ctx, t, db, `SELECT reading_kana FROM series WHERE id = $1`, serID); got != kana {
+		t.Fatalf("reading_kana lost during language edit: %q", got)
+	}
+
+	// Switching language to "ja" regenerates from preserved internal reading_kana.
+	curNow = baseNow.Add(2 * time.Minute)
+	snap, err = svc.UpdateSeriesMetadata(ctx, admin, serID, app.UpdateSeriesMetadataRequest{
+		Revision: snap.Revision,
+		Language: app.OptionalValue("ja"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.TitleSort != kana {
+		t.Fatalf("ja language switch title_sort = %q, want kana %q", snap.TitleSort, kana)
+	}
+
+	// Explicit manual title_sort locks it; subsequent title/language changes preserve it byte-exact.
+	curNow = baseNow.Add(3 * time.Minute)
+	snap, err = svc.UpdateSeriesMetadata(ctx, admin, serID, app.UpdateSeriesMetadataRequest{
+		Revision:  snap.Revision,
+		TitleSort: app.OptionalValue("Manual Exact"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	curNow = baseNow.Add(4 * time.Minute)
+	snap, err = svc.UpdateSeriesMetadata(ctx, admin, serID, app.UpdateSeriesMetadataRequest{
+		Revision: snap.Revision,
+		Title:    app.OptionalValue("Der Turm"),
+		Language: app.OptionalValue("de"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.TitleSort != "Manual Exact" {
+		t.Fatalf("locked title_sort overwritten: %q", snap.TitleSort)
+	}
+
+	// Unlocking title_sort regenerates from final metadata ("der turm" -> "turm").
+	curNow = baseNow.Add(5 * time.Minute)
+	snap, err = svc.UpdateSeriesMetadata(ctx, admin, serID, app.UpdateSeriesMetadataRequest{
+		Revision:     snap.Revision,
+		LockedFields: app.OptionalValue(map[string]bool{app.LockKeyTitleSort: false}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.TitleSort != "turm" {
+		t.Fatalf("unlock did not regenerate title_sort: got %q want turm", snap.TitleSort)
+	}
+
+	// No-op edit emits no event and does not bump UpdatedAt.
+	eventsBefore := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1`, serID)
+	prevUpd := snap.UpdatedAt
+	curNow = baseNow.Add(6 * time.Minute)
+	snap, err = svc.UpdateSeriesMetadata(ctx, admin, serID, app.UpdateSeriesMetadataRequest{
+		Revision: snap.Revision,
+		Language: app.OptionalValue("de"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !snap.UpdatedAt.Equal(prevUpd) {
+		t.Fatalf("no-op bumped updated_at: %s -> %s", prevUpd, snap.UpdatedAt)
+	}
+	if after := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1`, serID); after != eventsBefore {
+		t.Fatalf("no-op emitted event: before=%d after=%d", eventsBefore, after)
+	}
+
+	// Volume metadata edit preserves internal volumes.title_sort untouched.
+	vSnap, err := svc.GetVolumeMetadata(ctx, admin, volID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.UpdateVolumeMetadata(ctx, admin, volID, app.UpdateVolumeMetadataRequest{
+		Revision: vSnap.Revision,
+		Summary:  app.OptionalValue("Updated summary"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := testdb.QueryVal[string](ctx, t, db, `SELECT title_sort FROM volumes WHERE id = $1`, volID); got != volSort {
+		t.Fatalf("volume title_sort clobbered by summary edit: got %q want %q", got, volSort)
+	}
+}

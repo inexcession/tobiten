@@ -1629,3 +1629,85 @@ func commitPairConcurrently(ctx context.Context, tx1, tx2 pgx.Tx) (error, error)
 	wg.Wait()
 	return err1, err2
 }
+
+func TestMigration0013_SortKeysSchemaAndTriggers(t *testing.T) {
+	t.Parallel()
+	db := testdb.NewMigrated(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	for _, col := range [][2]string{
+		{"series", "reading_kana"},
+		{"series", "title_key"},
+		{"series", "title_sort_key"},
+		{"volumes", "title_sort"},
+		{"volumes", "title_key"},
+		{"volumes", "title_sort_key"},
+	} {
+		if !testdb.QueryVal[bool](ctx, t, db,
+			`SELECT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name=$1 AND column_name=$2)`,
+			col[0], col[1],
+		) {
+			t.Fatalf("missing column %s.%s after migration 0013", col[0], col[1])
+		}
+	}
+
+	for _, idx := range []string{
+		"idx_series_title_sort_key",
+		"idx_series_title_key",
+		"idx_volumes_title_key",
+		"idx_volumes_title_sort_key",
+	} {
+		if !testdb.QueryVal[bool](ctx, t, db,
+			`SELECT EXISTS(SELECT 1 FROM pg_indexes WHERE schemaname='public' AND indexname=$1)`,
+			idx,
+		) {
+			t.Fatalf("missing index %s after migration 0013", idx)
+		}
+	}
+
+	seedBasicLibrary(ctx, t, db, "lib-0013", "Sort0013", "root-0013", "/sort0013")
+	if _, err := db.Exec(ctx, `
+		INSERT INTO series (id, library_id, title, title_sort, language, reading_kana)
+		VALUES
+			('s-en', 'lib-0013', 'The Witcher Vol 10', 'The Witcher Vol 10', 'en', NULL),
+			('s-ja', 'lib-0013', 'Attack on Titan', 'Attack on Titan', 'ja', 'しんげきのきょじん'),
+			('s-lk', 'lib-0013', 'The Manual', '  Keep Me  ', 'en', NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(ctx, `UPDATE series SET title_sort = '  Keep Me  ', locked_fields = '{"title_sort": true}'::jsonb WHERE id = 's-lk'`); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := testdb.QueryVal[string](ctx, t, db, `SELECT title_sort FROM series WHERE id = 's-en'`); got != "witcher vol 10" {
+		t.Fatalf("s-en title_sort = %q, want witcher vol 10", got)
+	}
+	if got := testdb.QueryVal[string](ctx, t, db, `SELECT title_sort FROM series WHERE id = 's-ja'`); got != "しんげきのきょじん" {
+		t.Fatalf("s-ja title_sort = %q, want しんげきのきょじん", got)
+	}
+	if got := testdb.QueryVal[string](ctx, t, db, `SELECT title_sort FROM series WHERE id = 's-lk'`); got != "  Keep Me  " {
+		t.Fatalf("s-lk locked title_sort = %q, want byte-exact manual", got)
+	}
+
+	// No-op updated_at bump must leave locked/derived values intact.
+	if _, err := db.Exec(ctx, `UPDATE series SET updated_at = updated_at WHERE id = 's-lk'`); err != nil {
+		t.Fatal(err)
+	}
+	if got := testdb.QueryVal[string](ctx, t, db, `SELECT title_sort FROM series WHERE id = 's-lk'`); got != "  Keep Me  " {
+		t.Fatalf("s-lk title_sort changed on no-op updated_at bump: %q", got)
+	}
+
+	// Volume override drives title_sort_key; NULL falls back to title_key.
+	if _, err := db.Exec(ctx, `
+		INSERT INTO volumes (id, library_id, kind, title, title_sort)
+		VALUES ('v-ov', 'lib-0013', 'VOLUME', 'The Ten', 'Ten, The'),
+		       ('v-fb', 'lib-0013', 'VOLUME', 'The Ten', NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	if !testdb.QueryVal[bool](ctx, t, db, `SELECT title_key <> title_sort_key FROM volumes WHERE id = 'v-ov'`) {
+		t.Fatal("expected volume override to differ from raw title_key")
+	}
+	if !testdb.QueryVal[bool](ctx, t, db, `SELECT title_key = title_sort_key FROM volumes WHERE id = 'v-fb'`) {
+		t.Fatal("expected NULL volume override to equal raw title_key")
+	}
+}

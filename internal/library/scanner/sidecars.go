@@ -109,12 +109,13 @@ type KnownSidecarSlot struct {
 // KnownSidecarState summarizes an asset's persisted sidecar observation record
 // for fast-path change detection during WalkRoot.
 type KnownSidecarState struct {
-	HasState    bool
-	HasEmbedded bool
-	MediaSize   int64
-	MediaMtime  *time.Time
-	Slots       map[string]KnownSidecarSlot
-	Artwork     map[string]KnownSidecarSlot
+	HasState                  bool
+	HasEmbedded               bool
+	NeedsBookTitleSortRefresh bool
+	MediaSize                 int64
+	MediaMtime                *time.Time
+	Slots                     map[string]KnownSidecarSlot
+	Artwork                   map[string]KnownSidecarSlot
 }
 
 // sidecarCandidateEntry represents a raw directory entry matching a sidecar pattern.
@@ -1014,6 +1015,9 @@ func classifyArtworkSidecar(
 // (so an unchanged media file can keep the fast path without opening the archive
 // or running a refresh transaction).
 func (b AssetSidecarBundle) matchesKnown(known KnownSidecarState) bool {
+	if known.NeedsBookTitleSortRefresh {
+		return false
+	}
 	if !known.HasState {
 		return len(b.Metadata) == 0 && len(b.Artwork) == 0
 	}

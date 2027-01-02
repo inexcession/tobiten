@@ -17,6 +17,7 @@ import (
 	"github.com/inexcession/tobiten/internal/domain"
 	"github.com/inexcession/tobiten/internal/library/scanner"
 	"github.com/inexcession/tobiten/internal/metadata/comicinfo"
+	"github.com/inexcession/tobiten/internal/metadata/sidecar"
 	"github.com/inexcession/tobiten/internal/storage"
 	"github.com/inexcession/tobiten/internal/storage/postgres"
 	"github.com/inexcession/tobiten/internal/testdb"
@@ -2047,5 +2048,96 @@ func TestIndexer_LockedTitlePreservesDerivedTitleSort(t *testing.T) {
 	}
 	if got.Title != "Curated Title" || got.TitleSort != "curated title" {
 		t.Fatalf("expected locked title and derived title_sort, got title=%q sort=%q", got.Title, got.TitleSort)
+	}
+}
+
+func TestIndexer_LanguageAwareTitleSortAndBookOverride(t *testing.T) {
+	t.Parallel()
+	db, transactor := setupIndexerTestDB(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+
+	lib, roots := seedLibrary(t, transactor, "SortIdxLib", nil, []byte(t.TempDir()+"/root"))
+	root := roots[0]
+	idx, err := scanner.NewIndexer(transactor, scanner.IndexerOptions{})
+	if err != nil {
+		t.Fatalf("NewIndexer: %v", err)
+	}
+
+	// Indexing a ComicInfo file with LanguageISO="en" strips leading article on series.title_sort.
+	first, err := idx.IndexFile(ctx, indexFileInput(t, lib.ID, root.ID, "witcher1.cbz", "2000000000000001", &comicinfo.Metadata{
+		Series:      "The Witcher",
+		LanguageISO: "en",
+		Number:      "1",
+	}))
+	if err != nil || first.Series == nil {
+		t.Fatalf("first IndexFile: res=%+v err=%v", first, err)
+	}
+	cw := postgres.NewCatalogueWriteRepository(db.Pool)
+	gotSer, err := cw.GetSeriesByID(ctx, first.Series.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotSer.TitleSort != "witcher" {
+		t.Fatalf("expected en article-stripped title_sort 'witcher', got %q", gotSer.TitleSort)
+	}
+
+	// Changing language on merge regenerates unlocked title_sort (no article stripping for "es").
+	if _, err := idx.IndexFile(ctx, indexFileInput(t, lib.ID, root.ID, "witcher2.cbz", "2000000000000002", &comicinfo.Metadata{
+		Series:      "The Witcher",
+		LanguageISO: "es",
+		Number:      "2",
+	})); err != nil {
+		t.Fatal(err)
+	}
+	gotSer, _ = cw.GetSeriesByID(ctx, first.Series.ID)
+	if gotSer.TitleSort != "the witcher" {
+		t.Fatalf("expected es language merge title_sort 'the witcher', got %q", gotSer.TitleSort)
+	}
+
+	// Manual lock preserves title_sort on subsequent language change.
+	gotSer.TitleSort = "  Manual Sort  "
+	gotSer.LockedFields = domain.FieldLocks{"title_sort": true}
+	if err := cw.UpdateSeriesMetadata(ctx, gotSer); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := idx.IndexFile(ctx, indexFileInput(t, lib.ID, root.ID, "witcher3.cbz", "2000000000000003", &comicinfo.Metadata{
+		Series:      "The Witcher",
+		LanguageISO: "en",
+		Number:      "3",
+	})); err != nil {
+		t.Fatal(err)
+	}
+	gotSer, _ = cw.GetSeriesByID(ctx, first.Series.ID)
+	if gotSer.TitleSort != "  Manual Sort  " {
+		t.Fatalf("locked manual title_sort lost on merge: %q", gotSer.TitleSort)
+	}
+	// Resolver key stays unchanged.
+	if gotSer.ResolverKey == nil || *gotSer.ResolverKey != "title:run=none:the witcher" {
+		t.Fatalf("resolver key mutated: %v", gotSer.ResolverKey)
+	}
+
+	// Embedded EPUB calibre:title_sort persists on volumes.title_sort and never contaminates series.
+	epubIn := indexFileInput(t, lib.ID, root.ID, "book.epub", "2000000000000004", nil)
+	epubIn.Inspected.Format = domain.MediaFormatEPUB
+	epubIn.Inspected.OPFMetadata = &sidecar.Metadata{
+		Source: sidecar.SourceOPF,
+		Series: sidecar.SeriesMetadata{Title: "The Overlord", Language: "en"},
+		Volume: sidecar.VolumeMetadata{Title: "The Undead King", TitleSort: "Undead King, The", Number: "1"},
+		Memberships: []sidecar.Membership{
+			{SeriesTitle: "The Overlord", Kind: domain.MembershipKindSeries, Source: domain.MembershipSourceMetadata, RawPosition: "1", IsPrimary: true},
+		},
+	}
+	epubRes, err := idx.IndexFile(ctx, epubIn)
+	if err != nil || epubRes.Series == nil {
+		t.Fatalf("epub IndexFile: res=%+v err=%v", epubRes, err)
+	}
+	gotVol, _ := cw.GetVolumeByID(ctx, epubRes.Volume.ID)
+	if gotVol.TitleSort == nil || *gotVol.TitleSort != "Undead King, The" {
+		t.Fatalf("expected volume title_sort 'Undead King, The', got %v", gotVol.TitleSort)
+	}
+	gotEPUBSer, _ := cw.GetSeriesByID(ctx, epubRes.Series.ID)
+	if gotEPUBSer.TitleSort != "overlord" {
+		t.Fatalf("series title_sort contaminated or wrong: %q", gotEPUBSer.TitleSort)
 	}
 }

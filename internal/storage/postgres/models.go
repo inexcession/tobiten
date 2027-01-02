@@ -242,6 +242,9 @@ type Series struct {
 	UpdatedAt        time.Time
 	ResolverKey      *string
 	ResolverKeyHash  []byte
+	ReadingKana      *string
+	TitleKey         []byte
+	TitleSortKey     []byte
 }
 
 type SeriesMembership struct {
@@ -311,6 +314,9 @@ type Volume struct {
 	LockedFields       []byte
 	CreatedAt          time.Time
 	UpdatedAt          time.Time
+	TitleSort          *string
+	TitleKey           []byte
+	TitleSortKey       []byte
 }
 
 type VolumeEntity struct {

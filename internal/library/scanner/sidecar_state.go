@@ -18,11 +18,13 @@ import (
 	"github.com/inexcession/tobiten/internal/library/resolver"
 	"github.com/inexcession/tobiten/internal/metadata/comicinfo"
 	"github.com/inexcession/tobiten/internal/metadata/sidecar"
+	"github.com/inexcession/tobiten/internal/metadata/sortkey"
 	"github.com/inexcession/tobiten/internal/storage"
 )
 
 // SidecarStateVersion is the schema version for scanner-owned JSONB state records.
-const SidecarStateVersion = 1
+// Version 2 reflects durable book-level volumes.title_sort persistence (M2-T17.1).
+const SidecarStateVersion = 2
 
 // SourceKindEmbedded identifies embedded container metadata (ComicInfo.xml or EPUB OPF).
 const SourceKindEmbedded = "embedded"
@@ -170,7 +172,8 @@ func decodeJSONState[T any](raw json.RawMessage, label string, init func() T, fi
 func decodeAssetSidecarState(raw json.RawMessage) (AssetSidecarState, error) {
 	return decodeJSONState(raw, "asset sidecar state", newAssetSidecarState, func(st *AssetSidecarState) {
 		if st.Version <= 0 {
-			st.Version = SidecarStateVersion
+			// Legacy records created before explicit versioning belong to v1.
+			st.Version = 1
 		}
 		if st.Sources == nil {
 			st.Sources = make(map[string]PersistedSidecarSource)
@@ -203,18 +206,37 @@ func encodeStateJSON(v any) (json.RawMessage, error) {
 	return json.RawMessage(b), nil
 }
 
+func assetSidecarStateNeedsBookTitleSortRecovery(recordVersion int, st AssetSidecarState) bool {
+	if recordVersion >= SidecarStateVersion && st.Version >= SidecarStateVersion {
+		return false
+	}
+	if st.Embedded != nil && strings.TrimSpace(st.Embedded.Volume.TitleSort) != "" {
+		return true
+	}
+	for _, src := range st.Sources {
+		if src.Kind == SidecarKindMylar || src.LastGood == nil {
+			continue
+		}
+		if strings.TrimSpace(src.LastGood.Volume.TitleSort) != "" {
+			return true
+		}
+	}
+	return false
+}
+
 func knownSidecarStateFromRecord(rec storage.AssetSidecarStateRecord) (KnownSidecarState, error) {
 	st, err := decodeAssetSidecarState(rec.State)
 	if err != nil {
 		return KnownSidecarState{}, err
 	}
 	out := KnownSidecarState{
-		HasState:    true,
-		HasEmbedded: st.HasEmbedded,
-		MediaSize:   st.MediaSize,
-		MediaMtime:  st.MediaMtime,
-		Slots:       make(map[string]KnownSidecarSlot, len(st.Sources)),
-		Artwork:     make(map[string]KnownSidecarSlot, len(st.Artwork)),
+		HasState:                  true,
+		HasEmbedded:               st.HasEmbedded,
+		NeedsBookTitleSortRefresh: assetSidecarStateNeedsBookTitleSortRecovery(rec.Version, st),
+		MediaSize:                 st.MediaSize,
+		MediaMtime:                st.MediaMtime,
+		Slots:                     make(map[string]KnownSidecarSlot, len(st.Sources)),
+		Artwork:                   make(map[string]KnownSidecarSlot, len(st.Artwork)),
 	}
 	for slot, src := range st.Sources {
 		relBytes, _ := hex.DecodeString(src.RelPathHex)
@@ -915,6 +937,7 @@ func (acc *volumeCandidateAcc) consider(asset domain.MediaAsset, sourceKind, rel
 	}
 	v := snap.Volume
 	addOptionalTrimmedField(acc.fields, "title", base, v.Title)
+	addOptionalTrimmedField(acc.fields, "title_sort", base, v.TitleSort)
 	addOptionalTrimmedField(acc.fields, "summary", base, v.Summary)
 	if rd := snapshotReleaseDate(v); rd != nil {
 		addCandidateField(acc.fields, "release_date", base, rd.UTC().Format(time.DateOnly))
@@ -1264,6 +1287,11 @@ func applySeriesOwnershipReconcile(
 	ownChanged = reconcileStrSliceField(own.Fields, cands, "tags", locked("tags"), &out.Tags) || ownChanged
 	ownChanged = reconcileSeriesStatusField(own.Fields, cands, locked("status"), &out.Status) || ownChanged
 	ownChanged = reconcileExternalIDsMap(own.ExternalIDs, extCands, locked("external_ids"), out.ExternalIDs) || ownChanged
+	if !locked("title_sort") {
+		if derived := sortkey.SeriesTitleSort(seriesSortInput(out)); derived != "" {
+			out.TitleSort = derived
+		}
+	}
 
 	seriesChanged := !seriesMetadataEqualForSidecar(existing, out)
 	if seriesChanged {
@@ -1310,6 +1338,7 @@ func applyVolumeOwnershipReconcile(
 
 	ownChanged := false
 	ownChanged = reconcileOptStringField(own.Fields, cands, "title", locked("title"), &out.Title) || ownChanged
+	ownChanged = reconcileOptStringField(own.Fields, cands, "title_sort", locked("title_sort"), &out.TitleSort) || ownChanged
 	ownChanged = reconcileOptStringField(own.Fields, cands, "summary", locked("summary"), &out.Summary) || ownChanged
 	ownChanged = reconcileReleaseDateField(own.Fields, cands, locked("release_date"), &out.ReleaseDate) || ownChanged
 	ownChanged = reconcileExternalIDsMap(own.ExternalIDs, extCands, locked("external_ids"), out.ExternalIDs) || ownChanged
@@ -1430,10 +1459,7 @@ func recordInitialSeriesOwnership(series domain.Series, own *TargetOwnershipStat
 // that a brand-new volume received from the winning embedded/sidecar candidates.
 func recordInitialVolumeOwnership(vol domain.Volume, own *TargetOwnershipState, cands map[string]fieldCandidate, extCands map[string]fieldCandidate) bool {
 	changed := false
-	setIfPresent := func(field string, actual any, hasVal bool) {
-		if !hasVal {
-			return
-		}
+	setIfPresent := func(field string, actual any) {
 		c, ok := cands[field]
 		if !ok {
 			return
@@ -1450,13 +1476,16 @@ func recordInitialVolumeOwnership(vol domain.Volume, own *TargetOwnershipState, 
 		changed = true
 	}
 	if vol.Title != nil {
-		setIfPresent("title", *vol.Title, true)
+		setIfPresent("title", *vol.Title)
+	}
+	if vol.TitleSort != nil {
+		setIfPresent("title_sort", *vol.TitleSort)
 	}
 	if vol.Summary != nil {
-		setIfPresent("summary", *vol.Summary, true)
+		setIfPresent("summary", *vol.Summary)
 	}
 	if vol.ReleaseDate != nil {
-		setIfPresent("release_date", vol.ReleaseDate.UTC().Format(time.DateOnly), true)
+		setIfPresent("release_date", vol.ReleaseDate.UTC().Format(time.DateOnly))
 	}
 	for _, k := range sortedMapKeys(extCands) {
 		actualVal, ok := vol.ExternalIDs[k]

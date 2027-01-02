@@ -617,3 +617,13 @@ func TestVerifyBundleBeforeCommit_OwnershipDuplicatesSwapAndAlias(t *testing.T) 
 		}
 	})
 }
+
+func TestAssetSidecarBundle_MatchesKnownNeedsBookTitleSortRefresh(t *testing.T) {
+	b := AssetSidecarBundle{}
+	if b.matchesKnown(KnownSidecarState{HasState: true, NeedsBookTitleSortRefresh: true}) {
+		t.Fatal("matchesKnown must return false when NeedsBookTitleSortRefresh is set")
+	}
+	if !b.matchesKnown(KnownSidecarState{HasState: true, NeedsBookTitleSortRefresh: false}) {
+		t.Fatal("matchesKnown should stay on fast path when NeedsBookTitleSortRefresh is false")
+	}
+}

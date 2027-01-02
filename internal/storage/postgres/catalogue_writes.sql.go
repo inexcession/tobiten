@@ -145,6 +145,7 @@ INSERT INTO series (
     library_id,
     title,
     title_sort,
+    reading_kana,
     language,
     original_title,
     romaji_title,
@@ -167,17 +168,19 @@ INSERT INTO series (
     created_at,
     updated_at,
     resolver_key,
-    resolver_key_hash
+    resolver_key_hash,
+    title_key,
+    title_sort_key
 )
 VALUES (
     $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16,
-    $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27
+    $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30
 )
 RETURNING id, library_id, title, title_sort, language, original_title, romaji_title,
           franchise, edition_name, publisher, imprint, status, summary, age_rating,
           genres, tags, cover_policy, cover_volume_id, cover_image_digest,
           locked_fields, external_ids, total_volumes, release_year, created_at, updated_at,
-          resolver_key, resolver_key_hash
+          resolver_key, resolver_key_hash, reading_kana, title_key, title_sort_key
 `
 
 type CreateSeriesParams struct {
@@ -185,6 +188,7 @@ type CreateSeriesParams struct {
 	LibraryID        string
 	Title            string
 	TitleSort        string
+	ReadingKana      *string
 	Language         *string
 	OriginalTitle    *string
 	RomajiTitle      *string
@@ -208,6 +212,8 @@ type CreateSeriesParams struct {
 	UpdatedAt        time.Time
 	ResolverKey      *string
 	ResolverKeyHash  []byte
+	TitleKey         []byte
+	TitleSortKey     []byte
 }
 
 func (q *Queries) CreateSeries(ctx context.Context, arg CreateSeriesParams) (Series, error) {
@@ -216,6 +222,7 @@ func (q *Queries) CreateSeries(ctx context.Context, arg CreateSeriesParams) (Ser
 		arg.LibraryID,
 		arg.Title,
 		arg.TitleSort,
+		arg.ReadingKana,
 		arg.Language,
 		arg.OriginalTitle,
 		arg.RomajiTitle,
@@ -239,6 +246,8 @@ func (q *Queries) CreateSeries(ctx context.Context, arg CreateSeriesParams) (Ser
 		arg.UpdatedAt,
 		arg.ResolverKey,
 		arg.ResolverKeyHash,
+		arg.TitleKey,
+		arg.TitleSortKey,
 	)
 	var i Series
 	err := row.Scan(
@@ -269,6 +278,9 @@ func (q *Queries) CreateSeries(ctx context.Context, arg CreateSeriesParams) (Ser
 		&i.UpdatedAt,
 		&i.ResolverKey,
 		&i.ResolverKeyHash,
+		&i.ReadingKana,
+		&i.TitleKey,
+		&i.TitleSortKey,
 	)
 	return i, err
 }
@@ -283,6 +295,7 @@ INSERT INTO volumes (
     chapter_end,
     chapter_range_source,
     title,
+    title_sort,
     summary,
     release_date,
     page_count,
@@ -290,14 +303,16 @@ INSERT INTO volumes (
     external_ids,
     locked_fields,
     created_at,
-    updated_at
+    updated_at,
+    title_key,
+    title_sort_key
 )
 VALUES (
-    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16
+    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19
 )
 RETURNING id, library_id, kind, number, chapter_start, chapter_end, chapter_range_source,
           title, summary, release_date, page_count, preferred_asset_id, external_ids,
-          locked_fields, created_at, updated_at
+          locked_fields, created_at, updated_at, title_sort, title_key, title_sort_key
 `
 
 type CreateVolumeParams struct {
@@ -309,6 +324,7 @@ type CreateVolumeParams struct {
 	ChapterEnd         pgtype.Float8
 	ChapterRangeSource *string
 	Title              *string
+	TitleSort          *string
 	Summary            *string
 	ReleaseDate        pgtype.Date
 	PageCount          int32
@@ -317,6 +333,8 @@ type CreateVolumeParams struct {
 	LockedFields       []byte
 	CreatedAt          time.Time
 	UpdatedAt          time.Time
+	TitleKey           []byte
+	TitleSortKey       []byte
 }
 
 func (q *Queries) CreateVolume(ctx context.Context, arg CreateVolumeParams) (Volume, error) {
@@ -329,6 +347,7 @@ func (q *Queries) CreateVolume(ctx context.Context, arg CreateVolumeParams) (Vol
 		arg.ChapterEnd,
 		arg.ChapterRangeSource,
 		arg.Title,
+		arg.TitleSort,
 		arg.Summary,
 		arg.ReleaseDate,
 		arg.PageCount,
@@ -337,6 +356,8 @@ func (q *Queries) CreateVolume(ctx context.Context, arg CreateVolumeParams) (Vol
 		arg.LockedFields,
 		arg.CreatedAt,
 		arg.UpdatedAt,
+		arg.TitleKey,
+		arg.TitleSortKey,
 	)
 	var i Volume
 	err := row.Scan(
@@ -356,6 +377,9 @@ func (q *Queries) CreateVolume(ctx context.Context, arg CreateVolumeParams) (Vol
 		&i.LockedFields,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.TitleSort,
+		&i.TitleKey,
+		&i.TitleSortKey,
 	)
 	return i, err
 }
@@ -493,6 +517,7 @@ INSERT INTO series (
     library_id,
     title,
     title_sort,
+    reading_kana,
     language,
     original_title,
     romaji_title,
@@ -515,18 +540,20 @@ INSERT INTO series (
     created_at,
     updated_at,
     resolver_key,
-    resolver_key_hash
+    resolver_key_hash,
+    title_key,
+    title_sort_key
 )
 VALUES (
     $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16,
-    $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27
+    $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30
 )
 ON CONFLICT (library_id, resolver_key_hash) WHERE resolver_key_hash IS NOT NULL DO NOTHING
 RETURNING id, library_id, title, title_sort, language, original_title, romaji_title,
           franchise, edition_name, publisher, imprint, status, summary, age_rating,
           genres, tags, cover_policy, cover_volume_id, cover_image_digest,
           locked_fields, external_ids, total_volumes, release_year, created_at, updated_at,
-          resolver_key, resolver_key_hash
+          resolver_key, resolver_key_hash, reading_kana, title_key, title_sort_key
 `
 
 type FindOrInsertSeriesByResolverKeyParams struct {
@@ -534,6 +561,7 @@ type FindOrInsertSeriesByResolverKeyParams struct {
 	LibraryID        string
 	Title            string
 	TitleSort        string
+	ReadingKana      *string
 	Language         *string
 	OriginalTitle    *string
 	RomajiTitle      *string
@@ -557,6 +585,8 @@ type FindOrInsertSeriesByResolverKeyParams struct {
 	UpdatedAt        time.Time
 	ResolverKey      *string
 	ResolverKeyHash  []byte
+	TitleKey         []byte
+	TitleSortKey     []byte
 }
 
 func (q *Queries) FindOrInsertSeriesByResolverKey(ctx context.Context, arg FindOrInsertSeriesByResolverKeyParams) (Series, error) {
@@ -565,6 +595,7 @@ func (q *Queries) FindOrInsertSeriesByResolverKey(ctx context.Context, arg FindO
 		arg.LibraryID,
 		arg.Title,
 		arg.TitleSort,
+		arg.ReadingKana,
 		arg.Language,
 		arg.OriginalTitle,
 		arg.RomajiTitle,
@@ -588,6 +619,8 @@ func (q *Queries) FindOrInsertSeriesByResolverKey(ctx context.Context, arg FindO
 		arg.UpdatedAt,
 		arg.ResolverKey,
 		arg.ResolverKeyHash,
+		arg.TitleKey,
+		arg.TitleSortKey,
 	)
 	var i Series
 	err := row.Scan(
@@ -618,6 +651,9 @@ func (q *Queries) FindOrInsertSeriesByResolverKey(ctx context.Context, arg FindO
 		&i.UpdatedAt,
 		&i.ResolverKey,
 		&i.ResolverKeyHash,
+		&i.ReadingKana,
+		&i.TitleKey,
+		&i.TitleSortKey,
 	)
 	return i, err
 }
@@ -756,7 +792,7 @@ SELECT id, library_id, title, title_sort, language, original_title, romaji_title
        franchise, edition_name, publisher, imprint, status, summary, age_rating,
        genres, tags, cover_policy, cover_volume_id, cover_image_digest,
        locked_fields, external_ids, total_volumes, release_year, created_at, updated_at,
-       resolver_key, resolver_key_hash
+       resolver_key, resolver_key_hash, reading_kana, title_key, title_sort_key
 FROM series
 WHERE id = $1
 `
@@ -792,6 +828,9 @@ func (q *Queries) GetSeriesByIDForWrite(ctx context.Context, id string) (Series,
 		&i.UpdatedAt,
 		&i.ResolverKey,
 		&i.ResolverKeyHash,
+		&i.ReadingKana,
+		&i.TitleKey,
+		&i.TitleSortKey,
 	)
 	return i, err
 }
@@ -801,7 +840,7 @@ SELECT id, library_id, title, title_sort, language, original_title, romaji_title
        franchise, edition_name, publisher, imprint, status, summary, age_rating,
        genres, tags, cover_policy, cover_volume_id, cover_image_digest,
        locked_fields, external_ids, total_volumes, release_year, created_at, updated_at,
-       resolver_key, resolver_key_hash
+       resolver_key, resolver_key_hash, reading_kana, title_key, title_sort_key
 FROM series
 WHERE id = $1
 FOR UPDATE
@@ -838,6 +877,9 @@ func (q *Queries) GetSeriesByIDForWriteForUpdate(ctx context.Context, id string)
 		&i.UpdatedAt,
 		&i.ResolverKey,
 		&i.ResolverKeyHash,
+		&i.ReadingKana,
+		&i.TitleKey,
+		&i.TitleSortKey,
 	)
 	return i, err
 }
@@ -847,7 +889,7 @@ SELECT id, library_id, title, title_sort, language, original_title, romaji_title
        franchise, edition_name, publisher, imprint, status, summary, age_rating,
        genres, tags, cover_policy, cover_volume_id, cover_image_digest,
        locked_fields, external_ids, total_volumes, release_year, created_at, updated_at,
-       resolver_key, resolver_key_hash
+       resolver_key, resolver_key_hash, reading_kana, title_key, title_sort_key
 FROM series
 WHERE library_id = $1
   AND resolver_key_hash = $2
@@ -889,6 +931,9 @@ func (q *Queries) GetSeriesByResolverKey(ctx context.Context, arg GetSeriesByRes
 		&i.UpdatedAt,
 		&i.ResolverKey,
 		&i.ResolverKeyHash,
+		&i.ReadingKana,
+		&i.TitleKey,
+		&i.TitleSortKey,
 	)
 	return i, err
 }
@@ -915,7 +960,8 @@ func (q *Queries) GetSeriesMetadataOwnershipForUpdate(ctx context.Context, serie
 const getVerifiedVolumesByPrimarySeriesKindNumberForUpdate = `-- name: GetVerifiedVolumesByPrimarySeriesKindNumberForUpdate :many
 SELECT v.id, v.library_id, v.kind, v.number, v.chapter_start, v.chapter_end,
        v.chapter_range_source, v.title, v.summary, v.release_date, v.page_count,
-       v.preferred_asset_id, v.external_ids, v.locked_fields, v.created_at, v.updated_at
+       v.preferred_asset_id, v.external_ids, v.locked_fields, v.created_at, v.updated_at,
+       v.title_sort, v.title_key, v.title_sort_key
 FROM volumes v
 JOIN series_memberships sm ON sm.volume_id = v.id
 WHERE v.id = ANY($5::text[])
@@ -968,6 +1014,9 @@ func (q *Queries) GetVerifiedVolumesByPrimarySeriesKindNumberForUpdate(ctx conte
 			&i.LockedFields,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.TitleSort,
+			&i.TitleKey,
+			&i.TitleSortKey,
 		); err != nil {
 			return nil, err
 		}
@@ -982,7 +1031,7 @@ func (q *Queries) GetVerifiedVolumesByPrimarySeriesKindNumberForUpdate(ctx conte
 const getVolumeByIDForWrite = `-- name: GetVolumeByIDForWrite :one
 SELECT id, library_id, kind, number, chapter_start, chapter_end, chapter_range_source,
        title, summary, release_date, page_count, preferred_asset_id, external_ids,
-       locked_fields, created_at, updated_at
+       locked_fields, created_at, updated_at, title_sort, title_key, title_sort_key
 FROM volumes
 WHERE id = $1
 `
@@ -1007,6 +1056,9 @@ func (q *Queries) GetVolumeByIDForWrite(ctx context.Context, id string) (Volume,
 		&i.LockedFields,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.TitleSort,
+		&i.TitleKey,
+		&i.TitleSortKey,
 	)
 	return i, err
 }
@@ -1014,7 +1066,7 @@ func (q *Queries) GetVolumeByIDForWrite(ctx context.Context, id string) (Volume,
 const getVolumeByIDForWriteForUpdate = `-- name: GetVolumeByIDForWriteForUpdate :one
 SELECT id, library_id, kind, number, chapter_start, chapter_end, chapter_range_source,
        title, summary, release_date, page_count, preferred_asset_id, external_ids,
-       locked_fields, created_at, updated_at
+       locked_fields, created_at, updated_at, title_sort, title_key, title_sort_key
 FROM volumes
 WHERE id = $1
 FOR UPDATE
@@ -1040,6 +1092,9 @@ func (q *Queries) GetVolumeByIDForWriteForUpdate(ctx context.Context, id string)
 		&i.LockedFields,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.TitleSort,
+		&i.TitleKey,
+		&i.TitleSortKey,
 	)
 	return i, err
 }
@@ -1758,34 +1813,37 @@ UPDATE series
 SET library_id = $2,
     title = $3,
     title_sort = $4,
-    language = $5,
-    original_title = $6,
-    romaji_title = $7,
-    franchise = $8,
-    edition_name = $9,
-    publisher = $10,
-    imprint = $11,
-    status = $12,
-    summary = $13,
-    age_rating = $14,
-    genres = $15,
-    tags = $16,
-    cover_policy = $17,
-    cover_volume_id = $18,
-    cover_image_digest = $19,
-    locked_fields = $20,
-    external_ids = $21,
-    total_volumes = $22,
-    release_year = $23,
-    updated_at = $24,
-    resolver_key = $25,
-    resolver_key_hash = $26
+    reading_kana = $5,
+    language = $6,
+    original_title = $7,
+    romaji_title = $8,
+    franchise = $9,
+    edition_name = $10,
+    publisher = $11,
+    imprint = $12,
+    status = $13,
+    summary = $14,
+    age_rating = $15,
+    genres = $16,
+    tags = $17,
+    cover_policy = $18,
+    cover_volume_id = $19,
+    cover_image_digest = $20,
+    locked_fields = $21,
+    external_ids = $22,
+    total_volumes = $23,
+    release_year = $24,
+    updated_at = $25,
+    resolver_key = $26,
+    resolver_key_hash = $27,
+    title_key = $28,
+    title_sort_key = $29
 WHERE id = $1
 RETURNING id, library_id, title, title_sort, language, original_title, romaji_title,
           franchise, edition_name, publisher, imprint, status, summary, age_rating,
           genres, tags, cover_policy, cover_volume_id, cover_image_digest,
           locked_fields, external_ids, total_volumes, release_year, created_at, updated_at,
-          resolver_key, resolver_key_hash
+          resolver_key, resolver_key_hash, reading_kana, title_key, title_sort_key
 `
 
 type UpdateSeriesParams struct {
@@ -1793,6 +1851,7 @@ type UpdateSeriesParams struct {
 	LibraryID        string
 	Title            string
 	TitleSort        string
+	ReadingKana      *string
 	Language         *string
 	OriginalTitle    *string
 	RomajiTitle      *string
@@ -1815,6 +1874,8 @@ type UpdateSeriesParams struct {
 	UpdatedAt        time.Time
 	ResolverKey      *string
 	ResolverKeyHash  []byte
+	TitleKey         []byte
+	TitleSortKey     []byte
 }
 
 func (q *Queries) UpdateSeries(ctx context.Context, arg UpdateSeriesParams) (Series, error) {
@@ -1823,6 +1884,7 @@ func (q *Queries) UpdateSeries(ctx context.Context, arg UpdateSeriesParams) (Ser
 		arg.LibraryID,
 		arg.Title,
 		arg.TitleSort,
+		arg.ReadingKana,
 		arg.Language,
 		arg.OriginalTitle,
 		arg.RomajiTitle,
@@ -1845,6 +1907,8 @@ func (q *Queries) UpdateSeries(ctx context.Context, arg UpdateSeriesParams) (Ser
 		arg.UpdatedAt,
 		arg.ResolverKey,
 		arg.ResolverKeyHash,
+		arg.TitleKey,
+		arg.TitleSortKey,
 	)
 	var i Series
 	err := row.Scan(
@@ -1875,6 +1939,9 @@ func (q *Queries) UpdateSeries(ctx context.Context, arg UpdateSeriesParams) (Ser
 		&i.UpdatedAt,
 		&i.ResolverKey,
 		&i.ResolverKeyHash,
+		&i.ReadingKana,
+		&i.TitleKey,
+		&i.TitleSortKey,
 	)
 	return i, err
 }
@@ -1883,39 +1950,43 @@ const updateSeriesMetadata = `-- name: UpdateSeriesMetadata :one
 UPDATE series
 SET title = $2,
     title_sort = $3,
-    language = $4,
-    original_title = $5,
-    romaji_title = $6,
-    franchise = $7,
-    edition_name = $8,
-    publisher = $9,
-    imprint = $10,
-    status = $11,
-    summary = $12,
-    age_rating = $13,
-    genres = $14,
-    tags = $15,
-    cover_policy = $16,
-    cover_image_digest = $17,
-    locked_fields = $18,
-    external_ids = $19,
-    total_volumes = $20,
-    release_year = $21,
-    updated_at = $22,
-    resolver_key = $23,
-    resolver_key_hash = $24
+    reading_kana = $4,
+    language = $5,
+    original_title = $6,
+    romaji_title = $7,
+    franchise = $8,
+    edition_name = $9,
+    publisher = $10,
+    imprint = $11,
+    status = $12,
+    summary = $13,
+    age_rating = $14,
+    genres = $15,
+    tags = $16,
+    cover_policy = $17,
+    cover_image_digest = $18,
+    locked_fields = $19,
+    external_ids = $20,
+    total_volumes = $21,
+    release_year = $22,
+    updated_at = $23,
+    resolver_key = $24,
+    resolver_key_hash = $25,
+    title_key = $26,
+    title_sort_key = $27
 WHERE id = $1
 RETURNING id, library_id, title, title_sort, language, original_title, romaji_title,
           franchise, edition_name, publisher, imprint, status, summary, age_rating,
           genres, tags, cover_policy, cover_volume_id, cover_image_digest,
           locked_fields, external_ids, total_volumes, release_year, created_at, updated_at,
-          resolver_key, resolver_key_hash
+          resolver_key, resolver_key_hash, reading_kana, title_key, title_sort_key
 `
 
 type UpdateSeriesMetadataParams struct {
 	ID               string
 	Title            string
 	TitleSort        string
+	ReadingKana      *string
 	Language         *string
 	OriginalTitle    *string
 	RomajiTitle      *string
@@ -1937,6 +2008,8 @@ type UpdateSeriesMetadataParams struct {
 	UpdatedAt        time.Time
 	ResolverKey      *string
 	ResolverKeyHash  []byte
+	TitleKey         []byte
+	TitleSortKey     []byte
 }
 
 func (q *Queries) UpdateSeriesMetadata(ctx context.Context, arg UpdateSeriesMetadataParams) (Series, error) {
@@ -1944,6 +2017,7 @@ func (q *Queries) UpdateSeriesMetadata(ctx context.Context, arg UpdateSeriesMeta
 		arg.ID,
 		arg.Title,
 		arg.TitleSort,
+		arg.ReadingKana,
 		arg.Language,
 		arg.OriginalTitle,
 		arg.RomajiTitle,
@@ -1965,6 +2039,8 @@ func (q *Queries) UpdateSeriesMetadata(ctx context.Context, arg UpdateSeriesMeta
 		arg.UpdatedAt,
 		arg.ResolverKey,
 		arg.ResolverKeyHash,
+		arg.TitleKey,
+		arg.TitleSortKey,
 	)
 	var i Series
 	err := row.Scan(
@@ -1995,6 +2071,9 @@ func (q *Queries) UpdateSeriesMetadata(ctx context.Context, arg UpdateSeriesMeta
 		&i.UpdatedAt,
 		&i.ResolverKey,
 		&i.ResolverKeyHash,
+		&i.ReadingKana,
+		&i.TitleKey,
+		&i.TitleSortKey,
 	)
 	return i, err
 }
@@ -2008,17 +2087,20 @@ SET library_id = $2,
     chapter_end = $6,
     chapter_range_source = $7,
     title = $8,
-    summary = $9,
-    release_date = $10,
-    page_count = $11,
-    preferred_asset_id = $12,
-    external_ids = $13,
-    locked_fields = $14,
-    updated_at = $15
+    title_sort = $9,
+    summary = $10,
+    release_date = $11,
+    page_count = $12,
+    preferred_asset_id = $13,
+    external_ids = $14,
+    locked_fields = $15,
+    updated_at = $16,
+    title_key = $17,
+    title_sort_key = $18
 WHERE id = $1
 RETURNING id, library_id, kind, number, chapter_start, chapter_end, chapter_range_source,
           title, summary, release_date, page_count, preferred_asset_id, external_ids,
-          locked_fields, created_at, updated_at
+          locked_fields, created_at, updated_at, title_sort, title_key, title_sort_key
 `
 
 type UpdateVolumeParams struct {
@@ -2030,6 +2112,7 @@ type UpdateVolumeParams struct {
 	ChapterEnd         pgtype.Float8
 	ChapterRangeSource *string
 	Title              *string
+	TitleSort          *string
 	Summary            *string
 	ReleaseDate        pgtype.Date
 	PageCount          int32
@@ -2037,6 +2120,8 @@ type UpdateVolumeParams struct {
 	ExternalIds        []byte
 	LockedFields       []byte
 	UpdatedAt          time.Time
+	TitleKey           []byte
+	TitleSortKey       []byte
 }
 
 func (q *Queries) UpdateVolume(ctx context.Context, arg UpdateVolumeParams) (Volume, error) {
@@ -2049,6 +2134,7 @@ func (q *Queries) UpdateVolume(ctx context.Context, arg UpdateVolumeParams) (Vol
 		arg.ChapterEnd,
 		arg.ChapterRangeSource,
 		arg.Title,
+		arg.TitleSort,
 		arg.Summary,
 		arg.ReleaseDate,
 		arg.PageCount,
@@ -2056,6 +2142,8 @@ func (q *Queries) UpdateVolume(ctx context.Context, arg UpdateVolumeParams) (Vol
 		arg.ExternalIds,
 		arg.LockedFields,
 		arg.UpdatedAt,
+		arg.TitleKey,
+		arg.TitleSortKey,
 	)
 	var i Volume
 	err := row.Scan(
@@ -2075,6 +2163,9 @@ func (q *Queries) UpdateVolume(ctx context.Context, arg UpdateVolumeParams) (Vol
 		&i.LockedFields,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.TitleSort,
+		&i.TitleKey,
+		&i.TitleSortKey,
 	)
 	return i, err
 }

@@ -346,7 +346,10 @@ func TestSidecarIntegration_BookComicInfoOPFCreditsEntitiesAndRollback(t *testin
 		t.Fatalf("expected 1 OPF secondary membership under folder-first, got %d", secCount)
 	}
 
-	// Series title_sort must NOT receive Calibre title_sort.
+	// Series title_sort must NOT receive Calibre title_sort; volume title_sort MUST receive it.
+	if vol.TitleSort == nil || *vol.TitleSort != "Sort Stay On Book" {
+		t.Fatalf("expected Calibre title_sort persisted on volume, got %v", vol.TitleSort)
+	}
 	primarySeriesID := testdb.QueryVal[string](ctx, t, db, `SELECT series_id FROM series_memberships WHERE volume_id = $1 AND is_primary = TRUE`, volID)
 	ser, _ := cw.GetSeriesByID(ctx, primarySeriesID)
 	if ser.TitleSort == "Sort Stay On Book" {
@@ -854,6 +857,9 @@ func TestSidecarIntegration_SharedSeriesBothOrdersEmbeddedPeerAndGenericCalibre(
 		vol, _ := cw.GetVolumeByID(ctx, volID)
 		if vol.Title == nil || *vol.Title != "Calibre Sole Title" {
 			t.Fatalf("expected Calibre sole title, got %+v", vol)
+		}
+		if vol.TitleSort == nil || *vol.TitleSort != "Sole Title, Calibre" {
+			t.Fatalf("expected Calibre sole title_sort on volume, got %v", vol.TitleSort)
 		}
 
 		// Adding a second book in SoleBook makes metadata.opf ambiguous (indeterminate): preserves prior title!
@@ -2507,6 +2513,190 @@ func TestSidecarIntegration_FirstMylarAndOrdinaryNeighborSameDirectoryConcurrent
 					t.Fatalf("idempotent rescan must keep SameHeroPub, got %+v", ser)
 				}
 			})
+		}
+	})
+}
+
+func TestSidecarIntegration_BookTitleSortOwnershipAndV1Recovery(t *testing.T) {
+	db := testdb.NewMigrated(t)
+	ctx := context.Background()
+	formats := newSidecarTestFormats(t)
+	now := time.Date(2027, 1, 2, 2, 0, 0, 0, time.UTC)
+
+	t.Run("opf book title_sort add/edit/indeterminate/lock/remove never contaminates series", func(t *testing.T) {
+		rootDir := t.TempDir()
+		dir := filepath.Join(rootDir, "TheBookSeries")
+		mediaPath := filepath.Join(dir, "Book.cbz")
+		makeSidecarCBZ(t, mediaPath, `<ComicInfo><Series>The Book Series</Series><LanguageISO>en</LanguageISO><Number>1</Number></ComicInfo>`)
+		opfPath := filepath.Join(dir, "Book.opf")
+		writeSidecarText(t, opfPath, `<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>The Book One</dc:title>
+    <meta name="calibre:title_sort" content="Book One, The"/>
+  </metadata>
+</package>`)
+
+		lib, root := seedSidecarLibrary(ctx, t, db, "BookSortLife", rootDir, nil)
+		cw := postgres.NewCatalogueWriteRepository(db.Pool)
+		sc, _ := scanner.NewScanner(postgres.NewTransactor(db.Pool), scanner.Options{Now: func() time.Time { return now }})
+		if _, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{Formats: formats}); err != nil {
+			t.Fatal(err)
+		}
+		volID := testdb.QueryVal[string](ctx, t, db, `SELECT volume_id FROM media_assets WHERE library_root_id = $1`, root.ID)
+		serID := testdb.QueryVal[string](ctx, t, db, `SELECT series_id FROM series_memberships WHERE volume_id = $1 AND is_primary = TRUE`, volID)
+
+		vol, _ := cw.GetVolumeByID(ctx, volID)
+		ser, _ := cw.GetSeriesByID(ctx, serID)
+		if vol.TitleSort == nil || *vol.TitleSort != "Book One, The" {
+			t.Fatalf("expected initial book title_sort, got %v", vol.TitleSort)
+		}
+		if ser.TitleSort != "book series" {
+			t.Fatalf("expected series title_sort 'book series' (no book contamination), got %q", ser.TitleSort)
+		}
+
+		// Malformed OPF is indeterminate: preserves prior owned book title_sort.
+		writeSidecarText(t, opfPath, `<package><broken`)
+		sc2, _ := scanner.NewScanner(postgres.NewTransactor(db.Pool), scanner.Options{Now: func() time.Time { return now.Add(time.Minute) }})
+		if _, err := sc2.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{Formats: formats}); err != nil {
+			t.Fatal(err)
+		}
+		if vol, _ = cw.GetVolumeByID(ctx, volID); vol.TitleSort == nil || *vol.TitleSort != "Book One, The" {
+			t.Fatalf("indeterminate OPF dropped book title_sort: %v", vol.TitleSort)
+		}
+
+		// Confirmed removal clears owned book title_sort.
+		if err := os.Remove(opfPath); err != nil {
+			t.Fatal(err)
+		}
+		sc3, _ := scanner.NewScanner(postgres.NewTransactor(db.Pool), scanner.Options{Now: func() time.Time { return now.Add(2 * time.Minute) }})
+		if _, err := sc3.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{Formats: formats}); err != nil {
+			t.Fatal(err)
+		}
+		if vol, _ = cw.GetVolumeByID(ctx, volID); vol.TitleSort != nil {
+			t.Fatalf("confirmed OPF removal did not clear owned book title_sort: %v", *vol.TitleSort)
+		}
+
+		// Re-add then lock title_sort: subsequent removal preserves locked manual override.
+		writeSidecarText(t, opfPath, `<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>The Book One</dc:title>
+    <meta name="calibre:title_sort" content="Re-added, The"/>
+  </metadata>
+</package>`)
+		sc4, _ := scanner.NewScanner(postgres.NewTransactor(db.Pool), scanner.Options{Now: func() time.Time { return now.Add(3 * time.Minute) }})
+		if _, err := sc4.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{Formats: formats}); err != nil {
+			t.Fatal(err)
+		}
+		vol, _ = cw.GetVolumeByID(ctx, volID)
+		manual := "Locked Manual, Book"
+		vol.TitleSort = &manual
+		vol.LockedFields = domain.FieldLocks{"title_sort": true}
+		if err := cw.UpdateVolume(ctx, vol); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(opfPath); err != nil {
+			t.Fatal(err)
+		}
+		sc5, _ := scanner.NewScanner(postgres.NewTransactor(db.Pool), scanner.Options{Now: func() time.Time { return now.Add(4 * time.Minute) }})
+		if _, err := sc5.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{Formats: formats}); err != nil {
+			t.Fatal(err)
+		}
+		if vol, _ = cw.GetVolumeByID(ctx, volID); vol.TitleSort == nil || *vol.TitleSort != manual {
+			t.Fatalf("locked manual book title_sort overwritten: %v", vol.TitleSort)
+		}
+	})
+
+	t.Run("recovers 0012 v1 stored OPF book title_sort without modifying media and retries on rollback", func(t *testing.T) {
+		rootDir := t.TempDir()
+		dir := filepath.Join(rootDir, "RecoverDir")
+		mediaPath := filepath.Join(dir, "Only.cbz")
+		makeSidecarCBZ(t, mediaPath, `<ComicInfo><Series>Recover Series</Series><Number>1</Number></ComicInfo>`)
+		opfPath := filepath.Join(dir, "Only.opf")
+		writeSidecarText(t, opfPath, `<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>The Recovered Book</dc:title>
+    <meta name="calibre:title_sort" content="Recovered Book, The"/>
+  </metadata>
+</package>`)
+		mediaBefore, err := os.Stat(mediaPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		lib, root := seedSidecarLibrary(ctx, t, db, "RecoverLib", rootDir, nil)
+		cw := postgres.NewCatalogueWriteRepository(db.Pool)
+		sc, _ := scanner.NewScanner(postgres.NewTransactor(db.Pool), scanner.Options{Now: func() time.Time { return now }})
+		if _, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{Formats: formats}); err != nil {
+			t.Fatal(err)
+		}
+		assetID := testdb.QueryVal[string](ctx, t, db, `SELECT id FROM media_assets WHERE library_root_id = $1`, root.ID)
+		volID := testdb.QueryVal[string](ctx, t, db, `SELECT volume_id FROM media_assets WHERE id = $1`, assetID)
+
+		// Simulate pre-0013 state: volumes.title_sort NULL, no ownership entry for title_sort, sidecar state at version=1.
+		if _, err := db.Exec(ctx, `UPDATE volumes SET title_sort = NULL WHERE id = $1`, volID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(ctx, `
+			UPDATE scanner_volume_metadata_ownership
+			SET state = jsonb_set(state, '{fields}', (state->'fields') - 'title_sort')
+			WHERE volume_id = $1`, volID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(ctx, `
+			UPDATE scanner_asset_sidecar_state
+			SET version = 1, state = jsonb_set(state, '{version}', '1'::jsonb)
+			WHERE asset_id = $1`, assetID); err != nil {
+			t.Fatal(err)
+		}
+
+		// Injected failure keeps version=1 so next scan retries.
+		failTx := &sidecarFailUpdateVolumeTx{Transactor: postgres.NewTransactor(db.Pool), failOnce: true}
+		failSc, _ := scanner.NewScanner(failTx, scanner.Options{Now: func() time.Time { return now.Add(time.Minute) }})
+		if _, err := failSc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{Formats: formats}); err == nil {
+			t.Fatal("expected injected rollback error")
+		}
+		if ver := testdb.QueryVal[int](ctx, t, db, `SELECT version FROM scanner_asset_sidecar_state WHERE asset_id = $1`, assetID); ver != 1 {
+			t.Fatalf("rollback bumped state version to %d", ver)
+		}
+
+		// Normal read-only retry recovers volumes.title_sort and bumps version to 2.
+		scRetry, _ := scanner.NewScanner(postgres.NewTransactor(db.Pool), scanner.Options{Now: func() time.Time { return now.Add(2 * time.Minute) }})
+		if _, err := scRetry.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{Formats: formats}); err != nil {
+			t.Fatal(err)
+		}
+		vol, _ := cw.GetVolumeByID(ctx, volID)
+		if vol.TitleSort == nil || *vol.TitleSort != "Recovered Book, The" {
+			t.Fatalf("v1 recovery did not restore volumes.title_sort: %v", vol.TitleSort)
+		}
+		if ver := testdb.QueryVal[int](ctx, t, db, `SELECT version FROM scanner_asset_sidecar_state WHERE asset_id = $1`, assetID); ver != scanner.SidecarStateVersion {
+			t.Fatalf("expected version %d after recovery, got %d", scanner.SidecarStateVersion, ver)
+		}
+
+		// Media file untouched.
+		mediaAfter, err := os.Stat(mediaPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if mediaAfter.Size() != mediaBefore.Size() || !mediaAfter.ModTime().Equal(mediaBefore.ModTime()) {
+			t.Fatalf("media file mutated during v1 recovery")
+		}
+
+		// Subsequent rescan is a complete idempotent no-op (no events, no updated_at bump).
+		eventsBefore := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1`, volID)
+		updBefore := vol.UpdatedAt
+		scNoop, _ := scanner.NewScanner(postgres.NewTransactor(db.Pool), scanner.Options{Now: func() time.Time { return now.Add(3 * time.Minute) }})
+		if _, err := scNoop.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{Formats: formats}); err != nil {
+			t.Fatal(err)
+		}
+		volAfter, _ := cw.GetVolumeByID(ctx, volID)
+		if !volAfter.UpdatedAt.Equal(updBefore) {
+			t.Fatalf("idempotent rescan bumped updated_at: %s -> %s", updBefore, volAfter.UpdatedAt)
+		}
+		if eventsAfter := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1`, volID); eventsAfter != eventsBefore {
+			t.Fatalf("idempotent rescan emitted events: %d -> %d", eventsBefore, eventsAfter)
 		}
 	})
 }

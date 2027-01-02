@@ -177,6 +177,57 @@ func TestSidecarState_IndeterminatePreservesLastGoodAndMylarIsolation(t *testing
 	if _, hasSort := serCands["title_sort"]; hasSort {
 		t.Fatal("Calibre title_sort must never be applied to series")
 	}
+	// Book-level OPF/Calibre title_sort IS collected on volumes.
+	volCands, _, _, _, _, _ := collectVolumeFieldCandidates([]assetContributor{{asset: calAsset, state: calSt}})
+	if _, hasVolSort := volCands["title_sort"]; !hasVolSort {
+		t.Fatal("expected Calibre title_sort candidate on volume")
+	}
+}
+
+func TestSidecarState_BookTitleSortRecoveryEligibility(t *testing.T) {
+	v1WithOPF := AssetSidecarState{
+		Version: 1,
+		Sources: map[string]PersistedSidecarSource{
+			string(SidecarKindOPFBase): {
+				Kind: SidecarKindOPFBase,
+				LastGood: &SidecarSnapshot{
+					Source: sidecar.SourceOPF,
+					Volume: sidecar.VolumeMetadata{TitleSort: "Recovered, The"},
+				},
+			},
+		},
+	}
+	if !assetSidecarStateNeedsBookTitleSortRecovery(1, v1WithOPF) {
+		t.Fatal("expected v1 OPF sidecar title_sort to trigger recovery")
+	}
+	if assetSidecarStateNeedsBookTitleSortRecovery(SidecarStateVersion, AssetSidecarState{Version: SidecarStateVersion, Sources: v1WithOPF.Sources}) {
+		t.Fatal("v2 state must not re-trigger recovery")
+	}
+	v1EmbeddedOnly := AssetSidecarState{
+		Version: 1,
+		Embedded: &SidecarSnapshot{
+			Source: sidecar.SourceOPF,
+			Volume: sidecar.VolumeMetadata{TitleSort: "Embedded, The"},
+		},
+	}
+	if !assetSidecarStateNeedsBookTitleSortRecovery(1, v1EmbeddedOnly) {
+		t.Fatal("expected v1 embedded OPF title_sort to trigger recovery")
+	}
+	v1NoSort := AssetSidecarState{
+		Version: 1,
+		Sources: map[string]PersistedSidecarSource{
+			string(SidecarKindMylar): {
+				Kind: SidecarKindMylar,
+				LastGood: &SidecarSnapshot{
+					Source: sidecar.SourceMylar,
+					Volume: sidecar.VolumeMetadata{TitleSort: "Ignored Mylar"},
+				},
+			},
+		},
+	}
+	if assetSidecarStateNeedsBookTitleSortRecovery(1, v1NoSort) {
+		t.Fatal("Mylar v1 state must never trigger book title_sort recovery")
+	}
 }
 
 func TestSidecarState_ResolveMergedRunAndNumberEvidence(t *testing.T) {
