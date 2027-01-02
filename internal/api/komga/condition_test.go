@@ -278,3 +278,64 @@ func TestConditionDuplicateAndDistinctCompactionWithinWireBudget(t *testing.T) {
 		t.Fatalf("4097 duplicate wire nodes got err=%v, want ErrInvalidInput", err)
 	}
 }
+
+func TestConditionCompactionKeyUnambiguous(t *testing.T) {
+	// Distinct ID lists with embedded U+001F must NOT collide in outer allOf.
+	body := `{"allOf":[
+		{"anyOf":[{"libraryId":{"operator":"is","value":"lib-1"}},{"libraryId":{"operator":"is","value":"x\u001flib-2"}}]},
+		{"anyOf":[{"libraryId":{"operator":"is","value":"lib-1\u001fx"}},{"libraryId":{"operator":"is","value":"lib-2"}}]}
+	]}`
+	out, err := extractConditionForTarget(json.RawMessage(body), komgaTargetSeries)
+	if err != nil || out.empty || out.filter == nil {
+		t.Fatalf("unexpected parse result: %+v, %v", out, err)
+	}
+	if out.filter.Kind != domain.FilterExprAnd || len(out.filter.Children) != 2 {
+		t.Fatalf("distinct U+001F libraryId IN lists collapsed: %+v", out.filter)
+	}
+	if err := domain.ValidateFilterExpr(domain.QueryTargetSeries, out.filter); err != nil {
+		t.Fatalf("ValidateFilterExpr: %v", err)
+	}
+
+	// Analogous distinct genre and tag lists containing U+001F and structural delimiters.
+	for _, field := range []string{"genre", "tag"} {
+		t.Run(field, func(t *testing.T) {
+			raw := fmt.Sprintf(`{"allOf":[
+				{"anyOf":[{"%s":{"operator":"is","value":"a"}},{"%s":{"operator":"is","value":"b\u001fc,);:"}}]},
+				{"anyOf":[{"%s":{"operator":"is","value":"a\u001fb"}},{"%s":{"operator":"is","value":"c,);:"}}]}
+			]}`, field, field, field, field)
+			got, err := extractConditionForTarget(json.RawMessage(raw), komgaTargetSeries)
+			if err != nil || got.empty || got.filter == nil {
+				t.Fatalf("unexpected parse result: %+v, %v", got, err)
+			}
+			if got.filter.Kind != domain.FilterExprAnd || len(got.filter.Children) != 2 {
+				t.Fatalf("distinct %s lists collapsed: %+v", field, got.filter)
+			}
+		})
+	}
+
+	// Distinct nested expressions containing serialized key delimiters must produce distinct keys.
+	k1 := filterExprKey(domain.AndExpr(
+		domain.LeafExpr(domain.FieldID, domain.OpEq, domain.IDValue("a;L:")),
+		domain.LeafExpr(domain.FieldID, domain.OpEq, domain.IDValue("b")),
+	))
+	k2 := filterExprKey(domain.AndExpr(
+		domain.LeafExpr(domain.FieldID, domain.OpEq, domain.IDValue("a")),
+		domain.LeafExpr(domain.FieldID, domain.OpEq, domain.IDValue("L:;b")),
+	))
+	if k1 == k2 {
+		t.Fatalf("distinct nested delimiter expressions produced identical key: %q", k1)
+	}
+
+	// Truly identical U+001F lists MUST still deduplicate to a single leaf.
+	dup := `{"allOf":[
+		{"anyOf":[{"libraryId":{"operator":"is","value":"lib-1"}},{"libraryId":{"operator":"is","value":"x\u001flib-2"}}]},
+		{"anyOf":[{"libraryId":{"operator":"is","value":"lib-1"}},{"libraryId":{"operator":"is","value":"x\u001flib-2"}}]}
+	]}`
+	gotDup, err := extractConditionForTarget(json.RawMessage(dup), komgaTargetSeries)
+	if err != nil || gotDup.empty || gotDup.filter == nil {
+		t.Fatalf("unexpected dup result: %+v, %v", gotDup, err)
+	}
+	if gotDup.filter.Kind != domain.FilterExprLeaf || gotDup.filter.Leaf.Op != domain.OpIn {
+		t.Fatalf("identical U+001F lists did not deduplicate: %+v", gotDup.filter)
+	}
+}

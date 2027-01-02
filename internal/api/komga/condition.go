@@ -419,7 +419,58 @@ func buildMergedLeaf(sample *domain.FilterLeaf, vals []string, scalarOp, listOp 
 	}
 }
 
+func appendFramedString(b *strings.Builder, s string) {
+	b.WriteString(strconv.Itoa(len(s)))
+	b.WriteByte(':')
+	b.WriteString(s)
+	b.WriteByte(';')
+}
+
+func appendFramedList(b *strings.Builder, items []string) {
+	b.WriteString(strconv.Itoa(len(items)))
+	b.WriteByte('[')
+	for _, s := range items {
+		appendFramedString(b, s)
+	}
+	b.WriteByte(']')
+}
+
+func appendFramedEnumList[T ~string](b *strings.Builder, items []T) {
+	b.WriteString(strconv.Itoa(len(items)))
+	b.WriteByte('[')
+	for _, item := range items {
+		appendFramedString(b, string(item))
+	}
+	b.WriteByte(']')
+}
+
+func appendFramedCredit(b *strings.Builder, c domain.FilterCredit) {
+	appendFramedString(b, c.PersonID)
+	if c.Role == nil {
+		b.WriteString("0;")
+		return
+	}
+	b.WriteString("1:")
+	appendFramedString(b, string(*c.Role))
+}
+
+func filterExprKindTag(k domain.FilterExprKind) string {
+	switch k {
+	case domain.FilterExprAnd:
+		return "A"
+	case domain.FilterExprOr:
+		return "O"
+	case domain.FilterExprNot:
+		return "N"
+	default:
+		return "?"
+	}
+}
+
 func filterExprKey(root *domain.FilterExpr) string {
+	if root == nil {
+		return "0;"
+	}
 	type frame struct {
 		node     *domain.FilterExpr
 		expanded bool
@@ -433,8 +484,15 @@ func filterExprKey(root *domain.FilterExpr) string {
 		if f.expanded {
 			stack = stack[:idx]
 			start := len(parts) - f.count
-			joined := string(f.node.Kind) + "(" + strings.Join(parts[start:], ",") + ")"
-			parts = append(parts[:start], joined)
+			var b strings.Builder
+			b.WriteString(filterExprKindTag(f.node.Kind))
+			appendFramedList(&b, parts[start:])
+			parts = append(parts[:start], b.String())
+			continue
+		}
+		if f.node == nil {
+			stack = stack[:idx]
+			parts = append(parts, "0;")
 			continue
 		}
 		switch f.node.Kind {
@@ -464,41 +522,70 @@ func filterExprKey(root *domain.FilterExpr) string {
 
 func filterLeafKey(l *domain.FilterLeaf) string {
 	if l == nil {
-		return "nil"
+		return "L0;"
 	}
-	v := l.Value
-	var payload string
+	var b strings.Builder
+	b.WriteByte('L')
+	appendFramedString(&b, string(l.Field))
+	appendFramedString(&b, string(l.Op))
+	b.WriteString(strconv.Itoa(int(l.Value.Kind)))
+	b.WriteByte(':')
+	appendFramedValue(&b, l.Value)
+	return b.String()
+}
+
+func appendFramedValue(b *strings.Builder, v domain.FilterValue) {
 	switch v.Kind {
+	case domain.ValueNone:
+		b.WriteString("0;")
 	case domain.ValueID:
-		payload = v.ID
+		appendFramedString(b, v.ID)
 	case domain.ValueIDList:
-		payload = strings.Join(v.IDs, "\x1f")
+		appendFramedList(b, v.IDs)
 	case domain.ValueString:
-		payload = v.String
+		appendFramedString(b, v.String)
 	case domain.ValueStringList:
-		payload = strings.Join(v.Strings, "\x1f")
+		appendFramedList(b, v.Strings)
 	case domain.ValueBool:
-		payload = strconv.FormatBool(v.Bool)
-	case domain.ValueReadStatus:
-		payload = string(v.ReadStatus)
-	case domain.ValueReadStatusList:
-		strs := make([]string, len(v.ReadStatuses))
-		for i, s := range v.ReadStatuses {
-			strs[i] = string(s)
+		if v.Bool {
+			b.WriteString("1;")
+		} else {
+			b.WriteString("0;")
 		}
-		payload = strings.Join(strs, "\x1f")
+	case domain.ValueInt:
+		b.WriteString(strconv.FormatInt(v.Int, 10))
+		b.WriteByte(';')
+	case domain.ValueFloat:
+		b.WriteString(strconv.FormatUint(math.Float64bits(v.Float), 16))
+		b.WriteByte(';')
+	case domain.ValueTimestamp:
+		appendFramedString(b, v.Timestamp)
+	case domain.ValueDate:
+		appendFramedString(b, v.Date)
 	case domain.ValueSeriesStatus:
-		payload = string(v.SeriesStatus)
+		appendFramedString(b, string(v.SeriesStatus))
 	case domain.ValueSeriesStatusList:
-		strs := make([]string, len(v.SeriesStatuses))
-		for i, s := range v.SeriesStatuses {
-			strs[i] = string(s)
+		appendFramedEnumList(b, v.SeriesStatuses)
+	case domain.ValueVolumeKind:
+		appendFramedString(b, string(v.VolumeKind))
+	case domain.ValueVolumeKindList:
+		appendFramedEnumList(b, v.VolumeKinds)
+	case domain.ValueReadStatus:
+		appendFramedString(b, string(v.ReadStatus))
+	case domain.ValueReadStatusList:
+		appendFramedEnumList(b, v.ReadStatuses)
+	case domain.ValueCredit:
+		appendFramedCredit(b, v.Credit)
+	case domain.ValueCreditList:
+		b.WriteString(strconv.Itoa(len(v.Credits)))
+		b.WriteByte('[')
+		for _, c := range v.Credits {
+			appendFramedCredit(b, c)
 		}
-		payload = strings.Join(strs, "\x1f")
+		b.WriteByte(']')
 	default:
-		payload = strconv.Itoa(int(v.Kind))
+		b.WriteString("?;")
 	}
-	return fmt.Sprintf("L:%s:%s:%d:%d:%s", l.Field, l.Op, v.Kind, len(payload), payload)
 }
 
 // Each recursive call consumes a node and checks depth before visiting children.

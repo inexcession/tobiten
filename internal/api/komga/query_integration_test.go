@@ -349,4 +349,20 @@ func TestKomgaQueryIntegration_AUD011EndToEnd(t *testing.T) {
 			t.Fatalf("GET %s expected empty, got total=%d len=%d", path, pg.TotalElements, len(pg.Content))
 		}
 	}
+
+	// 13. Attempt-2 regression: disjoint U+001F libraryId IN lists do not collapse; identical ones still deduplicate.
+	disjointUS := `{"condition":{"allOf":[
+		{"anyOf":[{"libraryId":{"operator":"is","value":"k-lib-1"}},{"libraryId":{"operator":"is","value":"x\u001fk-lib-2"}}]},
+		{"anyOf":[{"libraryId":{"operator":"is","value":"k-lib-1\u001fx"}},{"libraryId":{"operator":"is","value":"k-lib-2"}}]}
+	]}}`
+	if pg := postSeries(alice, "/komga/api/v1/series/list", disjointUS); pg.TotalElements != 0 || len(pg.Content) != 0 {
+		t.Fatalf("disjoint U+001F libraryId groups collapsed: got %v total=%d", seriesIDs(pg), pg.TotalElements)
+	}
+	dupUS := `{"condition":{"allOf":[
+		{"anyOf":[{"libraryId":{"operator":"is","value":"k-lib-2"}},{"libraryId":{"operator":"is","value":"x\u001fk-lib-1"}}]},
+		{"anyOf":[{"libraryId":{"operator":"is","value":"k-lib-2"}},{"libraryId":{"operator":"is","value":"x\u001fk-lib-1"}}]}
+	]}}`
+	if pg := postSeries(alice, "/komga/api/v1/series/list", dupUS); !slices.Equal(seriesIDs(pg), []string{"k-s-2"}) || pg.TotalElements != 1 {
+		t.Fatalf("identical U+001F libraryId groups got %v total=%d, want [k-s-2]", seriesIDs(pg), pg.TotalElements)
+	}
 }

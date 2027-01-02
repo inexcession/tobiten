@@ -4354,6 +4354,63 @@ func TestKomgaUnsupportedNarrowing_ZeroServiceCalls(t *testing.T) {
 	}
 }
 
+func TestKomgaCompaction_DistinctListsWithControlSeparator(t *testing.T) {
+	lib, cur, ks := seedFixture()
+	lib.series[0].Genres = []string{"action"}
+	lib.series[0].Tags = []string{"alpha"}
+	srv := newTestServer(t, "http://localhost:8080", lib, cur, ks)
+	h := srv.Handler()
+
+	cases := []struct {
+		name string
+		body string
+	}{
+		{
+			name: "libraryId",
+			body: `{"condition":{"allOf":[
+				{"anyOf":[{"libraryId":{"operator":"is","value":"lib-1"}},{"libraryId":{"operator":"is","value":"x\u001flib-2"}}]},
+				{"anyOf":[{"libraryId":{"operator":"is","value":"lib-1\u001fx"}},{"libraryId":{"operator":"is","value":"lib-2"}}]}
+			]}}`,
+		},
+		{
+			name: "genre",
+			body: `{"condition":{"allOf":[
+				{"anyOf":[{"genre":{"operator":"is","value":"action"}},{"genre":{"operator":"is","value":"x\u001fdrama"}}]},
+				{"anyOf":[{"genre":{"operator":"is","value":"action\u001fx"}},{"genre":{"operator":"is","value":"drama"}}]}
+			]}}`,
+		},
+		{
+			name: "tag",
+			body: `{"condition":{"allOf":[
+				{"anyOf":[{"tag":{"operator":"is","value":"alpha"}},{"tag":{"operator":"is","value":"x\u001fbeta"}}]},
+				{"anyOf":[{"tag":{"operator":"is","value":"alpha\u001fx"}},{"tag":{"operator":"is","value":"beta"}}]}
+			]}}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/komga/api/v1/series/list", strings.NewReader(tc.body))
+			req.Header.Set("Authorization", basicHeader())
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+			}
+			if err := domain.ValidateFilterExpr(domain.QueryTargetSeries, lib.lastSeriesFilter.Filter); err != nil {
+				t.Fatalf("invalid typed filter: %v", err)
+			}
+			var pg komga.SpringPage[json.RawMessage]
+			if err := json.Unmarshal(rec.Body.Bytes(), &pg); err != nil {
+				t.Fatalf("unmarshal: %v", err)
+			}
+			if pg.TotalElements != 0 || len(pg.Content) != 0 {
+				t.Fatalf("disjoint %s groups collapsed: total=%d items=%d filter=%+v", tc.name, pg.TotalElements, len(pg.Content), lib.lastSeriesFilter.Filter)
+			}
+		})
+	}
+}
+
 type zeroPageReader struct{}
 
 func (zeroPageReader) Read(p []byte) (int, error) { clear(p); return len(p), nil }
