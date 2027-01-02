@@ -3379,3 +3379,399 @@ func TestSidecarIntegration_EmbeddedBookTitleSortLifecycle(t *testing.T) {
 		}
 	})
 }
+
+func swapFilesOnDisk(t *testing.T, pathA, pathB string, mtime time.Time) {
+	t.Helper()
+	tmp := pathA + ".swap-tmp"
+	if err := os.Rename(pathA, tmp); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(pathB, pathA); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, pathB); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{pathA, pathB} {
+		if err := os.Chtimes(p, mtime, mtime); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func rotateThreeFilesOnDisk(t *testing.T, pathA, pathB, pathC string, mtime time.Time) {
+	t.Helper()
+	// Rotates contents: A->B, B->C, C->A.
+	tmp := pathA + ".rot-tmp"
+	if err := os.Rename(pathC, tmp); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(pathB, pathC); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(pathA, pathB); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, pathA); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{pathA, pathB, pathC} {
+		if err := os.Chtimes(p, mtime, mtime); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestSidecarIntegration_SharedVolumeMoveComponentBookSort(t *testing.T) {
+	db := testdb.NewMigrated(t)
+	ctx := context.Background()
+	formats := newSidecarTestFormats(t)
+	baseTime := time.Date(2027, 1, 2, 4, 0, 0, 0, time.UTC)
+
+	t.Run("embedded two-variant swap both orders removal fallback rollback and restart", func(t *testing.T) {
+		for _, aFirst := range []bool{true, false} {
+			orderName := "b_first"
+			if aFirst {
+				orderName = "a_first"
+			}
+			t.Run(orderName, func(t *testing.T) {
+				rootDir := t.TempDir()
+				dir := filepath.Join(rootDir, "SwapEmb")
+				pathA := filepath.Join(dir, "A.epub")
+				pathB := filepath.Join(dir, "B.epub")
+				pathV2 := filepath.Join(dir, "V2.cbz")
+
+				bytesAlpha := buildSidecarEPUBBytes(t, "The Swap Saga", "The Swap Book", "Alpha Sort")
+				bytesZeta := buildSidecarEPUBBytes(t, "The Swap Saga", "The Swap Book", "Zeta Sort")
+				bytesNoneAlpha := buildSidecarEPUBBytes(t, "The Swap Saga", "The Swap Book", "")
+				// Ensure distinct digest from bytesNoneAlpha when both have title_sort removed.
+				bytesNoneZeta := buildSidecarEPUBBytes(t, "The Swap Saga", "The Swap Book", " ")
+
+				lib, root := seedSidecarLibrary(ctx, t, db, "SwapEmb-"+orderName, rootDir, nil)
+				tx := postgres.NewTransactor(db.Pool)
+				cw := postgres.NewCatalogueWriteRepository(db.Pool)
+				scanAt := func(ts time.Time) scanner.ScanResult {
+					t.Helper()
+					sc, err := scanner.NewScanner(tx, scanner.Options{Now: func() time.Time { return ts }})
+					if err != nil {
+						t.Fatal(err)
+					}
+					res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{Formats: formats})
+					if err != nil {
+						t.Fatal(err)
+					}
+					return res
+				}
+
+				// Index first variant, then second variant so Asset.ID ordering exercises both directions.
+				if aFirst {
+					writeSidecarEPUBFile(t, pathA, bytesAlpha, baseTime)
+					scanAt(baseTime)
+					writeSidecarEPUBFile(t, pathB, bytesZeta, baseTime)
+					scanAt(baseTime.Add(time.Second))
+				} else {
+					writeSidecarEPUBFile(t, pathB, bytesZeta, baseTime)
+					scanAt(baseTime)
+					writeSidecarEPUBFile(t, pathA, bytesAlpha, baseTime)
+					scanAt(baseTime.Add(time.Second))
+				}
+				makeSidecarCBZ(t, pathV2, `<ComicInfo><Series>The Swap Saga</Series><Title>Middle Book</Title><Number>2</Number></ComicInfo>`)
+				scanAt(baseTime.Add(2 * time.Second))
+
+				assetAID := testdb.QueryVal[string](ctx, t, db, `SELECT id FROM media_assets WHERE library_root_id = $1 AND rel_path_display = 'SwapEmb/A.epub'`, root.ID)
+				assetBID := testdb.QueryVal[string](ctx, t, db, `SELECT id FROM media_assets WHERE library_root_id = $1 AND rel_path_display = 'SwapEmb/B.epub'`, root.ID)
+				vol1ID := testdb.QueryVal[string](ctx, t, db, `SELECT volume_id FROM media_assets WHERE id = $1`, assetAID)
+				vol2ID := testdb.QueryVal[string](ctx, t, db, `SELECT volume_id FROM media_assets WHERE library_root_id = $1 AND rel_path_display = 'SwapEmb/V2.cbz'`, root.ID)
+				serID := testdb.QueryVal[string](ctx, t, db, `SELECT series_id FROM series_memberships WHERE volume_id = $1 AND is_primary = TRUE`, vol1ID)
+
+				assetA, err := cw.GetAssetByID(ctx, assetAID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				userID := seedUserAndReadingProgress(ctx, t, db, tx, "swap-reader-"+orderName, *assetA, 1)
+
+				if vol1, _ := cw.GetVolumeByID(ctx, vol1ID); vol1.TitleSort == nil || *vol1.TitleSort != "Alpha Sort" {
+					t.Fatalf("expected initial Alpha Sort, got %v", vol1.TitleSort)
+				}
+				if got := queryVolumeIDsBySortKey(ctx, t, db, serID); !slices.Equal(got, []string{vol1ID, vol2ID}) {
+					t.Fatalf("expected Alpha before Middle, got %v", got)
+				}
+
+				// Injected rollback on swap leaves paths, title_sort, and ownership intact.
+				evBefore := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1 AND kind = $2`, vol1ID, string(domain.EventVolumeMetadataChanged))
+				swapFilesOnDisk(t, pathA, pathB, baseTime.Add(time.Minute))
+				failTx := &sidecarFailUpdateVolumeTx{Transactor: tx, failOnce: true}
+				failSc, _ := scanner.NewScanner(failTx, scanner.Options{Now: func() time.Time { return baseTime.Add(time.Minute) }})
+				if _, err := failSc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{Formats: formats}); err == nil {
+					t.Fatal("expected injected rollback error on shared-volume swap")
+				}
+				if gotPath := testdb.QueryVal[string](ctx, t, db, `SELECT rel_path_display FROM media_assets WHERE id = $1`, assetAID); gotPath != "SwapEmb/A.epub" {
+					t.Fatalf("rollback moved asset A to %q", gotPath)
+				}
+				if srcID, _, ok := queryVolumeTitleSortOwner(ctx, t, db, vol1ID); !ok || srcID != "embedded:"+assetAID {
+					t.Fatalf("rollback altered ownership: ok=%v src=%q", ok, srcID)
+				}
+
+				// Retry swap succeeds atomically with final winner Zeta Sort and embedded:assetB ownership.
+				res := scanAt(baseTime.Add(2 * time.Minute))
+				if res.MovedCount != 2 {
+					t.Fatalf("expected MovedCount=2 for swap, got %d", res.MovedCount)
+				}
+				vol1, _ := cw.GetVolumeByID(ctx, vol1ID)
+				if vol1.TitleSort == nil || *vol1.TitleSort != "Zeta Sort" {
+					t.Fatalf("expected final winner 'Zeta Sort', got %v", vol1.TitleSort)
+				}
+				if srcID, srcKind, ok := queryVolumeTitleSortOwner(ctx, t, db, vol1ID); !ok || srcKind != "embedded" || srcID != "embedded:"+assetBID {
+					t.Fatalf("expected ownership embedded:%s, got ok=%v kind=%q id=%q", assetBID, ok, srcKind, srcID)
+				}
+				if gotKey := testdb.QueryVal[[]byte](ctx, t, db, `SELECT title_sort_key FROM volumes WHERE id = $1`, vol1ID); !bytes.Equal(gotKey, sortkey.NaturalKey("Zeta Sort")) {
+					t.Fatalf("title_sort_key mismatch after swap: %x", gotKey)
+				}
+				if got := queryVolumeIDsBySortKey(ctx, t, db, serID); !slices.Equal(got, []string{vol2ID, vol1ID}) {
+					t.Fatalf("expected Middle before Zeta after swap, got %v", got)
+				}
+				if evAfter := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1 AND kind = $2`, vol1ID, string(domain.EventVolumeMetadataChanged)); evAfter != evBefore+1 {
+					t.Fatalf("expected exactly 1 volume.metadata_changed event for swap: %d -> %d", evBefore, evAfter)
+				}
+
+				// Fresh scanner restart is an idempotent no-op.
+				updBefore := vol1.UpdatedAt
+				evTotalBefore := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1`, vol1ID)
+				scanAt(baseTime.Add(3 * time.Minute))
+				if after, _ := cw.GetVolumeByID(ctx, vol1ID); !after.UpdatedAt.Equal(updBefore) {
+					t.Fatalf("restart bumped updated_at: %s -> %s", updBefore, after.UpdatedAt)
+				}
+				if evTotalAfter := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1`, vol1ID); evTotalAfter != evTotalBefore {
+					t.Fatalf("restart emitted events: %d -> %d", evTotalBefore, evTotalAfter)
+				}
+
+				// Remove winning embedded sort from A.epub (now assetB) -> transfers to surviving B.epub (assetA, Alpha Sort).
+				writeSidecarEPUBFile(t, pathA, bytesNoneZeta, baseTime.Add(4*time.Minute))
+				scanAt(baseTime.Add(4 * time.Minute))
+				if vol1, _ = cw.GetVolumeByID(ctx, vol1ID); vol1.TitleSort == nil || *vol1.TitleSort != "Alpha Sort" {
+					t.Fatalf("expected transfer to surviving 'Alpha Sort', got %v", vol1.TitleSort)
+				}
+				if srcID, _, ok := queryVolumeTitleSortOwner(ctx, t, db, vol1ID); !ok || srcID != "embedded:"+assetAID {
+					t.Fatalf("expected surviving owner embedded:%s, got ok=%v src=%q", assetAID, ok, srcID)
+				}
+				if got := queryVolumeIDsBySortKey(ctx, t, db, serID); !slices.Equal(got, []string{vol1ID, vol2ID}) {
+					t.Fatalf("expected Alpha before Middle after transfer, got %v", got)
+				}
+
+				// Remove remaining embedded sort from B.epub (assetA) -> clears to NULL and restores fallback key.
+				writeSidecarEPUBFile(t, pathB, bytesNoneAlpha, baseTime.Add(5*time.Minute))
+				scanAt(baseTime.Add(5 * time.Minute))
+				if vol1, _ = cw.GetVolumeByID(ctx, vol1ID); vol1.TitleSort != nil {
+					t.Fatalf("expected nil title_sort after removing last embedded source, got %v", *vol1.TitleSort)
+				}
+				if _, _, ok := queryVolumeTitleSortOwner(ctx, t, db, vol1ID); ok {
+					t.Fatal("expected title_sort ownership removed after clearing")
+				}
+				if gotKey := testdb.QueryVal[[]byte](ctx, t, db, `SELECT title_sort_key FROM volumes WHERE id = $1`, vol1ID); !bytes.Equal(gotKey, sortkey.NaturalKey("The Swap Book")) {
+					t.Fatalf("expected fallback key for 'The Swap Book', got %x", gotKey)
+				}
+				if got := queryVolumeIDsBySortKey(ctx, t, db, serID); !slices.Equal(got, []string{vol2ID, vol1ID}) {
+					t.Fatalf("expected Middle before 'The Swap Book' fallback, got %v", got)
+				}
+
+				// Verify identities and reading progress preserved.
+				if gotSerID := testdb.QueryVal[string](ctx, t, db, `SELECT series_id FROM series_memberships WHERE volume_id = $1 AND is_primary = TRUE`, vol1ID); gotSerID != serID {
+					t.Fatalf("series ID changed: %s -> %s", serID, gotSerID)
+				}
+				assertReadingProgressPreserved(ctx, t, db, userID, vol1ID, assetAID, 1)
+			})
+		}
+	})
+
+	t.Run("embedded three-variant cycle in both rotation directions", func(t *testing.T) {
+		rootDir := t.TempDir()
+		dir := filepath.Join(rootDir, "CycleEmb")
+		pathA := filepath.Join(dir, "A.epub")
+		pathB := filepath.Join(dir, "B.epub")
+		pathC := filepath.Join(dir, "C.epub")
+
+		writeSidecarEPUBFile(t, pathA, buildSidecarEPUBBytes(t, "Cycle Saga", "Cycle Book", "Alpha Sort"), baseTime)
+		writeSidecarEPUBFile(t, pathB, buildSidecarEPUBBytes(t, "Cycle Saga", "Cycle Book", "Midway Sort"), baseTime)
+		writeSidecarEPUBFile(t, pathC, buildSidecarEPUBBytes(t, "Cycle Saga", "Cycle Book", "Omega Sort"), baseTime)
+
+		lib, root := seedSidecarLibrary(ctx, t, db, "CycleEmb", rootDir, nil)
+		tx := postgres.NewTransactor(db.Pool)
+		cw := postgres.NewCatalogueWriteRepository(db.Pool)
+		scanAt := func(ts time.Time) scanner.ScanResult {
+			t.Helper()
+			sc, _ := scanner.NewScanner(tx, scanner.Options{Now: func() time.Time { return ts }})
+			res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{Formats: formats})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return res
+		}
+
+		scanAt(baseTime)
+		assetBID := testdb.QueryVal[string](ctx, t, db, `SELECT id FROM media_assets WHERE library_root_id = $1 AND rel_path_display = 'CycleEmb/B.epub'`, root.ID)
+		assetCID := testdb.QueryVal[string](ctx, t, db, `SELECT id FROM media_assets WHERE library_root_id = $1 AND rel_path_display = 'CycleEmb/C.epub'`, root.ID)
+		volID := testdb.QueryVal[string](ctx, t, db, `SELECT volume_id FROM media_assets WHERE id = $1`, assetBID)
+
+		// Rotate 1 (A->B, B->C, C->A): assetC lands at A.epub -> Omega Sort.
+		ev0 := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1 AND kind = $2`, volID, string(domain.EventVolumeMetadataChanged))
+		rotateThreeFilesOnDisk(t, pathA, pathB, pathC, baseTime.Add(time.Minute))
+		if res := scanAt(baseTime.Add(time.Minute)); res.MovedCount != 3 {
+			t.Fatalf("expected MovedCount=3 on rotate 1, got %d", res.MovedCount)
+		}
+		if vol, _ := cw.GetVolumeByID(ctx, volID); vol.TitleSort == nil || *vol.TitleSort != "Omega Sort" {
+			t.Fatalf("expected Omega Sort after rotate 1, got %v", vol.TitleSort)
+		}
+		if srcID, _, ok := queryVolumeTitleSortOwner(ctx, t, db, volID); !ok || srcID != "embedded:"+assetCID {
+			t.Fatalf("expected embedded:%s after rotate 1, got ok=%v src=%q", assetCID, ok, srcID)
+		}
+		if ev1 := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1 AND kind = $2`, volID, string(domain.EventVolumeMetadataChanged)); ev1 != ev0+1 {
+			t.Fatalf("expected 1 volume.metadata_changed on rotate 1: %d -> %d", ev0, ev1)
+		}
+
+		// Rotate 2 (reverse order: A->C, C->B, B->A puts assetB at A.epub -> Midway Sort).
+		rotateThreeFilesOnDisk(t, pathA, pathB, pathC, baseTime.Add(2*time.Minute))
+		if res := scanAt(baseTime.Add(2 * time.Minute)); res.MovedCount != 3 {
+			t.Fatalf("expected MovedCount=3 on rotate 2, got %d", res.MovedCount)
+		}
+		vol, _ := cw.GetVolumeByID(ctx, volID)
+		if vol.TitleSort == nil || *vol.TitleSort != "Midway Sort" {
+			t.Fatalf("expected Midway Sort after rotate 2, got %v", vol.TitleSort)
+		}
+		if srcID, _, ok := queryVolumeTitleSortOwner(ctx, t, db, volID); !ok || srcID != "embedded:"+assetBID {
+			t.Fatalf("expected embedded:%s after rotate 2, got ok=%v src=%q", assetBID, ok, srcID)
+		}
+		if ev2 := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1 AND kind = $2`, volID, string(domain.EventVolumeMetadataChanged)); ev2 != ev0+2 {
+			t.Fatalf("expected 1 volume.metadata_changed on rotate 2: %d -> %d", ev0+1, ev2)
+		}
+
+		// Restart no-op.
+		upd := vol.UpdatedAt
+		scanAt(baseTime.Add(3 * time.Minute))
+		if after, _ := cw.GetVolumeByID(ctx, volID); !after.UpdatedAt.Equal(upd) {
+			t.Fatalf("cycle restart bumped updated_at: %s -> %s", upd, after.UpdatedAt)
+		}
+	})
+
+	t.Run("sidecar two-variant swap both orders zero transient event and simultaneous change", func(t *testing.T) {
+		for _, aFirst := range []bool{true, false} {
+			orderName := "b_first"
+			if aFirst {
+				orderName = "a_first"
+			}
+			t.Run(orderName, func(t *testing.T) {
+				rootDir := t.TempDir()
+				dir := filepath.Join(rootDir, "SidecarSwap")
+				cbzA := filepath.Join(dir, "A.cbz")
+				cbzB := filepath.Join(dir, "B.cbz")
+				opfA := filepath.Join(dir, "A.opf")
+				opfB := filepath.Join(dir, "B.opf")
+				makeOPF := func(sort string) string {
+					return fmt.Sprintf(`<?xml version="1.0" encoding="utf-8"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><meta name="calibre:title_sort" content="%s"/></metadata></package>`, sort)
+				}
+
+				lib, root := seedSidecarLibrary(ctx, t, db, "SidecarSwap-"+orderName, rootDir, nil)
+				tx := postgres.NewTransactor(db.Pool)
+				cw := postgres.NewCatalogueWriteRepository(db.Pool)
+				scanAt := func(ts time.Time) scanner.ScanResult {
+					t.Helper()
+					sc, _ := scanner.NewScanner(tx, scanner.Options{Now: func() time.Time { return ts }})
+					res, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{Formats: formats})
+					if err != nil {
+						t.Fatal(err)
+					}
+					return res
+				}
+
+				if aFirst {
+					makeSidecarCBZ(t, cbzA, `<ComicInfo><Series>Sidecar Swap Saga</Series><Title>Swap CBZ</Title><Number>1</Number><Notes>varA</Notes></ComicInfo>`)
+					writeSidecarText(t, opfA, makeOPF("Alpha Sidecar"))
+					scanAt(baseTime)
+					makeSidecarCBZ(t, cbzB, `<ComicInfo><Series>Sidecar Swap Saga</Series><Title>Swap CBZ</Title><Number>1</Number><Notes>varB</Notes></ComicInfo>`)
+					writeSidecarText(t, opfB, makeOPF("Zeta Sidecar"))
+					scanAt(baseTime.Add(time.Second))
+				} else {
+					makeSidecarCBZ(t, cbzB, `<ComicInfo><Series>Sidecar Swap Saga</Series><Title>Swap CBZ</Title><Number>1</Number><Notes>varB</Notes></ComicInfo>`)
+					writeSidecarText(t, opfB, makeOPF("Zeta Sidecar"))
+					scanAt(baseTime)
+					makeSidecarCBZ(t, cbzA, `<ComicInfo><Series>Sidecar Swap Saga</Series><Title>Swap CBZ</Title><Number>1</Number><Notes>varA</Notes></ComicInfo>`)
+					writeSidecarText(t, opfA, makeOPF("Alpha Sidecar"))
+					scanAt(baseTime.Add(time.Second))
+				}
+
+				assetAID := testdb.QueryVal[string](ctx, t, db, `SELECT id FROM media_assets WHERE library_root_id = $1 AND rel_path_display = 'SidecarSwap/A.cbz'`, root.ID)
+				assetBID := testdb.QueryVal[string](ctx, t, db, `SELECT id FROM media_assets WHERE library_root_id = $1 AND rel_path_display = 'SidecarSwap/B.cbz'`, root.ID)
+				volID := testdb.QueryVal[string](ctx, t, db, `SELECT volume_id FROM media_assets WHERE id = $1`, assetAID)
+				volBefore, _ := cw.GetVolumeByID(ctx, volID)
+				evBefore := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1 AND kind = $2`, volID, string(domain.EventVolumeMetadataChanged))
+
+				// Swap CBZs leaving sidecars in place: final value stays Alpha Sidecar with ZERO transient flip/event.
+				swapFilesOnDisk(t, cbzA, cbzB, baseTime.Add(time.Minute))
+				if res := scanAt(baseTime.Add(time.Minute)); res.MovedCount != 2 {
+					t.Fatalf("expected MovedCount=2, got %d", res.MovedCount)
+				}
+				volAfter, _ := cw.GetVolumeByID(ctx, volID)
+				if volAfter.TitleSort == nil || *volAfter.TitleSort != "Alpha Sidecar" {
+					t.Fatalf("expected Alpha Sidecar after sidecar swap, got %v", volAfter.TitleSort)
+				}
+				if !volAfter.UpdatedAt.Equal(volBefore.UpdatedAt) {
+					t.Fatalf("transient updated_at bump during unchanged-winner sidecar swap: %s -> %s", volBefore.UpdatedAt, volAfter.UpdatedAt)
+				}
+				if evAfter := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1 AND kind = $2`, volID, string(domain.EventVolumeMetadataChanged)); evAfter != evBefore {
+					t.Fatalf("expected 0 volume.metadata_changed on unchanged-winner sidecar swap: %d -> %d", evBefore, evAfter)
+				}
+				wantOwnerA := "sidecar:" + root.ID + ":" + hex.EncodeToString([]byte("SidecarSwap/A.opf")) + ":" + assetBID
+				if srcID, _, ok := queryVolumeTitleSortOwner(ctx, t, db, volID); !ok || srcID != wantOwnerA {
+					t.Fatalf("expected owner %q, got ok=%v src=%q", wantOwnerA, ok, srcID)
+				}
+
+				// Restart no-op.
+				scanAt(baseTime.Add(2 * time.Minute))
+				if after, _ := cw.GetVolumeByID(ctx, volID); !after.UpdatedAt.Equal(volBefore.UpdatedAt) {
+					t.Fatalf("restart bumped updated_at: %s -> %s", volBefore.UpdatedAt, after.UpdatedAt)
+				}
+
+				// Swap back while changing A.opf simultaneously -> exactly 1 volume.metadata_changed and accurate provenance.
+				swapFilesOnDisk(t, cbzA, cbzB, baseTime.Add(3*time.Minute))
+				writeSidecarText(t, opfA, makeOPF("New Winner"))
+				if res := scanAt(baseTime.Add(3 * time.Minute)); res.MovedCount != 2 {
+					t.Fatalf("expected MovedCount=2 on simultaneous swap+edit, got %d", res.MovedCount)
+				}
+				if vol, _ := cw.GetVolumeByID(ctx, volID); vol.TitleSort == nil || *vol.TitleSort != "New Winner" {
+					t.Fatalf("expected 'New Winner', got %v", vol.TitleSort)
+				}
+				wantOwnerA2 := "sidecar:" + root.ID + ":" + hex.EncodeToString([]byte("SidecarSwap/A.opf")) + ":" + assetAID
+				if srcID, _, ok := queryVolumeTitleSortOwner(ctx, t, db, volID); !ok || srcID != wantOwnerA2 {
+					t.Fatalf("expected owner %q, got ok=%v src=%q", wantOwnerA2, ok, srcID)
+				}
+				if evAfter := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1 AND kind = $2`, volID, string(domain.EventVolumeMetadataChanged)); evAfter != evBefore+1 {
+					t.Fatalf("expected 1 volume.metadata_changed on simultaneous swap+edit: %d -> %d", evBefore, evAfter)
+				}
+
+				// Remove A.opf -> transfers to B.opf (Zeta Sidecar, assetB).
+				if err := os.Remove(opfA); err != nil {
+					t.Fatal(err)
+				}
+				scanAt(baseTime.Add(4 * time.Minute))
+				if vol, _ := cw.GetVolumeByID(ctx, volID); vol.TitleSort == nil || *vol.TitleSort != "Zeta Sidecar" {
+					t.Fatalf("expected transfer to 'Zeta Sidecar', got %v", vol.TitleSort)
+				}
+				wantOwnerB := "sidecar:" + root.ID + ":" + hex.EncodeToString([]byte("SidecarSwap/B.opf")) + ":" + assetBID
+				if srcID, _, ok := queryVolumeTitleSortOwner(ctx, t, db, volID); !ok || srcID != wantOwnerB {
+					t.Fatalf("expected owner %q, got ok=%v src=%q", wantOwnerB, ok, srcID)
+				}
+
+				// Remove B.opf -> clears to NULL and restores fallback key.
+				if err := os.Remove(opfB); err != nil {
+					t.Fatal(err)
+				}
+				scanAt(baseTime.Add(5 * time.Minute))
+				if vol, _ := cw.GetVolumeByID(ctx, volID); vol.TitleSort != nil {
+					t.Fatalf("expected nil title_sort after removing B.opf, got %v", *vol.TitleSort)
+				}
+				if gotKey := testdb.QueryVal[[]byte](ctx, t, db, `SELECT title_sort_key FROM volumes WHERE id = $1`, volID); !bytes.Equal(gotKey, sortkey.NaturalKey("Swap CBZ")) {
+					t.Fatalf("expected fallback key for 'Swap CBZ', got %x", gotKey)
+				}
+			})
+		}
+	})
+}

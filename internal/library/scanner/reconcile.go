@@ -1724,6 +1724,50 @@ func (s *Scanner) applyMoveComponentTx(
 	return nil
 }
 
+type componentDirRef struct {
+	rootID    string
+	parentDir []byte
+}
+
+type stagedMoveState struct {
+	index       int
+	volID       string
+	movedAsset  domain.MediaAsset
+	inspected   InspectedFile
+	prevState   AssetSidecarState
+	prevTargets []string
+	hasNew      bool
+	hasPrev     bool
+}
+
+func recordComponentDir(dirs map[string]componentDirRef, rootID string, parentDir []byte) {
+	key := rootID + "\x00" + string(parentDir)
+	if _, exists := dirs[key]; !exists {
+		dirs[key] = componentDirRef{rootID: rootID, parentDir: slices.Clone(parentDir)}
+	}
+}
+
+func collectComponentDirMylarSeries(
+	ctx context.Context,
+	cw storage.CatalogueWriteRepository,
+	dirs map[string]componentDirRef,
+	includeAllCandidates bool,
+) ([]string, error) {
+	if len(dirs) == 0 {
+		return nil, nil
+	}
+	var out []string
+	for _, key := range sortedMapKeys(dirs) {
+		ref := dirs[key]
+		ids, err := listDirMylarPeerSeriesIDs(ctx, cw, ref.rootID, ref.parentDir, includeAllCandidates)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, ids...)
+	}
+	return out, nil
+}
+
 func (s *Scanner) reconcileComponentSidecars(
 	ctx context.Context,
 	tx storage.Tx,
@@ -1734,19 +1778,238 @@ func (s *Scanner) reconcileComponentSidecars(
 	eventsToEmit []pendingMoveEvent,
 	now time.Time,
 ) error {
-	for i, mv := range comp {
-		if err := s.reconcileMovedAssetSidecars(ctx, tx, cw, libraryID, lockedVolumes[mv.Asset.VolumeID], eventsToEmit[i].asset, mv.Inspected, now); err != nil {
+	staged, err := loadStagedComponentMoves(ctx, cw, comp, eventsToEmit)
+	if err != nil {
+		return err
+	}
+	affectedVolIDs, oldChangedDirs, newChangedDirs, err := classifyAffectedComponentTargets(ctx, cw, comp, staged)
+	if err != nil {
+		return err
+	}
+
+	// Phase 1: stage final AssetSidecarState for every moved asset in affected
+	// volumes BEFORE reconciling any shared volume or series row.
+	primarySeriesByVol := make(map[string]*domain.Series, len(affectedVolIDs))
+	for _, volID := range affectedVolIDs {
+		ps, err := findPrimarySeriesReadOnly(ctx, tx, cw, volID)
+		if err != nil {
 			return err
 		}
-		oldDir := parentDirBytes(mv.Asset.RelPathBytes)
-		newDir := parentDirBytes(eventsToEmit[i].asset.RelPathBytes)
-		if mv.Asset.LibraryRootID != eventsToEmit[i].asset.LibraryRootID || !bytes.Equal(oldDir, newDir) {
-			if err := reconcileDirMylarPeers(ctx, tx, cw, s.outbox, libraryID, mv.Asset.LibraryRootID, oldDir, nil, true, now); err != nil {
-				return err
-			}
+		primarySeriesByVol[volID] = ps
+	}
+	affectedSet := make(map[string]struct{}, len(affectedVolIDs))
+	for _, volID := range affectedVolIDs {
+		affectedSet[volID] = struct{}{}
+	}
+	var affectedSeriesIDs []string
+	newDirs := make(map[string]componentDirRef)
+	for _, sm := range staged {
+		if _, ok := affectedSet[sm.volID]; !ok {
+			continue
+		}
+		nextState := buildMovedAssetSidecarState(sm.movedAsset, sm.inspected, sm.prevState, sm.volID, primarySeriesByVol[sm.volID])
+		if err := persistAssetSidecarState(ctx, cw, sm.movedAsset.ID, nextState, now); err != nil {
+			return err
+		}
+		affectedSeriesIDs = append(affectedSeriesIDs, sm.prevTargets...)
+		affectedSeriesIDs = append(affectedSeriesIDs, nextState.TargetSeriesIDs...)
+		recordComponentDir(newDirs, sm.movedAsset.LibraryRootID, parentDirBytes(sm.movedAsset.RelPathBytes))
+	}
+
+	// Phase 2: reconcile each unique affected volume ONCE in canonical volID ASC
+	// order and write back the updated row so callers never hold a stale copy.
+	for _, volID := range affectedVolIDs {
+		vol := lockedVolumes[volID]
+		if err := reconcileVolumeSidecarMetadata(ctx, tx, cw, s.outbox, libraryID, &vol, primarySeriesByVol[volID], false, true, true, now); err != nil {
+			return err
+		}
+		lockedVolumes[volID] = vol
+	}
+
+	// Phase 3: collect affected Mylar peer series deterministically, lock ALL
+	// unique affected series in strict seriesID ASC order, and reconcile each ONCE.
+	newPeers, err := collectComponentDirMylarSeries(ctx, cw, mergeComponentDirs(newDirs, newChangedDirs), false)
+	if err != nil {
+		return err
+	}
+	oldPeers, err := collectComponentDirMylarSeries(ctx, cw, oldChangedDirs, true)
+	if err != nil {
+		return err
+	}
+	allSeriesIDs := uniqueSortedStrings(affectedSeriesIDs, newPeers, oldPeers)
+	if len(allSeriesIDs) == 0 {
+		return nil
+	}
+	lockedSeries, err := lockSeriesIDsCanonical(ctx, cw, allSeriesIDs, nil)
+	if err != nil {
+		return err
+	}
+	for _, seriesID := range allSeriesIDs {
+		if err := reconcileOneSeriesSidecarMetadata(ctx, tx, cw, s.outbox, libraryID, seriesID, lockedSeries[seriesID], nil, false, true, now); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+func loadStagedComponentMoves(
+	ctx context.Context,
+	cw storage.CatalogueWriteRepository,
+	comp []plannedMove,
+	eventsToEmit []pendingMoveEvent,
+) ([]stagedMoveState, error) {
+	staged := make([]stagedMoveState, len(comp))
+	for i, mv := range comp {
+		moved := eventsToEmit[i].asset
+		prevState, prevTargets, err := loadPrevAssetSidecarState(ctx, cw, moved.ID)
+		if err != nil {
+			return nil, err
+		}
+		hasNew := (mv.Inspected.Sidecars != nil && mv.Inspected.Sidecars.hasActionableChange()) || hasEmbeddedBookTitleSort(mv.Inspected)
+		hasPrev := prevState.hasPersistedEvidence() || prevState.hasEmbeddedBookTitleSort() || prevState.Embedded != nil || len(prevTargets) > 0
+		staged[i] = stagedMoveState{
+			index:       i,
+			volID:       mv.Asset.VolumeID,
+			movedAsset:  moved,
+			inspected:   mv.Inspected,
+			prevState:   prevState,
+			prevTargets: prevTargets,
+			hasNew:      hasNew,
+			hasPrev:     hasPrev,
+		}
+	}
+	return staged, nil
+}
+
+func classifyAffectedComponentTargets(
+	ctx context.Context,
+	cw storage.CatalogueWriteRepository,
+	comp []plannedMove,
+	staged []stagedMoveState,
+) ([]string, map[string]componentDirRef, map[string]componentDirRef, error) {
+	volNeedsReconcile := make(map[string]bool)
+	oldChangedDirs := make(map[string]componentDirRef)
+	newChangedDirs := make(map[string]componentDirRef)
+	for _, sm := range staged {
+		if sm.hasNew || sm.hasPrev {
+			volNeedsReconcile[sm.volID] = true
+		} else if _, seen := volNeedsReconcile[sm.volID]; !seen {
+			volNeedsReconcile[sm.volID] = false
+		}
+		mv := comp[sm.index]
+		oldDir := parentDirBytes(mv.Asset.RelPathBytes)
+		newDir := parentDirBytes(sm.movedAsset.RelPathBytes)
+		if mv.Asset.LibraryRootID != sm.movedAsset.LibraryRootID || !bytes.Equal(oldDir, newDir) {
+			recordComponentDir(oldChangedDirs, mv.Asset.LibraryRootID, oldDir)
+			recordComponentDir(newChangedDirs, sm.movedAsset.LibraryRootID, newDir)
+		}
+	}
+	var affectedVolIDs []string
+	for _, volID := range sortedMapKeys(volNeedsReconcile) {
+		if volNeedsReconcile[volID] {
+			affectedVolIDs = append(affectedVolIDs, volID)
+			continue
+		}
+		owns, err := volumeParticipatesInSidecarOwnership(ctx, cw, volID)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		if owns {
+			affectedVolIDs = append(affectedVolIDs, volID)
+		}
+	}
+	return affectedVolIDs, oldChangedDirs, newChangedDirs, nil
+}
+
+func mergeComponentDirs(a, b map[string]componentDirRef) map[string]componentDirRef {
+	if len(a) == 0 {
+		return b
+	}
+	if len(b) == 0 {
+		return a
+	}
+	out := make(map[string]componentDirRef, len(a)+len(b))
+	for k, v := range a {
+		out[k] = v
+	}
+	for k, v := range b {
+		out[k] = v
+	}
+	return out
+}
+
+func findPrimarySeriesReadOnly(ctx context.Context, tx storage.Tx, cw storage.CatalogueWriteRepository, volumeID string) (*domain.Series, error) {
+	membershipRepo := tx.SeriesMemberships()
+	if membershipRepo == nil {
+		return nil, nil
+	}
+	memberships, err := membershipRepo.ListMembershipsByVolume(ctx, volumeID)
+	if err != nil {
+		return nil, err
+	}
+	var primaryID string
+	for _, m := range memberships {
+		if m.IsPrimary {
+			primaryID = m.SeriesID
+			break
+		}
+	}
+	if primaryID == "" {
+		return nil, nil
+	}
+	primarySeries, err := cw.GetSeriesByID(ctx, primaryID)
+	if errors.Is(err, storage.ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return primarySeries, nil
+}
+
+func buildMovedAssetSidecarState(
+	movedAsset domain.MediaAsset,
+	inspected InspectedFile,
+	prevState AssetSidecarState,
+	volID string,
+	primarySeries *domain.Series,
+) AssetSidecarState {
+	nextState := prevState
+	if inspected.Sidecars != nil {
+		nextState = applyBundleToState(nextState, inspected.Sidecars)
+	}
+	nextState.MediaSize = movedAsset.FileSize
+	nextState.MediaMtime = movedAsset.FileMtime
+	curDigest := strings.TrimSpace(inspected.Digest)
+	if curDigest == "" {
+		if cur, ok := movedAsset.CurrentDigest(inspected.DigestKind); ok {
+			curDigest = cur.Value
+		}
+	}
+	// Refresh embedded snapshot on first observation or historical digest revival.
+	if !nextState.HasEmbedded || (curDigest != "" && curDigest != nextState.MediaDigest) {
+		nextState.HasEmbedded = true
+		nextState.Embedded = snapshotFromInspectedEmbedded(inspected)
+	}
+	if curDigest != "" {
+		nextState.MediaDigest = curDigest
+	}
+	var primarySeriesID, primarySeriesKey string
+	if primarySeries != nil {
+		primarySeriesID = primarySeries.ID
+		if primarySeries.ResolverKey != nil {
+			primarySeriesKey = *primarySeries.ResolverKey
+		}
+	}
+	nextState.VolumeID = volID
+	nextState.PrimarySeriesID = primarySeriesID
+	nextState.PrimarySeriesKey = primarySeriesKey
+	if primarySeriesID != "" && (nextState.hasPersistedEvidence() || nextState.Embedded != nil) {
+		nextState.TargetSeriesIDs = []string{primarySeriesID}
+	} else {
+		nextState.TargetSeriesIDs = nil
+	}
+	return nextState
 }
 
 func findPrimarySeriesForUpdate(ctx context.Context, tx storage.Tx, cw storage.CatalogueWriteRepository, volumeID string) (*domain.SeriesMembership, *domain.Series, error) {
@@ -1804,30 +2067,11 @@ func (s *Scanner) reconcileMovedAssetSidecars(
 			return nil
 		}
 	}
-	nextState := prevState
-	if inspected.Sidecars != nil {
-		nextState = applyBundleToState(nextState, inspected.Sidecars)
-	}
-	nextState.MediaSize = movedAsset.FileSize
-	nextState.MediaMtime = movedAsset.FileMtime
-	curDigest := strings.TrimSpace(inspected.Digest)
-	if curDigest == "" {
-		if cur, ok := movedAsset.CurrentDigest(inspected.DigestKind); ok {
-			curDigest = cur.Value
-		}
-	}
-	// Refresh embedded snapshot on first observation or historical digest revival.
-	if !nextState.HasEmbedded || (curDigest != "" && curDigest != nextState.MediaDigest) {
-		nextState.HasEmbedded = true
-		nextState.Embedded = snapshotFromInspectedEmbedded(inspected)
-	}
-	if curDigest != "" {
-		nextState.MediaDigest = curDigest
-	}
 	_, primarySeries, err := findPrimarySeriesForUpdate(ctx, tx, cw, vol.ID)
 	if err != nil {
 		return err
 	}
+	nextState := buildMovedAssetSidecarState(movedAsset, inspected, prevState, vol.ID, primarySeries)
 	return reconcileAssetSidecarStateAndTargets(
 		ctx, tx, cw, s.outbox, libraryID, movedAsset, &vol,
 		primarySeries, false, false, nextState, prevTargets,
