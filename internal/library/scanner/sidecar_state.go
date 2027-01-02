@@ -1630,6 +1630,18 @@ func buildDirectoryConflictMapForSeries(ctx context.Context, cw storage.Catalogu
 }
 
 func entriesHaveSidecarEvidence(entries []storage.AssetSidecarStateEntry) (bool, error) {
+	return entriesHaveEvidenceMatch(entries, func(st AssetSidecarState) bool {
+		return st.hasPersistedEvidence()
+	})
+}
+
+func entriesHaveVolumeOwnershipEvidence(entries []storage.AssetSidecarStateEntry) (bool, error) {
+	return entriesHaveEvidenceMatch(entries, func(st AssetSidecarState) bool {
+		return st.hasPersistedEvidence() || st.hasEmbeddedBookTitleSort()
+	})
+}
+
+func entriesHaveEvidenceMatch(entries []storage.AssetSidecarStateEntry, match func(AssetSidecarState) bool) (bool, error) {
 	for _, e := range entries {
 		if len(e.Record.State) == 0 {
 			continue
@@ -1638,7 +1650,7 @@ func entriesHaveSidecarEvidence(entries []storage.AssetSidecarStateEntry) (bool,
 		if err != nil {
 			return false, err
 		}
-		if st.hasPersistedEvidence() {
+		if match(st) {
 			return true, nil
 		}
 	}
@@ -1646,7 +1658,8 @@ func entriesHaveSidecarEvidence(entries []storage.AssetSidecarStateEntry) (bool,
 }
 
 // volumeParticipatesInSidecarOwnership reports whether volumeID already has
-// durable sidecar-managed ownership or any contributor with persisted sidecar evidence.
+// durable sidecar-managed ownership or any contributor with persisted sidecar
+// or embedded book title_sort evidence.
 func volumeParticipatesInSidecarOwnership(ctx context.Context, cw storage.CatalogueWriteRepository, volumeID string) (bool, error) {
 	if own, err := cw.GetVolumeMetadataOwnershipForUpdate(ctx, volumeID); err == nil && own != nil {
 		return true, nil
@@ -1657,7 +1670,7 @@ func volumeParticipatesInSidecarOwnership(ctx context.Context, cw storage.Catalo
 	if err != nil {
 		return false, err
 	}
-	return entriesHaveSidecarEvidence(entries)
+	return entriesHaveVolumeOwnershipEvidence(entries)
 }
 
 // seriesParticipatesInSidecarOwnership reports whether seriesID already has
@@ -2163,6 +2176,14 @@ func (s AssetSidecarState) hasPersistedEvidence() bool {
 	return len(s.Sources) > 0 || len(s.Artwork) > 0
 }
 
+func hasEmbeddedBookTitleSort(inspected InspectedFile) bool {
+	return inspected.OPFMetadata != nil && strings.TrimSpace(inspected.OPFMetadata.Volume.TitleSort) != ""
+}
+
+func (s AssetSidecarState) hasEmbeddedBookTitleSort() bool {
+	return s.Embedded != nil && strings.TrimSpace(s.Embedded.Volume.TitleSort) != ""
+}
+
 func uniqueSortedStrings(items ...[]string) []string {
 	seen := make(map[string]struct{})
 	var out []string
@@ -2189,7 +2210,7 @@ func reconcileAssetSidecarStateAndTargets(
 	outbox *events.Outbox,
 	libraryID string,
 	asset domain.MediaAsset,
-	vol domain.Volume,
+	vol *domain.Volume,
 	primarySeries *domain.Series,
 	primarySeriesCreated bool,
 	volCreated bool,
@@ -2283,7 +2304,7 @@ func reconcileVolumeSidecarMetadata(
 	cw storage.CatalogueWriteRepository,
 	outbox *events.Outbox,
 	libraryID string,
-	vol domain.Volume,
+	vol *domain.Volume,
 	primarySeries *domain.Series,
 	volCreated bool,
 	emitMetadataEvents bool,
@@ -2307,8 +2328,8 @@ func reconcileVolumeSidecarMetadata(
 	if err != nil {
 		return err
 	}
-	volOwnChanged := volCreated && recordInitialVolumeOwnership(vol, &volOwn, volCands, volExtCands)
-	mergedVol, volChanged, ownMod, err := applyVolumeOwnershipReconcile(vol, &volOwn, volCands, volExtCands, now)
+	volOwnChanged := volCreated && recordInitialVolumeOwnership(*vol, &volOwn, volCands, volExtCands)
+	mergedVol, volChanged, ownMod, err := applyVolumeOwnershipReconcile(*vol, &volOwn, volCands, volExtCands, now)
 	if err != nil {
 		return err
 	}
@@ -2317,6 +2338,7 @@ func reconcileVolumeSidecarMetadata(
 		if err := cw.UpdateVolume(ctx, &mergedVol); err != nil {
 			return err
 		}
+		*vol = mergedVol
 	}
 	cRowsChanged, cOwnChanged, err := syncVolumeCreditsWithOwnership(ctx, tx, mergedVol, credCand, credSnap, &volOwn)
 	if err != nil {

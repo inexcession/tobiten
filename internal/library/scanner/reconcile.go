@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/inexcession/tobiten/internal/domain"
@@ -1792,10 +1793,16 @@ func (s *Scanner) reconcileMovedAssetSidecars(
 	if err != nil {
 		return err
 	}
-	hasNew := inspected.Sidecars != nil && inspected.Sidecars.hasActionableChange()
-	hasPrev := prevState.hasPersistedEvidence() || prevState.Embedded != nil || len(prevTargets) > 0
+	hasNew := (inspected.Sidecars != nil && inspected.Sidecars.hasActionableChange()) || hasEmbeddedBookTitleSort(inspected)
+	hasPrev := prevState.hasPersistedEvidence() || prevState.hasEmbeddedBookTitleSort() || prevState.Embedded != nil || len(prevTargets) > 0
 	if !hasNew && !hasPrev {
-		return nil
+		volOwns, err := volumeParticipatesInSidecarOwnership(ctx, cw, vol.ID)
+		if err != nil {
+			return err
+		}
+		if !volOwns {
+			return nil
+		}
 	}
 	nextState := prevState
 	if inspected.Sidecars != nil {
@@ -1803,9 +1810,11 @@ func (s *Scanner) reconcileMovedAssetSidecars(
 	}
 	nextState.MediaSize = movedAsset.FileSize
 	nextState.MediaMtime = movedAsset.FileMtime
-	curDigest := ""
-	if cur, ok := movedAsset.CurrentDigest(inspected.DigestKind); ok {
-		curDigest = cur.Value
+	curDigest := strings.TrimSpace(inspected.Digest)
+	if curDigest == "" {
+		if cur, ok := movedAsset.CurrentDigest(inspected.DigestKind); ok {
+			curDigest = cur.Value
+		}
 	}
 	// Refresh embedded snapshot on first observation or historical digest revival.
 	if !nextState.HasEmbedded || (curDigest != "" && curDigest != nextState.MediaDigest) {
@@ -1820,7 +1829,7 @@ func (s *Scanner) reconcileMovedAssetSidecars(
 		return err
 	}
 	return reconcileAssetSidecarStateAndTargets(
-		ctx, tx, cw, s.outbox, libraryID, movedAsset, vol,
+		ctx, tx, cw, s.outbox, libraryID, movedAsset, &vol,
 		primarySeries, false, false, nextState, prevTargets,
 		true, now,
 	)
@@ -1968,6 +1977,21 @@ func promoteHistoricalMoveDigest(
 	}
 	if err := cw.RecordAssetDigest(ctx, &promoted); err != nil {
 		return err
+	}
+	matched := false
+	for i := range fresh.Digests {
+		if fresh.Digests[i].Kind != promoted.Kind {
+			continue
+		}
+		if fresh.Digests[i].Value == promoted.Value {
+			fresh.Digests[i].IsCurrent = true
+			matched = true
+		} else {
+			fresh.Digests[i].IsCurrent = false
+		}
+	}
+	if !matched {
+		fresh.Digests = append(fresh.Digests, promoted)
 	}
 	fresh.Format = inspected.Format
 	fresh.PageCount = inspected.PageCount
@@ -2228,7 +2252,10 @@ func shouldUseAtomicSidecarModify(
 	if err != nil {
 		return false, AssetSidecarState{}, nil, err
 	}
-	if (inspected.Sidecars != nil && inspected.Sidecars.hasActionableChange()) || prevState.hasPersistedEvidence() {
+	if (inspected.Sidecars != nil && inspected.Sidecars.hasActionableChange()) ||
+		hasEmbeddedBookTitleSort(inspected) ||
+		prevState.hasPersistedEvidence() ||
+		prevState.hasEmbeddedBookTitleSort() {
 		return true, prevState, prevTargets, nil
 	}
 	volOwns, err := volumeParticipatesInSidecarOwnership(ctx, cw, volumeID)
@@ -2342,7 +2369,7 @@ func (s *Scanner) refreshModifiedCatalogueWithSidecarOwnership(
 	}
 
 	return reconcileAssetSidecarStateAndTargets(
-		ctx, tx, cw, s.outbox, lib.ID, updatedAsset, updatedVol,
+		ctx, tx, cw, s.outbox, lib.ID, updatedAsset, &updatedVol,
 		primarySeries, false, false, nextState, prevTargets,
 		true, now,
 	)
@@ -2934,7 +2961,7 @@ func (s *Scanner) applySidecarRefresh(
 				return err
 			}
 			return reconcileAssetSidecarStateAndTargets(
-				ctx, tx, cw, s.outbox, libraryID, *asset, *vol,
+				ctx, tx, cw, s.outbox, libraryID, *asset, vol,
 				primarySeries, false, false, nextState, prevTargets,
 				true, now,
 			)

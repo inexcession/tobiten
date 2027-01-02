@@ -272,7 +272,7 @@ func (idx *Indexer) indexFileWithValidatedPath(
 		return nil, err
 	}
 
-	if err := idx.persistIndexedSidecarEvidence(ctx, tx, cw, lib.ID, root.ID, relPath, asset, vol, series, seriesCreated, volCreated, useOwnershipPath, dirHasMylar, in.Inspected, initialState, now); err != nil {
+	if err := idx.persistIndexedSidecarEvidence(ctx, tx, cw, lib.ID, root.ID, relPath, asset, &vol, series, seriesCreated, volCreated, useOwnershipPath, dirHasMylar, in.Inspected, initialState, now); err != nil {
 		return nil, err
 	}
 
@@ -343,7 +343,11 @@ func resolveIndexedEvidence(
 			return false, resolver.Result{}, inspected, AssetSidecarState{}, err
 		}
 		res.Number = normalizeZeroFloatPtr(res.Number)
-		return false, res, inspected, AssetSidecarState{}, nil
+		if !hasEmbeddedBookTitleSort(inspected) {
+			return false, res, inspected, AssetSidecarState{}, nil
+		}
+		initialState := buildAssetSidecarStateFromInspected(inspected, newAssetSidecarState())
+		return true, res, inspected, initialState, nil
 	}
 	initialState := buildAssetSidecarStateFromInspected(inspected, newAssetSidecarState())
 	res, _, err := resolveWithMergedEvidence(inspected.Format, initialState, relPath, chain)
@@ -377,9 +381,13 @@ func findOrCreateVolumeOwnershipAware(
 		if hasSidecars {
 			return existing, false, true, nil
 		}
-		owns, err := volumeParticipatesInSidecarOwnership(ctx, cw, existing.ID)
-		if err != nil {
-			return domain.Volume{}, false, false, err
+		owns := hasEmbeddedBookTitleSort(inspected)
+		if !owns {
+			var err error
+			owns, err = volumeParticipatesInSidecarOwnership(ctx, cw, existing.ID)
+			if err != nil {
+				return domain.Volume{}, false, false, err
+			}
 		}
 		if owns {
 			if retryIfOwned {
@@ -417,7 +425,7 @@ func findOrCreateVolumeOwnershipAware(
 	if err := cw.CreateVolume(ctx, &vol); err != nil {
 		return domain.Volume{}, false, false, err
 	}
-	return vol, true, hasSidecars, nil
+	return vol, true, hasSidecars || hasEmbeddedBookTitleSort(inspected), nil
 }
 
 func lockOrSyncExistingSeriesOwnershipAware(
@@ -1174,10 +1182,8 @@ func mergeVolumeForIndex(existing, proposed domain.Volume, now time.Time) (domai
 		t := *proposed.Title
 		out.Title = &t
 	}
-	if unlocked("title_sort") && proposed.TitleSort != nil {
-		ts := *proposed.TitleSort
-		out.TitleSort = &ts
-	}
+	// volumes.title_sort is exclusively ownership-managed; ordinary merge must
+	// never overwrite or silently adopt it before target ownership reconciliation.
 	if unlocked("summary") && proposed.Summary != nil {
 		s := *proposed.Summary
 		out.Summary = &s
@@ -1333,7 +1339,7 @@ func (idx *Indexer) persistIndexedSidecarEvidence(
 	rootID string,
 	relPath domain.PathIdentity,
 	asset domain.MediaAsset,
-	vol domain.Volume,
+	vol *domain.Volume,
 	series *domain.Series,
 	seriesCreated, volCreated, useOwnershipPath, dirHasMylar bool,
 	inspected InspectedFile,

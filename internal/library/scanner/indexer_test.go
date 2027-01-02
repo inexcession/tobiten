@@ -1,9 +1,11 @@
 package scanner_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -18,6 +20,7 @@ import (
 	"github.com/inexcession/tobiten/internal/library/scanner"
 	"github.com/inexcession/tobiten/internal/metadata/comicinfo"
 	"github.com/inexcession/tobiten/internal/metadata/sidecar"
+	"github.com/inexcession/tobiten/internal/metadata/sortkey"
 	"github.com/inexcession/tobiten/internal/storage"
 	"github.com/inexcession/tobiten/internal/storage/postgres"
 	"github.com/inexcession/tobiten/internal/testdb"
@@ -2140,4 +2143,318 @@ func TestIndexer_LanguageAwareTitleSortAndBookOverride(t *testing.T) {
 	if gotEPUBSer.TitleSort != "overlord" {
 		t.Fatalf("series title_sort contaminated or wrong: %q", gotEPUBSer.TitleSort)
 	}
+}
+
+type lockOrderAttempt struct {
+	events []string
+}
+
+type lockOrderRecordingTx struct {
+	storage.Transactor
+	mu       sync.Mutex
+	attempts []*lockOrderAttempt
+}
+
+func (r *lockOrderRecordingTx) reset() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.attempts = nil
+}
+
+func (r *lockOrderRecordingTx) snapshot() []*lockOrderAttempt {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]*lockOrderAttempt, len(r.attempts))
+	for i, a := range r.attempts {
+		cp := slices.Clone(a.events)
+		out[i] = &lockOrderAttempt{events: cp}
+	}
+	return out
+}
+
+func (r *lockOrderRecordingTx) WithReadCommittedTx(ctx context.Context, fn func(storage.Tx) error) error {
+	attempt := &lockOrderAttempt{}
+	r.mu.Lock()
+	r.attempts = append(r.attempts, attempt)
+	r.mu.Unlock()
+	return r.Transactor.WithReadCommittedTx(ctx, func(tx storage.Tx) error {
+		return fn(&lockOrderTxWrapper{Tx: tx, attempt: attempt})
+	})
+}
+
+type lockOrderTxWrapper struct {
+	storage.Tx
+	attempt *lockOrderAttempt
+}
+
+func (w *lockOrderTxWrapper) CatalogueWrites() storage.CatalogueWriteRepository {
+	cw := w.Tx.CatalogueWrites()
+	if cw == nil {
+		return nil
+	}
+	return &lockOrderCWWrapper{CatalogueWriteRepository: cw, attempt: w.attempt}
+}
+
+type lockOrderCWWrapper struct {
+	storage.CatalogueWriteRepository
+	attempt *lockOrderAttempt
+}
+
+func (c *lockOrderCWWrapper) AcquireLibrarySidecarLock(ctx context.Context, libraryID string) error {
+	c.attempt.events = append(c.attempt.events, "lock:exclusive")
+	return c.CatalogueWriteRepository.AcquireLibrarySidecarLock(ctx, libraryID)
+}
+
+func (c *lockOrderCWWrapper) AcquireLibrarySidecarLockShared(ctx context.Context, libraryID string) error {
+	c.attempt.events = append(c.attempt.events, "lock:shared")
+	return c.CatalogueWriteRepository.AcquireLibrarySidecarLockShared(ctx, libraryID)
+}
+
+func (c *lockOrderCWWrapper) FindOrCreateSeriesByResolverKey(ctx context.Context, s *domain.Series) (bool, error) {
+	c.attempt.events = append(c.attempt.events, "series:find_or_create")
+	return c.CatalogueWriteRepository.FindOrCreateSeriesByResolverKey(ctx, s)
+}
+
+func (c *lockOrderCWWrapper) GetVolumeByIDForUpdate(ctx context.Context, id string) (*domain.Volume, error) {
+	c.attempt.events = append(c.attempt.events, "volume:for_update")
+	return c.CatalogueWriteRepository.GetVolumeByIDForUpdate(ctx, id)
+}
+
+func TestIndexer_EmbeddedBookTitleSortOwnershipAndLockOrder(t *testing.T) {
+	t.Parallel()
+	db, transactor := setupIndexerTestDB(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+
+	lib, roots := seedLibrary(t, transactor, "EmbSortOwnLib", nil, []byte(t.TempDir()+"/root"))
+	root := roots[0]
+	recTx := &lockOrderRecordingTx{Transactor: transactor}
+	idx, err := scanner.NewIndexer(recTx, scanner.IndexerOptions{})
+	if err != nil {
+		t.Fatalf("NewIndexer: %v", err)
+	}
+	cw := postgres.NewCatalogueWriteRepository(db.Pool)
+
+	makeEPUB := func(rel, digest, seriesTitle, bookTitle, bookSort, num string) scanner.IndexFileInput {
+		in := indexFileInput(t, lib.ID, root.ID, rel, digest, nil)
+		in.Inspected.Format = domain.MediaFormatEPUB
+		in.Inspected.OPFMetadata = &sidecar.Metadata{
+			Source: sidecar.SourceOPF,
+			Series: sidecar.SeriesMetadata{Title: seriesTitle, Language: "en"},
+			Volume: sidecar.VolumeMetadata{Title: bookTitle, TitleSort: bookSort, Number: num},
+			Memberships: []sidecar.Membership{
+				{SeriesTitle: seriesTitle, Kind: domain.MembershipKindSeries, Source: domain.MembershipSourceMetadata, RawPosition: num, IsPrimary: true},
+			},
+		}
+		return in
+	}
+
+	assertFirstLockBeforeSeriesAndVol := func(t *testing.T, events []string, wantLock string) {
+		t.Helper()
+		lockIdx := slices.Index(events, wantLock)
+		if lockIdx < 0 {
+			t.Fatalf("expected %s in %v", wantLock, events)
+		}
+		for _, op := range []string{"series:find_or_create", "volume:for_update"} {
+			if opIdx := slices.Index(events, op); opIdx >= 0 && opIdx < lockIdx {
+				t.Fatalf("%s occurred before %s: %v", op, wantLock, events)
+			}
+		}
+	}
+
+	t.Run("fresh embedded-only EPUB records v2 ownership and uses exclusive lock before series", func(t *testing.T) {
+		recTx.reset()
+		res, err := idx.IndexFile(ctx, makeEPUB("fresh.epub", "3000000000000001", "The Fresh Saga", "The Zeta Book", "Alpha, Book", "1"))
+		if err != nil || res.Series == nil {
+			t.Fatalf("IndexFile: res=%+v err=%v", res, err)
+		}
+		attempts := recTx.snapshot()
+		if len(attempts) != 1 {
+			t.Fatalf("expected 1 attempt, got %d (%+v)", len(attempts), attempts)
+		}
+		assertFirstLockBeforeSeriesAndVol(t, attempts[0].events, "lock:exclusive")
+		if slices.Contains(attempts[0].events, "lock:shared") {
+			t.Fatalf("expected no shared lock for embedded title_sort EPUB: %v", attempts[0].events)
+		}
+
+		gotVol, err := cw.GetVolumeByID(ctx, res.Volume.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gotVol.TitleSort == nil || *gotVol.TitleSort != "Alpha, Book" {
+			t.Fatalf("expected volumes.title_sort 'Alpha, Book', got %v", gotVol.TitleSort)
+		}
+		gotKey := testdb.QueryVal[[]byte](ctx, t, db, `SELECT title_sort_key FROM volumes WHERE id = $1`, res.Volume.ID)
+		wantKey := sortkey.NaturalKey("Alpha, Book")
+		if !bytes.Equal(gotKey, wantKey) {
+			t.Fatalf("title_sort_key mismatch: got=%x want=%x", gotKey, wantKey)
+		}
+		gotVer := testdb.QueryVal[int](ctx, t, db, `SELECT version FROM scanner_asset_sidecar_state WHERE asset_id = $1`, res.Asset.ID)
+		if gotVer != scanner.SidecarStateVersion {
+			t.Fatalf("expected sidecar state version %d, got %d", scanner.SidecarStateVersion, gotVer)
+		}
+		ownRaw := testdb.QueryVal[[]byte](ctx, t, db, `SELECT state FROM scanner_volume_metadata_ownership WHERE volume_id = $1`, res.Volume.ID)
+		var own struct {
+			Fields map[string]struct {
+				SourceID   string `json:"source_id"`
+				SourceKind string `json:"source_kind"`
+			} `json:"fields"`
+		}
+		if err := json.Unmarshal(ownRaw, &own); err != nil {
+			t.Fatalf("unmarshal ownership: %v", err)
+		}
+		tsOwn, ok := own.Fields["title_sort"]
+		if !ok || tsOwn.SourceKind != "embedded" || tsOwn.SourceID != "embedded:"+res.Asset.ID {
+			t.Fatalf("unexpected title_sort ownership: %+v", own.Fields)
+		}
+		gotSer, _ := cw.GetSeriesByID(ctx, res.Series.ID)
+		if gotSer.TitleSort != "fresh saga" {
+			t.Fatalf("series title_sort contaminated or wrong: %q", gotSer.TitleSort)
+		}
+		if evCnt := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1 AND kind = $2`, res.Volume.ID, string(domain.EventVolumeMetadataChanged)); evCnt != 0 {
+			t.Fatalf("expected 0 volume.metadata_changed events on fresh create, got %d", evCnt)
+		}
+	})
+
+	t.Run("existing unmanaged volume preserves unowned title_sort on matched and explicit targets", func(t *testing.T) {
+		for _, mode := range []string{"matched", "explicit"} {
+			t.Run(mode, func(t *testing.T) {
+				seriesTitle := "The Unowned " + mode
+				baseDigest := "3000000000000010"
+				epubDigest := "3000000000000011"
+				if mode == "explicit" {
+					baseDigest = "3000000000000012"
+					epubDigest = "3000000000000013"
+				}
+				// Seed an unmanaged volume without sidecar/title_sort ownership.
+				baseRes, err := idx.IndexFile(ctx, indexFileInput(t, lib.ID, root.ID, "unowned-"+mode+".cbz", baseDigest, &comicinfo.Metadata{
+					Series: seriesTitle,
+					Title:  "Original Title",
+					Number: "1",
+				}))
+				if err != nil {
+					t.Fatal(err)
+				}
+				prior := "Unrelated Manual Sort"
+				vol, _ := cw.GetVolumeByID(ctx, baseRes.Volume.ID)
+				vol.TitleSort = &prior
+				if err := cw.UpdateVolume(ctx, vol); err != nil {
+					t.Fatal(err)
+				}
+				wantKey := testdb.QueryVal[[]byte](ctx, t, db, `SELECT title_sort_key FROM volumes WHERE id = $1`, vol.ID)
+
+				recTx.reset()
+				in := makeEPUB("unowned-"+mode+".epub", epubDigest, seriesTitle, "Incoming EPUB Title", "Embedded Override", "1")
+				if mode == "explicit" {
+					in.TargetVolumeID = vol.ID
+				}
+				res, err := idx.IndexFile(ctx, in)
+				if err != nil {
+					t.Fatalf("IndexFile(%s): %v", mode, err)
+				}
+				if res.Volume.ID != vol.ID || res.VolumeCreated {
+					t.Fatalf("expected attach to existing volume %s, got %s (created=%v)", vol.ID, res.Volume.ID, res.VolumeCreated)
+				}
+				attempts := recTx.snapshot()
+				if len(attempts) != 1 {
+					t.Fatalf("expected 1 exclusive attempt, got %d (%+v)", len(attempts), attempts)
+				}
+				assertFirstLockBeforeSeriesAndVol(t, attempts[0].events, "lock:exclusive")
+
+				afterVol, _ := cw.GetVolumeByID(ctx, vol.ID)
+				if afterVol.TitleSort == nil || *afterVol.TitleSort != prior {
+					t.Fatalf("unowned title_sort overwritten: got %v want %q", afterVol.TitleSort, prior)
+				}
+				if res.Volume.TitleSort == nil || *res.Volume.TitleSort != prior {
+					t.Fatalf("IndexFileResult.Volume.TitleSort wrong: got %v want %q", res.Volume.TitleSort, prior)
+				}
+				if gotKey := testdb.QueryVal[[]byte](ctx, t, db, `SELECT title_sort_key FROM volumes WHERE id = $1`, vol.ID); !bytes.Equal(gotKey, wantKey) {
+					t.Fatalf("title_sort_key mutated: got=%x want=%x", gotKey, wantKey)
+				}
+				if afterVol.Title == nil || *afterVol.Title != "Original Title" {
+					t.Fatalf("unrelated title mutated: %v", afterVol.Title)
+				}
+				if ownHasTitleSort := testdb.QueryVal[bool](ctx, t, db, `
+					SELECT EXISTS(
+						SELECT 1 FROM scanner_volume_metadata_ownership
+						WHERE volume_id = $1 AND (state->'fields') ? 'title_sort'
+					)`, vol.ID); ownHasTitleSort {
+					t.Fatalf("unowned title_sort must not gain ownership record")
+				}
+				if evCnt := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1 AND kind = $2`, vol.ID, string(domain.EventVolumeMetadataChanged)); evCnt != 0 {
+					t.Fatalf("expected 0 volume.metadata_changed events, got %d", evCnt)
+				}
+			})
+		}
+	})
+
+	t.Run("existing volume with null title_sort adopts embedded sort and updates result", func(t *testing.T) {
+		baseRes, err := idx.IndexFile(ctx, indexFileInput(t, lib.ID, root.ID, "nullsort.cbz", "3000000000000020", &comicinfo.Metadata{
+			Series: "Null Sort Series",
+			Title:  "Base Book",
+			Number: "1",
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := idx.IndexFile(ctx, makeEPUB("nullsort.epub", "3000000000000021", "Null Sort Series", "Incoming Book", "Adopted, Book", "1"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Volume.ID != baseRes.Volume.ID {
+			t.Fatalf("expected match on %s, got %s", baseRes.Volume.ID, res.Volume.ID)
+		}
+		if res.Volume.TitleSort == nil || *res.Volume.TitleSort != "Adopted, Book" {
+			t.Fatalf("expected IndexFileResult.Volume.TitleSort 'Adopted, Book', got %v", res.Volume.TitleSort)
+		}
+		gotKey := testdb.QueryVal[[]byte](ctx, t, db, `SELECT title_sort_key FROM volumes WHERE id = $1`, res.Volume.ID)
+		if !bytes.Equal(gotKey, sortkey.NaturalKey("Adopted, Book")) {
+			t.Fatalf("title_sort_key mismatch: got=%x", gotKey)
+		}
+		if evCnt := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1 AND kind = $2`, res.Volume.ID, string(domain.EventVolumeMetadataChanged)); evCnt != 1 {
+			t.Fatalf("expected 1 volume.metadata_changed event, got %d", evCnt)
+		}
+	})
+
+	t.Run("ordinary CBZ matching embedded-owned volume retries exclusively and plain EPUB stays shared", func(t *testing.T) {
+		// Seed embedded-only EPUB with TitleSort (owns volume).
+		epubRes, err := idx.IndexFile(ctx, makeEPUB("retry-owner.epub", "3000000000000030", "Retry Series", "Retry Book", "Owned, Retry", "1"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Ordinary CBZ without sidecars or TitleSort matches the owned volume:
+		// must attempt shared first, roll back, then retry with exclusive lock before series/volume.
+		recTx.reset()
+		cbzRes, err := idx.IndexFile(ctx, indexFileInput(t, lib.ID, root.ID, "retry-peer.cbz", "3000000000000031", &comicinfo.Metadata{
+			Series: "Retry Series",
+			Number: "1",
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cbzRes.Volume.ID != epubRes.Volume.ID {
+			t.Fatalf("expected CBZ to match EPUB volume %s, got %s", epubRes.Volume.ID, cbzRes.Volume.ID)
+		}
+		attempts := recTx.snapshot()
+		if len(attempts) != 2 {
+			t.Fatalf("expected 2 attempts (shared rollback -> exclusive retry), got %d (%+v)", len(attempts), attempts)
+		}
+		if !slices.Contains(attempts[0].events, "lock:shared") || slices.Contains(attempts[0].events, "lock:exclusive") {
+			t.Fatalf("expected first attempt shared-only, got %v", attempts[0].events)
+		}
+		assertFirstLockBeforeSeriesAndVol(t, attempts[1].events, "lock:exclusive")
+		if gotVol, _ := cw.GetVolumeByID(ctx, epubRes.Volume.ID); gotVol.TitleSort == nil || *gotVol.TitleSort != "Owned, Retry" {
+			t.Fatalf("owned title_sort lost after CBZ retry: %v", gotVol.TitleSort)
+		}
+
+		// Plain embedded-only EPUB without TitleSort (and no sidecars) stays on shared lock path.
+		recTx.reset()
+		if _, err := idx.IndexFile(ctx, makeEPUB("plain.epub", "3000000000000032", "Plain EPUB Series", "Plain Book", "", "1")); err != nil {
+			t.Fatal(err)
+		}
+		plainAttempts := recTx.snapshot()
+		if len(plainAttempts) != 1 || !slices.Contains(plainAttempts[0].events, "lock:shared") || slices.Contains(plainAttempts[0].events, "lock:exclusive") {
+			t.Fatalf("plain EPUB without book title_sort must stay on shared lock path, got %+v", plainAttempts)
+		}
+	})
 }

@@ -6,10 +6,12 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -23,6 +25,7 @@ import (
 	"github.com/inexcession/tobiten/internal/library/scanner"
 	"github.com/inexcession/tobiten/internal/metadata/comicinfo"
 	"github.com/inexcession/tobiten/internal/metadata/sidecar"
+	"github.com/inexcession/tobiten/internal/metadata/sortkey"
 	"github.com/inexcession/tobiten/internal/storage"
 	"github.com/inexcession/tobiten/internal/storage/postgres"
 	"github.com/inexcession/tobiten/internal/testdb"
@@ -2912,6 +2915,467 @@ func TestSidecarIntegration_BookTitleSortOwnershipAndV1Recovery(t *testing.T) {
 		}
 		if ev := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1`, epubVolID); ev != epubEventsBefore {
 			t.Fatalf("post-recovery restart emitted events: %d -> %d", epubEventsBefore, ev)
+		}
+	})
+}
+
+func buildSidecarEPUBBytes(t *testing.T, seriesTitle, bookTitle, bookSort string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	if w, err := zw.CreateHeader(&zip.FileHeader{Name: "mimetype", Method: zip.Store}); err != nil {
+		t.Fatal(err)
+	} else if _, err := w.Write([]byte("application/epub+zip")); err != nil {
+		t.Fatal(err)
+	}
+	if w, err := zw.Create("META-INF/container.xml"); err != nil {
+		t.Fatal(err)
+	} else if _, err := w.Write([]byte(`<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>`)); err != nil {
+		t.Fatal(err)
+	}
+	sortMeta := ""
+	if bookSort != "" {
+		sortMeta = fmt.Sprintf(`<meta name="calibre:title_sort" content="%s"/>`, bookSort)
+	}
+	opf := fmt.Sprintf(`<?xml version="1.0" encoding="utf-8"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="uid">urn:isbn:9780000001</dc:identifier><dc:title>%s</dc:title><dc:language>en</dc:language>%s<meta property="belongs-to-collection" id="c1">%s</meta><meta refines="#c1" property="collection-type">series</meta><meta refines="#c1" property="group-position">1</meta></metadata><manifest><item id="c" href="c.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c"/></spine></package>`, bookTitle, sortMeta, seriesTitle)
+	if w, err := zw.Create("OEBPS/content.opf"); err != nil {
+		t.Fatal(err)
+	} else if _, err := w.Write([]byte(opf)); err != nil {
+		t.Fatal(err)
+	}
+	if w, err := zw.Create("OEBPS/c.xhtml"); err != nil {
+		t.Fatal(err)
+	} else if _, err := w.Write([]byte(`<html><body>hi</body></html>`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func writeSidecarEPUBFile(t *testing.T, path string, data []byte, mtime time.Time) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, mtime, mtime); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func queryVolumeIDsBySortKey(ctx context.Context, t *testing.T, db *testdb.TestDB, seriesID string) []string {
+	t.Helper()
+	rows, err := db.Query(ctx, `
+		SELECT v.id
+		FROM volumes v
+		JOIN series_memberships sm ON sm.volume_id = v.id AND sm.is_primary = TRUE
+		WHERE sm.series_id = $1
+		ORDER BY v.title_sort_key ASC, v.id ASC`, seriesID)
+	if err != nil {
+		t.Fatalf("queryVolumeIDsBySortKey: %v", err)
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return ids
+}
+
+func queryVolumeTitleSortOwner(ctx context.Context, t *testing.T, db *testdb.TestDB, volID string) (sourceID, sourceKind string, ok bool) {
+	t.Helper()
+	var raw []byte
+	err := db.QueryRow(ctx, `SELECT state FROM scanner_volume_metadata_ownership WHERE volume_id = $1`, volID).Scan(&raw)
+	if err != nil {
+		return "", "", false
+	}
+	var st struct {
+		Fields map[string]struct {
+			SourceID   string `json:"source_id"`
+			SourceKind string `json:"source_kind"`
+		} `json:"fields"`
+	}
+	if err := json.Unmarshal(raw, &st); err != nil {
+		t.Fatalf("unmarshal volume ownership: %v", err)
+	}
+	entry, exists := st.Fields["title_sort"]
+	if !exists {
+		return "", "", false
+	}
+	return entry.SourceID, entry.SourceKind, true
+}
+
+func TestSidecarIntegration_EmbeddedBookTitleSortLifecycle(t *testing.T) {
+	db := testdb.NewMigrated(t)
+	ctx := context.Background()
+	formats := newSidecarTestFormats(t)
+	baseTime := time.Date(2027, 1, 2, 3, 0, 0, 0, time.UTC)
+
+	t.Run("fresh v2 lifecycle replace remove same-path revival fallback order and progress", func(t *testing.T) {
+		rootDir := t.TempDir()
+		dir := filepath.Join(rootDir, "EmbeddedLife")
+		epubPath := filepath.Join(dir, "Book1.epub")
+		cbzPath := filepath.Join(dir, "Book2.cbz")
+
+		rev1Alpha := buildSidecarEPUBBytes(t, "The Life Saga", "The Zeta Book", "Alpha, Book")
+		rev2Omega := buildSidecarEPUBBytes(t, "The Life Saga", "The Zeta Book", "Omega, Book")
+		rev3None := buildSidecarEPUBBytes(t, "The Life Saga", "The Zeta Book", "")
+
+		writeSidecarEPUBFile(t, epubPath, rev1Alpha, baseTime)
+		makeSidecarCBZ(t, cbzPath, `<ComicInfo><Series>The Life Saga</Series><Title>Middle Book</Title><Number>2</Number></ComicInfo>`)
+
+		lib, root := seedSidecarLibrary(ctx, t, db, "EmbLife", rootDir, nil)
+		tx := postgres.NewTransactor(db.Pool)
+		cw := postgres.NewCatalogueWriteRepository(db.Pool)
+		scanAt := func(ts time.Time) {
+			t.Helper()
+			sc, err := scanner.NewScanner(tx, scanner.Options{Now: func() time.Time { return ts }})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{Formats: formats}); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Initial fresh v2 index.
+		scanAt(baseTime)
+		assetID := testdb.QueryVal[string](ctx, t, db, `SELECT id FROM media_assets WHERE library_root_id = $1 AND rel_path_display = 'EmbeddedLife/Book1.epub'`, root.ID)
+		vol1ID := testdb.QueryVal[string](ctx, t, db, `SELECT volume_id FROM media_assets WHERE id = $1`, assetID)
+		vol2ID := testdb.QueryVal[string](ctx, t, db, `SELECT volume_id FROM media_assets WHERE library_root_id = $1 AND rel_path_display = 'EmbeddedLife/Book2.cbz'`, root.ID)
+		serID := testdb.QueryVal[string](ctx, t, db, `SELECT series_id FROM series_memberships WHERE volume_id = $1 AND is_primary = TRUE`, vol1ID)
+
+		vol1, _ := cw.GetVolumeByID(ctx, vol1ID)
+		if vol1.TitleSort == nil || *vol1.TitleSort != "Alpha, Book" {
+			t.Fatalf("expected initial embedded title_sort 'Alpha, Book', got %v", vol1.TitleSort)
+		}
+		if srcID, srcKind, ok := queryVolumeTitleSortOwner(ctx, t, db, vol1ID); !ok || srcKind != "embedded" || srcID != "embedded:"+assetID {
+			t.Fatalf("expected embedded ownership for initial title_sort, got ok=%v kind=%q id=%q", ok, srcKind, srcID)
+		}
+		if ver := testdb.QueryVal[int](ctx, t, db, `SELECT version FROM scanner_asset_sidecar_state WHERE asset_id = $1`, assetID); ver != scanner.SidecarStateVersion {
+			t.Fatalf("expected state version %d, got %d", scanner.SidecarStateVersion, ver)
+		}
+		if ser, _ := cw.GetSeriesByID(ctx, serID); ser.TitleSort != "life saga" {
+			t.Fatalf("series title_sort contaminated: %q", ser.TitleSort)
+		}
+		if ev := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1 AND kind = $2`, vol1ID, string(domain.EventVolumeMetadataChanged)); ev != 0 {
+			t.Fatalf("expected 0 initial volume.metadata_changed events, got %d", ev)
+		}
+		if got := queryVolumeIDsBySortKey(ctx, t, db, serID); !slices.Equal(got, []string{vol1ID, vol2ID}) {
+			t.Fatalf("expected Alpha before Middle, got %v (want [%s %s])", got, vol1ID, vol2ID)
+		}
+
+		// Attach reading progress to verify identity and progress survive modifications/revivals.
+		asset1, err := cw.GetAssetByID(ctx, assetID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		userID := seedUserAndReadingProgress(ctx, t, db, tx, "emb-reader", *asset1, 1)
+
+		// Restart scan is an idempotent no-op.
+		updBefore := vol1.UpdatedAt
+		evBefore := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1`, vol1ID)
+		scanAt(baseTime.Add(time.Minute))
+		if volAfter, _ := cw.GetVolumeByID(ctx, vol1ID); !volAfter.UpdatedAt.Equal(updBefore) {
+			t.Fatalf("restart scan bumped updated_at: %s -> %s", updBefore, volAfter.UpdatedAt)
+		}
+		if evAfter := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1`, vol1ID); evAfter != evBefore {
+			t.Fatalf("restart scan emitted events: %d -> %d", evBefore, evAfter)
+		}
+
+		// Replace embedded calibre:title_sort -> Omega, Book (flips order after Middle Book).
+		writeSidecarEPUBFile(t, epubPath, rev2Omega, baseTime.Add(2*time.Minute))
+		scanAt(baseTime.Add(2 * time.Minute))
+		vol1, _ = cw.GetVolumeByID(ctx, vol1ID)
+		if vol1.TitleSort == nil || *vol1.TitleSort != "Omega, Book" {
+			t.Fatalf("expected replaced title_sort 'Omega, Book', got %v", vol1.TitleSort)
+		}
+		if got := queryVolumeIDsBySortKey(ctx, t, db, serID); !slices.Equal(got, []string{vol2ID, vol1ID}) {
+			t.Fatalf("expected Middle before Omega, got %v", got)
+		}
+		if ev := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1 AND kind = $2`, vol1ID, string(domain.EventVolumeMetadataChanged)); ev != 1 {
+			t.Fatalf("expected 1 volume.metadata_changed after replace, got %d", ev)
+		}
+
+		// Remove embedded calibre:title_sort -> clears column & ownership, falls back to "the zeta book".
+		writeSidecarEPUBFile(t, epubPath, rev3None, baseTime.Add(3*time.Minute))
+		scanAt(baseTime.Add(3 * time.Minute))
+		vol1, _ = cw.GetVolumeByID(ctx, vol1ID)
+		if vol1.TitleSort != nil {
+			t.Fatalf("expected cleared title_sort after embedded removal, got %v", *vol1.TitleSort)
+		}
+		if _, _, ok := queryVolumeTitleSortOwner(ctx, t, db, vol1ID); ok {
+			t.Fatalf("expected title_sort ownership removed after embedded removal")
+		}
+		gotKey := testdb.QueryVal[[]byte](ctx, t, db, `SELECT title_sort_key FROM volumes WHERE id = $1`, vol1ID)
+		if !bytes.Equal(gotKey, sortkey.NaturalKey("The Zeta Book")) {
+			t.Fatalf("expected fallback title_sort_key for 'The Zeta Book', got %x", gotKey)
+		}
+		if got := queryVolumeIDsBySortKey(ctx, t, db, serID); !slices.Equal(got, []string{vol2ID, vol1ID}) {
+			t.Fatalf("expected Middle before The Zeta Book fallback, got %v", got)
+		}
+		if vol1.Title == nil || *vol1.Title != "The Zeta Book" {
+			t.Fatalf("unrelated volume title mutated: %v", vol1.Title)
+		}
+
+		// Same-path revival (in-place): write rev1 bytes back with bumped mtime.
+		writeSidecarEPUBFile(t, epubPath, rev1Alpha, baseTime.Add(4*time.Minute))
+		scanAt(baseTime.Add(4 * time.Minute))
+		vol1, _ = cw.GetVolumeByID(ctx, vol1ID)
+		if vol1.TitleSort == nil || *vol1.TitleSort != "Alpha, Book" {
+			t.Fatalf("in-place same-path revival failed to restore 'Alpha, Book', got %v", vol1.TitleSort)
+		}
+		if srcID, srcKind, ok := queryVolumeTitleSortOwner(ctx, t, db, vol1ID); !ok || srcKind != "embedded" || srcID != "embedded:"+assetID {
+			t.Fatalf("in-place revival missing ownership: ok=%v kind=%q id=%q", ok, srcKind, srcID)
+		}
+		if got := queryVolumeIDsBySortKey(ctx, t, db, serID); !slices.Equal(got, []string{vol1ID, vol2ID}) {
+			t.Fatalf("expected Alpha before Middle after in-place revival, got %v", got)
+		}
+
+		// Same-path revival (missing -> historical restore): modify to rev3None, remove (Book2 stays online),
+		// then restore rev1Alpha bytes at same path.
+		writeSidecarEPUBFile(t, epubPath, rev3None, baseTime.Add(5*time.Minute))
+		scanAt(baseTime.Add(5 * time.Minute))
+		if vol1, _ = cw.GetVolumeByID(ctx, vol1ID); vol1.TitleSort != nil {
+			t.Fatalf("expected nil title_sort before missing, got %v", *vol1.TitleSort)
+		}
+		if err := os.Remove(epubPath); err != nil {
+			t.Fatal(err)
+		}
+		scanAt(baseTime.Add(6 * time.Minute))
+		writeSidecarEPUBFile(t, epubPath, rev1Alpha, baseTime.Add(7*time.Minute))
+		scanAt(baseTime.Add(7 * time.Minute))
+		vol1, _ = cw.GetVolumeByID(ctx, vol1ID)
+		if vol1.TitleSort == nil || *vol1.TitleSort != "Alpha, Book" {
+			t.Fatalf("missing->historical restore failed to revive 'Alpha, Book', got %v", vol1.TitleSort)
+		}
+		if got := queryVolumeIDsBySortKey(ctx, t, db, serID); !slices.Equal(got, []string{vol1ID, vol2ID}) {
+			t.Fatalf("expected Alpha before Middle after missing restore, got %v", got)
+		}
+
+		// Remove again, then restore rev3None (no title_sort) -> clears owned value back to NULL.
+		if err := os.Remove(epubPath); err != nil {
+			t.Fatal(err)
+		}
+		scanAt(baseTime.Add(8 * time.Minute))
+		writeSidecarEPUBFile(t, epubPath, rev3None, baseTime.Add(9*time.Minute))
+		scanAt(baseTime.Add(9 * time.Minute))
+		if vol1, _ = cw.GetVolumeByID(ctx, vol1ID); vol1.TitleSort != nil {
+			t.Fatalf("missing->rev3None restore failed to clear owned title_sort, got %v", *vol1.TitleSort)
+		}
+
+		// Asset, volume, series identity and reading progress intact throughout.
+		if gotAssetID := testdb.QueryVal[string](ctx, t, db, `SELECT id FROM media_assets WHERE library_root_id = $1 AND rel_path_display = 'EmbeddedLife/Book1.epub'`, root.ID); gotAssetID != assetID {
+			t.Fatalf("asset ID changed: %s -> %s", assetID, gotAssetID)
+		}
+		if gotSerID := testdb.QueryVal[string](ctx, t, db, `SELECT series_id FROM series_memberships WHERE volume_id = $1 AND is_primary = TRUE`, vol1ID); gotSerID != serID {
+			t.Fatalf("series ID changed: %s -> %s", serID, gotSerID)
+		}
+		assertReadingProgressPreserved(ctx, t, db, userID, vol1ID, assetID, 1)
+	})
+
+	t.Run("competing embedded-only EPUB and sidecar OPF variants in both indexing orders", func(t *testing.T) {
+		for _, embeddedFirst := range []bool{true, false} {
+			name := "sidecar_first"
+			if embeddedFirst {
+				name = "embedded_first"
+			}
+			t.Run(name, func(t *testing.T) {
+				rootDir := t.TempDir()
+				dir := filepath.Join(rootDir, "Compete")
+				epubPath := filepath.Join(dir, "Z_Book.epub")
+				cbzPath := filepath.Join(dir, "A_Book.cbz")
+				opfPath := filepath.Join(dir, "A_Book.opf")
+
+				embWithSort := buildSidecarEPUBBytes(t, "Compete Saga", "Compete Book", "Embedded Sort")
+				embNoSort := buildSidecarEPUBBytes(t, "Compete Saga", "Compete Book", "")
+				sidecarOPF := `<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <meta name="calibre:title_sort" content="Sidecar Sort"/>
+  </metadata>
+</package>`
+				lib, root := seedSidecarLibrary(ctx, t, db, "Compete-"+name, rootDir, nil)
+				tx := postgres.NewTransactor(db.Pool)
+				cw := postgres.NewCatalogueWriteRepository(db.Pool)
+				scanAt := func(ts time.Time) {
+					t.Helper()
+					sc, _ := scanner.NewScanner(tx, scanner.Options{Now: func() time.Time { return ts }})
+					if _, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{Formats: formats}); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				if embeddedFirst {
+					writeSidecarEPUBFile(t, epubPath, embWithSort, baseTime)
+					scanAt(baseTime)
+					makeSidecarCBZ(t, cbzPath, `<ComicInfo><Series>Compete Saga</Series><Number>1</Number></ComicInfo>`)
+					writeSidecarText(t, opfPath, sidecarOPF)
+					scanAt(baseTime.Add(time.Minute))
+				} else {
+					makeSidecarCBZ(t, cbzPath, `<ComicInfo><Series>Compete Saga</Series><Number>1</Number></ComicInfo>`)
+					writeSidecarText(t, opfPath, sidecarOPF)
+					scanAt(baseTime)
+					writeSidecarEPUBFile(t, epubPath, embWithSort, baseTime.Add(time.Minute))
+					scanAt(baseTime.Add(time.Minute))
+				}
+
+				epubAssetID := testdb.QueryVal[string](ctx, t, db, `SELECT id FROM media_assets WHERE library_root_id = $1 AND rel_path_display = 'Compete/Z_Book.epub'`, root.ID)
+				volID := testdb.QueryVal[string](ctx, t, db, `SELECT volume_id FROM media_assets WHERE id = $1`, epubAssetID)
+
+				// Embedded (rank=0) always wins over sidecar OPF regardless of indexing order.
+				vol, _ := cw.GetVolumeByID(ctx, volID)
+				if vol.TitleSort == nil || *vol.TitleSort != "Embedded Sort" {
+					t.Fatalf("expected embedded sort to win (%s), got %v", name, vol.TitleSort)
+				}
+				if srcID, srcKind, ok := queryVolumeTitleSortOwner(ctx, t, db, volID); !ok || srcKind != "embedded" || srcID != "embedded:"+epubAssetID {
+					t.Fatalf("expected embedded owner (%s), got ok=%v kind=%q id=%q", name, ok, srcKind, srcID)
+				}
+
+				// Removing embedded sort transfers ownership to surviving sidecar OPF.
+				writeSidecarEPUBFile(t, epubPath, embNoSort, baseTime.Add(2*time.Minute))
+				scanAt(baseTime.Add(2 * time.Minute))
+				vol, _ = cw.GetVolumeByID(ctx, volID)
+				if vol.TitleSort == nil || *vol.TitleSort != "Sidecar Sort" {
+					t.Fatalf("expected transfer to 'Sidecar Sort' (%s), got %v", name, vol.TitleSort)
+				}
+
+				// Corrupt sidecar (indeterminate) preserves owned sidecar sort.
+				writeSidecarText(t, opfPath, `<package><broken`)
+				scanAt(baseTime.Add(3 * time.Minute))
+				if vol, _ = cw.GetVolumeByID(ctx, volID); vol.TitleSort == nil || *vol.TitleSort != "Sidecar Sort" {
+					t.Fatalf("indeterminate sidecar dropped sort (%s): %v", name, vol.TitleSort)
+				}
+
+				// Removing sidecar clears owned sort to NULL and restores fallback key.
+				if err := os.Remove(opfPath); err != nil {
+					t.Fatal(err)
+				}
+				scanAt(baseTime.Add(4 * time.Minute))
+				if vol, _ = cw.GetVolumeByID(ctx, volID); vol.TitleSort != nil {
+					t.Fatalf("expected nil title_sort after removing last source (%s), got %v", name, *vol.TitleSort)
+				}
+			})
+		}
+	})
+
+	t.Run("unowned sort, field/wildcard locks, and rollback retry on embedded modify", func(t *testing.T) {
+		rootDir := t.TempDir()
+		dir := filepath.Join(rootDir, "Guard")
+		cbzPath := filepath.Join(dir, "Base.cbz")
+		epubPath := filepath.Join(dir, "Peer.epub")
+		makeSidecarCBZ(t, cbzPath, `<ComicInfo><Series>Guard Saga</Series><Title>Guard Book</Title><Number>1</Number></ComicInfo>`)
+
+		lib, root := seedSidecarLibrary(ctx, t, db, "EmbGuard", rootDir, nil)
+		tx := postgres.NewTransactor(db.Pool)
+		cw := postgres.NewCatalogueWriteRepository(db.Pool)
+		scanAt := func(ts time.Time) {
+			t.Helper()
+			sc, _ := scanner.NewScanner(tx, scanner.Options{Now: func() time.Time { return ts }})
+			if _, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{Formats: formats}); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Seed unmanaged volume with pre-existing unlocked unowned title_sort and matching isbn
+		// so the incoming EPUB has no empty adoptable fields to trigger an unrelated metadata event.
+		scanAt(baseTime)
+		volID := testdb.QueryVal[string](ctx, t, db, `SELECT volume_id FROM media_assets WHERE library_root_id = $1`, root.ID)
+		unowned := "Unowned Historical Sort"
+		vol, _ := cw.GetVolumeByID(ctx, volID)
+		vol.TitleSort = &unowned
+		vol.ExternalIDs = map[string]any{"isbn": "9780000001"}
+		if err := cw.UpdateVolume(ctx, vol); err != nil {
+			t.Fatal(err)
+		}
+		wantKey := testdb.QueryVal[[]byte](ctx, t, db, `SELECT title_sort_key FROM volumes WHERE id = $1`, volID)
+		evBefore := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1 AND kind = $2`, volID, string(domain.EventVolumeMetadataChanged))
+
+		// Adding embedded-only EPUB with title_sort preserves unowned value/key and emits no metadata_changed.
+		embSort := buildSidecarEPUBBytes(t, "Guard Saga", "Guard Book", "Incoming Embedded")
+		writeSidecarEPUBFile(t, epubPath, embSort, baseTime.Add(time.Minute))
+		scanAt(baseTime.Add(time.Minute))
+		if vol, _ = cw.GetVolumeByID(ctx, volID); vol.TitleSort == nil || *vol.TitleSort != unowned {
+			t.Fatalf("unowned title_sort overwritten by embedded EPUB: %v", vol.TitleSort)
+		}
+		if gotKey := testdb.QueryVal[[]byte](ctx, t, db, `SELECT title_sort_key FROM volumes WHERE id = $1`, volID); !bytes.Equal(gotKey, wantKey) {
+			t.Fatalf("unowned title_sort_key mutated: got=%x want=%x", gotKey, wantKey)
+		}
+		if _, _, ok := queryVolumeTitleSortOwner(ctx, t, db, volID); ok {
+			t.Fatal("unowned title_sort must not gain ownership record")
+		}
+		if evAfter := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1 AND kind = $2`, volID, string(domain.EventVolumeMetadataChanged)); evAfter != evBefore {
+			t.Fatalf("expected no volume.metadata_changed when unowned sort preserved: %d -> %d", evBefore, evAfter)
+		}
+
+		// Rollback/retry on embedded modify removing owned sort in a second clean volume.
+		rbDir := filepath.Join(rootDir, "Rollback")
+		rbPath := filepath.Join(rbDir, "Book.epub")
+		rbRev1 := buildSidecarEPUBBytes(t, "RB Saga", "RB Book", "RB Sort")
+		rbRev2 := buildSidecarEPUBBytes(t, "RB Saga", "RB Book", "")
+		writeSidecarEPUBFile(t, rbPath, rbRev1, baseTime.Add(2*time.Minute))
+		scanAt(baseTime.Add(2 * time.Minute))
+		rbAssetID := testdb.QueryVal[string](ctx, t, db, `SELECT id FROM media_assets WHERE library_root_id = $1 AND rel_path_display = 'Rollback/Book.epub'`, root.ID)
+		rbVolID := testdb.QueryVal[string](ctx, t, db, `SELECT volume_id FROM media_assets WHERE id = $1`, rbAssetID)
+
+		writeSidecarEPUBFile(t, rbPath, rbRev2, baseTime.Add(3*time.Minute))
+		failTx := &sidecarFailUpdateVolumeTx{Transactor: tx, failOnce: true}
+		failSc, _ := scanner.NewScanner(failTx, scanner.Options{Now: func() time.Time { return baseTime.Add(3 * time.Minute) }})
+		if _, err := failSc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{Formats: formats}); err == nil {
+			t.Fatal("expected injected rollback error on embedded modify")
+		}
+		if rbVol, _ := cw.GetVolumeByID(ctx, rbVolID); rbVol.TitleSort == nil || *rbVol.TitleSort != "RB Sort" {
+			t.Fatalf("rollback lost prior title_sort: %v", rbVol.TitleSort)
+		}
+		if _, _, ok := queryVolumeTitleSortOwner(ctx, t, db, rbVolID); !ok {
+			t.Fatal("rollback dropped title_sort ownership")
+		}
+		scanAt(baseTime.Add(4 * time.Minute))
+		if rbVol, _ := cw.GetVolumeByID(ctx, rbVolID); rbVol.TitleSort != nil {
+			t.Fatalf("retry after rollback did not clear owned title_sort: %v", *rbVol.TitleSort)
+		}
+
+		// Field lock {"title_sort": true} and whole-row lock {"*": true} prevent embedded replace/remove.
+		for _, lock := range []domain.FieldLocks{{"title_sort": true}, {"*": true}} {
+			lockName := "field"
+			if lock["*"] {
+				lockName = "wildcard"
+			}
+			lDir := filepath.Join(rootDir, "Lock_"+lockName)
+			lPath := filepath.Join(lDir, "Book.epub")
+			lRev1 := buildSidecarEPUBBytes(t, "Lock "+lockName, "Locked Book", "Initial Owned")
+			lRev2 := buildSidecarEPUBBytes(t, "Lock "+lockName, "Locked Book", "")
+			writeSidecarEPUBFile(t, lPath, lRev1, baseTime.Add(5*time.Minute))
+			scanAt(baseTime.Add(5 * time.Minute))
+			lVolID := testdb.QueryVal[string](ctx, t, db, `SELECT volume_id FROM media_assets WHERE library_root_id = $1 AND rel_path_display = $2`, root.ID, "Lock_"+lockName+"/Book.epub")
+			lVol, _ := cw.GetVolumeByID(ctx, lVolID)
+			manual := "Manual Locked Sort"
+			lVol.TitleSort = &manual
+			lVol.LockedFields = lock
+			if err := cw.UpdateVolume(ctx, lVol); err != nil {
+				t.Fatal(err)
+			}
+			writeSidecarEPUBFile(t, lPath, lRev2, baseTime.Add(6*time.Minute))
+			scanAt(baseTime.Add(6 * time.Minute))
+			if after, _ := cw.GetVolumeByID(ctx, lVolID); after.TitleSort == nil || *after.TitleSort != manual {
+				t.Fatalf("%s lock broken on embedded removal: %v", lockName, after.TitleSort)
+			}
+			writeSidecarEPUBFile(t, lPath, lRev1, baseTime.Add(7*time.Minute))
+			scanAt(baseTime.Add(7 * time.Minute))
+			if after, _ := cw.GetVolumeByID(ctx, lVolID); after.TitleSort == nil || *after.TitleSort != manual {
+				t.Fatalf("%s lock broken on embedded replace: %v", lockName, after.TitleSort)
+			}
 		}
 	})
 }
