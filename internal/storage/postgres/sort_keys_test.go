@@ -330,3 +330,64 @@ func TestSortKeys_RawSQLTriggersAndLockSemantics(t *testing.T) {
 	_ = domain.Series{}
 	_ = domain.Volume{}
 }
+
+func TestSortKeys_LongIncompressibleSeriesAndVolumeTitles(t *testing.T) {
+	t.Parallel()
+	db := testdb.NewMigrated(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	if _, err := db.Exec(ctx, `INSERT INTO libraries (id, name) VALUES ('lib-long-sort', 'LongSort')`); err != nil {
+		t.Fatal(err)
+	}
+	makeIncomp := func(seed uint64, length int) string {
+		const alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_ "
+		var b strings.Builder
+		b.Grow(length)
+		state := seed
+		for b.Len() < length {
+			z := state + 0x9e3779b97f4a7c15
+			z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+			z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+			z ^= z >> 31
+			for i := range 8 {
+				if b.Len() >= length {
+					break
+				}
+				b.WriteByte(alphabet[int((z>>(i*8))&0xff)%len(alphabet)])
+			}
+			state++
+		}
+		return b.String()
+	}
+
+	sA := "a_" + makeIncomp(0x1111, 5200)
+	sB := "b_" + makeIncomp(0x2222, 5200)
+	vA := "a_" + makeIncomp(0x3333, 5200)
+	vB := "b_" + makeIncomp(0x4444, 5200)
+	vSortA := "x_" + makeIncomp(0x5555, 5200)
+	vSortB := "y_" + makeIncomp(0x6666, 5200)
+
+	if _, err := db.Exec(ctx, `
+		INSERT INTO series (id, library_id, title, title_sort)
+		VALUES ('s-long-b', 'lib-long-sort', $2, $2),
+		       ('s-long-a', 'lib-long-sort', $1, $1)`, sA, sB); err != nil {
+		t.Fatalf("insert long incompressible series failed: %v", err)
+	}
+	if _, err := db.Exec(ctx, `
+		INSERT INTO volumes (id, library_id, kind, title, title_sort)
+		VALUES ('v-long-b', 'lib-long-sort', 'VOLUME', $2, $4),
+		       ('v-long-a', 'lib-long-sort', 'VOLUME', $1, $3)`, vA, vB, vSortA, vSortB); err != nil {
+		t.Fatalf("insert long incompressible volumes failed: %v", err)
+	}
+
+	if !testdb.QueryVal[bool](ctx, t, db, `SELECT (SELECT title_sort_key FROM series WHERE id = 's-long-a') < (SELECT title_sort_key FROM series WHERE id = 's-long-b')`) {
+		t.Fatal("expected long series s-long-a < s-long-b")
+	}
+	if !testdb.QueryVal[bool](ctx, t, db, `SELECT (SELECT title_key FROM volumes WHERE id = 'v-long-a') < (SELECT title_key FROM volumes WHERE id = 'v-long-b')`) {
+		t.Fatal("expected long volume title_key v-long-a < v-long-b")
+	}
+	if !testdb.QueryVal[bool](ctx, t, db, `SELECT (SELECT title_sort_key FROM volumes WHERE id = 'v-long-a') < (SELECT title_sort_key FROM volumes WHERE id = 'v-long-b')`) {
+		t.Fatal("expected long volume title_sort_key v-long-a < v-long-b")
+	}
+}

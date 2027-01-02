@@ -2699,4 +2699,219 @@ func TestSidecarIntegration_BookTitleSortOwnershipAndV1Recovery(t *testing.T) {
 			t.Fatalf("idempotent rescan emitted events: %d -> %d", eventsBefore, eventsAfter)
 		}
 	})
+
+	t.Run("alternate variants transfer book title_sort, respect wildcard lock and unowned value", func(t *testing.T) {
+		rootDir := t.TempDir()
+		dir := filepath.Join(rootDir, "VarSeries")
+		mediaA := filepath.Join(dir, "A_Var.cbz")
+		mediaB := filepath.Join(dir, "B_Var.cbz")
+		opfA := filepath.Join(dir, "A_Var.opf")
+		opfB := filepath.Join(dir, "B_Var.opf")
+		makeSidecarCBZ(t, mediaA, `<ComicInfo><Series>Var Series</Series><Number>1</Number></ComicInfo>`)
+		makeSidecarCBZ(t, mediaB, `<ComicInfo><Series>Var Series</Series><Number>1</Number></ComicInfo>`)
+		writeSidecarText(t, opfA, `<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <meta name="calibre:title_sort" content="Alpha, Variant"/>
+  </metadata>
+</package>`)
+		writeSidecarText(t, opfB, `<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <meta name="calibre:title_sort" content="Beta, Variant"/>
+  </metadata>
+</package>`)
+
+		lib, root := seedSidecarLibrary(ctx, t, db, "VarBookSort", rootDir, nil)
+		cw := postgres.NewCatalogueWriteRepository(db.Pool)
+		sc, _ := scanner.NewScanner(postgres.NewTransactor(db.Pool), scanner.Options{Now: func() time.Time { return now }})
+		if _, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{Formats: formats}); err != nil {
+			t.Fatal(err)
+		}
+		volID := testdb.QueryVal[string](ctx, t, db, `SELECT volume_id FROM media_assets WHERE library_root_id = $1 AND rel_path_display = 'VarSeries/A_Var.cbz'`, root.ID)
+		serID := testdb.QueryVal[string](ctx, t, db, `SELECT series_id FROM series_memberships WHERE volume_id = $1 AND is_primary = TRUE`, volID)
+		vol, _ := cw.GetVolumeByID(ctx, volID)
+		if vol.TitleSort == nil || *vol.TitleSort != "Alpha, Variant" {
+			t.Fatalf("expected variant A to win deterministically, got %v", vol.TitleSort)
+		}
+		if ser, _ := cw.GetSeriesByID(ctx, serID); ser.TitleSort != "var series" {
+			t.Fatalf("variant book title_sort leaked onto series: %q", ser.TitleSort)
+		}
+
+		// Removing A_Var.opf transfers ownership to surviving variant B.
+		if err := os.Remove(opfA); err != nil {
+			t.Fatal(err)
+		}
+		sc2, _ := scanner.NewScanner(postgres.NewTransactor(db.Pool), scanner.Options{Now: func() time.Time { return now.Add(time.Minute) }})
+		if _, err := sc2.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{Formats: formats}); err != nil {
+			t.Fatal(err)
+		}
+		if vol, _ = cw.GetVolumeByID(ctx, volID); vol.TitleSort == nil || *vol.TitleSort != "Beta, Variant" {
+			t.Fatalf("expected ownership transfer to variant B, got %v", vol.TitleSort)
+		}
+
+		// Removing B_Var.opf clears owned book title_sort.
+		if err := os.Remove(opfB); err != nil {
+			t.Fatal(err)
+		}
+		sc3, _ := scanner.NewScanner(postgres.NewTransactor(db.Pool), scanner.Options{Now: func() time.Time { return now.Add(2 * time.Minute) }})
+		if _, err := sc3.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{Formats: formats}); err != nil {
+			t.Fatal(err)
+		}
+		if vol, _ = cw.GetVolumeByID(ctx, volID); vol.TitleSort != nil {
+			t.Fatalf("expected cleared volume title_sort after both variant OPFs removed, got %v", *vol.TitleSort)
+		}
+
+		// Whole-row "*" lock and unowned pre-existing value are never overwritten by added OPF.
+		unowned := "Pre-existing Unowned"
+		vol, _ = cw.GetVolumeByID(ctx, volID)
+		vol.TitleSort = &unowned
+		if err := cw.UpdateVolume(ctx, vol); err != nil {
+			t.Fatal(err)
+		}
+		writeSidecarText(t, opfA, `<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <meta name="calibre:title_sort" content="Should Not Adopt"/>
+  </metadata>
+</package>`)
+		sc4, _ := scanner.NewScanner(postgres.NewTransactor(db.Pool), scanner.Options{Now: func() time.Time { return now.Add(3 * time.Minute) }})
+		if _, err := sc4.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{Formats: formats}); err != nil {
+			t.Fatal(err)
+		}
+		if vol, _ = cw.GetVolumeByID(ctx, volID); vol.TitleSort == nil || *vol.TitleSort != unowned {
+			t.Fatalf("unowned pre-existing title_sort overwritten: %v", vol.TitleSort)
+		}
+		vol.LockedFields = domain.FieldLocks{"*": true}
+		if err := cw.UpdateVolume(ctx, vol); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(opfA); err != nil {
+			t.Fatal(err)
+		}
+		sc5, _ := scanner.NewScanner(postgres.NewTransactor(db.Pool), scanner.Options{Now: func() time.Time { return now.Add(4 * time.Minute) }})
+		if _, err := sc5.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{Formats: formats}); err != nil {
+			t.Fatal(err)
+		}
+		if vol, _ = cw.GetVolumeByID(ctx, volID); vol.TitleSort == nil || *vol.TitleSort != unowned {
+			t.Fatalf("wildcard locked title_sort mutated: %v", vol.TitleSort)
+		}
+	})
+
+	t.Run("recovers embedded-only EPUB v1 snapshot and skips ineligible Mylar-only v1 asset on restart", func(t *testing.T) {
+		rootDir := t.TempDir()
+		epubDir := filepath.Join(rootDir, "EpubRec")
+		epubPath := filepath.Join(epubDir, "Book.epub")
+		if err := os.MkdirAll(epubDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		var buf bytes.Buffer
+		zw := zip.NewWriter(&buf)
+		if w, err := zw.CreateHeader(&zip.FileHeader{Name: "mimetype", Method: zip.Store}); err != nil {
+			t.Fatal(err)
+		} else if _, err := w.Write([]byte("application/epub+zip")); err != nil {
+			t.Fatal(err)
+		}
+		if w, err := zw.Create("META-INF/container.xml"); err != nil {
+			t.Fatal(err)
+		} else if _, err := w.Write([]byte(`<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>`)); err != nil {
+			t.Fatal(err)
+		}
+		if w, err := zw.Create("OEBPS/content.opf"); err != nil {
+			t.Fatal(err)
+		} else if _, err := w.Write([]byte(`<?xml version="1.0" encoding="utf-8"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="uid">urn:isbn:9780000000099</dc:identifier><dc:title>The Embedded Book</dc:title><meta name="calibre:title_sort" content="Embedded Book, The"/><meta property="belongs-to-collection" id="c1">The Embedded Series</meta><meta refines="#c1" property="collection-type">series</meta><meta refines="#c1" property="group-position">1</meta></metadata><manifest><item id="c" href="c.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c"/></spine></package>`)); err != nil {
+			t.Fatal(err)
+		}
+		if w, err := zw.Create("OEBPS/c.xhtml"); err != nil {
+			t.Fatal(err)
+		} else if _, err := w.Write([]byte(`<html><body>hi</body></html>`)); err != nil {
+			t.Fatal(err)
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(epubPath, buf.Bytes(), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		epubBefore, err := os.Stat(epubPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Also create an ineligible Mylar-only CBZ in a separate folder.
+		mylarDir := filepath.Join(rootDir, "MylarOnly")
+		makeSidecarCBZ(t, filepath.Join(mylarDir, "Issue.cbz"), `<ComicInfo><Series>Mylar Series</Series><Number>1</Number></ComicInfo>`)
+		writeSidecarText(t, filepath.Join(mylarDir, "series.json"), `{"metadata":{"name":"Mylar Series","publisher":"MylarPub"}}`)
+
+		lib, root := seedSidecarLibrary(ctx, t, db, "EpubV1Rec", rootDir, nil)
+		cw := postgres.NewCatalogueWriteRepository(db.Pool)
+		sc, _ := scanner.NewScanner(postgres.NewTransactor(db.Pool), scanner.Options{Now: func() time.Time { return now }})
+		if _, err := sc.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{Formats: formats}); err != nil {
+			t.Fatal(err)
+		}
+
+		epubAssetID := testdb.QueryVal[string](ctx, t, db, `SELECT id FROM media_assets WHERE library_root_id = $1 AND rel_path_display = 'EpubRec/Book.epub'`, root.ID)
+		epubVolID := testdb.QueryVal[string](ctx, t, db, `SELECT volume_id FROM media_assets WHERE id = $1`, epubAssetID)
+		mylarAssetID := testdb.QueryVal[string](ctx, t, db, `SELECT id FROM media_assets WHERE library_root_id = $1 AND rel_path_display = 'MylarOnly/Issue.cbz'`, root.ID)
+		mylarVolID := testdb.QueryVal[string](ctx, t, db, `SELECT volume_id FROM media_assets WHERE id = $1`, mylarAssetID)
+
+		// Revert both to v1; clear EPUB volumes.title_sort and its ownership entry.
+		if _, err := db.Exec(ctx, `UPDATE volumes SET title_sort = NULL WHERE id = $1`, epubVolID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(ctx, `UPDATE scanner_volume_metadata_ownership SET state = jsonb_set(state, '{fields}', (state->'fields') - 'title_sort') WHERE volume_id = $1`, epubVolID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(ctx, `UPDATE scanner_asset_sidecar_state SET version = 1, state = jsonb_set(state, '{version}', '1'::jsonb) WHERE asset_id IN ($1, $2)`, epubAssetID, mylarAssetID); err != nil {
+			t.Fatal(err)
+		}
+		mylarVolBefore, _ := cw.GetVolumeByID(ctx, mylarVolID)
+		mylarEventsBefore := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1`, mylarVolID)
+
+		// Fresh scanner ("restart") recovers embedded-only EPUB while leaving Mylar-only v1 asset on fast path.
+		scRestart, _ := scanner.NewScanner(postgres.NewTransactor(db.Pool), scanner.Options{Now: func() time.Time { return now.Add(time.Minute) }})
+		if _, err := scRestart.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{Formats: formats}); err != nil {
+			t.Fatal(err)
+		}
+
+		epubVol, _ := cw.GetVolumeByID(ctx, epubVolID)
+		if epubVol.TitleSort == nil || *epubVol.TitleSort != "Embedded Book, The" {
+			stRaw := testdb.QueryVal[string](ctx, t, db, `SELECT state::text FROM scanner_asset_sidecar_state WHERE asset_id = $1`, epubAssetID)
+			stVer := testdb.QueryVal[int](ctx, t, db, `SELECT version FROM scanner_asset_sidecar_state WHERE asset_id = $1`, epubAssetID)
+			t.Fatalf("embedded-only EPUB v1 recovery failed: %v (ver=%d state=%s)", epubVol.TitleSort, stVer, stRaw)
+		}
+		if ver := testdb.QueryVal[int](ctx, t, db, `SELECT version FROM scanner_asset_sidecar_state WHERE asset_id = $1`, epubAssetID); ver != scanner.SidecarStateVersion {
+			t.Fatalf("expected EPUB state version %d, got %d", scanner.SidecarStateVersion, ver)
+		}
+		if ver := testdb.QueryVal[int](ctx, t, db, `SELECT version FROM scanner_asset_sidecar_state WHERE asset_id = $1`, mylarAssetID); ver != 1 {
+			t.Fatalf("ineligible Mylar-only v1 asset should stay on fast path at version 1, got %d", ver)
+		}
+		mylarVolAfter, _ := cw.GetVolumeByID(ctx, mylarVolID)
+		if !mylarVolAfter.UpdatedAt.Equal(mylarVolBefore.UpdatedAt) {
+			t.Fatalf("ineligible Mylar volume updated_at bumped: %s -> %s", mylarVolBefore.UpdatedAt, mylarVolAfter.UpdatedAt)
+		}
+		if ev := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1`, mylarVolID); ev != mylarEventsBefore {
+			t.Fatalf("ineligible Mylar volume emitted events: %d -> %d", mylarEventsBefore, ev)
+		}
+		epubAfter, err := os.Stat(epubPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if epubAfter.Size() != epubBefore.Size() || !epubAfter.ModTime().Equal(epubBefore.ModTime()) {
+			t.Fatal("EPUB file modified during recovery")
+		}
+
+		// Second restart scan is an idempotent no-op.
+		epubEventsBefore := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1`, epubVolID)
+		scRestart2, _ := scanner.NewScanner(postgres.NewTransactor(db.Pool), scanner.Options{Now: func() time.Time { return now.Add(2 * time.Minute) }})
+		if _, err := scRestart2.ScanLibrary(ctx, lib.ID, scanner.ScanOptions{Formats: formats}); err != nil {
+			t.Fatal(err)
+		}
+		if epubAfter2, _ := cw.GetVolumeByID(ctx, epubVolID); !epubAfter2.UpdatedAt.Equal(epubVol.UpdatedAt) {
+			t.Fatalf("post-recovery restart bumped updated_at: %s -> %s", epubVol.UpdatedAt, epubAfter2.UpdatedAt)
+		}
+		if ev := testdb.QueryVal[int](ctx, t, db, `SELECT COUNT(*) FROM domain_events WHERE aggregate_id = $1`, epubVolID); ev != epubEventsBefore {
+			t.Fatalf("post-recovery restart emitted events: %d -> %d", epubEventsBefore, ev)
+		}
+	})
 }

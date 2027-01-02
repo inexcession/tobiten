@@ -341,7 +341,10 @@ CREATE TRIGGER trg_volumes_sort_keys
     FOR EACH ROW
     EXECUTE FUNCTION trg_volumes_compute_sort_keys();
 
-CREATE INDEX idx_series_title_sort_key ON series (title_sort_key, id);
-CREATE INDEX idx_series_title_key ON series (title_key, id);
-CREATE INDEX idx_volumes_title_key ON volumes (title_key, id);
-CREATE INDEX idx_volumes_title_sort_key ON volumes (title_sort_key, id);
+-- Index bounded 1024-byte prefixes so arbitrarily long, poorly compressible
+-- titles/overrides never exceed PostgreSQL's B-tree tuple limit (8191-byte page),
+-- while the full BYTEA columns retain exact deterministic ordering.
+CREATE INDEX idx_series_title_sort_key ON series ((substring(title_sort_key FROM 1 FOR 1024)), id);
+CREATE INDEX idx_series_title_key ON series ((substring(title_key FROM 1 FOR 1024)), id);
+CREATE INDEX idx_volumes_title_key ON volumes ((substring(title_key FROM 1 FOR 1024)), id);
+CREATE INDEX idx_volumes_title_sort_key ON volumes ((substring(title_sort_key FROM 1 FOR 1024)), id);
